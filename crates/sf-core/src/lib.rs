@@ -7,6 +7,7 @@
 pub mod authz;
 pub mod compute;
 pub mod ids;
+pub mod memory;
 pub mod policy;
 pub mod session;
 pub mod store;
