@@ -64,6 +64,8 @@ pub struct NewSessionRequest {
     pub resources: Resources,
     /// Optional first prompt.
     pub prompt: Option<String>,
+    /// Whether to end the session once its runs complete.
+    pub end_when_idle: bool,
 }
 
 /// Why a session operation could not be completed.
@@ -209,6 +211,9 @@ impl SessionOrchestrator {
             .await?
         {
             return Err(OrchestratorError::Store(StoreError::NotFound));
+        }
+        if request.end_when_idle {
+            self.sessions.set_end_when_idle(session.id, true).await?;
         }
         session.computer_id = Some(computer.id);
         self.jobs
@@ -712,17 +717,19 @@ mod tests {
     };
 
     use axum::serve;
-    use sf_compute::fake::FakeBackend;
+    use sf_compute::{ComputeBackend, fake::FakeBackend};
     use sf_core::{
         authz::Principal,
-        compute::{ComputerState, IsolationLevel, Resources},
+        compute::{ComputerState, IsolationLevel, Resources, Retention},
         ids::{NodeId, OrgId, ProjectId, SessionId, UserId},
         memory::MemoryEventBus,
         policy::Policy,
         session::{Channel, EventBody, Role, SessionEvent, SessionStatus, StopReason},
         store::{EventBus, EventStore, JobQueue},
     };
-    use sf_db::{Computers, Db, PgEventStore, PgJobQueue, Sessions, Tenancy, test_db};
+    use sf_db::{
+        Computers, Db, PgEventStore, PgJobQueue, Sessions, Tenancy, insert_test_pool, test_db,
+    };
     use sf_gateway::token::TokenSigner;
     use sf_guest::SessionHost;
     use sf_proto::{
@@ -736,9 +743,13 @@ mod tests {
     use super::{NewSessionRequest, OrchestratorConfig, OrchestratorError, SessionOrchestrator};
     use crate::{
         control::{
+            Reaper,
             ingest::ControlEvents,
             scheduler::Scheduler,
-            test_support::{IdentityFile, RunningNode, fixtures, spawn_node, wait_until},
+            test_support::{
+                IdentityFile, RunningNode, create_computer, create_session, fixtures, spawn_node,
+                test_spec, wait_until,
+            },
         },
         nodes::{HubConfig, NodeHub, NodeRegistry, router},
         pg::PgNodeRegistry,
@@ -767,6 +778,7 @@ mod tests {
         scheduler: Scheduler,
         orchestrator: SessionOrchestrator,
         store: Arc<PgEventStore>,
+        event_bus: Arc<dyn EventBus>,
         signer: Arc<TokenSigner>,
         join_token: Option<String>,
         url: String,
@@ -832,7 +844,7 @@ mod tests {
                 hub.clone(),
                 jobs_dyn,
                 event_store,
-                event_bus,
+                Arc::clone(&event_bus),
                 Arc::clone(&signer),
                 OrchestratorConfig {
                     gateway_url: GATEWAY_URL.to_owned(),
@@ -851,6 +863,7 @@ mod tests {
                 scheduler,
                 orchestrator,
                 store,
+                event_bus,
                 signer,
                 join_token,
                 url: format!("ws://{addr}/v1/node/connect"),
@@ -865,6 +878,16 @@ mod tests {
                 &self.identity,
                 self.join_token.clone(),
                 backend,
+            )
+        }
+
+        fn reaper(&self) -> Reaper {
+            Reaper::new(
+                Computers::new(self.db.clone()),
+                Sessions::new(self.db.clone()),
+                self.store.clone(),
+                Arc::clone(&self.event_bus),
+                self.hub.clone(),
             )
         }
 
@@ -1033,7 +1056,19 @@ mod tests {
                 disk_gib: 1,
             },
             prompt: prompt.map(str::to_owned),
+            end_when_idle: false,
         }
+    }
+
+    fn end_when_idle_request(
+        org: OrgId,
+        project: ProjectId,
+        user: UserId,
+        prompt: Option<&str>,
+    ) -> NewSessionRequest {
+        let mut request = request(org, project, user, prompt);
+        request.end_when_idle = true;
+        request
     }
 
     async fn ready_session(
@@ -1519,5 +1554,337 @@ mod tests {
         );
 
         node.stop().await.expect("node stops");
+    }
+
+    #[tokio::test]
+    async fn end_when_idle_session_completes_and_reaper_destroys_its_computer() {
+        let Some(db) = test_db().await else { return };
+        let Some(host) = session_host() else { return };
+        let (org, project, user) = fixtures(&db).await;
+        let env = TestEnv::start(db, Some(org)).await;
+        let backend = real_guest_backend(host);
+        let node = env.spawn_node(Arc::clone(&backend));
+        env.wait_node_online().await;
+
+        let session = env
+            .orchestrator
+            .create(end_when_idle_request(org, project, user, Some("hello")))
+            .await
+            .expect("creates session");
+        let computer = session.computer_id.expect("computer attached");
+        env.drive_until(|| async {
+            env.status(session.id).await == SessionStatus::Completed
+                && env.events(session.id).await.last().is_some_and(|event| {
+                    matches!(
+                        event.body,
+                        EventBody::SessionEnded {
+                            status: SessionStatus::Completed,
+                            ..
+                        }
+                    )
+                })
+        })
+        .await;
+
+        let events = env.events(session.id).await;
+        assert!(matches!(
+            events.last().expect("last event").body,
+            EventBody::SessionEnded {
+                status: SessionStatus::Completed,
+                reason: None,
+            }
+        ));
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event.body, EventBody::RunCompleted { .. }))
+        );
+
+        let reaped = env.reaper().run_once().await.expect("reaps");
+        assert_eq!(reaped, 1);
+        let row = env
+            .computers
+            .get(computer)
+            .await
+            .expect("gets computer")
+            .expect("computer exists");
+        assert_eq!(row.state, ComputerState::Destroyed);
+        wait_until(
+            || async { backend.state(computer).await.is_err() },
+            WAIT_TIMEOUT,
+        )
+        .await;
+
+        node.stop().await.expect("node stops");
+    }
+
+    #[tokio::test]
+    async fn session_without_end_when_idle_stays_idle_and_computer_running() {
+        let Some(db) = test_db().await else { return };
+        let Some(host) = session_host() else { return };
+        let (org, project, user) = fixtures(&db).await;
+        let env = TestEnv::start(db, Some(org)).await;
+        let backend = real_guest_backend(host);
+        let node = env.spawn_node(Arc::clone(&backend));
+        env.wait_node_online().await;
+
+        let session = env
+            .orchestrator
+            .create(request(org, project, user, Some("hello")))
+            .await
+            .expect("creates session");
+        let computer = session.computer_id.expect("computer attached");
+        env.drive_until(|| async {
+            env.status(session.id).await == SessionStatus::Idle
+                && env.events(session.id).await.len() >= 5
+        })
+        .await;
+
+        let events = env.events(session.id).await;
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event.body, EventBody::SessionEnded { .. }))
+        );
+        let reaped = env.reaper().run_once().await.expect("reaps");
+        assert_eq!(reaped, 0);
+        assert_eq!(env.status(session.id).await, SessionStatus::Idle);
+        let row = env
+            .computers
+            .get(computer)
+            .await
+            .expect("gets computer")
+            .expect("computer exists");
+        assert_eq!(row.state, ComputerState::Running);
+        assert_eq!(
+            backend.state(computer).await.expect("backend state"),
+            ComputerState::Running
+        );
+
+        node.stop().await.expect("node stops");
+    }
+
+    #[tokio::test]
+    async fn end_when_idle_waits_for_queued_prompt_before_ending() {
+        let Some(db) = test_db().await else { return };
+        let Some(host) = session_host() else { return };
+        let (org, project, user) = fixtures(&db).await;
+        let env = TestEnv::start(db, Some(org)).await;
+        let node = env.spawn_node(real_guest_backend(host));
+        env.wait_node_online().await;
+
+        let session = env
+            .orchestrator
+            .create(end_when_idle_request(org, project, user, None))
+            .await
+            .expect("creates session");
+        env.drive_until(|| async {
+            env.status(session.id).await == SessionStatus::Idle
+                && !env.events(session.id).await.is_empty()
+        })
+        .await;
+
+        env.orchestrator
+            .prompt(session.id, "hello")
+            .await
+            .expect("enqueues first prompt");
+        env.orchestrator
+            .prompt(session.id, "tool")
+            .await
+            .expect("enqueues second prompt");
+        env.drive_until(|| async {
+            env.events(session.id)
+                .await
+                .iter()
+                .filter(|event| matches!(event.body, EventBody::RunCompleted { .. }))
+                .count()
+                == 1
+        })
+        .await;
+
+        let events = env.events(session.id).await;
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event.body, EventBody::SessionEnded { .. }))
+        );
+        assert_ne!(env.status(session.id).await, SessionStatus::Completed);
+
+        env.drive_until(|| async {
+            env.status(session.id).await == SessionStatus::Completed
+                && env
+                    .events(session.id)
+                    .await
+                    .iter()
+                    .filter(|event| matches!(event.body, EventBody::RunCompleted { .. }))
+                    .count()
+                    == 2
+        })
+        .await;
+
+        let events = env.events(session.id).await;
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event.body, EventBody::SessionEnded { .. }))
+                .count(),
+            1
+        );
+        assert!(matches!(
+            events.last().expect("last event").body,
+            EventBody::SessionEnded {
+                status: SessionStatus::Completed,
+                ..
+            }
+        ));
+        let user_messages: Vec<&str> = events
+            .iter()
+            .filter_map(|event| match &event.body {
+                EventBody::MessageCompleted {
+                    role: Role::User,
+                    text,
+                    ..
+                } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(user_messages, vec!["hello", "tool"]);
+
+        node.stop().await.expect("node stops");
+    }
+
+    #[tokio::test]
+    async fn run_failed_with_end_when_idle_ends_session_failed() {
+        let Some(db) = test_db().await else { return };
+        let Some(host) = session_host() else { return };
+        let (org, project, user) = fixtures(&db).await;
+        let env = TestEnv::start(db, Some(org)).await;
+        let node = env.spawn_node(real_guest_backend(host));
+        env.wait_node_online().await;
+
+        let session = env
+            .orchestrator
+            .create(end_when_idle_request(org, project, user, Some("boom")))
+            .await
+            .expect("creates session");
+        env.drive_until(|| async {
+            env.status(session.id).await == SessionStatus::Failed
+                && env.events(session.id).await.last().is_some_and(|event| {
+                    matches!(
+                        event.body,
+                        EventBody::SessionEnded {
+                            status: SessionStatus::Failed,
+                            ..
+                        }
+                    )
+                })
+        })
+        .await;
+
+        let events = env.events(session.id).await;
+        assert!(matches!(
+            events.last().expect("last event").body,
+            EventBody::SessionEnded {
+                status: SessionStatus::Failed,
+                reason: Some(_),
+            }
+        ));
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event.body, EventBody::RunFailed { .. }))
+        );
+
+        node.stop().await.expect("node stops");
+    }
+
+    #[tokio::test]
+    async fn reaper_destroys_expired_ephemeral_computer_and_ends_its_session() {
+        let Some(db) = test_db().await else { return };
+        let (org, project, user) = fixtures(&db).await;
+        let env = TestEnv::start(db, Some(org)).await;
+        let pool = insert_test_pool(&env.db, Some(org)).await;
+        let mut spec = test_spec();
+        spec.retention = Retention::Ephemeral { ttl_secs: 0 };
+        let computer = create_computer(&env.db, pool, org, project, user, spec).await;
+        env.computers
+            .set_state(computer.id, &ComputerState::Running)
+            .await
+            .expect("sets computer running");
+        let session = create_session(&env.db, org, project, user).await;
+        assert!(
+            env.sessions
+                .attach_computer(session.id, computer.id)
+                .await
+                .expect("attaches session")
+        );
+        env.sessions
+            .set_status(session.id, SessionStatus::Running)
+            .await
+            .expect("sets session running");
+
+        let reaped = env.reaper().run_once().await.expect("reaps");
+        assert_eq!(reaped, 1);
+        let row = env
+            .computers
+            .get(computer.id)
+            .await
+            .expect("gets computer")
+            .expect("computer exists");
+        assert_eq!(row.state, ComputerState::Destroyed);
+        let session_row = env
+            .sessions
+            .get(session.id)
+            .await
+            .expect("gets session")
+            .expect("session exists");
+        assert_eq!(session_row.status, SessionStatus::Failed);
+        let events = env.store.read(session.id, 0, 10).await.expect("reads");
+        assert_eq!(events.len(), 1);
+        assert!(matches!(
+            &events[0].body,
+            EventBody::SessionEnded {
+                status: SessionStatus::Failed,
+                reason: Some(reason),
+            } if reason == "computer ttl expired"
+        ));
+    }
+
+    #[tokio::test]
+    async fn reaper_never_destroys_persistent_computer() {
+        let Some(db) = test_db().await else { return };
+        let (org, project, user) = fixtures(&db).await;
+        let env = TestEnv::start(db, Some(org)).await;
+        let pool = insert_test_pool(&env.db, Some(org)).await;
+        let mut spec = test_spec();
+        spec.retention = Retention::Persistent {
+            idle_suspend_secs: 60,
+        };
+        let computer = create_computer(&env.db, pool, org, project, user, spec).await;
+        env.computers
+            .set_state(computer.id, &ComputerState::Running)
+            .await
+            .expect("sets computer running");
+        let session = create_session(&env.db, org, project, user).await;
+        assert!(
+            env.sessions
+                .attach_computer(session.id, computer.id)
+                .await
+                .expect("attaches session")
+        );
+        env.sessions
+            .set_status(session.id, SessionStatus::Completed)
+            .await
+            .expect("completes session");
+
+        let reaped = env.reaper().run_once().await.expect("reaps");
+        assert_eq!(reaped, 0);
+        let row = env
+            .computers
+            .get(computer.id)
+            .await
+            .expect("gets computer")
+            .expect("computer exists");
+        assert_eq!(row.state, ComputerState::Running);
     }
 }

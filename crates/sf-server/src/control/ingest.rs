@@ -161,6 +161,64 @@ impl ControlEvents {
         *lock(&self.hub) = Some(hub);
     }
 
+    async fn maybe_end_idle_session(
+        &self,
+        session: SessionId,
+        status: SessionStatus,
+        reason: Option<String>,
+    ) {
+        match self.sessions.end_when_idle(session).await {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(error) => {
+                warn!(session_id = %session, error = %error, "failed to read session end_when_idle");
+                return;
+            }
+        }
+        match self.sessions.has_pending_prompt(session).await {
+            Ok(true) => return,
+            Ok(false) => {}
+            Err(error) => {
+                warn!(session_id = %session, error = %error, "failed to check pending prompts");
+                return;
+            }
+        }
+        match self.sessions.get(session).await {
+            Ok(Some(row)) if !row.status.is_terminal() => {}
+            Ok(_) => return,
+            Err(error) => {
+                warn!(session_id = %session, error = %error, "failed to load session before ending");
+                return;
+            }
+        }
+        let event = NewSessionEvent {
+            run_id: None,
+            ts: OffsetDateTime::now_utc(),
+            body: EventBody::SessionEnded { status, reason },
+        };
+        match self.event_store.append(session, vec![event]).await {
+            Ok(stored) => {
+                if let Some(last) = stored.last()
+                    && let Err(error) = self
+                        .event_bus
+                        .publish(session, BusMessage::Appended { last_seq: last.seq })
+                        .await
+                {
+                    warn!(session_id = %session, error = %error, "failed to publish session end");
+                }
+                if let Err(error) = self.sessions.set_status(session, status).await {
+                    warn!(session_id = %session, error = %error, "failed to mark session ended");
+                }
+                self.forget_session(session);
+            }
+            Err(error) => warn!(
+                session_id = %session,
+                error = %error,
+                "failed to append session.ended event"
+            ),
+        }
+    }
+
     async fn end_sessions_on_computer(&self, computer_id: ComputerId, reason: &str) {
         let sessions = match self.sessions.list_active_on_computer(computer_id).await {
             Ok(sessions) => sessions,
@@ -309,9 +367,20 @@ impl NodeEvents for ControlEvents {
                             "failed to publish appended events"
                         );
                     }
+                    let mut idle_end = None;
                     for event in &stored {
-                        if matches!(event.body, EventBody::SessionEnded { .. }) {
-                            self.forget_session(session);
+                        match &event.body {
+                            EventBody::SessionEnded { .. } => {
+                                self.forget_session(session);
+                                idle_end = None;
+                            }
+                            EventBody::RunCompleted { .. } => {
+                                idle_end = Some((SessionStatus::Completed, None));
+                            }
+                            EventBody::RunFailed { error } => {
+                                idle_end = Some((SessionStatus::Failed, Some(error.clone())));
+                            }
+                            _ => {}
                         }
                         if let Some(status) = status_for_event(&event.body)
                             && let Err(error) = self.sessions.set_status(session, status).await
@@ -323,6 +392,9 @@ impl NodeEvents for ControlEvents {
                                 "failed to update session status"
                             );
                         }
+                    }
+                    if let Some((status, reason)) = idle_end {
+                        self.maybe_end_idle_session(session, status, reason).await;
                     }
                 }
                 Some(ack)

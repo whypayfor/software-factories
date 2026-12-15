@@ -74,6 +74,9 @@ struct RunArgs {
     /// Print the session id and exit without streaming
     #[arg(long)]
     detach: bool,
+    /// Keep the session open for more prompts after the run
+    #[arg(long)]
+    keep: bool,
     /// Prompt to send
     prompt: String,
 }
@@ -285,6 +288,7 @@ async fn run() -> Result<i32, CommandError> {
                     model: &model,
                     title: args.title.as_deref(),
                     detach: args.detach,
+                    keep: args.keep,
                     prompt: &args.prompt,
                     color,
                 },
