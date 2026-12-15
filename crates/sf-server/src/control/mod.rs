@@ -1,0 +1,219 @@
+//! Control plane scheduling and ingestion of node reports.
+
+pub mod ingest;
+pub mod placement;
+pub mod scheduler;
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use std::{
+        collections::BTreeMap,
+        future::Future,
+        path::PathBuf,
+        sync::{
+            Arc,
+            atomic::{AtomicU64, Ordering},
+        },
+        time::Duration,
+    };
+
+    use sf_compute::{ComputeBackend, fake::FakeBackend};
+    use sf_core::{
+        authz::Principal,
+        compute::{BootSource, ComputerSpec, EgressPolicy, IsolationLevel, Resources, Retention},
+        ids::{OrgId, PoolId, ProjectId, UserId},
+        policy::Policy,
+        session::Session,
+    };
+    use sf_db::{ComputerRow, Computers, Db, NewComputer, NewSession, Sessions, Tenancy};
+    use sf_node::link::{LinkConfig, LinkError, run};
+    use sf_proto::node::Capacity;
+    use tokio::task::JoinHandle;
+    use tokio_util::sync::CancellationToken;
+
+    pub(crate) const WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+
+    pub(crate) async fn wait_until<F, Fut>(mut condition: F, timeout: Duration)
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = bool>,
+    {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            if condition().await {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "condition was not met within {timeout:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    pub(crate) fn test_spec() -> ComputerSpec {
+        ComputerSpec {
+            boot: BootSource::Oci {
+                reference: "ghcr.io/acme/dev".to_owned(),
+                digest: "sha256:abc".to_owned(),
+            },
+            resources: Resources {
+                vcpus: 1,
+                memory_mib: 512,
+                disk_gib: 1,
+            },
+            retention: Retention::Ephemeral { ttl_secs: 60 },
+            egress: EgressPolicy::default(),
+            env: BTreeMap::new(),
+            min_isolation: IsolationLevel::Container,
+            arch: None,
+            node_selector: BTreeMap::new(),
+        }
+    }
+
+    pub(crate) async fn fixtures(db: &Db) -> (OrgId, ProjectId, UserId) {
+        let tenancy = Tenancy::new(db.clone());
+        let org = tenancy
+            .create_org("acme", "Acme")
+            .await
+            .expect("creates org");
+        let user = tenancy
+            .create_user("alice@example.com", "Alice", false)
+            .await
+            .expect("creates user");
+        let project = tenancy
+            .create_project(org.id, "web", "Web")
+            .await
+            .expect("creates project");
+        (org.id, project.id, user.id)
+    }
+
+    pub(crate) async fn create_computer(
+        db: &Db,
+        pool: PoolId,
+        org: OrgId,
+        project: ProjectId,
+        user: UserId,
+        spec: ComputerSpec,
+    ) -> ComputerRow {
+        Computers::new(db.clone())
+            .create(NewComputer {
+                org_id: org,
+                project_id: project,
+                pool_id: pool,
+                name: Some("dev".to_owned()),
+                spec,
+                created_by: Principal::User(user),
+            })
+            .await
+            .expect("creates computer")
+    }
+
+    pub(crate) async fn create_session(
+        db: &Db,
+        org: OrgId,
+        project: ProjectId,
+        user: UserId,
+    ) -> Session {
+        Sessions::new(db.clone())
+            .create(NewSession {
+                org_id: org,
+                project_id: project,
+                created_by: Principal::User(user),
+                agent: "opencode".to_owned(),
+                model: "anthropic/claude".to_owned(),
+                policy: Policy::default(),
+                title: "Test session".to_owned(),
+            })
+            .await
+            .expect("creates session")
+    }
+
+    pub(crate) struct IdentityFile {
+        dir: PathBuf,
+        path: PathBuf,
+    }
+
+    impl IdentityFile {
+        pub(crate) fn new(name: &str) -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "sf-server-control-{}-{name}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&dir).expect("creates identity directory");
+            let path = dir.join("identity.json");
+            Self { dir, path }
+        }
+
+        fn path(&self) -> PathBuf {
+            self.path.clone()
+        }
+    }
+
+    impl Drop for IdentityFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    pub(crate) struct RunningNode {
+        shutdown: CancellationToken,
+        task: JoinHandle<Result<(), LinkError>>,
+    }
+
+    impl RunningNode {
+        pub(crate) async fn stop(self) -> Result<(), LinkError> {
+            self.shutdown.cancel();
+            match tokio::time::timeout(Duration::from_secs(5), self.task).await {
+                Ok(Ok(result)) => result,
+                Ok(Err(error)) => panic!("node task failed: {error}"),
+                Err(_) => panic!("node task did not stop in time"),
+            }
+        }
+    }
+
+    pub(crate) fn test_backend() -> Arc<FakeBackend> {
+        let guest: sf_compute::fake::GuestHandler = Arc::new(|_id, stream| drop(stream));
+        Arc::new(FakeBackend::new(FakeBackend::default_capabilities(), guest))
+    }
+
+    pub(crate) fn test_capacity() -> Capacity {
+        Capacity {
+            vcpus_total: 4,
+            vcpus_free: 4,
+            memory_mib_total: 8192,
+            memory_mib_free: 8192,
+            disk_gib_total: 100,
+            disk_gib_free: 100,
+        }
+    }
+
+    fn test_labels() -> BTreeMap<String, String> {
+        BTreeMap::from([
+            ("region".to_owned(), "local".to_owned()),
+            ("pool".to_owned(), "test".to_owned()),
+        ])
+    }
+
+    pub(crate) fn spawn_node(
+        url: String,
+        identity: &IdentityFile,
+        join_token: Option<String>,
+        backend: Arc<FakeBackend>,
+    ) -> RunningNode {
+        let config = LinkConfig {
+            url,
+            join_token,
+            identity_path: identity.path(),
+            labels: test_labels(),
+            capacity: test_capacity(),
+        };
+        let shutdown = CancellationToken::new();
+        let task_shutdown = shutdown.clone();
+        let backend: Arc<dyn ComputeBackend> = backend;
+        let task = tokio::spawn(async move { run(config, backend, task_shutdown).await });
+        RunningNode { shutdown, task }
+    }
+}
