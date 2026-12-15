@@ -4,6 +4,8 @@
 pub mod api_keys;
 /// Filesystem implementation of the blob store.
 pub mod blob_store;
+/// Postgres computer repository.
+pub mod computers;
 /// Postgres implementation of the event bus.
 pub mod event_bus;
 /// Postgres implementation of the session event log.
@@ -12,6 +14,8 @@ pub mod event_store;
 pub mod job_queue;
 /// Postgres connection pool, errors and migrations.
 pub mod pool;
+/// Postgres session repository.
+pub mod sessions;
 /// Postgres tenancy repository.
 pub mod tenancy;
 /// Test support for creating isolated schemas and fixtures.
@@ -21,10 +25,12 @@ pub mod usage_ledger;
 
 pub use api_keys::ApiKeys;
 pub use blob_store::FsBlobStore;
+pub use computers::{ComputerRow, Computers, NewComputer};
 pub use event_bus::PgEventBus;
 pub use event_store::PgEventStore;
 pub use job_queue::PgJobQueue;
 pub use pool::{Db, DbError};
+pub use sessions::{NewSession, Sessions};
 pub use tenancy::{Bootstrap, Org, Project, Tenancy, User};
-pub use testing::{insert_test_session, test_db};
+pub use testing::{insert_test_node, insert_test_pool, insert_test_session, test_db};
 pub use usage_ledger::PgUsageLedger;
