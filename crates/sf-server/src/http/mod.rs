@@ -1,20 +1,40 @@
 //! HTTP API state, router and extractors.
 
 pub mod auth;
+mod computers;
 pub mod error;
 mod routes;
+mod sessions;
+mod sse;
 
 use std::sync::Arc;
 
 use axum::Router;
+use sf_core::store::{EventBus, EventStore};
+use sf_db::{Computers, Sessions, Tenancy};
 
 use self::auth::Authenticator;
+use crate::{nodes::NodeHub, pg::PgNodeRegistry};
 
 /// Shared state available to HTTP handlers.
 #[derive(Clone)]
 pub struct AppState {
     /// Resolves bearer tokens to authentication contexts.
     pub authenticator: Arc<dyn Authenticator>,
+    /// Tenancy repository for orgs, users and projects.
+    pub tenancy: Arc<Tenancy>,
+    /// Computer repository.
+    pub computers: Arc<Computers>,
+    /// Session repository.
+    pub sessions: Arc<Sessions>,
+    /// Pool and node registry.
+    pub pools: Arc<PgNodeRegistry>,
+    /// Session event store.
+    pub events: Arc<dyn EventStore>,
+    /// Session event bus.
+    pub bus: Arc<dyn EventBus>,
+    /// Live node hub.
+    pub hub: NodeHub,
 }
 
 /// Builds the HTTP API router.
@@ -39,6 +59,7 @@ mod tests {
         ids::{OrgId, ProjectId, UserId},
         store::StoreError,
     };
+    use sf_db::test_db;
     use tower::ServiceExt;
 
     use super::{
@@ -79,10 +100,10 @@ mod tests {
         }
     }
 
-    fn state(context: AuthContext) -> AppState {
-        AppState {
-            authenticator: std::sync::Arc::new(FixedAuthenticator { context }),
-        }
+    async fn state(context: AuthContext) -> Option<AppState> {
+        let db = test_db().await?;
+        let authenticator = std::sync::Arc::new(FixedAuthenticator { context });
+        Some(super::test_support::state_with(db, authenticator))
     }
 
     async fn send(state: AppState, request: Request<Body>) -> (StatusCode, Value, String) {
@@ -121,7 +142,10 @@ mod tests {
 
     #[tokio::test]
     async fn healthz_returns_ok_without_authentication() {
-        let (status, body, _) = send(state(context()), get("/healthz")).await;
+        let Some(state) = state(context()).await else {
+            return;
+        };
+        let (status, body, _) = send(state, get("/healthz")).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body, json!({"status": "ok"}));
     }
@@ -129,8 +153,11 @@ mod tests {
     #[tokio::test]
     async fn whoami_returns_full_context_for_valid_token() {
         let ctx = context();
+        let Some(state) = state(ctx.clone()).await else {
+            return;
+        };
         let (status, body, _) = send(
-            state(ctx.clone()),
+            state,
             get_with_auth("/v1/whoami", &format!("Bearer {VALID_TOKEN}")),
         )
         .await;
@@ -149,7 +176,10 @@ mod tests {
 
     #[tokio::test]
     async fn whoami_rejects_missing_authorization_header() {
-        let (status, body, _) = send(state(context()), get("/v1/whoami")).await;
+        let Some(state) = state(context()).await else {
+            return;
+        };
+        let (status, body, _) = send(state, get("/v1/whoami")).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
         assert_eq!(
             body,
@@ -159,8 +189,11 @@ mod tests {
 
     #[tokio::test]
     async fn whoami_rejects_non_bearer_scheme() {
+        let Some(state) = state(context()).await else {
+            return;
+        };
         let (status, body, _) = send(
-            state(context()),
+            state,
             get_with_auth("/v1/whoami", &format!("Basic {VALID_TOKEN}")),
         )
         .await;
@@ -173,11 +206,11 @@ mod tests {
 
     #[tokio::test]
     async fn whoami_rejects_unknown_token() {
-        let (status, body, _) = send(
-            state(context()),
-            get_with_auth("/v1/whoami", "Bearer wrong-token"),
-        )
-        .await;
+        let Some(state) = state(context()).await else {
+            return;
+        };
+        let (status, body, _) =
+            send(state, get_with_auth("/v1/whoami", "Bearer wrong-token")).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
         assert_eq!(
             body,
@@ -187,7 +220,10 @@ mod tests {
 
     #[tokio::test]
     async fn unknown_path_returns_not_found_error() {
-        let (status, body, _) = send(state(context()), get("/v1/unknown")).await;
+        let Some(state) = state(context()).await else {
+            return;
+        };
+        let (status, body, _) = send(state, get("/v1/unknown")).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert_eq!(
             body,
@@ -252,5 +288,292 @@ mod tests {
             )))),
             ApiError::Internal(_)
         ));
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use std::sync::Arc;
+
+    use async_trait::async_trait;
+    use axum::{
+        Router,
+        body::Body,
+        http::{Method, Request, StatusCode, header},
+        response::Response,
+    };
+    use http_body_util::BodyExt;
+    use serde_json::Value;
+    use sf_core::{
+        authz::{BuiltinRole, Principal},
+        ids::{NodeId, OrgId, ProjectId, SessionId, UserId},
+        policy::Policy,
+        session::{NewSessionEvent, Session},
+    };
+    use sf_db::{ApiKeys, Computers, Db, NewSession, PgEventStore, Sessions, Tenancy, test_db};
+    use sf_proto::node::ComputerReport;
+    use tower::ServiceExt;
+
+    use super::{AppState, auth::Authenticator, router};
+    use crate::{
+        nodes::{HubConfig, NodeEvents, NodeHub, NodeRegistry},
+        pg::{PgAuthenticator, PgNodeRegistry},
+    };
+
+    pub(crate) struct NoopEvents;
+
+    #[async_trait]
+    impl NodeEvents for NoopEvents {
+        async fn computer_state(&self, _node: NodeId, _report: ComputerReport) {}
+
+        async fn session_events(
+            &self,
+            _node: NodeId,
+            _session: SessionId,
+            _first_local_seq: u64,
+            _events: Vec<NewSessionEvent>,
+        ) -> Option<u64> {
+            None
+        }
+
+        async fn session_live(&self, _node: NodeId, _session: SessionId, _event: NewSessionEvent) {}
+
+        async fn node_offline(&self, _node: NodeId) {}
+    }
+
+    pub(crate) fn state_with(db: Db, authenticator: Arc<dyn Authenticator>) -> AppState {
+        let tenancy = Arc::new(Tenancy::new(db.clone()));
+        let computers = Arc::new(Computers::new(db.clone()));
+        let sessions = Arc::new(Sessions::new(db.clone()));
+        let pools = Arc::new(PgNodeRegistry::new(db.clone()));
+        let registry: Arc<dyn NodeRegistry> = pools.clone();
+        let events: Arc<dyn sf_core::store::EventStore> = Arc::new(PgEventStore::new(db));
+        let bus: Arc<dyn sf_core::store::EventBus> =
+            Arc::new(sf_core::memory::MemoryEventBus::default());
+        let hub = NodeHub::new(
+            registry,
+            Arc::new(NoopEvents),
+            HubConfig {
+                heartbeat_secs: 1,
+                lease_secs: 5,
+            },
+        );
+        AppState {
+            authenticator,
+            tenancy,
+            computers,
+            sessions,
+            pools,
+            events,
+            bus,
+            hub,
+        }
+    }
+
+    pub(crate) struct RouteEnv {
+        pub(crate) state: AppState,
+        pub(crate) db: Db,
+        pub(crate) org: OrgId,
+        pub(crate) project: ProjectId,
+        pub(crate) owner_user: UserId,
+        pub(crate) member_user: UserId,
+        pub(crate) other_org: OrgId,
+        pub(crate) other_project: ProjectId,
+        pub(crate) other_user: UserId,
+        pub(crate) owner_key: String,
+        pub(crate) member_key: String,
+        pub(crate) viewer_key: String,
+        pub(crate) other_org_key: String,
+    }
+
+    impl RouteEnv {
+        pub(crate) async fn new(db: Db) -> Self {
+            let tenancy = Tenancy::new(db.clone());
+            let keys = ApiKeys::new(db.clone());
+            let org = tenancy
+                .create_org("acme", "Acme")
+                .await
+                .expect("creates org");
+            let owner = tenancy
+                .create_user("owner@example.com", "Owner", false)
+                .await
+                .expect("creates owner");
+            let member = tenancy
+                .create_user("member@example.com", "Member", false)
+                .await
+                .expect("creates member");
+            let viewer = tenancy
+                .create_user("viewer@example.com", "Viewer", false)
+                .await
+                .expect("creates viewer");
+            let project = tenancy
+                .create_project(org.id, "web", "Web")
+                .await
+                .expect("creates project");
+            tenancy
+                .bind_role(org.id, None, Principal::User(owner.id), BuiltinRole::Owner)
+                .await
+                .expect("binds owner");
+            tenancy
+                .bind_role(
+                    org.id,
+                    None,
+                    Principal::User(member.id),
+                    BuiltinRole::Member,
+                )
+                .await
+                .expect("binds member");
+            tenancy
+                .bind_role(
+                    org.id,
+                    None,
+                    Principal::User(viewer.id),
+                    BuiltinRole::Viewer,
+                )
+                .await
+                .expect("binds viewer");
+            let (_, owner_key) = keys
+                .create(org.id, Principal::User(owner.id), "owner", None, None)
+                .await
+                .expect("creates owner key");
+            let (_, member_key) = keys
+                .create(org.id, Principal::User(member.id), "member", None, None)
+                .await
+                .expect("creates member key");
+            let (_, viewer_key) = keys
+                .create(org.id, Principal::User(viewer.id), "viewer", None, None)
+                .await
+                .expect("creates viewer key");
+
+            let other_org = tenancy
+                .create_org("globex", "Globex")
+                .await
+                .expect("creates other org");
+            let other_user = tenancy
+                .create_user("other@example.com", "Other", false)
+                .await
+                .expect("creates other user");
+            let other_project = tenancy
+                .create_project(other_org.id, "secret", "Secret")
+                .await
+                .expect("creates other project");
+            tenancy
+                .bind_role(
+                    other_org.id,
+                    None,
+                    Principal::User(other_user.id),
+                    BuiltinRole::Owner,
+                )
+                .await
+                .expect("binds other owner");
+            let (_, other_org_key) = keys
+                .create(
+                    other_org.id,
+                    Principal::User(other_user.id),
+                    "other",
+                    None,
+                    None,
+                )
+                .await
+                .expect("creates other key");
+
+            let state = state_with(db.clone(), Arc::new(PgAuthenticator::new(db.clone())));
+            Self {
+                state,
+                db,
+                org: org.id,
+                project: project.id,
+                owner_user: owner.id,
+                member_user: member.id,
+                other_org: other_org.id,
+                other_project: other_project.id,
+                other_user: other_user.id,
+                owner_key,
+                member_key,
+                viewer_key,
+                other_org_key,
+            }
+        }
+
+        pub(crate) async fn create_session(
+            &self,
+            org: OrgId,
+            project: ProjectId,
+            created_by: UserId,
+            title: &str,
+        ) -> Session {
+            self.state
+                .sessions
+                .create(NewSession {
+                    org_id: org,
+                    project_id: project,
+                    created_by: Principal::User(created_by),
+                    agent: "opencode".to_owned(),
+                    model: "anthropic/claude".to_owned(),
+                    policy: Policy::default(),
+                    title: title.to_owned(),
+                })
+                .await
+                .expect("creates session")
+        }
+    }
+
+    pub(crate) async fn test_env() -> Option<RouteEnv> {
+        let db = test_db().await?;
+        Some(RouteEnv::new(db).await)
+    }
+
+    pub(crate) fn app(state: &AppState) -> Router {
+        router(state.clone())
+    }
+
+    pub(crate) async fn request(
+        state: &AppState,
+        method: &str,
+        uri: &str,
+        token: Option<&str>,
+        body: Option<&Value>,
+        extra_headers: &[(&str, &str)],
+    ) -> Response {
+        let method = Method::from_bytes(method.as_bytes()).expect("valid method");
+        let mut builder = Request::builder().method(method).uri(uri);
+        if let Some(token) = token {
+            builder = builder.header(header::AUTHORIZATION, format!("Bearer {token}"));
+        }
+        for (name, value) in extra_headers {
+            builder = builder.header(*name, *value);
+        }
+        let request_body = match body {
+            Some(body) => {
+                builder = builder.header(header::CONTENT_TYPE, "application/json");
+                Body::from(body.to_string())
+            }
+            None => Body::empty(),
+        };
+        let request = builder.body(request_body).expect("request builds");
+        app(state).oneshot(request).await.expect("request succeeds")
+    }
+
+    pub(crate) async fn send_json(
+        state: &AppState,
+        method: &str,
+        uri: &str,
+        token: Option<&str>,
+        body: Option<&Value>,
+    ) -> (StatusCode, Value) {
+        let response = request(state, method, uri, token, body, &[]).await;
+        let status = response.status();
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .expect("body collects")
+            .to_bytes();
+        let value = if bytes.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&bytes).expect("body is json")
+        };
+        (status, value)
     }
 }
