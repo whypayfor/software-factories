@@ -833,11 +833,10 @@ mod tests {
     async fn tcp_connect_to_refused_port_returns_stream_error() {
         tokio::time::timeout(TEST_TIMEOUT, async {
             let (mut node, server) = start_guest();
-            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
-                .await
-                .expect("bind probe listener");
-            let port = listener.local_addr().expect("local addr").port();
-            drop(listener);
+            // Port 1 is privileged and unused. Binding an ephemeral port and
+            // releasing it is racy: a test running in parallel can be handed
+            // the same port and accept the connection.
+            let port = 1;
 
             node.send(&GuestRequest::TcpConnect { stream_id: 2, port })
                 .await
