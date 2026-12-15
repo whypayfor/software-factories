@@ -6,7 +6,7 @@ use std::{
         Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use async_trait::async_trait;
@@ -74,14 +74,25 @@ pub struct NodeHub {
     config: HubConfig,
     connections: Arc<Mutex<HashMap<NodeId, Connection>>>,
     next_connection_id: Arc<AtomicU64>,
+    /// Command ids are unique across connections and restarts, because a node
+    /// deduplicates retried commands by id.
+    next_command_id: Arc<AtomicU64>,
 }
 
 struct Connection {
     id: u64,
     tx: mpsc::Sender<ControlMessage>,
-    next_command_id: u64,
     pending: HashMap<u64, oneshot::Sender<CommandOutcome>>,
     cancel: CancellationToken,
+}
+
+/// Starts the command id sequence at the current time in microseconds, so ids
+/// issued after a restart never repeat ids issued before it.
+fn initial_command_id() -> u64 {
+    let micros = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_micros());
+    u64::try_from(micros).unwrap_or(0).max(1)
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -101,6 +112,7 @@ impl NodeHub {
             config,
             connections: Arc::new(Mutex::new(HashMap::new())),
             next_connection_id: Arc::new(AtomicU64::new(1)),
+            next_command_id: Arc::new(AtomicU64::new(initial_command_id())),
         }
     }
 
@@ -115,8 +127,7 @@ impl NodeHub {
             let mut connections = lock(&self.connections);
             let connection = connections.get_mut(&node).ok_or(HubError::NotConnected)?;
             let connection_id = connection.id;
-            let command_id = connection.next_command_id;
-            connection.next_command_id = connection.next_command_id.wrapping_add(1);
+            let command_id = self.next_command_id.fetch_add(1, Ordering::Relaxed);
             let (result_tx, result_rx) = oneshot::channel();
             connection.pending.insert(command_id, result_tx);
             (connection_id, connection.tx.clone(), command_id, result_rx)
@@ -170,7 +181,6 @@ impl NodeHub {
         let connection = Connection {
             id: connection_id,
             tx,
-            next_command_id: 1,
             pending: HashMap::new(),
             cancel: cancel.clone(),
         };
