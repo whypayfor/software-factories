@@ -103,6 +103,14 @@ pub enum NodeMessage {
         /// The events.
         events: Vec<NewSessionEvent>,
     },
+    /// A live-only session event relayed from the guest, unsequenced. See
+    /// `GuestResponse::SessionLive`.
+    SessionLive {
+        /// The session.
+        session_id: SessionId,
+        /// The event.
+        event: NewSessionEvent,
+    },
     /// A tunnel was closed by the node side.
     TunnelClosed {
         /// The tunnel.

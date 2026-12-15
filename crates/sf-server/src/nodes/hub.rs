@@ -39,6 +39,10 @@ pub trait NodeEvents: Send + Sync + 'static {
         events: Vec<NewSessionEvent>,
     ) -> Option<u64>;
 
+    /// A node relayed a live-only session event (a message delta). It is not
+    /// stored and needs no acknowledgement.
+    async fn session_live(&self, node: NodeId, session: SessionId, event: NewSessionEvent);
+
     /// A node's link closed.
     async fn node_offline(&self, node: NodeId);
 }

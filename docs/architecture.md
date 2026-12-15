@@ -94,7 +94,7 @@ ACP agent ──stdio──► sf-guest ──guest link──► sf-node ──
 ```
 
 - Delivery from the guest is at least once. The control plane deduplicates on `(session_id, local_seq)`.
-- `message.delta` events are live-only: they are fanned out through the `EventBus` and never stored. Whole messages, tool calls and usage are stored.
+- `message.delta` events are live-only: they travel as unsequenced `SessionLive` messages, are fanned out through the `EventBus` and are never stored or resent. Whole messages, tool calls and usage are stored.
 - `model.usage` events come from the gateway, which is the only trusted source of token counts and cost.
 - Tool output over 64 KiB is stored in the `BlobStore` and referenced from the event.
 - If a node's heartbeats stop for longer than its lease, its computers are marked lost. A session on a lost computer is restored from the last snapshot on another node and resumed from the stored transcript.

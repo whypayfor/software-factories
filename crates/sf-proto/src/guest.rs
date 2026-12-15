@@ -5,9 +5,11 @@
 //! (node → guest) or a [`GuestResponse`] (guest → node). Data frames carry
 //! bytes for a stream id that a request opened.
 //!
-//! Session events are delivered at least once: the guest numbers them with a
+//! Durable session events are delivered at least once: the guest numbers them with a
 //! per-session `local_seq`, keeps them buffered, and resends everything after
 //! the last [`GuestRequest::EventsAck`] when a connection is re-established.
+//! Live-only events travel separately as [`GuestResponse::SessionLive`] and
+//! never consume a `local_seq`.
 
 use std::collections::BTreeMap;
 
@@ -171,6 +173,14 @@ pub enum GuestResponse {
         session_id: SessionId,
         /// Human-readable cause.
         message: String,
+    },
+    /// A live-only event (a message delta, see `EventBody::is_persisted`). It
+    /// has no sequence number, is never buffered or resent, and may be lost.
+    SessionLive {
+        /// The session.
+        session_id: SessionId,
+        /// The event.
+        event: NewSessionEvent,
     },
     /// Events produced by a session's agent, in order. `first_local_seq` is
     /// the local sequence number of `events[0]`; the rest follow
