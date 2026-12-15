@@ -7,6 +7,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use bytes::Bytes;
 use futures::{SinkExt, StreamExt, stream::BoxStream};
 use sf_compute::{BackendEvent, ComputeBackend};
 use sf_core::{compute::ComputerState, ids::ComputerId};
@@ -25,14 +26,48 @@ use tokio::{
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungstenite::Message};
 use tokio_util::sync::CancellationToken;
 
-use crate::{dispatch::Dispatcher, identity::Identity};
+use crate::{
+    dispatch::Dispatcher,
+    guest::{GuestConnections, GuestUpdate},
+    identity::Identity,
+    tunnels::Tunnels,
+};
 
 const OUTGOING_CHANNEL_CAPACITY: usize = 256;
 const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
-const TUNNELS_UNSUPPORTED: &str = "tunnels are not supported by this node agent build";
 
 type NodeWebSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+pub(crate) enum LinkOutgoing {
+    Message(NodeMessage),
+    Binary(Bytes),
+}
+
+pub(crate) fn guest_update_to_message(update: GuestUpdate) -> Option<NodeMessage> {
+    match update {
+        GuestUpdate::SessionEvents {
+            session_id,
+            first_local_seq,
+            events,
+        } => Some(NodeMessage::SessionEvents {
+            session_id,
+            first_local_seq,
+            events,
+        }),
+        GuestUpdate::SessionError {
+            session_id,
+            message,
+        } => {
+            tracing::warn!(
+                session_id = %session_id,
+                error = %message,
+                "guest reported a session error"
+            );
+            None
+        }
+    }
+}
 
 /// Configuration for the node agent's control plane link.
 #[derive(Debug, Clone)]
@@ -73,7 +108,9 @@ pub async fn run(
     shutdown: CancellationToken,
 ) -> Result<(), LinkError> {
     let mut identity = Identity::load(&config.identity_path)?;
-    let dispatcher = Arc::new(Dispatcher::new(Arc::clone(&backend)));
+    let (updates_tx, mut updates_rx) = mpsc::channel::<GuestUpdate>(OUTGOING_CHANNEL_CAPACITY);
+    let guests = Arc::new(GuestConnections::new(Arc::clone(&backend), updates_tx));
+    let dispatcher = Arc::new(Dispatcher::new(Arc::clone(&backend), Arc::clone(&guests)));
     let mut backend_events = backend.events();
     let mut events_open = true;
     let mut backoff = INITIAL_BACKOFF;
@@ -125,11 +162,13 @@ pub async fn run(
             websocket,
             &config,
             &backend,
+            &guests,
             &dispatcher,
             &mut identity,
             hello,
             &mut backend_events,
             &mut events_open,
+            &mut updates_rx,
             &shutdown,
             &mut backoff,
         )
@@ -159,11 +198,13 @@ async fn run_connection(
     websocket: NodeWebSocket,
     config: &LinkConfig,
     backend: &Arc<dyn ComputeBackend>,
+    guests: &Arc<GuestConnections>,
     dispatcher: &Arc<Dispatcher>,
     identity: &mut Option<Identity>,
     hello: NodeMessage,
     backend_events: &mut BoxStream<'static, BackendEvent>,
     events_open: &mut bool,
+    updates_rx: &mut mpsc::Receiver<GuestUpdate>,
     shutdown: &CancellationToken,
     backoff: &mut Duration,
 ) -> Result<ConnectionEnd, LinkError> {
@@ -223,24 +264,30 @@ async fn run_connection(
     tracing::info!(node_id = %node_id, "node link connected");
     *backoff = INITIAL_BACKOFF;
 
-    let (out_tx, mut out_rx) = mpsc::channel::<NodeMessage>(OUTGOING_CHANNEL_CAPACITY);
+    let (out_tx, mut out_rx) = mpsc::channel::<LinkOutgoing>(OUTGOING_CHANNEL_CAPACITY);
     let writer_shutdown = shutdown.clone();
     let writer: JoinHandle<()> = tokio::spawn(async move {
         loop {
             tokio::select! {
                 _ = writer_shutdown.cancelled() => break,
-                message = out_rx.recv() => {
-                    let Some(message) = message else {
+                outgoing = out_rx.recv() => {
+                    let Some(outgoing) = outgoing else {
                         break;
                     };
-                    let text = match serde_json::to_string(&message) {
-                        Ok(text) => text,
-                        Err(error) => {
-                            tracing::error!(error = %error, "failed to encode node message");
-                            continue;
+                    let message = match outgoing {
+                        LinkOutgoing::Message(message) => {
+                            let text = match serde_json::to_string(&message) {
+                                Ok(text) => text,
+                                Err(error) => {
+                                    tracing::error!(error = %error, "failed to encode node message");
+                                    continue;
+                                }
+                            };
+                            Message::text(text)
                         }
+                        LinkOutgoing::Binary(bytes) => Message::binary(bytes),
                     };
-                    if let Err(error) = sink.send(Message::text(text)).await {
+                    if let Err(error) = sink.send(message).await {
                         tracing::warn!(error = %error, "failed to send node message");
                         break;
                     }
@@ -252,6 +299,7 @@ async fn run_connection(
         }
     });
 
+    let tunnels = Tunnels::new(Arc::clone(guests), out_tx.clone());
     let heartbeat_period = Duration::from_secs(u64::from(heartbeat_secs.max(1)));
     let mut heartbeat =
         tokio::time::interval_at(Instant::now() + heartbeat_period, heartbeat_period);
@@ -283,10 +331,10 @@ async fn run_connection(
                                 tokio::spawn(async move {
                                     let outcome = dispatcher.handle(command_id, command.clone()).await;
                                     if out_tx
-                                        .send(NodeMessage::CommandResult {
+                                        .send(LinkOutgoing::Message(NodeMessage::CommandResult {
                                             command_id,
                                             result: outcome.clone(),
-                                        })
+                                        }))
                                         .await
                                         .is_err()
                                     {
@@ -305,32 +353,54 @@ async fn run_connection(
                                     };
                                     if let Ok(state) = state {
                                         let _ = out_tx
-                                            .send(NodeMessage::ComputerState(ComputerReport {
-                                                computer_id,
-                                                state,
-                                            }))
+                                            .send(LinkOutgoing::Message(NodeMessage::ComputerState(
+                                                ComputerReport {
+                                                    computer_id,
+                                                    state,
+                                                },
+                                            )))
                                             .await;
                                     }
                                 });
                             }
-                            ControlMessage::OpenTunnel { tunnel_id, .. } => {
-                                let closed = NodeMessage::TunnelClosed {
-                                    tunnel_id,
-                                    error: Some(TUNNELS_UNSUPPORTED.to_owned()),
-                                };
-                                if out_tx.send(closed).await.is_err() {
-                                    break ConnectionEnd::Disconnected;
+                            ControlMessage::OpenTunnel {
+                                tunnel_id,
+                                computer_id,
+                                target,
+                            } => {
+                                tunnels.open(tunnel_id, computer_id, target).await;
+                            }
+                            ControlMessage::ResizeTunnel {
+                                tunnel_id,
+                                cols,
+                                rows,
+                            } => {
+                                tunnels.resize(tunnel_id, cols, rows).await;
+                            }
+                            ControlMessage::CloseTunnel { tunnel_id } => {
+                                tunnels.close(tunnel_id).await;
+                            }
+                            ControlMessage::EventsAck {
+                                session_id,
+                                local_seq,
+                            } => {
+                                if let Err(error) = dispatcher.events_ack(session_id, local_seq).await {
+                                    tracing::warn!(
+                                        session_id = %session_id,
+                                        error = %error,
+                                        "failed to forward events ack to guest"
+                                    );
                                 }
                             }
-                            ControlMessage::EventsAck { .. }
-                            | ControlMessage::ResizeTunnel { .. }
-                            | ControlMessage::CloseTunnel { .. } => {}
                             ControlMessage::Welcome { .. } | ControlMessage::Rejected { .. } => {
                                 tracing::warn!("unexpected control message after welcome");
                             }
                         }
                     }
-                    Some(Ok(Message::Binary(_) | Message::Ping(_) | Message::Pong(_) | Message::Frame(_))) => {}
+                    Some(Ok(Message::Binary(bytes))) => {
+                        tunnels.binary(&bytes).await;
+                    }
+                    Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_))) => {}
                     Some(Ok(Message::Close(_))) | None => {
                         break ConnectionEnd::Disconnected;
                     }
@@ -347,23 +417,36 @@ async fn run_connection(
                             computer_id: id,
                             state,
                         });
-                        if out_tx.send(report).await.is_err() {
+                        if out_tx.send(LinkOutgoing::Message(report)).await.is_err() {
                             break ConnectionEnd::Disconnected;
                         }
                     }
                     None => *events_open = false,
                 }
             }
+            Some(update) = updates_rx.recv() => {
+                if let Some(message) = guest_update_to_message(update)
+                    && out_tx
+                        .send(LinkOutgoing::Message(message))
+                        .await
+                        .is_err()
+                {
+                    break ConnectionEnd::Disconnected;
+                }
+            }
             _ = heartbeat.tick() => {
                 let message = NodeMessage::Heartbeat {
                     capacity: config.capacity,
                 };
-                if out_tx.send(message).await.is_err() {
+                if out_tx.send(LinkOutgoing::Message(message)).await.is_err() {
                     break ConnectionEnd::Disconnected;
                 }
             }
         }
     };
+
+    tunnels.close_all().await;
+    drop(tunnels);
 
     match end {
         ConnectionEnd::Shutdown => {
@@ -434,7 +517,7 @@ mod tests {
         future::Future,
         pin::Pin,
         sync::{
-            Arc,
+            Arc, Mutex as StdMutex,
             atomic::{AtomicU64, AtomicUsize, Ordering},
         },
         time::Duration,
@@ -449,16 +532,23 @@ mod tests {
         response::Response,
         routing::any,
     };
+    use bytes::Bytes;
     use sf_compute::{ComputeBackend, fake::FakeBackend};
     use sf_core::{
         compute::{
             BootSource, ComputerSpec, ComputerState, EgressPolicy, IsolationLevel, Resources,
             Retention,
         },
-        ids::{ComputerId, NodeId},
+        ids::{ComputerId, NodeId, RunId, SessionId},
     };
-    use sf_proto::node::{
-        Command, CommandOutcome, ComputerReport, ControlMessage, NodeAuth, NodeMessage,
+    use sf_proto::{
+        PROTOCOL_VERSION,
+        codec::{GuestSide, Incoming},
+        guest::{GuestRequest, GuestResponse},
+        node::{
+            Command, CommandOutcome, ComputerReport, ControlMessage, ErrorCode, NodeAuth,
+            NodeMessage, TunnelTarget,
+        },
     };
     use tokio::sync::mpsc;
     use tokio::task::JoinHandle;
@@ -973,5 +1063,736 @@ mod tests {
         let json = serde_json::to_value(NodeMessage::ComputerState(report)).expect("serializes");
         assert_eq!(json["type"], "computer_state");
         assert_eq!(json["state"], "destroyed");
+    }
+
+    enum ControlAction {
+        Send(ControlMessage),
+        SendBinary(Vec<u8>),
+        Drop,
+    }
+
+    struct ControlHandle {
+        actions: mpsc::UnboundedSender<ControlAction>,
+        messages: mpsc::UnboundedReceiver<NodeMessage>,
+        binary: mpsc::UnboundedReceiver<Bytes>,
+    }
+
+    impl ControlHandle {
+        fn send(&self, message: ControlMessage) {
+            let _ = self.actions.send(ControlAction::Send(message));
+        }
+
+        fn send_binary(&self, tunnel_id: u64, payload: &[u8]) {
+            let mut frame = Vec::with_capacity(8 + payload.len());
+            frame.extend_from_slice(&tunnel_id.to_be_bytes());
+            frame.extend_from_slice(payload);
+            let _ = self.actions.send(ControlAction::SendBinary(frame));
+        }
+
+        fn drop_connection(&self) {
+            let _ = self.actions.send(ControlAction::Drop);
+        }
+
+        async fn next_message(&mut self) -> NodeMessage {
+            tokio::time::timeout(Duration::from_secs(10), self.messages.recv())
+                .await
+                .expect("node message timeout")
+                .expect("node message channel")
+        }
+
+        async fn next_binary(&mut self) -> (u64, Vec<u8>) {
+            let frame = tokio::time::timeout(Duration::from_secs(10), self.binary.recv())
+                .await
+                .expect("binary frame timeout")
+                .expect("binary frame channel");
+            let (id_bytes, payload) = frame
+                .split_at_checked(8)
+                .expect("binary frame has tunnel id");
+            let mut id = [0u8; 8];
+            id.copy_from_slice(id_bytes);
+            (u64::from_be_bytes(id), payload.to_vec())
+        }
+    }
+
+    async fn start_control_plane() -> (TestServer, ControlHandle) {
+        let (action_tx, action_rx) = mpsc::unbounded_channel::<ControlAction>();
+        let action_rx = Arc::new(StdMutex::new(Some(action_rx)));
+        let (message_tx, message_rx) = mpsc::unbounded_channel::<NodeMessage>();
+        let (binary_tx, binary_rx) = mpsc::unbounded_channel::<Bytes>();
+        let app = test_app(move |mut socket, _index| {
+            let action_rx = Arc::clone(&action_rx);
+            let message_tx = message_tx.clone();
+            let binary_tx = binary_tx.clone();
+            async move {
+                let hello = recv_node(&mut socket).await;
+                let _ = message_tx.send(hello);
+                send_control(
+                    &mut socket,
+                    ControlMessage::Welcome {
+                        node_id: NodeId::new(),
+                        secret: None,
+                        heartbeat_secs: 60,
+                        lease_secs: 120,
+                    },
+                )
+                .await;
+                let actions = action_rx.lock().expect("action mutex").take();
+                let Some(mut actions) = actions else {
+                    keep_alive(&mut socket).await;
+                    return;
+                };
+                loop {
+                    tokio::select! {
+                        action = actions.recv() => {
+                            match action {
+                                Some(ControlAction::Send(message)) => {
+                                    send_control(&mut socket, message).await;
+                                }
+                                Some(ControlAction::SendBinary(bytes)) => {
+                                    socket
+                                        .send(WsMessage::Binary(bytes.into()))
+                                        .await
+                                        .expect("send binary frame");
+                                }
+                                Some(ControlAction::Drop) | None => {
+                                    let _ = socket.send(WsMessage::Close(None)).await;
+                                    return;
+                                }
+                            }
+                        }
+                        incoming = socket.recv() => {
+                            match incoming {
+                                Some(Ok(WsMessage::Text(text))) => {
+                                    if let Ok(message) =
+                                        serde_json::from_str::<NodeMessage>(text.as_str())
+                                    {
+                                        let _ = message_tx.send(message);
+                                    }
+                                }
+                                Some(Ok(WsMessage::Binary(bytes))) => {
+                                    let _ = binary_tx.send(bytes);
+                                }
+                                Some(Ok(_)) => {}
+                                Some(Err(_)) | None => return,
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        let server = serve(app).await;
+        (
+            server,
+            ControlHandle {
+                actions: action_tx,
+                messages: message_rx,
+                binary: binary_rx,
+            },
+        )
+    }
+
+    fn serving_backend() -> Arc<FakeBackend> {
+        let guest: sf_compute::fake::GuestHandler = Arc::new(|_id, stream| {
+            tokio::spawn(async move {
+                let _ = sf_guest::serve(stream).await;
+            });
+        });
+        Arc::new(FakeBackend::new(FakeBackend::default_capabilities(), guest))
+    }
+
+    fn recording_backend() -> (Arc<FakeBackend>, mpsc::UnboundedReceiver<GuestRequest>) {
+        let (request_tx, request_rx) = mpsc::unbounded_channel();
+        let guest: sf_compute::fake::GuestHandler = Arc::new(move |_id, stream| {
+            let request_tx = request_tx.clone();
+            tokio::spawn(async move {
+                let mut guest = GuestSide::new(stream);
+                loop {
+                    match guest.recv().await {
+                        Ok(Some(Incoming::Message(GuestRequest::Hello { .. }))) => {
+                            guest
+                                .send(&GuestResponse::Hello {
+                                    protocol_version: PROTOCOL_VERSION,
+                                    agent_version: "test".to_owned(),
+                                })
+                                .await
+                                .expect("send hello");
+                        }
+                        Ok(Some(Incoming::Message(request))) => {
+                            let _ = request_tx.send(request);
+                        }
+                        Ok(Some(Incoming::Data { .. })) => {}
+                        Ok(None) | Err(_) => break,
+                    }
+                }
+            });
+        });
+        (
+            Arc::new(FakeBackend::new(FakeBackend::default_capabilities(), guest)),
+            request_rx,
+        )
+    }
+
+    async fn create_running_computer(backend: &FakeBackend) -> ComputerId {
+        let id = ComputerId::new();
+        backend.create(id, test_spec()).await.expect("create");
+        backend.start(id).await.expect("start");
+        id
+    }
+
+    fn spawn_node(
+        server: &TestServer,
+        backend: Arc<dyn ComputeBackend>,
+        name: &str,
+    ) -> (CancellationToken, JoinHandle<Result<(), LinkError>>) {
+        let shutdown = CancellationToken::new();
+        let handle = tokio::spawn(run(
+            test_config(
+                server.url.clone(),
+                temp_identity_path(name),
+                Some("join".to_owned()),
+            ),
+            backend,
+            shutdown.clone(),
+        ));
+        (shutdown, handle)
+    }
+
+    async fn wait_for_output(
+        control: &mut ControlHandle,
+        tunnel_id: u64,
+        output: &mut Vec<u8>,
+        needle: &[u8],
+    ) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !output.windows(needle.len()).any(|window| window == needle) {
+                let (id, payload) = control.next_binary().await;
+                assert_eq!(id, tunnel_id);
+                output.extend_from_slice(&payload);
+            }
+        })
+        .await
+        .expect("output timeout");
+    }
+
+    async fn wait_for_tunnel_closed(control: &mut ControlHandle, tunnel_id: u64) -> Option<String> {
+        loop {
+            match control.next_message().await {
+                NodeMessage::TunnelClosed {
+                    tunnel_id: id,
+                    error,
+                } if id == tunnel_id => return error,
+                _ => {}
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn exec_tunnel_relays_output_and_exit() {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let backend = serving_backend();
+            let computer_id = create_running_computer(&backend).await;
+            let (server, mut control) = start_control_plane().await;
+            let (shutdown, node) = spawn_node(&server, backend, "tunnel-exec");
+            assert!(matches!(
+                control.next_message().await,
+                NodeMessage::Hello { .. }
+            ));
+            control.send(ControlMessage::OpenTunnel {
+                tunnel_id: 1,
+                computer_id,
+                target: TunnelTarget::Exec {
+                    argv: vec!["sh".into(), "-c".into(), "echo hi; exit 4".into()],
+                    cwd: None,
+                },
+            });
+            let mut exited = None;
+            let mut closed = None;
+            while exited.is_none() || closed.is_none() {
+                match control.next_message().await {
+                    NodeMessage::TunnelExited { tunnel_id: 1, code } => {
+                        exited = Some(code);
+                    }
+                    NodeMessage::TunnelClosed {
+                        tunnel_id: 1,
+                        error,
+                    } => {
+                        closed = Some(error);
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(exited, Some(4));
+            assert_eq!(closed, Some(None));
+            let mut output = Vec::new();
+            while let Ok(frame) = control.binary.try_recv() {
+                let (id_bytes, payload) = frame.split_at_checked(8).expect("tunnel frame");
+                let mut id = [0u8; 8];
+                id.copy_from_slice(id_bytes);
+                if u64::from_be_bytes(id) == 1 {
+                    output.extend_from_slice(payload);
+                }
+            }
+            assert_eq!(output, b"hi\n");
+            shutdown.cancel();
+            wait_run_ok(node).await;
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[tokio::test]
+    async fn terminal_tunnel_echoes_input_and_survives_resize() {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let backend = serving_backend();
+            let computer_id = create_running_computer(&backend).await;
+            let (server, mut control) = start_control_plane().await;
+            let (shutdown, node) = spawn_node(&server, backend, "tunnel-terminal");
+            assert!(matches!(
+                control.next_message().await,
+                NodeMessage::Hello { .. }
+            ));
+            control.send(ControlMessage::OpenTunnel {
+                tunnel_id: 2,
+                computer_id,
+                target: TunnelTarget::Terminal {
+                    argv: vec!["cat".into()],
+                    cols: 80,
+                    rows: 24,
+                },
+            });
+            control.send_binary(2, b"hello\n");
+            let mut output = Vec::new();
+            wait_for_output(&mut control, 2, &mut output, b"hello").await;
+            control.send(ControlMessage::ResizeTunnel {
+                tunnel_id: 2,
+                cols: 120,
+                rows: 40,
+            });
+            control.send_binary(2, b"world\n");
+            wait_for_output(&mut control, 2, &mut output, b"world").await;
+            assert!(
+                !matches!(
+                    control.messages.try_recv(),
+                    Ok(NodeMessage::TunnelClosed { tunnel_id: 2, .. })
+                        | Ok(NodeMessage::TunnelExited { tunnel_id: 2, .. })
+                ),
+                "resize must not close the terminal"
+            );
+            control.send(ControlMessage::CloseTunnel { tunnel_id: 2 });
+            shutdown.cancel();
+            wait_run_ok(node).await;
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[tokio::test]
+    async fn port_tunnel_round_trips_bytes_and_closes_on_guest_eof() {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .expect("bind echo server");
+            let port = listener.local_addr().expect("local addr").port();
+            let echo = tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let (mut socket, _) = listener.accept().await.expect("accept");
+                let mut buf = [0u8; 1024];
+                loop {
+                    let n = socket.read(&mut buf).await.expect("read");
+                    if n == 0 {
+                        break;
+                    }
+                    socket.write_all(&buf[..n]).await.expect("write");
+                }
+            });
+            let backend = serving_backend();
+            let computer_id = create_running_computer(&backend).await;
+            let (server, mut control) = start_control_plane().await;
+            let (shutdown, node) = spawn_node(&server, backend, "tunnel-port");
+            assert!(matches!(
+                control.next_message().await,
+                NodeMessage::Hello { .. }
+            ));
+            control.send(ControlMessage::OpenTunnel {
+                tunnel_id: 3,
+                computer_id,
+                target: TunnelTarget::Port { port },
+            });
+            control.send_binary(3, b"ping");
+            let mut output = Vec::new();
+            wait_for_output(&mut control, 3, &mut output, b"ping").await;
+            assert_eq!(output, b"ping");
+            control.send_binary(3, b"");
+            let closed = wait_for_tunnel_closed(&mut control, 3).await;
+            assert_eq!(closed, None);
+            echo.await.expect("echo server task");
+            shutdown.cancel();
+            wait_run_ok(node).await;
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[tokio::test]
+    async fn close_tunnel_kills_running_process() {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let backend = serving_backend();
+            let computer_id = create_running_computer(&backend).await;
+            let (server, mut control) = start_control_plane().await;
+            let (shutdown, node) = spawn_node(&server, backend, "tunnel-close");
+            assert!(matches!(
+                control.next_message().await,
+                NodeMessage::Hello { .. }
+            ));
+            control.send(ControlMessage::OpenTunnel {
+                tunnel_id: 4,
+                computer_id,
+                target: TunnelTarget::Exec {
+                    argv: vec!["sh".into(), "-c".into(), "echo $$; exec sleep 60".into()],
+                    cwd: None,
+                },
+            });
+            let mut output = Vec::new();
+            wait_for_output(&mut control, 4, &mut output, b"\n").await;
+            let pid: u32 = String::from_utf8_lossy(&output)
+                .trim()
+                .parse()
+                .expect("pid");
+            assert!(std::path::Path::new(&format!("/proc/{pid}")).exists());
+            control.send(ControlMessage::CloseTunnel { tunnel_id: 4 });
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while std::path::Path::new(&format!("/proc/{pid}")).exists() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("process was not killed");
+            shutdown.cancel();
+            wait_run_ok(node).await;
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[tokio::test]
+    async fn open_tunnel_for_missing_or_stopped_computer_returns_error() {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let backend = serving_backend();
+            let stopped_id = ComputerId::new();
+            backend
+                .create(stopped_id, test_spec())
+                .await
+                .expect("create stopped");
+            let (server, mut control) = start_control_plane().await;
+            let (shutdown, node) = spawn_node(&server, backend, "tunnel-missing");
+            assert!(matches!(
+                control.next_message().await,
+                NodeMessage::Hello { .. }
+            ));
+            control.send(ControlMessage::OpenTunnel {
+                tunnel_id: 5,
+                computer_id: ComputerId::new(),
+                target: TunnelTarget::Exec {
+                    argv: vec!["true".into()],
+                    cwd: None,
+                },
+            });
+            let error = wait_for_tunnel_closed(&mut control, 5).await;
+            assert!(error.is_some_and(|message| !message.is_empty()));
+            control.send(ControlMessage::OpenTunnel {
+                tunnel_id: 6,
+                computer_id: stopped_id,
+                target: TunnelTarget::Exec {
+                    argv: vec!["true".into()],
+                    cwd: None,
+                },
+            });
+            let error = wait_for_tunnel_closed(&mut control, 6).await;
+            assert!(error.is_some_and(|message| !message.is_empty()));
+            shutdown.cancel();
+            wait_run_ok(node).await;
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[tokio::test]
+    async fn two_tunnels_on_one_computer_do_not_mix_bytes() {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let backend = serving_backend();
+            let computer_id = create_running_computer(&backend).await;
+            let (server, mut control) = start_control_plane().await;
+            let (shutdown, node) = spawn_node(&server, backend, "tunnel-two");
+            assert!(matches!(
+                control.next_message().await,
+                NodeMessage::Hello { .. }
+            ));
+            for tunnel_id in [7u64, 8u64] {
+                control.send(ControlMessage::OpenTunnel {
+                    tunnel_id,
+                    computer_id,
+                    target: TunnelTarget::Exec {
+                        argv: vec!["cat".into()],
+                        cwd: None,
+                    },
+                });
+            }
+            control.send_binary(7, b"alpha\n");
+            control.send_binary(8, b"bravo\n");
+            let mut output_7 = Vec::new();
+            let mut output_8 = Vec::new();
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while !String::from_utf8_lossy(&output_7).contains("alpha")
+                    || !String::from_utf8_lossy(&output_8).contains("bravo")
+                {
+                    let (id, payload) = control.next_binary().await;
+                    match id {
+                        7 => output_7.extend_from_slice(&payload),
+                        8 => output_8.extend_from_slice(&payload),
+                        other => panic!("unexpected tunnel id {other}"),
+                    }
+                }
+            })
+            .await
+            .expect("tunnel output timeout");
+            assert_eq!(output_7, b"alpha\n");
+            assert_eq!(output_8, b"bravo\n");
+            shutdown.cancel();
+            wait_run_ok(node).await;
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[tokio::test]
+    async fn dropping_control_connection_kills_tunnel_processes() {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let backend = serving_backend();
+            let computer_id = create_running_computer(&backend).await;
+            let (server, mut control) = start_control_plane().await;
+            let (shutdown, node) = spawn_node(&server, backend, "tunnel-drop");
+            assert!(matches!(
+                control.next_message().await,
+                NodeMessage::Hello { .. }
+            ));
+            control.send(ControlMessage::OpenTunnel {
+                tunnel_id: 9,
+                computer_id,
+                target: TunnelTarget::Exec {
+                    argv: vec!["sh".into(), "-c".into(), "echo $$; exec sleep 60".into()],
+                    cwd: None,
+                },
+            });
+            let mut output = Vec::new();
+            wait_for_output(&mut control, 9, &mut output, b"\n").await;
+            let pid: u32 = String::from_utf8_lossy(&output)
+                .trim()
+                .parse()
+                .expect("pid");
+            assert!(std::path::Path::new(&format!("/proc/{pid}")).exists());
+            control.drop_connection();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while std::path::Path::new(&format!("/proc/{pid}")).exists() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("process was not killed when the connection dropped");
+            shutdown.cancel();
+            wait_run_ok(node).await;
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[tokio::test]
+    async fn start_session_reaches_guest_and_unknown_prompt_is_not_found() {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let (backend, mut requests) = recording_backend();
+            let computer_id = create_running_computer(&backend).await;
+            let (server, mut control) = start_control_plane().await;
+            let (shutdown, node) = spawn_node(&server, backend, "session-start");
+            assert!(matches!(
+                control.next_message().await,
+                NodeMessage::Hello { .. }
+            ));
+            let session_id = SessionId::new();
+            control.send(ControlMessage::Command {
+                command_id: 1,
+                command: Command::StartSession {
+                    computer_id,
+                    session_id,
+                    agent: "opencode".to_owned(),
+                    model: "openai/gpt".to_owned(),
+                    gateway_url: "http://gateway".to_owned(),
+                    gateway_token: "token".to_owned(),
+                    cwd: "/workspace".to_owned(),
+                },
+            });
+            loop {
+                if let NodeMessage::CommandResult {
+                    command_id: 1,
+                    result,
+                } = control.next_message().await
+                {
+                    assert_eq!(result, CommandOutcome::Ok);
+                    break;
+                }
+            }
+            let request = tokio::time::timeout(Duration::from_secs(5), requests.recv())
+                .await
+                .expect("request timeout")
+                .expect("request channel");
+            assert_eq!(
+                request,
+                GuestRequest::SessionStart {
+                    session_id,
+                    agent: "opencode".to_owned(),
+                    model: "openai/gpt".to_owned(),
+                    gateway_url: "http://gateway".to_owned(),
+                    gateway_token: "token".to_owned(),
+                    cwd: "/workspace".to_owned(),
+                }
+            );
+            control.send(ControlMessage::Command {
+                command_id: 2,
+                command: Command::Prompt {
+                    session_id: SessionId::new(),
+                    run_id: RunId::new(),
+                    text: "hello".to_owned(),
+                },
+            });
+            loop {
+                if let NodeMessage::CommandResult {
+                    command_id: 2,
+                    result,
+                } = control.next_message().await
+                {
+                    match result {
+                        CommandOutcome::Error { code, .. } => {
+                            assert_eq!(code, ErrorCode::NotFound);
+                        }
+                        other => panic!("expected not found, got {other:?}"),
+                    }
+                    break;
+                }
+            }
+            shutdown.cancel();
+            wait_run_ok(node).await;
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[tokio::test]
+    async fn session_events_are_forwarded_and_ack_reaches_guest() {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let (ack_tx, mut ack_rx) = mpsc::unbounded_channel();
+            let guest: sf_compute::fake::GuestHandler = Arc::new(move |_id, stream| {
+                let ack_tx = ack_tx.clone();
+                tokio::spawn(async move {
+                    let mut guest = GuestSide::new(stream);
+                    loop {
+                        match guest.recv().await {
+                            Ok(Some(Incoming::Message(GuestRequest::Hello { .. }))) => {
+                                guest
+                                    .send(&GuestResponse::Hello {
+                                        protocol_version: PROTOCOL_VERSION,
+                                        agent_version: "test".to_owned(),
+                                    })
+                                    .await
+                                    .expect("send hello");
+                            }
+                            Ok(Some(Incoming::Message(GuestRequest::SessionStart {
+                                session_id,
+                                ..
+                            }))) => {
+                                let event: sf_core::session::NewSessionEvent =
+                                    serde_json::from_value(serde_json::json!({
+                                        "ts": "1970-01-01T00:00:00Z",
+                                        "type": "run.started"
+                                    }))
+                                    .expect("event json");
+                                guest
+                                    .send(&GuestResponse::SessionEvents {
+                                        session_id,
+                                        first_local_seq: 3,
+                                        events: vec![event],
+                                    })
+                                    .await
+                                    .expect("send events");
+                            }
+                            Ok(Some(Incoming::Message(GuestRequest::EventsAck {
+                                session_id,
+                                local_seq,
+                            }))) => {
+                                let _ = ack_tx.send((session_id, local_seq));
+                            }
+                            Ok(Some(_)) => {}
+                            Ok(None) | Err(_) => break,
+                        }
+                    }
+                });
+            });
+            let backend = Arc::new(FakeBackend::new(FakeBackend::default_capabilities(), guest));
+            let computer_id = create_running_computer(&backend).await;
+            let (server, mut control) = start_control_plane().await;
+            let (shutdown, node) = spawn_node(&server, backend, "session-events");
+            assert!(matches!(
+                control.next_message().await,
+                NodeMessage::Hello { .. }
+            ));
+            let session_id = SessionId::new();
+            control.send(ControlMessage::Command {
+                command_id: 1,
+                command: Command::StartSession {
+                    computer_id,
+                    session_id,
+                    agent: "opencode".to_owned(),
+                    model: "openai/gpt".to_owned(),
+                    gateway_url: "http://gateway".to_owned(),
+                    gateway_token: "token".to_owned(),
+                    cwd: "/workspace".to_owned(),
+                },
+            });
+            let mut saw_result = false;
+            let mut events = None;
+            while !saw_result || events.is_none() {
+                match control.next_message().await {
+                    NodeMessage::CommandResult {
+                        command_id: 1,
+                        result,
+                    } => {
+                        assert_eq!(result, CommandOutcome::Ok);
+                        saw_result = true;
+                    }
+                    NodeMessage::SessionEvents {
+                        session_id: id,
+                        first_local_seq,
+                        events: session_events,
+                    } => {
+                        assert_eq!(id, session_id);
+                        events = Some((first_local_seq, session_events));
+                    }
+                    _ => {}
+                }
+            }
+            let (first_local_seq, session_events) = events.expect("session events");
+            assert_eq!(first_local_seq, 3);
+            assert_eq!(session_events.len(), 1);
+            control.send(ControlMessage::EventsAck {
+                session_id,
+                local_seq: 3,
+            });
+            let ack = tokio::time::timeout(Duration::from_secs(5), ack_rx.recv())
+                .await
+                .expect("ack timeout")
+                .expect("ack channel");
+            assert_eq!(ack, (session_id, 3));
+            shutdown.cancel();
+            wait_run_ok(node).await;
+        })
+        .await
+        .expect("test timed out");
     }
 }
