@@ -1,0 +1,33 @@
+# Decisions
+
+Product and architecture decisions made on 2026-12-15, in the order they were taken. Change one by editing this file in the same pull request that changes the code.
+
+| # | Question | Decision |
+|---|---|---|
+| 1 | Product shape | Open source and a hosted multi-tenant service, from the same code, from day one. |
+| 2 | Isolation bar | MicroVM required on hosted shared capacity. Self-hosters without KVM may opt into a lower-isolation backend, flagged as such. |
+| 3 | Unit of work | A session is an agent doing work on a computer. A PR is one workflow, not the target. All entry points are in scope. |
+| 4 | Workload scope | Linux, terminal and headless browser in v1. GUI desktop later. |
+| 5 | Tenancy | Instance → Org → Project. Teams are groups, not a nesting level. |
+| 6 | Inference | Built-in gateway. Orgs bring their own keys; the instance can also offer platform keys. Computers only hold session tokens. |
+| 7 | Billing | Usage ledger, budgets and credit balances now. Payments later. |
+| 8 | Auth | Built-in accounts, GitHub and Google OAuth, generic OIDC, API keys, service accounts. SAML and SCIM later. |
+| 9 | Backend shape | One Rust binary with roles; Postgres is the only required dependency. Storage goes through traits so the event log, bus and queue can move out later. |
+| 10 | Self-hosted runtime | Firecracker driven directly, with our own guest agent over vsock. gVisor fallback for hosts without KVM. Not BoxLite. |
+| 11 | Harness | ACP at the sandbox boundary. OpenCode is the default first; our own thin Rust harness replaces it at benchmark parity. |
+| 12 | Worker model | Outbound-only node agents for every pool, with heartbeats and a lease. |
+| 13 | AWS | The same node agent on an autoscaled EC2 fleet (Graviton metal for arm64, Intel nested-virt for x86_64). Lambda MicroVMs is a later optional backend. |
+| 14 | Secrets and egress | Per-node egress proxy with a host allowlist that injects credentials. Env-var secrets are an audited opt-in. |
+| 15 | Persistence | A computer is its own object. Ephemeral and persistent differ only in retention. |
+| 16 | Environments | Base (our Nix-built default or any OCI image) + optional flake or package list + setup script → snapshot. Nix store delivered as read-only block devices: shared public base plus per-environment closure; builds in builder VMs; per-org caches. |
+| 17 | Frontend | One React SPA (Vite, TanStack Router and Query, Tailwind, shadcn/ui, xterm.js) with user and admin areas, embedded in the binary. Types generated from OpenAPI. |
+| 18 | License | Apache-2.0 for everything. |
+| 19 | Surface order | API and CLI → web UI → GitHub App → Slack → automations. |
+| 20 | Permissions | Permission strings bundled into four built-in roles. Agent policy cascades instance → org → project → session and can only tighten. |
+| 21 | Build process | GitHub epics and issues; one worker per issue in its own worktree; pull requests gated by CI and reviewed before merge. |
+| 22 | First milestone | Local single-node slice: `sf run` boots a Firecracker microVM, runs OpenCode through the gateway, streams events, enforces a budget. |
+| 23 | Name | `sf` CLI, `sf-*` crates, `SF_*` environment variables. |
+| 24 | Session state | The control plane owns the transcript as a sequenced log. Computers are checkpointed and replaceable. |
+| 25 | Autonomy | Agents never ask inside their own computer. Approvals apply at the boundary: pushes, credentialed writes, write-capable MCP tools. |
+| 26 | Pools | Owned by the instance (shared) or an org (private). Nodes carry labels; the scheduler matches requirements to them. |
+| 27 | Spend | One inference key for development. Benchmarks run as replay tests and a cheap-model smoke tier until a budget is set. AWS credentials only when the AWS epic starts. |

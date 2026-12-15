@@ -1,0 +1,206 @@
+//! Guest link: node agent ⇄ guest agent.
+//!
+//! The node agent opens a stream with `ComputeBackend::connect_guest` and
+//! exchanges [`crate::frame::Frame`]s. JSON frames carry a [`GuestRequest`]
+//! (node → guest) or a [`GuestResponse`] (guest → node). Data frames carry
+//! bytes for a stream id that a request opened.
+//!
+//! Session events are delivered at least once: the guest numbers them with a
+//! per-session `local_seq`, keeps them buffered, and resends everything after
+//! the last [`GuestRequest::EventsAck`] when a connection is re-established.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+use sf_core::{
+    ids::{ApprovalId, RunId, SessionId},
+    session::NewSessionEvent,
+};
+
+/// A message from the node agent to the guest agent.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum GuestRequest {
+    /// First message on every connection.
+    Hello {
+        /// Sender's [`crate::PROTOCOL_VERSION`].
+        protocol_version: u32,
+    },
+    /// Starts a process. Its stdin arrives, and its output is sent, as data
+    /// frames on `stream_id`; stderr is sent on `stream_id + 1` unless a
+    /// terminal was requested.
+    Exec {
+        /// Stream id chosen by the caller; must be even and unused.
+        stream_id: u32,
+        /// Program and arguments.
+        argv: Vec<String>,
+        /// Extra environment variables.
+        #[serde(default)]
+        env: BTreeMap<String, String>,
+        /// Working directory; the guest's default when `None`.
+        cwd: Option<String>,
+        /// Allocate a terminal of this size.
+        pty: Option<TerminalSize>,
+    },
+    /// Resizes the terminal of a running process.
+    Resize {
+        /// Stream of the process.
+        stream_id: u32,
+        /// New size.
+        size: TerminalSize,
+    },
+    /// Sends a signal to a running process.
+    Signal {
+        /// Stream of the process.
+        stream_id: u32,
+        /// Signal number, e.g. 15.
+        signal: i32,
+    },
+    /// Writes a file. Contents follow as data frames on `stream_id`, ended by
+    /// an empty data frame.
+    WriteFile {
+        /// Stream id chosen by the caller.
+        stream_id: u32,
+        /// Absolute path in the guest.
+        path: String,
+        /// Unix permission bits.
+        mode: u32,
+    },
+    /// Reads a file. Contents are sent as data frames on `stream_id`, ended
+    /// by an empty data frame.
+    ReadFile {
+        /// Stream id chosen by the caller.
+        stream_id: u32,
+        /// Absolute path in the guest.
+        path: String,
+    },
+    /// Opens a TCP connection to `127.0.0.1:port` inside the guest and
+    /// relays bytes on `stream_id`. Used for port forwards and previews.
+    TcpConnect {
+        /// Stream id chosen by the caller.
+        stream_id: u32,
+        /// Port inside the guest.
+        port: u16,
+    },
+    /// Launches the ACP agent for a session, or reattaches to it if it is
+    /// already running.
+    SessionStart {
+        /// The session.
+        session_id: SessionId,
+        /// ACP agent to launch, e.g. `opencode`.
+        agent: String,
+        /// Model as `provider/model`.
+        model: String,
+        /// Base URL of the inference gateway.
+        gateway_url: String,
+        /// Short-lived token scoped to this session.
+        gateway_token: String,
+        /// Working directory for the agent.
+        cwd: String,
+    },
+    /// Sends a prompt to a session's agent.
+    SessionPrompt {
+        /// The session.
+        session_id: SessionId,
+        /// Run id assigned by the control plane.
+        run_id: RunId,
+        /// Prompt text.
+        text: String,
+    },
+    /// Cancels the session's current run.
+    SessionCancel {
+        /// The session.
+        session_id: SessionId,
+    },
+    /// Answers an approval request raised by the agent.
+    ApprovalRespond {
+        /// The session.
+        session_id: SessionId,
+        /// The request being answered.
+        approval_id: ApprovalId,
+        /// Whether the action may proceed.
+        allowed: bool,
+    },
+    /// Confirms that events up to and including `local_seq` are stored by the
+    /// control plane; the guest may drop them from its buffer.
+    EventsAck {
+        /// The session.
+        session_id: SessionId,
+        /// Highest stored local sequence number.
+        local_seq: u64,
+    },
+}
+
+/// Rows and columns of a terminal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalSize {
+    /// Columns.
+    pub cols: u16,
+    /// Rows.
+    pub rows: u16,
+}
+
+/// A message from the guest agent to the node agent.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum GuestResponse {
+    /// Reply to [`GuestRequest::Hello`].
+    Hello {
+        /// Sender's [`crate::PROTOCOL_VERSION`].
+        protocol_version: u32,
+        /// Guest agent build version.
+        agent_version: String,
+    },
+    /// A process started by [`GuestRequest::Exec`] exited.
+    Exited {
+        /// Stream of the process.
+        stream_id: u32,
+        /// Exit code, or `128 + signal` when killed by a signal.
+        code: i32,
+    },
+    /// A stream-opening request failed, or an open stream broke.
+    StreamError {
+        /// The stream.
+        stream_id: u32,
+        /// Human-readable cause.
+        message: String,
+    },
+    /// A session-level request failed.
+    SessionError {
+        /// The session.
+        session_id: SessionId,
+        /// Human-readable cause.
+        message: String,
+    },
+    /// Events produced by a session's agent, in order. `first_local_seq` is
+    /// the local sequence number of `events[0]`; the rest follow
+    /// consecutively.
+    SessionEvents {
+        /// The session.
+        session_id: SessionId,
+        /// Local sequence number of the first event.
+        first_local_seq: u64,
+        /// The events.
+        events: Vec<NewSessionEvent>,
+    },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn request_uses_op_tag() {
+        let req = GuestRequest::TcpConnect {
+            stream_id: 4,
+            port: 3000,
+        };
+        let json = serde_json::to_value(&req).expect("serializes");
+        assert_eq!(
+            json,
+            serde_json::json!({"op": "tcp_connect", "stream_id": 4, "port": 3000})
+        );
+        let back: GuestRequest = serde_json::from_value(json).expect("deserializes");
+        assert_eq!(back, req);
+    }
+}

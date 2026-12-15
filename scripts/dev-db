@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# Starts a throwaway Postgres for local development and tests.
+# Data lives in ./.sf/pg; the socket is in /tmp/sf-pg (no TCP port is opened).
+# Usage: scripts/dev-db [start|stop|reset]
+set -euo pipefail
+
+root="$(cd "$(dirname "$0")/.." && pwd)"
+data="$root/.sf/pg"
+sock="/tmp/sf-pg"
+
+start() {
+  mkdir -p "$sock"
+  if [ ! -d "$data" ]; then
+    initdb -D "$data" --auth=trust --no-locale --encoding=UTF8 >/dev/null
+  fi
+  if ! pg_ctl -D "$data" status >/dev/null 2>&1; then
+    pg_ctl -D "$data" -w -l "$root/.sf/pg.log" \
+      -o "-c listen_addresses='' -c unix_socket_directories=$sock" start >/dev/null
+  fi
+  for db in sf sf_test; do
+    createdb -h "$sock" "$db" 2>/dev/null || true
+  done
+  echo "postgres:///sf?host=$sock"
+}
+
+stop() {
+  pg_ctl -D "$data" -m fast stop >/dev/null 2>&1 || true
+}
+
+case "${1:-start}" in
+  start) start ;;
+  stop) stop ;;
+  reset) stop; rm -rf "$data"; start ;;
+  *) echo "usage: $0 [start|stop|reset]" >&2; exit 2 ;;
+esac

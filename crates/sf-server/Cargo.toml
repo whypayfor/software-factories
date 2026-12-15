@@ -1,0 +1,17 @@
+[package]
+name = "sf-server"
+description = "Control plane: HTTP API, scheduler, session orchestration, node hub"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+sf-core.workspace = true
+sf-proto.workspace = true
+sf-compute.workspace = true

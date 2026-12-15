@@ -1,0 +1,142 @@
+# Architecture
+
+Software Factories runs AI agents on computers it provisions. A **session** is one agent doing work on one **computer**; a pull request is one possible outcome among files, reports and messages. The same code serves a self-hosted install and a hosted multi-tenant service.
+
+The decisions behind this design are recorded in [decisions.md](decisions.md). The research they rest on is in [research/](research/).
+
+## Processes
+
+```text
+                 users, CLI, web UI, GitHub, Slack
+                               │ HTTPS (REST + SSE)
+┌──────────────────────────────▼───────────────────────────────┐
+│ control plane: `sf server`                (crates/sf-server) │
+│   api · scheduler · session orchestration · node hub         │
+│   inference gateway                       (crates/sf-gateway)│
+│   Postgres (crates/sf-db) · blob storage                     │
+└──────▲───────────────────────────────────────────▲───────────┘
+       │ node link: WebSocket,                     │ HTTPS, session token
+       │ dialled by the node                       │ (model calls)
+┌──────┴────────────────────────────────┐          │
+│ node agent: `sf-node`  (one per host) │          │
+│   ComputeBackend (Firecracker, …)     │          │
+│   egress proxy                        │          │
+│  ┌──────────────────────────────────┐ │          │
+│  │ computer (microVM)               │ │          │
+│  │   guest agent: `sf-guest` ◄──────┼─┼ guest link (vsock)
+│  │     └─ ACP agent (OpenCode) ─────┼─┼──────────┘
+│  └──────────────────────────────────┘ │   via the egress proxy
+└───────────────────────────────────────┘
+```
+
+- **Control plane.** One binary, `sf`, with roles (`api`, `gateway`, `scheduler`) that run in one process for self-hosting or as separate, horizontally scaled processes. Postgres is the only required dependency.
+- **Node agent.** Runs on every host in a pool. It dials out to the control plane and never accepts inbound connections, so hosts behind NAT work. It creates computers through a `ComputeBackend`.
+- **Guest agent.** Runs inside every computer. It serves exec, terminals, files and port forwards, and it launches the agent harness and speaks ACP to it.
+- **Agent harness.** Any Agent Client Protocol agent. OpenCode is the default; our own Rust harness replaces it once it matches OpenCode on the nightly benchmark.
+
+## Crates
+
+| Crate | Kind | Responsibility | May depend on |
+|---|---|---|---|
+| `sf-core` | lib | Ids, principals, permissions, policy, computer and session models, storage traits. No I/O. | nothing internal |
+| `sf-proto` | lib | Node link and guest link messages and framing. | `sf-core` |
+| `sf-compute` | lib | `ComputeBackend` trait; in-memory fake backend. | `sf-core` |
+| `sf-db` | lib | Postgres migrations and implementations of the storage traits. | `sf-core`, `sf-proto` |
+| `sf-gateway` | lib | Model provider adapters, session tokens, budget checks, metering. | `sf-core` |
+| `sf-server` | lib | HTTP API, auth, scheduler, session orchestration, node hub. | all libs above |
+| `sf-firecracker` | lib | `ComputeBackend` for Firecracker and jailer. | `sf-core`, `sf-compute` |
+| `sf-node` | bin | Node agent. | `sf-core`, `sf-proto`, `sf-compute`, `sf-firecracker` |
+| `sf-guest` | bin | Guest agent. Statically linked (musl). | `sf-core`, `sf-proto` |
+| `sf-cli` | bin `sf` | `sf server …` and the API client commands. | everything except `sf-guest` |
+
+A crate must not depend on anything outside its "may depend on" column. `sf-guest` in particular stays small: it ships inside every computer.
+
+## Tenancy and access
+
+`Instance → Org → Project`. An org is the tenant and billing boundary. Projects own environments, secrets and sessions. Teams are groups of members used for role bindings and budgets; they are not a nesting level.
+
+Every API action checks one `Permission` (`sf_core::authz`). The four built-in roles (Owner, Admin, Member, Viewer) are bundles of permissions bound to a user, team or service account at org or project scope. API keys carry a subset of their owner's permissions. Handlers receive an `AuthContext` and call `ctx.can(permission, project)`.
+
+**Agent policy** (`sf_core::policy`) is one document per level: instance, org, project, session. Levels merge with `Policy::narrow`, which can only tighten. The merged policy is frozen on the session at start.
+
+Agents are never interrupted for actions inside their own computer. Approvals apply only to actions that leave it: git pushes, credentialed writes through the egress proxy, and write-capable MCP tools.
+
+## Computers
+
+A computer is a first-class object with its own lifecycle:
+
+```text
+Pending → Creating → Running ⇄ Paused
+                        │  ▲
+                        ▼  │
+              Suspended / Stopped → Destroyed          (any state → Failed)
+```
+
+Ephemeral and persistent computers differ only in `Retention`. A node advertises `BackendCapabilities`; the scheduler places a `ComputerSpec` on a node whose capabilities, labels, free capacity and isolation level satisfy it. Hosted shared pools only run `IsolationLevel::MicroVm`.
+
+`ComputeBackend` covers lifecycle only. All interaction goes through the guest agent over `connect_guest`, so the guest protocol is implemented once for every backend.
+
+**Pools** group nodes. A pool belongs to the instance (shared capacity) or to one org (private capacity, including an org's own hosts attached to the hosted service).
+
+**Environments** define what a fresh computer contains: a base (our Nix-built default image or any OCI image), an optional flake or package list, and a setup script. A build runs in a builder computer and produces a snapshot; new computers boot from the latest one. Nix store paths are delivered as read-only block devices: a shared public base plus a per-environment closure, never the host's whole store.
+
+**Secrets** stay out of computers where possible. All outbound traffic passes through the node's egress proxy, which enforces the host allowlist and attaches credentials for matching hosts.
+
+## Sessions and events
+
+The control plane owns the transcript. Every event gets a gapless per-session `seq` when it is stored (`EventStore::append`). Clients read with `after_seq` and can reconnect without loss.
+
+```text
+ACP agent ──stdio──► sf-guest ──guest link──► sf-node ──node link──► control plane
+                     numbers events             relays                 append → seq
+                     with local_seq                                    publish wake-up
+                     buffers until acked ◄────── EventsAck ◄────────── ack local_seq
+```
+
+- Delivery from the guest is at least once. The control plane deduplicates on `(session_id, local_seq)`.
+- `message.delta` events are live-only: they are fanned out through the `EventBus` and never stored. Whole messages, tool calls and usage are stored.
+- `model.usage` events come from the gateway, which is the only trusted source of token counts and cost.
+- Tool output over 64 KiB is stored in the `BlobStore` and referenced from the event.
+- If a node's heartbeats stop for longer than its lease, its computers are marked lost. A session on a lost computer is restored from the last snapshot on another node and resumed from the stored transcript.
+
+## Inference gateway
+
+Agents call models only through the gateway, using a short-lived token scoped to one session. Provider credentials never enter a computer. For each call the gateway:
+
+1. authenticates the session token and loads the session's frozen policy;
+2. checks the model against the policy and the budget chain (session → principal → project → org);
+3. forwards to the provider (Anthropic, OpenAI, Bedrock, any OpenAI-compatible endpoint), streaming the response;
+4. records a `UsageRecord` and emits a `model.usage` event.
+
+The gateway exposes the Anthropic Messages API and the OpenAI Chat Completions API, because those are what ACP agents speak.
+
+## Storage seams
+
+Callers use the traits in `sf_core::store`, never Postgres directly:
+
+| Trait | Postgres implementation | Why it is a seam |
+|---|---|---|
+| `EventStore` | partitioned `session_events` table | first thing to outgrow one database |
+| `EventBus` | `LISTEN/NOTIFY` carrying wake-ups only | swap for NATS or Redis at scale |
+| `JobQueue` | `FOR UPDATE SKIP LOCKED` | swap for a dedicated queue |
+| `BlobStore` | local directory or S3-compatible | deployment choice |
+| `UsageLedger` | append-only `usage_records` table | hot path of every model call |
+
+Queries use `sqlx::query` and `sqlx::query_as` with runtime checking (no `query!` macros), so the workspace builds without a database. Tests that need Postgres read `SF_TEST_DATABASE_URL` and skip when it is unset.
+
+## API
+
+REST under `/v1`, JSON bodies, ids as prefixed strings (`ses_…`). Errors are `{"error": {"code": "…", "message": "…"}}`. Session events stream over Server-Sent Events at `GET /v1/sessions/{id}/events?after_seq=N`. Authentication is `Authorization: Bearer <api key or login token>`. The OpenAPI document is generated from the handlers and is the source for the web UI's types.
+
+## Milestone 1
+
+On one machine, with no web UI, AWS or GitHub:
+
+```text
+sf server                      # API + gateway + scheduler, against local Postgres
+sf-node --join <token>         # Firecracker backend on the same host
+sf run --env default "…"       # boots a microVM, runs OpenCode through the gateway,
+                               # streams events, enforces a budget, leaves an artifact
+```
+
+It is done when that command works end to end with a real model key, a session survives the CLI disconnecting and reconnecting, and a session that exceeds its budget stops with `stop_reason: budget_exhausted`.

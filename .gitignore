@@ -1,0 +1,8 @@
+/target
+/.direnv
+/result
+/.sf
+node_modules
+dist
+.env
+.env.*

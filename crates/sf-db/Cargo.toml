@@ -1,0 +1,19 @@
+[package]
+name = "sf-db"
+description = "Postgres schema, migrations and trait implementations"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+sf-core.workspace = true
+sf-proto.workspace = true
+sqlx.workspace = true
+async-trait.workspace = true
+tokio.workspace = true

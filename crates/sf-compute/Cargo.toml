@@ -1,0 +1,20 @@
+[package]
+name = "sf-compute"
+description = "ComputeBackend trait and an in-memory fake backend"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+sf-core.workspace = true
+async-trait.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+futures.workspace = true
+serde.workspace = true

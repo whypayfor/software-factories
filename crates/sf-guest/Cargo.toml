@@ -1,0 +1,17 @@
+[package]
+name = "sf-guest"
+description = "Guest agent: runs inside a computer, serves exec/pty/files and drives the ACP harness"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+sf-core.workspace = true
+sf-proto.workspace = true
+anyhow.workspace = true

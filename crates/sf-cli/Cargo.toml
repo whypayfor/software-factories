@@ -1,0 +1,21 @@
+[package]
+name = "sf-cli"
+
+description = "The sf command: server roles and API client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "sf"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+sf-core.workspace = true
+anyhow.workspace = true
