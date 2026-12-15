@@ -50,6 +50,9 @@ pub struct ServerConfig {
     pub node_loss_grace: Duration,
     /// Minimum isolation required by new sessions.
     pub default_min_isolation: IsolationLevel,
+    /// Directory inside a computer where agents start. `/workspace` in the
+    /// guest image.
+    pub workspace_dir: String,
 }
 
 /// The rows created by [`bootstrap`].
@@ -186,7 +189,7 @@ pub async fn build(config: ServerConfig) -> Result<Server, AppError> {
         OrchestratorConfig {
             gateway_url,
             token_ttl: time::Duration::hours(1),
-            workspace_dir: std::env::temp_dir().to_string_lossy().into_owned(),
+            workspace_dir: config.workspace_dir.clone(),
         },
     ));
     let gateway_backend: Arc<dyn GatewayBackend> = Arc::new(PgGatewayBackend::new(
@@ -371,6 +374,8 @@ mod tests {
                 lease_secs: 5,
                 node_loss_grace: Duration::from_millis(200),
                 default_min_isolation: isolation,
+                // The fake backend runs the guest server on this host.
+                workspace_dir: std::env::temp_dir().to_string_lossy().into_owned(),
             };
             let server = build(config).await.expect("builds server");
             let shutdown = CancellationToken::new();
@@ -868,6 +873,7 @@ mod tests {
             lease_secs: 5,
             node_loss_grace: Duration::from_millis(200),
             default_min_isolation: IsolationLevel::MicroVm,
+            workspace_dir: "/workspace".to_owned(),
         };
         let error = match build(config).await {
             Ok(_) => panic!("bad secret key should fail"),
