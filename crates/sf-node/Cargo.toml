@@ -8,6 +8,14 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[lib]
+name = "sf_node"
+path = "src/lib.rs"
+
+[[bin]]
+name = "sf-node"
+path = "src/main.rs"
+
 [lints]
 workspace = true
 
@@ -16,3 +24,16 @@ sf-core.workspace = true
 sf-proto.workspace = true
 sf-compute.workspace = true
 anyhow.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+tokio-util.workspace = true
+futures.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+clap.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
