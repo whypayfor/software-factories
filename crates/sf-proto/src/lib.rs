@@ -18,3 +18,7 @@ pub const PROTOCOL_VERSION: u32 = 1;
 
 /// Vsock port the guest agent listens on inside every computer.
 pub const GUEST_VSOCK_PORT: u32 = 52;
+
+/// Port a computer dials on its node to reach the inference gateway. The node
+/// relays the connection to the control plane.
+pub const GATEWAY_VSOCK_PORT: u32 = 53;
