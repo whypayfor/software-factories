@@ -22,6 +22,8 @@ workspace = true
 
 [dependencies]
 sf-core.workspace = true
+sf-db.workspace = true
+sf-server.workspace = true
 anyhow.workspace = true
 bytes.workspace = true
 clap.workspace = true
@@ -32,6 +34,7 @@ serde_json.workspace = true
 thiserror.workspace = true
 time.workspace = true
 tokio.workspace = true
+tokio-util.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 

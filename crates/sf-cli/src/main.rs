@@ -5,6 +5,8 @@ use std::{
     io::{IsTerminal, Write},
 };
 
+mod server;
+
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use sf_cli::{
     client::{Client, CreateComputerRequest},
@@ -44,6 +46,11 @@ enum Command {
     Whoami,
     /// Create a session, run a prompt and stream the result
     Run(RunArgs),
+    /// Run and set up the control plane
+    Server {
+        #[command(subcommand)]
+        command: server::ServerCommand,
+    },
     /// Manage sessions
     Sessions {
         #[command(subcommand)]
@@ -212,6 +219,25 @@ async fn main() {
 
 async fn run() -> Result<i32, CommandError> {
     let cli = Cli::parse();
+    let cli = match cli.command {
+        // Server commands need no client configuration.
+        Command::Server { command } => {
+            tracing_subscriber::fmt()
+                .with_env_filter(
+                    tracing_subscriber::EnvFilter::try_from_default_env()
+                        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+                )
+                .init();
+            return match server::run(command).await {
+                Ok(()) => Ok(0),
+                Err(error) => {
+                    eprintln!("error: {error:#}");
+                    Ok(1)
+                }
+            };
+        }
+        command => Cli { command, ..cli },
+    };
     let config_path = config::config_path(
         env::var_os("XDG_CONFIG_HOME").as_deref(),
         env::var_os("HOME").as_deref(),
@@ -237,6 +263,7 @@ async fn run() -> Result<i32, CommandError> {
     let mut stdout = std::io::stdout();
     let mut stderr = std::io::stderr();
     match cli.command {
+        Command::Server { .. } => unreachable!("server commands return before this point"),
         Command::Login => {
             commands::login(&client, &config, &config_path).await?;
             Ok(0)
