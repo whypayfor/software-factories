@@ -1,0 +1,1061 @@
+//! Session host: launches ACP agents, drives them and turns their output into session events.
+
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+};
+
+use serde_json::{Value, json};
+use sf_core::{
+    ids::{ApprovalId, RunId, SessionId},
+    session::{
+        Channel, EventBody, NewSessionEvent, PlanEntry, Role, SessionStatus, StopReason, ToolKind,
+        ToolStatus,
+    },
+};
+use time::OffsetDateTime;
+use tokio::sync::{mpsc, oneshot};
+
+use crate::{
+    acp::{AcpClient, AcpConnection, AcpError, AgentIncoming},
+    launch::agent_command,
+    server::{Outbox, WeakOutbox},
+};
+
+const COMMAND_CAPACITY: usize = 256;
+const INTERNAL_CAPACITY: usize = 64;
+const MAX_BUFFERED_EVENTS: usize = 10_000;
+const MAX_TOOL_OUTPUT: usize = 64 * 1024;
+
+/// Fields needed to launch a session's agent.
+pub(crate) struct SessionStart {
+    pub(crate) session_id: SessionId,
+    pub(crate) agent: String,
+    pub(crate) model: String,
+    pub(crate) gateway_url: String,
+    pub(crate) gateway_token: String,
+    pub(crate) cwd: String,
+}
+
+/// Owns running sessions and their agents, shared by every guest connection.
+pub struct SessionHost {
+    inner: Arc<Mutex<HostInner>>,
+}
+
+struct HostInner {
+    sessions: HashMap<SessionId, SessionSlot>,
+}
+
+enum SessionSlot {
+    Starting,
+    Running(Arc<SessionHandle>),
+}
+
+#[derive(Clone)]
+struct SessionHandle {
+    tx: mpsc::Sender<Command>,
+}
+
+enum Command {
+    Attach {
+        outbox: WeakOutbox,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    Prompt {
+        run_id: RunId,
+        text: String,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    Cancel {
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    ApprovalRespond {
+        approval_id: ApprovalId,
+        allowed: bool,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    EventsAck {
+        local_seq: u64,
+        reply: oneshot::Sender<()>,
+    },
+}
+
+enum Internal {
+    PromptFinished {
+        run_id: RunId,
+        result: Result<Value, AcpError>,
+    },
+}
+
+struct BufferedEvent {
+    local_seq: u64,
+    event: NewSessionEvent,
+}
+
+struct RunState {
+    run_id: RunId,
+}
+
+struct ToolCallState {
+    title: String,
+    kind: ToolKind,
+    status: ToolStatus,
+    output: String,
+}
+
+impl Default for ToolCallState {
+    fn default() -> Self {
+        Self {
+            title: String::new(),
+            kind: ToolKind::Other,
+            status: ToolStatus::Pending,
+            output: String::new(),
+        }
+    }
+}
+
+struct PendingApproval {
+    request_id: Value,
+    options: Vec<PermissionOption>,
+}
+
+struct PermissionOption {
+    option_id: String,
+    kind: String,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl SessionHost {
+    /// Creates a host with no running sessions.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(HostInner {
+                sessions: HashMap::new(),
+            })),
+        }
+    }
+
+    /// Starts a session's agent, or reattaches to it if it is already running.
+    pub(crate) async fn start(&self, request: SessionStart, outbox: &Outbox) -> Result<(), String> {
+        let existing = {
+            let mut inner = lock(&self.inner);
+            match inner.sessions.get(&request.session_id) {
+                Some(SessionSlot::Running(handle)) => Some(Ok(Arc::clone(handle))),
+                Some(SessionSlot::Starting) => Some(Err("session is already starting".to_string())),
+                None => {
+                    inner
+                        .sessions
+                        .insert(request.session_id, SessionSlot::Starting);
+                    None
+                }
+            }
+        };
+        match existing {
+            Some(Ok(handle)) => return attach(&handle, outbox).await,
+            Some(Err(message)) => return Err(message),
+            None => {}
+        }
+
+        let prepared = match self.launch_and_setup(&request).await {
+            Ok(prepared) => prepared,
+            Err(message) => {
+                let mut inner = lock(&self.inner);
+                if matches!(
+                    inner.sessions.get(&request.session_id),
+                    Some(SessionSlot::Starting)
+                ) {
+                    inner.sessions.remove(&request.session_id);
+                }
+                return Err(message);
+            }
+        };
+        let (connection, acp_session_id) = prepared;
+        let client = connection.client();
+        let (tx, commands) = mpsc::channel::<Command>(COMMAND_CAPACITY);
+        let (internal_tx, internal) = mpsc::channel::<Internal>(INTERNAL_CAPACITY);
+        let handle = Arc::new(SessionHandle { tx });
+        {
+            let mut inner = lock(&self.inner);
+            inner
+                .sessions
+                .insert(request.session_id, SessionSlot::Running(handle));
+        }
+        let actor = SessionActor {
+            session_id: request.session_id,
+            acp_session_id,
+            agent: request.agent,
+            model: request.model,
+            inner: Arc::clone(&self.inner),
+            connection,
+            client,
+            attached: Some(outbox.downgrade()),
+            buffer: VecDeque::new(),
+            next_local_seq: 1,
+            run: None,
+            text: String::new(),
+            thought: String::new(),
+            tool_calls: HashMap::new(),
+            approvals: HashMap::new(),
+            internal_tx,
+        };
+        tokio::spawn(async move {
+            actor.run(commands, internal).await;
+        });
+        Ok(())
+    }
+
+    async fn launch_and_setup(
+        &self,
+        request: &SessionStart,
+    ) -> Result<(AcpConnection, String), String> {
+        let command = agent_command(
+            &request.agent,
+            &request.model,
+            &request.gateway_url,
+            &request.gateway_token,
+        )
+        .map_err(|error| error.to_string())?;
+        let connection =
+            AcpConnection::spawn(&command, &request.cwd).map_err(|error| error.to_string())?;
+        let client = connection.client();
+        let initialized = client
+            .request("initialize", initialize_params())
+            .await
+            .map_err(|error| error.to_string())?;
+        if initialized.get("protocolVersion").and_then(Value::as_u64) != Some(1) {
+            return Err("agent does not support acp protocol version 1".to_string());
+        }
+        let created = client
+            .request("session/new", json!({"cwd": request.cwd, "mcpServers": []}))
+            .await
+            .map_err(|error| error.to_string())?;
+        let acp_session_id = created
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "agent did not return a session id".to_string())?
+            .to_string();
+        let has_model_option = created
+            .get("configOptions")
+            .and_then(Value::as_array)
+            .is_some_and(|options| {
+                options
+                    .iter()
+                    .any(|option| option.get("id").and_then(Value::as_str) == Some("model"))
+            });
+        if has_model_option {
+            let value = format!("sf/{}", request.model);
+            client
+                .request(
+                    "session/set_config_option",
+                    json!({
+                        "sessionId": acp_session_id,
+                        "configId": "model",
+                        "value": value,
+                    }),
+                )
+                .await
+                .map_err(|error| error.to_string())?;
+        }
+        Ok((connection, acp_session_id))
+    }
+
+    /// Sends a prompt to a session's agent.
+    pub(crate) async fn prompt(
+        &self,
+        session_id: SessionId,
+        run_id: RunId,
+        text: String,
+    ) -> Result<(), String> {
+        let handle = self.handle(session_id)?;
+        let (reply, response) = oneshot::channel();
+        handle
+            .tx
+            .send(Command::Prompt {
+                run_id,
+                text,
+                reply,
+            })
+            .await
+            .map_err(|_| "session is not running".to_string())?;
+        response
+            .await
+            .map_err(|_| "session is not running".to_string())?
+    }
+
+    /// Cancels the session's current run.
+    pub(crate) async fn cancel(&self, session_id: SessionId) -> Result<(), String> {
+        let handle = self.handle(session_id)?;
+        let (reply, response) = oneshot::channel();
+        handle
+            .tx
+            .send(Command::Cancel { reply })
+            .await
+            .map_err(|_| "session is not running".to_string())?;
+        response
+            .await
+            .map_err(|_| "session is not running".to_string())?
+    }
+
+    /// Answers a pending approval request.
+    pub(crate) async fn approval_respond(
+        &self,
+        session_id: SessionId,
+        approval_id: ApprovalId,
+        allowed: bool,
+    ) -> Result<(), String> {
+        let handle = self.handle(session_id)?;
+        let (reply, response) = oneshot::channel();
+        handle
+            .tx
+            .send(Command::ApprovalRespond {
+                approval_id,
+                allowed,
+                reply,
+            })
+            .await
+            .map_err(|_| "session is not running".to_string())?;
+        response
+            .await
+            .map_err(|_| "session is not running".to_string())?
+    }
+
+    /// Drops events acknowledged by the control plane from the session buffer.
+    pub(crate) async fn events_ack(&self, session_id: SessionId, local_seq: u64) {
+        let Ok(handle) = self.handle(session_id) else {
+            return;
+        };
+        let (reply, response) = oneshot::channel();
+        if handle
+            .tx
+            .send(Command::EventsAck { local_seq, reply })
+            .await
+            .is_ok()
+        {
+            let _ = response.await;
+        }
+    }
+
+    fn handle(&self, session_id: SessionId) -> Result<Arc<SessionHandle>, String> {
+        let inner = lock(&self.inner);
+        match inner.sessions.get(&session_id) {
+            Some(SessionSlot::Running(handle)) => Ok(Arc::clone(handle)),
+            _ => Err("session is not running".to_string()),
+        }
+    }
+}
+
+impl Default for SessionHost {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+async fn attach(handle: &SessionHandle, outbox: &Outbox) -> Result<(), String> {
+    let (reply, response) = oneshot::channel();
+    handle
+        .tx
+        .send(Command::Attach {
+            outbox: outbox.downgrade(),
+            reply,
+        })
+        .await
+        .map_err(|_| "session is not running".to_string())?;
+    response
+        .await
+        .map_err(|_| "session is not running".to_string())?
+}
+
+fn initialize_params() -> Value {
+    json!({
+        "protocolVersion": 1,
+        "clientCapabilities": {
+            "fs": {"readTextFile": false, "writeTextFile": false},
+            "terminal": false,
+        },
+        "clientInfo": {
+            "name": "sf-guest",
+            "version": env!("CARGO_PKG_VERSION"),
+        },
+    })
+}
+
+struct SessionActor {
+    session_id: SessionId,
+    acp_session_id: String,
+    agent: String,
+    model: String,
+    inner: Arc<Mutex<HostInner>>,
+    connection: AcpConnection,
+    client: Arc<AcpClient>,
+    attached: Option<WeakOutbox>,
+    buffer: VecDeque<BufferedEvent>,
+    next_local_seq: u64,
+    run: Option<RunState>,
+    text: String,
+    thought: String,
+    tool_calls: HashMap<String, ToolCallState>,
+    approvals: HashMap<ApprovalId, PendingApproval>,
+    internal_tx: mpsc::Sender<Internal>,
+}
+
+impl SessionActor {
+    async fn run(
+        mut self,
+        mut commands: mpsc::Receiver<Command>,
+        mut internal: mpsc::Receiver<Internal>,
+    ) {
+        self.emit_durable(
+            None,
+            EventBody::SessionStarted {
+                agent: self.agent.clone(),
+                model: self.model.clone(),
+            },
+        )
+        .await;
+        loop {
+            tokio::select! {
+                command = commands.recv() => {
+                    match command {
+                        Some(command) => {
+                            if !self.handle_command(command).await {
+                                break;
+                            }
+                        }
+                        None => break,
+                    }
+                }
+                message = internal.recv() => {
+                    if let Some(message) = message
+                        && !self.handle_internal(message).await
+                    {
+                        break;
+                    }
+                }
+                event = self.connection.recv() => {
+                    match event {
+                        Some(event) => {
+                            if !self.handle_agent(event).await {
+                                break;
+                            }
+                        }
+                        None => {
+                            self.handle_exit("agent connection closed".to_string()).await;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    async fn handle_command(&mut self, command: Command) -> bool {
+        match command {
+            Command::Attach { outbox, reply } => {
+                self.attached = Some(outbox);
+                self.resend_buffer().await;
+                let _ = reply.send(Ok(()));
+                true
+            }
+            Command::Prompt {
+                run_id,
+                text,
+                reply,
+            } => {
+                let result = self.start_prompt(run_id, &text).await;
+                let _ = reply.send(result);
+                true
+            }
+            Command::Cancel { reply } => {
+                let result = self.cancel().await;
+                let _ = reply.send(result);
+                true
+            }
+            Command::ApprovalRespond {
+                approval_id,
+                allowed,
+                reply,
+            } => {
+                let result = self.respond_approval(approval_id, allowed).await;
+                let _ = reply.send(result);
+                true
+            }
+            Command::EventsAck { local_seq, reply } => {
+                while self
+                    .buffer
+                    .front()
+                    .is_some_and(|buffered| buffered.local_seq <= local_seq)
+                {
+                    self.buffer.pop_front();
+                }
+                let _ = reply.send(());
+                true
+            }
+        }
+    }
+
+    async fn handle_internal(&mut self, message: Internal) -> bool {
+        match message {
+            Internal::PromptFinished { run_id, result } => {
+                while let Some(event) = self.connection.try_recv() {
+                    if !self.handle_agent(event).await {
+                        return false;
+                    }
+                }
+                if self.run.as_ref().is_some_and(|run| run.run_id == run_id) {
+                    self.finish_run(result).await;
+                }
+                true
+            }
+        }
+    }
+
+    async fn handle_agent(&mut self, event: AgentIncoming) -> bool {
+        match event {
+            AgentIncoming::Notification { method, params } => {
+                if method == "session/update" {
+                    self.handle_session_update(params).await;
+                } else {
+                    tracing::debug!(method = %method, "ignoring acp notification");
+                }
+                true
+            }
+            AgentIncoming::Request { id, method, params } => {
+                if method == "session/request_permission" {
+                    self.handle_permission(id, params).await;
+                } else {
+                    let _ = self
+                        .client
+                        .respond_error(id, -32601, "method not found")
+                        .await;
+                }
+                true
+            }
+            AgentIncoming::Exited { reason } => {
+                self.handle_exit(reason).await;
+                false
+            }
+        }
+    }
+
+    async fn handle_exit(&mut self, reason: String) {
+        {
+            let mut inner = lock(&self.inner);
+            inner.sessions.remove(&self.session_id);
+        }
+        self.approvals.clear();
+        let run_id = self.current_run_id();
+        self.flush_messages(run_id).await;
+        if let Some(run) = self.run.take() {
+            self.emit_durable(
+                Some(run.run_id),
+                EventBody::RunFailed {
+                    error: reason.clone(),
+                },
+            )
+            .await;
+        }
+        self.emit_durable(
+            None,
+            EventBody::SessionEnded {
+                status: SessionStatus::Failed,
+                reason: Some(reason),
+            },
+        )
+        .await;
+    }
+
+    async fn start_prompt(&mut self, run_id: RunId, text: &str) -> Result<(), String> {
+        if self.run.is_some() {
+            return Err("a run is already in progress".to_string());
+        }
+        self.run = Some(RunState { run_id });
+        self.emit_durable(Some(run_id), EventBody::RunStarted).await;
+        self.emit_durable(
+            Some(run_id),
+            EventBody::MessageCompleted {
+                role: Role::User,
+                channel: Channel::Text,
+                text: text.to_string(),
+            },
+        )
+        .await;
+        let params = json!({
+            "sessionId": self.acp_session_id,
+            "prompt": [{"type": "text", "text": text}],
+        });
+        match self.client.start_request("session/prompt", params).await {
+            Ok(response) => {
+                let internal_tx = self.internal_tx.clone();
+                tokio::spawn(async move {
+                    let result = match response.await {
+                        Ok(result) => result,
+                        Err(_) => Err(AcpError::Exited("agent connection closed".to_string())),
+                    };
+                    let _ = internal_tx
+                        .send(Internal::PromptFinished { run_id, result })
+                        .await;
+                });
+                Ok(())
+            }
+            Err(error) => {
+                self.finish_run(Err(error)).await;
+                Ok(())
+            }
+        }
+    }
+
+    async fn finish_run(&mut self, result: Result<Value, AcpError>) {
+        let Some(run) = self.run.take() else {
+            return;
+        };
+        self.flush_messages(Some(run.run_id)).await;
+        match result {
+            Ok(value) => match parse_stop_reason(&value) {
+                Ok(stop_reason) => {
+                    self.emit_durable(Some(run.run_id), EventBody::RunCompleted { stop_reason })
+                        .await;
+                }
+                Err(error) => {
+                    self.emit_durable(Some(run.run_id), EventBody::RunFailed { error })
+                        .await;
+                }
+            },
+            Err(error) => {
+                self.emit_durable(
+                    Some(run.run_id),
+                    EventBody::RunFailed {
+                        error: error.to_string(),
+                    },
+                )
+                .await;
+            }
+        }
+    }
+
+    async fn cancel(&mut self) -> Result<(), String> {
+        let params = json!({"sessionId": self.acp_session_id});
+        self.client
+            .notify("session/cancel", params)
+            .await
+            .map_err(|error| error.to_string())?;
+        let approvals: Vec<PendingApproval> = self.approvals.drain().map(|(_, a)| a).collect();
+        for approval in approvals {
+            let _ = self
+                .client
+                .respond_result(
+                    approval.request_id,
+                    json!({"outcome": {"outcome": "cancelled"}}),
+                )
+                .await;
+        }
+        Ok(())
+    }
+
+    async fn respond_approval(
+        &mut self,
+        approval_id: ApprovalId,
+        allowed: bool,
+    ) -> Result<(), String> {
+        let Some(approval) = self.approvals.remove(&approval_id) else {
+            return Err("unknown approval id".to_string());
+        };
+        let exact = if allowed { "allow_once" } else { "reject_once" };
+        let prefix = if allowed { "allow_" } else { "reject_" };
+        let selected = approval
+            .options
+            .iter()
+            .find(|option| option.kind == exact)
+            .or_else(|| {
+                approval
+                    .options
+                    .iter()
+                    .find(|option| option.kind.starts_with(prefix))
+            });
+        let result = match selected {
+            Some(option) => json!({
+                "outcome": {
+                    "outcome": "selected",
+                    "optionId": option.option_id.clone(),
+                }
+            }),
+            None => json!({"outcome": {"outcome": "cancelled"}}),
+        };
+        self.client
+            .respond_result(approval.request_id, result)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    async fn handle_session_update(&mut self, params: Value) {
+        let Some(update) = params.get("update") else {
+            return;
+        };
+        let Some(kind) = update.get("sessionUpdate").and_then(Value::as_str) else {
+            return;
+        };
+        match kind {
+            "agent_message_chunk" => {
+                let run_id = self.current_run_id();
+                self.flush_thought(run_id).await;
+                if let Some(text) = text_content(update.get("content"))
+                    && !text.is_empty()
+                {
+                    self.emit_live(EventBody::MessageDelta {
+                        role: Role::Assistant,
+                        channel: Channel::Text,
+                        text: text.clone(),
+                    })
+                    .await;
+                    self.text.push_str(&text);
+                }
+            }
+            "agent_thought_chunk" => {
+                let run_id = self.current_run_id();
+                self.flush_text(run_id).await;
+                if let Some(text) = text_content(update.get("content"))
+                    && !text.is_empty()
+                {
+                    self.emit_live(EventBody::MessageDelta {
+                        role: Role::Assistant,
+                        channel: Channel::Thought,
+                        text: text.clone(),
+                    })
+                    .await;
+                    self.thought.push_str(&text);
+                }
+            }
+            "tool_call" => {
+                let run_id = self.current_run_id();
+                self.flush_messages(run_id).await;
+                self.handle_tool_call(update, false).await;
+            }
+            "tool_call_update" => {
+                let run_id = self.current_run_id();
+                self.flush_messages(run_id).await;
+                self.handle_tool_call(update, true).await;
+            }
+            "plan" => {
+                let run_id = self.current_run_id();
+                self.flush_messages(run_id).await;
+                self.handle_plan(update).await;
+            }
+            _ => {
+                let run_id = self.current_run_id();
+                self.flush_messages(run_id).await;
+            }
+        }
+    }
+
+    async fn handle_tool_call(&mut self, update: &Value, _is_update: bool) {
+        let Some(tool_call_id) = update.get("toolCallId").and_then(Value::as_str) else {
+            return;
+        };
+        let entry = self.tool_calls.entry(tool_call_id.to_string()).or_default();
+        if let Some(title) = update.get("title").and_then(Value::as_str) {
+            entry.title = title.to_string();
+        }
+        if let Some(kind) = update.get("kind").and_then(Value::as_str) {
+            entry.kind = parse_tool_kind(kind);
+        }
+        if let Some(status) = update.get("status").and_then(Value::as_str) {
+            entry.status = parse_tool_status(status);
+        }
+        if let Some(content) = update.get("content").and_then(Value::as_array) {
+            let joined = join_tool_text(content);
+            entry.output = truncate_output(&joined);
+        }
+        let title = entry.title.clone();
+        let kind = entry.kind;
+        let status = entry.status;
+        let output = if entry.output.is_empty() {
+            None
+        } else {
+            Some(entry.output.clone())
+        };
+        let run_id = self.current_run_id();
+        self.emit_durable(
+            run_id,
+            EventBody::ToolCall {
+                tool_call_id: tool_call_id.to_string(),
+                title,
+                kind,
+                status,
+                output,
+                output_blob: None,
+            },
+        )
+        .await;
+    }
+
+    async fn handle_plan(&mut self, update: &Value) {
+        let Some(entries) = update.get("entries").and_then(Value::as_array) else {
+            return;
+        };
+        let entries: Vec<PlanEntry> = entries
+            .iter()
+            .map(|entry| PlanEntry {
+                content: entry
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                status: entry
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("pending")
+                    .to_string(),
+            })
+            .collect();
+        let run_id = self.current_run_id();
+        self.emit_durable(run_id, EventBody::PlanUpdated { entries })
+            .await;
+    }
+
+    async fn handle_permission(&mut self, request_id: Value, params: Value) {
+        let tool_call = params.get("toolCall");
+        let tool_call_id = tool_call
+            .and_then(|call| call.get("toolCallId"))
+            .and_then(Value::as_str);
+        let title = tool_call
+            .and_then(|call| call.get("title"))
+            .and_then(Value::as_str)
+            .map(ToString::to_string)
+            .filter(|title| !title.is_empty())
+            .or_else(|| {
+                tool_call_id
+                    .and_then(|id| self.tool_calls.get(id))
+                    .map(|state| state.title.clone())
+                    .filter(|title| !title.is_empty())
+            })
+            .unwrap_or_else(|| "tool call".to_string());
+        let options: Vec<PermissionOption> = params
+            .get("options")
+            .and_then(Value::as_array)
+            .map(|options| {
+                options
+                    .iter()
+                    .filter_map(|option| {
+                        let option_id = option.get("optionId").and_then(Value::as_str)?;
+                        let kind = option.get("kind").and_then(Value::as_str)?;
+                        Some(PermissionOption {
+                            option_id: option_id.to_string(),
+                            kind: kind.to_string(),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let approval_id = ApprovalId::new();
+        self.approvals.insert(
+            approval_id,
+            PendingApproval {
+                request_id,
+                options,
+            },
+        );
+        let run_id = self.current_run_id();
+        self.emit_durable(
+            run_id,
+            EventBody::ApprovalRequested {
+                approval_id,
+                summary: title,
+            },
+        )
+        .await;
+    }
+
+    fn current_run_id(&self) -> Option<RunId> {
+        self.run.as_ref().map(|run| run.run_id)
+    }
+
+    async fn flush_text(&mut self, run_id: Option<RunId>) {
+        if self.text.is_empty() {
+            return;
+        }
+        let text = std::mem::take(&mut self.text);
+        self.emit_durable(
+            run_id,
+            EventBody::MessageCompleted {
+                role: Role::Assistant,
+                channel: Channel::Text,
+                text,
+            },
+        )
+        .await;
+    }
+
+    async fn flush_thought(&mut self, run_id: Option<RunId>) {
+        if self.thought.is_empty() {
+            return;
+        }
+        let text = std::mem::take(&mut self.thought);
+        self.emit_durable(
+            run_id,
+            EventBody::MessageCompleted {
+                role: Role::Assistant,
+                channel: Channel::Thought,
+                text,
+            },
+        )
+        .await;
+    }
+
+    async fn flush_messages(&mut self, run_id: Option<RunId>) {
+        self.flush_text(run_id).await;
+        self.flush_thought(run_id).await;
+    }
+
+    async fn emit_durable(&mut self, run_id: Option<RunId>, body: EventBody) {
+        let event = NewSessionEvent {
+            run_id,
+            ts: OffsetDateTime::now_utc(),
+            body,
+        };
+        let local_seq = self.next_local_seq;
+        self.next_local_seq += 1;
+        self.buffer.push_back(BufferedEvent {
+            local_seq,
+            event: event.clone(),
+        });
+        while self.buffer.len() > MAX_BUFFERED_EVENTS {
+            if let Some(dropped) = self.buffer.pop_front() {
+                tracing::warn!(
+                    session_id = %self.session_id,
+                    local_seq = dropped.local_seq,
+                    "session event buffer full; dropping oldest event"
+                );
+            }
+        }
+        let message = sf_proto::guest::GuestResponse::SessionEvents {
+            session_id: self.session_id,
+            first_local_seq: local_seq,
+            events: vec![event],
+        };
+        self.send_attached(message).await;
+    }
+
+    async fn emit_live(&mut self, body: EventBody) {
+        let event = NewSessionEvent {
+            run_id: self.current_run_id(),
+            ts: OffsetDateTime::now_utc(),
+            body,
+        };
+        let message = sf_proto::guest::GuestResponse::SessionLive {
+            session_id: self.session_id,
+            event,
+        };
+        self.send_attached(message).await;
+    }
+
+    async fn send_attached(&mut self, message: sf_proto::guest::GuestResponse) {
+        let Some(outbox) = self.attached.clone() else {
+            return;
+        };
+        if outbox.send_message(message).await.is_err() {
+            self.attached = None;
+        }
+    }
+
+    async fn resend_buffer(&mut self) {
+        let Some(first) = self.buffer.front() else {
+            return;
+        };
+        let first_local_seq = first.local_seq;
+        let events: Vec<NewSessionEvent> = self
+            .buffer
+            .iter()
+            .map(|buffered| buffered.event.clone())
+            .collect();
+        let message = sf_proto::guest::GuestResponse::SessionEvents {
+            session_id: self.session_id,
+            first_local_seq,
+            events,
+        };
+        self.send_attached(message).await;
+    }
+}
+
+fn parse_stop_reason(value: &Value) -> Result<StopReason, String> {
+    let reason = value
+        .get("stopReason")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "agent response did not include a stop reason".to_string())?;
+    match reason {
+        "end_turn" => Ok(StopReason::EndTurn),
+        "max_tokens" => Ok(StopReason::MaxTokens),
+        "max_turn_requests" => Ok(StopReason::MaxTurnRequests),
+        "refusal" => Ok(StopReason::Refusal),
+        "cancelled" => Ok(StopReason::Cancelled),
+        other => Err(format!("unknown stop reason {other:?}")),
+    }
+}
+
+fn text_content(value: Option<&Value>) -> Option<String> {
+    let content = value?;
+    if content.get("type").and_then(Value::as_str) != Some("text") {
+        return None;
+    }
+    content
+        .get("text")
+        .and_then(Value::as_str)
+        .map(ToString::to_string)
+}
+
+fn parse_tool_kind(kind: &str) -> ToolKind {
+    match kind {
+        "read" => ToolKind::Read,
+        "edit" => ToolKind::Edit,
+        "delete" => ToolKind::Delete,
+        "move" => ToolKind::Move,
+        "search" => ToolKind::Search,
+        "execute" => ToolKind::Execute,
+        "think" => ToolKind::Think,
+        "fetch" => ToolKind::Fetch,
+        _ => ToolKind::Other,
+    }
+}
+
+fn parse_tool_status(status: &str) -> ToolStatus {
+    match status {
+        "pending" => ToolStatus::Pending,
+        "in_progress" => ToolStatus::InProgress,
+        "completed" => ToolStatus::Completed,
+        "failed" => ToolStatus::Failed,
+        _ => ToolStatus::Pending,
+    }
+}
+
+fn join_tool_text(content: &[Value]) -> String {
+    let mut parts = Vec::new();
+    for item in content {
+        match item.get("type").and_then(Value::as_str) {
+            Some("content") => {
+                if let Some(text) = text_content(item.get("content")) {
+                    parts.push(text);
+                }
+            }
+            Some("text") => {
+                if let Some(text) = item.get("text").and_then(Value::as_str) {
+                    parts.push(text.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    parts.join("\n")
+}
+
+fn truncate_output(text: &str) -> String {
+    if text.len() <= MAX_TOOL_OUTPUT {
+        return text.to_string();
+    }
+    let mut end = MAX_TOOL_OUTPUT;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_string()
+}
