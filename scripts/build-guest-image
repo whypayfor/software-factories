@@ -1,18 +1,23 @@
 #!/usr/bin/env bash
 # Builds a development guest image for the Firecracker backend:
 #   .sf/guest/vmlinux      guest kernel (Firecracker's CI kernel, x86_64)
-#   .sf/guest/rootfs.ext4  root filesystem: static busybox + sf-guest as init
+#   .sf/guest/rootfs.ext4  root filesystem: static busybox, sf-guest as init,
+#                          and the OpenCode agent with its Nix closure
 #
 # This is a development image, not the product's default environment: it has
-# no package manager, no agent harness and no network setup. Run inside
-# `nix develop` (needs mkfs.ext4, cargo, nix).
+# no package manager and no network interface. Agents reach the inference
+# gateway through sf-guest's local proxy. Run inside `nix develop` (needs
+# mkfs.ext4, cargo, nix).
+#
+# OpenCode is taken from `opencode` on PATH when it lives in the Nix store,
+# otherwise from nixpkgs. Set SF_GUEST_OPENCODE=none to leave it out.
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
 out="$root/.sf/guest"
 kernel_url="https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/v1.15/x86_64/vmlinux-6.1.155"
 kernel_sha256="e20e46d0c36c55c0d1014eb20576171b3f3d922260d9f792017aeff53af3d4f2"
-size="${SF_GUEST_ROOTFS_SIZE:-512M}"
+size="${SF_GUEST_ROOTFS_SIZE:-1536M}"
 
 if [ "$(uname -m)" != "x86_64" ]; then
   echo "build-guest-image: only x86_64 is supported so far" >&2
@@ -52,6 +57,30 @@ ldd "$guest_bin" | grep -o '/nix/store/[^ ]*' | sort -u | while read -r lib; do
   [ -e "$stage$real" ] || install -m 0755 "$real" "$stage$real"
   [ "$lib" = "$real" ] || [ -e "$stage$lib" ] || ln -s "$real" "$stage$lib"
 done
+
+# The agent. Copy its whole Nix closure to the same store paths.
+opencode_bin=""
+case "${SF_GUEST_OPENCODE:-auto}" in
+  none) ;;
+  auto)
+    if command -v opencode >/dev/null 2>&1; then
+      candidate="$(readlink -f "$(command -v opencode)")"
+      case "$candidate" in /nix/store/*) opencode_bin="$candidate" ;; esac
+    fi
+    if [ -z "$opencode_bin" ]; then
+      opencode_bin="$(nix build nixpkgs#opencode --no-link --print-out-paths)/bin/opencode"
+    fi
+    ;;
+  *) opencode_bin="$(readlink -f "$SF_GUEST_OPENCODE")" ;;
+esac
+if [ -n "$opencode_bin" ]; then
+  echo "adding $("$opencode_bin" --version 2>/dev/null || echo opencode) from ${opencode_bin%/bin/opencode}"
+  mkdir -p "$stage/nix/store"
+  nix-store -qR "${opencode_bin%/bin/opencode}" | while read -r path; do
+    [ -e "$stage$path" ] || cp -a "$path" "$stage/nix/store/"
+  done
+  ln -s "$opencode_bin" "$stage/usr/bin/opencode"
+fi
 
 cat > "$stage/etc/passwd" <<'PASSWD'
 root:x:0:0:root:/root:/bin/sh
