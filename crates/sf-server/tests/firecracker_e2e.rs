@@ -20,8 +20,9 @@ use axum::{
         ws::{Message as WsMessage, WebSocket, WebSocketUpgrade},
     },
     response::Response,
-    routing::any,
+    routing::{any, get},
 };
+use sf_compute::ComputeBackend;
 use sf_core::{
     compute::{
         BootSource, ComputerSpec, ComputerState, EgressPolicy, IsolationLevel, Resources,
@@ -31,13 +32,17 @@ use sf_core::{
     session::NewSessionEvent,
 };
 use sf_firecracker::{FirecrackerBackend, FirecrackerConfig};
-use sf_node::link::{LinkConfig, LinkError, run};
+use sf_node::{
+    egress::{EgressTarget, run_egress},
+    link::{LinkConfig, LinkError, run},
+};
 use sf_proto::node::{
     Capacity, Command, CommandOutcome, ComputerReport, ControlMessage, NodeMessage, TunnelTarget,
 };
 use sf_server::nodes::{
     HubConfig, MemoryNodeRegistry, NodeEvents, NodeHub, NodeRecord, NodeRegistry, router,
 };
+use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 use tokio::{net::TcpListener, sync::mpsc, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
@@ -232,16 +237,23 @@ impl Drop for HubEnv {
 struct RunningNode {
     shutdown: CancellationToken,
     task: JoinHandle<Result<(), LinkError>>,
+    egress: JoinHandle<()>,
 }
 
 impl RunningNode {
     async fn stop(self) -> Result<(), LinkError> {
         self.shutdown.cancel();
-        match tokio::time::timeout(Duration::from_secs(10), self.task).await {
+        let link_result = match tokio::time::timeout(Duration::from_secs(10), self.task).await {
             Ok(Ok(result)) => result,
             Ok(Err(error)) => panic!("node task failed: {error}"),
             Err(_) => panic!("node task did not stop in time"),
+        };
+        match tokio::time::timeout(Duration::from_secs(10), self.egress).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => panic!("egress task failed: {error}"),
+            Err(_) => panic!("egress task did not stop in time"),
         }
+        link_result
     }
 }
 
@@ -250,6 +262,8 @@ fn spawn_node(
     identity_path: PathBuf,
     backend: Arc<FirecrackerBackend>,
 ) -> RunningNode {
+    let egress_target = EgressTarget::parse(&url).expect("parse egress target");
+    let dials = backend.guest_dials();
     let config = LinkConfig {
         url,
         join_token: Some(JOIN_TOKEN.to_owned()),
@@ -259,9 +273,15 @@ fn spawn_node(
     };
     let shutdown = CancellationToken::new();
     let task_shutdown = shutdown.clone();
-    let backend: Arc<dyn sf_compute::ComputeBackend> = backend;
+    let egress_shutdown = shutdown.clone();
+    let backend: Arc<dyn ComputeBackend> = backend;
     let task = tokio::spawn(async move { run(config, backend, task_shutdown).await });
-    RunningNode { shutdown, task }
+    let egress = tokio::spawn(run_egress(dials, egress_target, egress_shutdown));
+    RunningNode {
+        shutdown,
+        task,
+        egress,
+    }
 }
 
 async fn wait_until<F, Fut>(mut condition: F, timeout: Duration)
@@ -315,6 +335,18 @@ async fn upgrade(ws: WebSocketUpgrade, State(state): State<TestState>) -> Respon
     })
 }
 
+async fn healthz() -> &'static str {
+    "{\"status\":\"ok\"}"
+}
+
+fn large_body() -> Vec<u8> {
+    (0..1024 * 1024).map(|index| (index % 251) as u8).collect()
+}
+
+async fn large_payload() -> Vec<u8> {
+    large_body()
+}
+
 fn test_app<F, Fut>(handler: F) -> Router
 where
     F: Fn(WebSocket, usize) -> Fut + Send + Sync + 'static,
@@ -324,7 +356,11 @@ where
         connections: Arc::new(AtomicU64::new(0)),
         handler: Arc::new(move |socket, index| Box::pin(handler(socket, index))),
     };
-    Router::new().route("/ws", any(upgrade)).with_state(state)
+    Router::new()
+        .route("/ws", any(upgrade))
+        .route("/healthz", get(healthz))
+        .route("/large", get(large_payload))
+        .with_state(state)
 }
 
 struct TestServer {
@@ -538,6 +574,53 @@ async fn raw_destroy(control: &mut RawControl, command_id: u64, computer_id: Com
         {
             assert_eq!(result, CommandOutcome::Ok);
             return;
+        }
+    }
+}
+
+async fn raw_exec(
+    control: &mut RawControl,
+    tunnel_id: u64,
+    computer_id: ComputerId,
+    argv: &[&str],
+) -> (Vec<u8>, i32) {
+    control.send(ControlMessage::OpenTunnel {
+        tunnel_id,
+        computer_id,
+        target: TunnelTarget::Exec {
+            argv: argv.iter().map(|arg| (*arg).to_owned()).collect(),
+            cwd: None,
+        },
+    });
+    let mut output = Vec::new();
+    let mut exit_code = None;
+    loop {
+        tokio::select! {
+            frame = control.binary.recv() => {
+                let frame = frame.expect("binary channel closed before exec finished");
+                let (id, payload) = split_frame(&frame);
+                if id == tunnel_id {
+                    output.extend_from_slice(&payload);
+                }
+            }
+            message = control.messages.recv() => {
+                match message.expect("message channel closed before exec finished") {
+                    NodeMessage::TunnelExited { tunnel_id: id, code } if id == tunnel_id => {
+                        exit_code = Some(code);
+                    }
+                    NodeMessage::TunnelClosed { tunnel_id: id, error } if id == tunnel_id => {
+                        assert_eq!(error, None, "tunnel closed with error");
+                        while let Ok(frame) = control.binary.try_recv() {
+                            let (frame_id, payload) = split_frame(&frame);
+                            if frame_id == tunnel_id {
+                                output.extend_from_slice(&payload);
+                            }
+                        }
+                        return (output, exit_code.expect("tunnel exited before closing"));
+                    }
+                    _ => {}
+                }
+            }
         }
     }
 }
@@ -807,6 +890,97 @@ async fn open_tunnel_after_kill_returns_error() {
         }
 
         raw_destroy(&mut control, 3, computer_id).await;
+        node.stop().await.expect("node stops");
+        drop(state);
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test]
+async fn gateway_relay_reaches_control_plane_from_microvm() {
+    let Some(harness) = firecracker_harness() else {
+        return;
+    };
+    let FcHarness { state, config } = harness;
+    tokio::time::timeout(TEST_TIMEOUT, async move {
+        let identity_path = state.path.join("identity.json");
+        let backend =
+            Arc::new(FirecrackerBackend::new(config).expect("create firecracker backend"));
+        let (server, mut control) = start_raw_control().await;
+        let node = spawn_node(server.url.clone(), identity_path, backend);
+        assert!(matches!(
+            control.next_message().await,
+            NodeMessage::Hello { .. }
+        ));
+        let computer_id = ComputerId::new();
+        raw_create_running(&mut control, 1, computer_id).await;
+
+        let (output, code) = raw_exec(
+            &mut control,
+            10,
+            computer_id,
+            &[
+                "wget",
+                "-q",
+                "-O",
+                "-",
+                "http://127.0.0.1:7080/healthz",
+            ],
+        )
+        .await;
+        assert_eq!(code, 0);
+        assert_eq!(output, b"{\"status\":\"ok\"}");
+
+        let (output, code) = raw_exec(
+            &mut control,
+            11,
+            computer_id,
+            &[
+                "wget",
+                "-q",
+                "-O",
+                "-",
+                "http://127.0.0.1:7080/healthz",
+            ],
+        )
+        .await;
+        assert_eq!(code, 0);
+        assert_eq!(output, b"{\"status\":\"ok\"}");
+
+        let expected = large_body();
+        let expected_len = expected.len();
+        let expected_sha = hex::encode(Sha256::digest(&expected));
+        let (output, code) = raw_exec(
+            &mut control,
+            12,
+            computer_id,
+            &[
+                "sh",
+                "-c",
+                "wget -q -O /tmp/large http://127.0.0.1:7080/large && wc -c < /tmp/large && sha256sum /tmp/large",
+            ],
+        )
+        .await;
+        assert_eq!(
+            code,
+            0,
+            "large download failed: {}",
+            String::from_utf8_lossy(&output)
+        );
+        let text = String::from_utf8(output).expect("large output is utf-8");
+        let mut lines = text.lines();
+        let length = lines
+            .next()
+            .expect("length line")
+            .trim()
+            .parse::<usize>()
+            .expect("length is a number");
+        assert_eq!(length, expected_len);
+        let hash = lines.next().expect("hash line");
+        assert!(hash.starts_with(&expected_sha), "hash mismatch: {hash}");
+
+        raw_destroy(&mut control, 2, computer_id).await;
         node.stop().await.expect("node stops");
         drop(state);
     })

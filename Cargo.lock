@@ -2035,6 +2035,7 @@ dependencies = [
  "tokio-vsock",
  "tracing",
  "tracing-subscriber",
+ "url",
 ]
 
 [[package]]
@@ -2046,6 +2047,7 @@ dependencies = [
  "bytes",
  "clap",
  "futures",
+ "rustls",
  "serde",
  "serde_json",
  "sf-compute",
@@ -2055,10 +2057,13 @@ dependencies = [
  "sf-proto",
  "thiserror",
  "tokio",
+ "tokio-rustls",
  "tokio-tungstenite 0.30.0",
  "tokio-util",
  "tracing",
  "tracing-subscriber",
+ "url",
+ "webpki-roots 1.0.12",
 ]
 
 [[package]]

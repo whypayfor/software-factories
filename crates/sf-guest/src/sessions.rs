@@ -18,7 +18,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::{
     acp::{AcpClient, AcpConnection, AcpError, AgentIncoming},
-    launch::agent_command,
+    launch::{agent_command, rewrite_gateway_url},
     server::{Outbox, WeakOutbox},
 };
 
@@ -37,12 +37,24 @@ pub(crate) struct SessionStart {
     pub(crate) cwd: String,
 }
 
+/// Options for creating a [`SessionHost`].
+#[derive(Debug, Clone, Default)]
+pub struct SessionHostOptions {
+    /// Agent name to command line (program then arguments), replacing the
+    /// built-in command for that agent.
+    pub agent_commands: BTreeMap<String, Vec<String>>,
+    /// Address of a local gateway proxy; when set, every session's gateway URL
+    /// is rewritten to `http://<address>` before its agent is launched.
+    pub gateway_override: Option<String>,
+}
+
 /// Owns running sessions and their agents, shared by every guest connection.
 pub struct SessionHost {
     inner: Arc<Mutex<HostInner>>,
     /// Agent name to command line (program then arguments), replacing the
     /// built-in command for that agent.
     agent_commands: Arc<BTreeMap<String, Vec<String>>>,
+    gateway_override: Option<String>,
 }
 
 struct HostInner {
@@ -145,11 +157,21 @@ impl SessionHost {
     /// is how tests substitute a scripted agent.
     #[must_use]
     pub fn with_agent_commands(agent_commands: BTreeMap<String, Vec<String>>) -> Self {
+        Self::with_options(SessionHostOptions {
+            agent_commands,
+            gateway_override: None,
+        })
+    }
+
+    /// Creates a host with the given options.
+    #[must_use]
+    pub fn with_options(options: SessionHostOptions) -> Self {
         Self {
             inner: Arc::new(Mutex::new(HostInner {
                 sessions: HashMap::new(),
             })),
-            agent_commands: Arc::new(agent_commands),
+            agent_commands: Arc::new(options.agent_commands),
+            gateway_override: options.gateway_override,
         }
     }
 
@@ -226,10 +248,14 @@ impl SessionHost {
         &self,
         request: &SessionStart,
     ) -> Result<(AcpConnection, String), String> {
+        let gateway_url = match &self.gateway_override {
+            Some(address) => rewrite_gateway_url(&request.gateway_url, address)?,
+            None => request.gateway_url.clone(),
+        };
         let mut command = agent_command(
             &request.agent,
             &request.model,
-            &request.gateway_url,
+            &gateway_url,
             &request.gateway_token,
         )
         .map_err(|error| error.to_string())?;

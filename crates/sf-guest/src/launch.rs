@@ -2,6 +2,8 @@
 
 use std::collections::BTreeMap;
 
+use url::Url;
+
 /// A program and its arguments and extra environment.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentCommand {
@@ -30,6 +32,18 @@ pub enum LaunchError {
     /// The provider config could not be encoded.
     #[error("failed to encode agent config: {0}")]
     Config(#[from] serde_json::Error),
+}
+
+/// Rewrites a gateway URL to use the local gateway proxy address, keeping its path.
+pub fn rewrite_gateway_url(gateway_url: &str, gateway_override: &str) -> Result<String, String> {
+    let parsed =
+        Url::parse(gateway_url).map_err(|error| format!("invalid gateway url: {error}"))?;
+    let mut rewritten = format!("http://{gateway_override}{}", parsed.path());
+    if let Some(query) = parsed.query() {
+        rewritten.push('?');
+        rewritten.push_str(query);
+    }
+    Ok(rewritten)
 }
 
 /// Builds the command that launches `agent` with its model pointed at the gateway.
@@ -119,6 +133,29 @@ mod tests {
         );
         assert_eq!(provider["settings"]["apiKey"], "secret-token");
         assert!(provider["models"].get("anthropic/claude-sonnet").is_some());
+    }
+
+    #[test]
+    fn rewrite_gateway_url_replaces_origin_and_keeps_path() {
+        assert_eq!(
+            rewrite_gateway_url("https://cp.example.com/gateway", "127.0.0.1:7080")
+                .expect("rewrite"),
+            "http://127.0.0.1:7080/gateway"
+        );
+        assert_eq!(
+            rewrite_gateway_url("https://cp.example.com", "127.0.0.1:7080").expect("rewrite"),
+            "http://127.0.0.1:7080/"
+        );
+        assert_eq!(
+            rewrite_gateway_url("https://cp.example.com:8443/gateway", "127.0.0.1:7080")
+                .expect("rewrite"),
+            "http://127.0.0.1:7080/gateway"
+        );
+        assert_eq!(
+            rewrite_gateway_url("https://cp.example.com/gateway/", "127.0.0.1:7080")
+                .expect("rewrite"),
+            "http://127.0.0.1:7080/gateway/"
+        );
     }
 
     #[test]
