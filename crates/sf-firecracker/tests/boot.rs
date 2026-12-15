@@ -446,6 +446,73 @@ async fn external_kill_reports_failed_state_and_event() {
 }
 
 #[tokio::test]
+async fn new_backend_cleans_up_leftover_vm_and_reports_it() {
+    let Some(harness) = harness() else { return };
+    let config = harness.config.clone();
+    let state_dir = harness.state.path.clone();
+    let _state = harness.state;
+    tokio::time::timeout(TEST_TIMEOUT, async move {
+        let backend = FirecrackerBackend::new(config.clone()).expect("create first backend");
+        let id = ComputerId::new();
+        backend.create(id, spec()).await.expect("create");
+        backend.start(id).await.expect("start");
+        let sock = api_sock(&state_dir, id);
+        assert!(
+            find_firecracker_pid(&sock).is_some(),
+            "firecracker process should be running"
+        );
+        std::mem::forget(backend);
+
+        let second = FirecrackerBackend::new(config).expect("create second backend");
+        assert!(
+            find_firecracker_pid(&sock).is_none(),
+            "leftover firecracker process should be killed"
+        );
+        assert!(
+            !state_dir.join(id.to_string()).exists(),
+            "leftover computer directory should be removed"
+        );
+        assert_eq!(second.take_recovered(), vec![id]);
+        assert!(second.take_recovered().is_empty());
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test]
+async fn shutdown_kills_all_running_vms() {
+    let Some(harness) = harness() else { return };
+    let config = harness.config.clone();
+    let state_dir = harness.state.path.clone();
+    let _state = harness.state;
+    tokio::time::timeout(TEST_TIMEOUT, async move {
+        let backend = FirecrackerBackend::new(config).expect("create backend");
+        let first = ComputerId::new();
+        let second = ComputerId::new();
+        backend.create(first, spec()).await.expect("create first");
+        backend.create(second, spec()).await.expect("create second");
+        backend.start(first).await.expect("start first");
+        backend.start(second).await.expect("start second");
+        let first_sock = api_sock(&state_dir, first);
+        let second_sock = api_sock(&state_dir, second);
+        assert!(find_firecracker_pid(&first_sock).is_some());
+        assert!(find_firecracker_pid(&second_sock).is_some());
+
+        backend.shutdown().await;
+        assert!(
+            find_firecracker_pid(&first_sock).is_none(),
+            "first firecracker process should be killed"
+        );
+        assert!(
+            find_firecracker_pid(&second_sock).is_none(),
+            "second firecracker process should be killed"
+        );
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test]
 async fn two_computers_do_not_share_files() {
     let Some(harness) = harness() else { return };
     let config = harness.config.clone();

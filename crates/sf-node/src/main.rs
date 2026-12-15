@@ -97,6 +97,7 @@ async fn main() -> anyhow::Result<()> {
     };
     let disk_gib = args.disk_gib;
 
+    let mut firecracker_backend: Option<Arc<FirecrackerBackend>> = None;
     let backend: Arc<dyn ComputeBackend> = match args.backend {
         BackendKind::Fake => {
             let guest: sf_compute::fake::GuestHandler = Arc::new(|_id, stream| drop(stream));
@@ -116,9 +117,18 @@ async fn main() -> anyhow::Result<()> {
                 rootfs_path: rootfs.to_path_buf(),
                 state_dir: args.state_dir.join("vms"),
             };
-            let backend = FirecrackerBackend::new(config)
-                .context("failed to create the firecracker backend")?;
-            Arc::new(backend)
+            let backend = Arc::new(
+                FirecrackerBackend::new(config)
+                    .context("failed to create the firecracker backend")?,
+            );
+            for computer_id in backend.take_recovered() {
+                tracing::warn!(
+                    computer_id = %computer_id,
+                    "cleaned up computer left behind by a previous run"
+                );
+            }
+            firecracker_backend = Some(Arc::clone(&backend));
+            backend
         }
     };
 
@@ -137,13 +147,21 @@ async fn main() -> anyhow::Result<()> {
         },
     };
 
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .context("failed to install SIGTERM handler")?;
     let shutdown = CancellationToken::new();
     let signal_shutdown = shutdown.clone();
     tokio::spawn(async move {
-        if let Ok(()) = tokio::signal::ctrl_c().await {
-            tracing::info!("shutdown signal received");
-            signal_shutdown.cancel();
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => {
+                if let Err(error) = result {
+                    tracing::warn!(error = %error, "failed to listen for SIGINT");
+                }
+            }
+            _ = sigterm.recv() => {}
         }
+        tracing::info!("shutdown signal received");
+        signal_shutdown.cancel();
     });
 
     let egress_target = EgressTarget::parse(&config.url)
@@ -157,6 +175,9 @@ async fn main() -> anyhow::Result<()> {
     let link_result = run(config, backend, link_shutdown).await;
     shutdown.cancel();
     let egress_result = egress_task.await;
+    if let Some(backend) = firecracker_backend {
+        backend.shutdown().await;
+    }
     link_result.context("node link failed")?;
     egress_result.context("egress task panicked")?;
     Ok(())
