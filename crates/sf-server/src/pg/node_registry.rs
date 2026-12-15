@@ -94,6 +94,24 @@ impl PgNodeRegistry {
         Ok(id)
     }
 
+    /// Returns the org's default pool: its oldest pool, else the oldest
+    /// instance-level pool.
+    pub async fn default_pool_for_org(&self, org: OrgId) -> StoreResult<Option<PoolId>> {
+        let row = sqlx::query(
+            "SELECT id
+             FROM pools
+             WHERE org_id = $1 OR org_id IS NULL
+             ORDER BY CASE WHEN org_id = $1 THEN 0 ELSE 1 END, created_at ASC, id ASC
+             LIMIT 1",
+        )
+        .bind(org.as_uuid())
+        .fetch_optional(self.db.pool())
+        .await
+        .store()?;
+        row.map(|row| row.try_get::<Uuid, _>("id").map(PoolId::from_uuid).store())
+            .transpose()
+    }
+
     /// Issues a one-time join token for `pool` that expires after `ttl`.
     ///
     /// Returns the token string; only its SHA-256 is stored.

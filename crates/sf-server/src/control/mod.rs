@@ -1,8 +1,13 @@
 //! Control plane scheduling and ingestion of node reports.
 
 pub mod ingest;
+pub mod orchestrator;
 pub mod placement;
 pub mod scheduler;
+
+pub use orchestrator::{
+    NewSessionRequest, OrchestratorConfig, OrchestratorError, SessionOrchestrator,
+};
 
 #[cfg(test)]
 pub(crate) mod test_support {
