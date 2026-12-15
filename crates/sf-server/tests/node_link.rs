@@ -73,6 +73,8 @@ impl NodeEvents for RecordingEvents {
         None
     }
 
+    async fn session_live(&self, _node: NodeId, _session: SessionId, _event: NewSessionEvent) {}
+
     async fn node_offline(&self, node: NodeId) {
         Self::lock(&self.offline).push(node);
     }

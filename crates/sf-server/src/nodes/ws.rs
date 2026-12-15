@@ -224,6 +224,9 @@ async fn handle_socket(socket: WebSocket, hub: NodeHub) {
                             }
                         }
                     }
+                    NodeMessage::SessionLive { session_id, event } => {
+                        events.session_live(node_id, session_id, event).await;
+                    }
                     NodeMessage::TunnelClosed { .. } | NodeMessage::TunnelExited { .. } => {}
                     NodeMessage::Hello { .. } => {
                         debug!(node_id = %node_id, "ignoring hello after registration");
@@ -410,6 +413,8 @@ mod tests {
                 .push((node, session, first_local_seq, events));
             *self.ack.lock().expect("lock is not poisoned")
         }
+
+        async fn session_live(&self, _node: NodeId, _session: SessionId, _event: NewSessionEvent) {}
 
         async fn node_offline(&self, node: NodeId) {
             self.offline
