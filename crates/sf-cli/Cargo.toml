@@ -9,6 +9,10 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[lib]
+name = "sf_cli"
+path = "src/lib.rs"
+
 [[bin]]
 name = "sf"
 path = "src/main.rs"
@@ -19,3 +23,17 @@ workspace = true
 [dependencies]
 sf-core.workspace = true
 anyhow.workspace = true
+bytes.workspace = true
+clap.workspace = true
+futures.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+time.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+axum.workspace = true

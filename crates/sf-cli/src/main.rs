@@ -1,3 +1,344 @@
-//! The `sf` command: server roles and API client.
+//! The `sf` command: API client.
 
-fn main() {}
+use std::{
+    env,
+    io::{IsTerminal, Write},
+};
+
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use sf_cli::{
+    client::{Client, CreateComputerRequest},
+    commands::{self, CommandError, RunOptions},
+    config::{self, ConfigValues},
+    render,
+};
+use sf_core::{
+    compute::{Resources, StopMode},
+    ids::{ApprovalId, ComputerId, SessionId},
+};
+
+#[derive(Parser)]
+#[command(name = "sf", version, about = "Software Factories command line client")]
+struct Cli {
+    /// API base URL
+    #[arg(long, global = true)]
+    url: Option<String>,
+    /// API key or login token
+    #[arg(long, global = true)]
+    api_key: Option<String>,
+    /// Default project slug
+    #[arg(long, global = true)]
+    project: Option<String>,
+    /// Colourise output
+    #[arg(long, global = true)]
+    color: bool,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Check an API key and save it to the config file
+    Login,
+    /// Show the authenticated principal and permissions
+    Whoami,
+    /// Create a session, run a prompt and stream the result
+    Run(RunArgs),
+    /// Manage sessions
+    Sessions {
+        #[command(subcommand)]
+        command: SessionsCommand,
+    },
+    /// Manage computers
+    Computers {
+        #[command(subcommand)]
+        command: ComputersCommand,
+    },
+}
+
+#[derive(Args)]
+struct RunArgs {
+    /// Model as provider/model
+    #[arg(long)]
+    model: Option<String>,
+    /// Session title
+    #[arg(long)]
+    title: Option<String>,
+    /// Print the session id and exit without streaming
+    #[arg(long)]
+    detach: bool,
+    /// Prompt to send
+    prompt: String,
+}
+
+#[derive(Subcommand)]
+enum SessionsCommand {
+    /// List sessions in the project
+    List {
+        /// Print raw JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show one session
+    Show {
+        /// Session id
+        id: SessionId,
+        /// Print raw JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Render stored events for a session
+    Logs {
+        /// Session id
+        id: SessionId,
+        /// Keep streaming new events after the stored ones
+        #[arg(long)]
+        follow: bool,
+    },
+    /// Send a prompt and stream until the run ends
+    Prompt {
+        /// Session id
+        id: SessionId,
+        /// Prompt text
+        text: String,
+    },
+    /// Cancel the session's current run
+    Cancel {
+        /// Session id
+        id: SessionId,
+    },
+    /// Approve an approval request
+    Approve {
+        /// Session id
+        id: SessionId,
+        /// Approval id
+        approval_id: ApprovalId,
+    },
+    /// Deny an approval request
+    Deny {
+        /// Session id
+        id: SessionId,
+        /// Approval id
+        approval_id: ApprovalId,
+    },
+}
+
+#[derive(Subcommand)]
+enum ComputersCommand {
+    /// List computers in the project
+    List {
+        /// Print raw JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show one computer
+    Show {
+        /// Computer id
+        id: ComputerId,
+        /// Print raw JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Create a computer
+    Create {
+        /// Number of virtual CPUs
+        #[arg(long)]
+        vcpus: u16,
+        /// Memory in MiB
+        #[arg(long)]
+        memory_mib: u32,
+        /// Disk in GiB
+        #[arg(long)]
+        disk_gib: u32,
+        /// Display name
+        #[arg(long)]
+        name: Option<String>,
+        /// Keep the computer until it is explicitly destroyed
+        #[arg(long)]
+        persistent: bool,
+    },
+    /// Stop a computer
+    Stop {
+        /// Computer id
+        id: ComputerId,
+        /// How to stop the computer
+        #[arg(long, value_enum, default_value_t = StopModeArg::Shutdown)]
+        mode: StopModeArg,
+    },
+    /// Start a computer
+    Start {
+        /// Computer id
+        id: ComputerId,
+    },
+    /// Destroy a computer
+    Rm {
+        /// Computer id
+        id: ComputerId,
+    },
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum StopModeArg {
+    Pause,
+    Suspend,
+    Shutdown,
+    Kill,
+}
+
+impl From<StopModeArg> for StopMode {
+    fn from(mode: StopModeArg) -> Self {
+        match mode {
+            StopModeArg::Pause => Self::Pause,
+            StopModeArg::Suspend => Self::Suspend,
+            StopModeArg::Shutdown => Self::Shutdown,
+            StopModeArg::Kill => Self::Kill,
+        }
+    }
+}
+
+#[tokio::main]
+async fn main() {
+    match run().await {
+        Ok(code) => {
+            let _ = std::io::stdout().flush();
+            std::process::exit(code);
+        }
+        Err(error) => {
+            eprintln!("error: {error}");
+            std::process::exit(1);
+        }
+    }
+}
+
+async fn run() -> Result<i32, CommandError> {
+    let cli = Cli::parse();
+    let config_path = config::config_path(
+        env::var_os("XDG_CONFIG_HOME").as_deref(),
+        env::var_os("HOME").as_deref(),
+    )?;
+    let file = config::load_file_config(&config_path)?;
+    let flags = ConfigValues {
+        url: cli.url,
+        api_key: cli.api_key,
+        project: cli.project,
+    };
+    let environment = ConfigValues {
+        url: env::var("SF_URL").ok(),
+        api_key: env::var("SF_API_KEY").ok(),
+        project: env::var("SF_PROJECT").ok(),
+    };
+    let config = config::resolve_config(flags, environment, file.into(), &config_path)?;
+    let client = Client::new(config.url.clone(), config.api_key.clone());
+    let color = render::should_color(
+        cli.color,
+        std::io::stdout().is_terminal(),
+        env::var_os("NO_COLOR").is_some(),
+    );
+    let mut stdout = std::io::stdout();
+    let mut stderr = std::io::stderr();
+    match cli.command {
+        Command::Login => {
+            commands::login(&client, &config, &config_path).await?;
+            Ok(0)
+        }
+        Command::Whoami => {
+            commands::whoami(&client, &mut stdout).await?;
+            Ok(0)
+        }
+        Command::Run(args) => {
+            let model = args
+                .model
+                .or_else(|| env::var("SF_MODEL").ok().filter(|value| !value.is_empty()))
+                .ok_or(CommandError::MissingModel)?;
+            let project = config::require_project(&config, &config_path)?;
+            commands::run(
+                &client,
+                RunOptions {
+                    project,
+                    model: &model,
+                    title: args.title.as_deref(),
+                    detach: args.detach,
+                    prompt: &args.prompt,
+                    color,
+                },
+                &mut stdout,
+                &mut stderr,
+            )
+            .await
+        }
+        Command::Sessions { command } => match command {
+            SessionsCommand::List { json } => {
+                let project = config::require_project(&config, &config_path)?;
+                commands::sessions_list(&client, project, json, &mut stdout).await?;
+                Ok(0)
+            }
+            SessionsCommand::Show { id, json } => {
+                commands::sessions_show(&client, id, json, &mut stdout).await?;
+                Ok(0)
+            }
+            SessionsCommand::Logs { id, follow } => {
+                commands::sessions_logs(&client, id, follow, color, &mut stdout).await?;
+                Ok(0)
+            }
+            SessionsCommand::Prompt { id, text } => {
+                commands::sessions_prompt(&client, id, &text, color, &mut stdout).await?;
+                Ok(0)
+            }
+            SessionsCommand::Cancel { id } => {
+                commands::sessions_cancel(&client, id).await?;
+                Ok(0)
+            }
+            SessionsCommand::Approve { id, approval_id } => {
+                commands::sessions_answer(&client, id, approval_id, true).await?;
+                Ok(0)
+            }
+            SessionsCommand::Deny { id, approval_id } => {
+                commands::sessions_answer(&client, id, approval_id, false).await?;
+                Ok(0)
+            }
+        },
+        Command::Computers { command } => match command {
+            ComputersCommand::List { json } => {
+                let project = config::require_project(&config, &config_path)?;
+                commands::computers_list(&client, project, json, &mut stdout).await?;
+                Ok(0)
+            }
+            ComputersCommand::Show { id, json } => {
+                commands::computers_show(&client, id, json, &mut stdout).await?;
+                Ok(0)
+            }
+            ComputersCommand::Create {
+                vcpus,
+                memory_mib,
+                disk_gib,
+                name,
+                persistent,
+            } => {
+                let project = config::require_project(&config, &config_path)?;
+                let request = CreateComputerRequest {
+                    name,
+                    resources: Resources {
+                        vcpus,
+                        memory_mib,
+                        disk_gib,
+                    },
+                    persistent: persistent.then_some(true),
+                };
+                commands::computers_create(&client, project, &request, &mut stdout).await?;
+                Ok(0)
+            }
+            ComputersCommand::Stop { id, mode } => {
+                commands::computers_stop(&client, id, mode.into(), &mut stdout).await?;
+                Ok(0)
+            }
+            ComputersCommand::Start { id } => {
+                commands::computers_start(&client, id, &mut stdout).await?;
+                Ok(0)
+            }
+            ComputersCommand::Rm { id } => {
+                commands::computers_rm(&client, id).await?;
+                Ok(0)
+            }
+        },
+    }
+}
