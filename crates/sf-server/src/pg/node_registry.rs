@@ -1,0 +1,544 @@
+//! Postgres-backed node registration storage.
+
+use std::collections::BTreeMap;
+
+use async_trait::async_trait;
+use sf_core::{
+    ids::{NodeId, OrgId, PoolId},
+    store::{StoreError, StoreResult},
+};
+use sf_db::{Db, pool::store_error};
+use sf_proto::node::Capacity;
+use sqlx::{Row, postgres::PgRow};
+use time::{Duration, OffsetDateTime};
+use uuid::Uuid;
+
+use crate::nodes::registry::{NodeHello, NodeRecord, NodeRegistry, sha256_bytes};
+
+trait StoreExt<T> {
+    fn store(self) -> StoreResult<T>;
+}
+
+impl<T> StoreExt<T> for Result<T, sqlx::Error> {
+    fn store(self) -> StoreResult<T> {
+        self.map_err(store_error)
+    }
+}
+
+fn to_json<T: serde::Serialize>(value: &T) -> StoreResult<serde_json::Value> {
+    serde_json::to_value(value).map_err(|err| StoreError::Backend(Box::new(err)))
+}
+
+fn from_json<T: serde::de::DeserializeOwned>(value: serde_json::Value) -> StoreResult<T> {
+    serde_json::from_value(value).map_err(|err| StoreError::Backend(Box::new(err)))
+}
+
+fn node_from_row(row: &PgRow) -> StoreResult<NodeRecord> {
+    let node_id = NodeId::from_uuid(row.try_get::<Uuid, _>("id").store()?);
+    let pool_id = PoolId::from_uuid(row.try_get::<Uuid, _>("pool_id").store()?);
+    let agent_version: String = row.try_get("agent_version").store()?;
+    let capabilities = from_json(
+        row.try_get::<serde_json::Value, _>("capabilities")
+            .store()?,
+    )?;
+    let capacity = from_json(row.try_get::<serde_json::Value, _>("capacity").store()?)?;
+    let labels: BTreeMap<String, String> =
+        from_json(row.try_get::<serde_json::Value, _>("labels").store()?)?;
+    let status: String = row.try_get("status").store()?;
+    let last_heartbeat_at: Option<OffsetDateTime> = row.try_get("last_heartbeat_at").store()?;
+    Ok(NodeRecord {
+        node_id,
+        pool_id,
+        agent_version,
+        capabilities,
+        capacity,
+        labels,
+        online: status == "online",
+        last_heartbeat_at,
+    })
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut difference = 0_u8;
+    for (left, right) in a.iter().zip(b) {
+        difference |= left ^ right;
+    }
+    difference == 0
+}
+
+/// A Postgres implementation of [`NodeRegistry`].
+pub struct PgNodeRegistry {
+    db: Db,
+}
+
+impl PgNodeRegistry {
+    /// Creates a node registry backed by `db`.
+    #[must_use]
+    pub fn new(db: Db) -> Self {
+        Self { db }
+    }
+
+    /// Creates a pool, optionally owned by `org`.
+    pub async fn create_pool(&self, org: Option<OrgId>, name: &str) -> StoreResult<PoolId> {
+        let id = PoolId::new();
+        sqlx::query("INSERT INTO pools (id, org_id, name) VALUES ($1, $2, $3)")
+            .bind(id.as_uuid())
+            .bind(org.map(|org| org.as_uuid()))
+            .bind(name)
+            .execute(self.db.pool())
+            .await
+            .store()?;
+        Ok(id)
+    }
+
+    /// Issues a one-time join token for `pool` that expires after `ttl`.
+    ///
+    /// Returns the token string; only its SHA-256 is stored.
+    pub async fn create_join_token(&self, pool: PoolId, ttl: Duration) -> StoreResult<String> {
+        let mut bytes = [0_u8; 32];
+        rand::fill(&mut bytes);
+        let token = hex::encode(bytes);
+        let token_sha256 = sha256_bytes(&token).to_vec();
+        let expires_at = OffsetDateTime::now_utc() + ttl;
+        sqlx::query(
+            "INSERT INTO node_join_tokens (id, pool_id, token_sha256, expires_at)
+             VALUES ($1, $2, $3, $4)",
+        )
+        .bind(Uuid::now_v7())
+        .bind(pool.as_uuid())
+        .bind(token_sha256)
+        .bind(expires_at)
+        .execute(self.db.pool())
+        .await
+        .store()?;
+        Ok(token)
+    }
+}
+
+#[async_trait]
+impl NodeRegistry for PgNodeRegistry {
+    async fn redeem_join_token(
+        &self,
+        token: &str,
+        secret_sha256: [u8; 32],
+        hello: &NodeHello,
+    ) -> StoreResult<Option<NodeRecord>> {
+        let token_sha256 = sha256_bytes(token).to_vec();
+        let mut tx = self.db.pool().begin().await.store()?;
+        let token_row = sqlx::query(
+            "SELECT pool_id
+             FROM node_join_tokens
+             WHERE token_sha256 = $1 AND used_at IS NULL AND expires_at > now()
+             FOR UPDATE",
+        )
+        .bind(&token_sha256)
+        .fetch_optional(&mut *tx)
+        .await
+        .store()?;
+        let Some(token_row) = token_row else {
+            return Ok(None);
+        };
+        let pool_id = PoolId::from_uuid(token_row.try_get::<Uuid, _>("pool_id").store()?);
+        sqlx::query("UPDATE node_join_tokens SET used_at = now() WHERE token_sha256 = $1")
+            .bind(&token_sha256)
+            .execute(&mut *tx)
+            .await
+            .store()?;
+
+        let node_id = NodeId::new();
+        let row = sqlx::query(
+            "INSERT INTO nodes
+             (id, pool_id, secret_sha256, agent_version, capabilities, capacity, labels, status)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, 'offline')
+             RETURNING id, pool_id, agent_version, capabilities, capacity, labels, status,
+                       last_heartbeat_at",
+        )
+        .bind(node_id.as_uuid())
+        .bind(pool_id.as_uuid())
+        .bind(secret_sha256.to_vec())
+        .bind(&hello.agent_version)
+        .bind(to_json(&hello.capabilities)?)
+        .bind(to_json(&hello.capacity)?)
+        .bind(to_json(&hello.labels)?)
+        .fetch_one(&mut *tx)
+        .await
+        .store()?;
+        tx.commit().await.store()?;
+        Ok(Some(node_from_row(&row)?))
+    }
+
+    async fn authenticate(
+        &self,
+        node_id: NodeId,
+        secret_sha256: [u8; 32],
+        hello: &NodeHello,
+    ) -> StoreResult<Option<NodeRecord>> {
+        let stored = sqlx::query("SELECT secret_sha256 FROM nodes WHERE id = $1")
+            .bind(node_id.as_uuid())
+            .fetch_optional(self.db.pool())
+            .await
+            .store()?;
+        let Some(stored) = stored else {
+            return Ok(None);
+        };
+        let stored_secret: Vec<u8> = stored.try_get("secret_sha256").store()?;
+        if !constant_time_eq(&stored_secret, &secret_sha256) {
+            return Ok(None);
+        }
+
+        let row = sqlx::query(
+            "UPDATE nodes
+             SET agent_version = $2, capabilities = $3, capacity = $4, labels = $5
+             WHERE id = $1
+             RETURNING id, pool_id, agent_version, capabilities, capacity, labels, status,
+                       last_heartbeat_at",
+        )
+        .bind(node_id.as_uuid())
+        .bind(&hello.agent_version)
+        .bind(to_json(&hello.capabilities)?)
+        .bind(to_json(&hello.capacity)?)
+        .bind(to_json(&hello.labels)?)
+        .fetch_optional(self.db.pool())
+        .await
+        .store()?;
+        row.as_ref().map(node_from_row).transpose()
+    }
+
+    async fn set_online(&self, node_id: NodeId, online: bool) -> StoreResult<()> {
+        let status = if online { "online" } else { "offline" };
+        sqlx::query("UPDATE nodes SET status = $2 WHERE id = $1")
+            .bind(node_id.as_uuid())
+            .bind(status)
+            .execute(self.db.pool())
+            .await
+            .store()?;
+        Ok(())
+    }
+
+    async fn heartbeat(&self, node_id: NodeId, capacity: Capacity) -> StoreResult<()> {
+        sqlx::query("UPDATE nodes SET capacity = $2, last_heartbeat_at = now() WHERE id = $1")
+            .bind(node_id.as_uuid())
+            .bind(to_json(&capacity)?)
+            .execute(self.db.pool())
+            .await
+            .store()?;
+        Ok(())
+    }
+
+    async fn list(&self) -> StoreResult<Vec<NodeRecord>> {
+        let rows = sqlx::query(
+            "SELECT id, pool_id, agent_version, capabilities, capacity, labels, status,
+                    last_heartbeat_at
+             FROM nodes
+             ORDER BY id ASC",
+        )
+        .fetch_all(self.db.pool())
+        .await
+        .store()?;
+        rows.iter().map(node_from_row).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use sf_core::compute::{Arch, BackendCapabilities, IsolationLevel};
+    use sf_db::{Tenancy, test_db};
+
+    use super::*;
+
+    fn capabilities(backend: &str) -> BackendCapabilities {
+        BackendCapabilities {
+            backend: backend.to_owned(),
+            isolation: IsolationLevel::MicroVm,
+            arch: Arch::X86_64,
+            disk_snapshot: true,
+            memory_snapshot: true,
+            pause: true,
+            fork: false,
+            docker_in_guest: false,
+        }
+    }
+
+    fn capacity(vcpus_free: u32) -> Capacity {
+        Capacity {
+            vcpus_total: 8,
+            vcpus_free,
+            memory_mib_total: 16384,
+            memory_mib_free: 8192,
+            disk_gib_total: 100,
+            disk_gib_free: 80,
+        }
+    }
+
+    fn hello(agent_version: &str, vcpus_free: u32) -> NodeHello {
+        NodeHello {
+            agent_version: agent_version.to_owned(),
+            capabilities: capabilities("fake"),
+            capacity: capacity(vcpus_free),
+            labels: BTreeMap::from([("region".to_owned(), "home".to_owned())]),
+        }
+    }
+
+    async fn pool_and_token(registry: &PgNodeRegistry) -> (PoolId, String) {
+        let pool = registry
+            .create_pool(None, "default")
+            .await
+            .expect("creates pool");
+        let token = registry
+            .create_join_token(pool, Duration::minutes(5))
+            .await
+            .expect("creates join token");
+        (pool, token)
+    }
+
+    #[tokio::test]
+    async fn create_pool_supports_org_and_instance_scope() {
+        let Some(db) = test_db().await else { return };
+        let registry = PgNodeRegistry::new(db.clone());
+        let org = Tenancy::new(db.clone())
+            .create_org("acme", "Acme")
+            .await
+            .expect("creates org");
+        let instance_pool = registry
+            .create_pool(None, "shared")
+            .await
+            .expect("creates instance pool");
+        let org_pool = registry
+            .create_pool(Some(org.id), "private")
+            .await
+            .expect("creates org pool");
+        assert_ne!(instance_pool, org_pool);
+        let stored_org: Option<Uuid> = sqlx::query_scalar("SELECT org_id FROM pools WHERE id = $1")
+            .bind(org_pool.as_uuid())
+            .fetch_one(db.pool())
+            .await
+            .expect("reads pool");
+        assert_eq!(stored_org, Some(org.id.as_uuid()));
+        let instance_org: Option<Uuid> =
+            sqlx::query_scalar("SELECT org_id FROM pools WHERE id = $1")
+                .bind(instance_pool.as_uuid())
+                .fetch_one(db.pool())
+                .await
+                .expect("reads pool");
+        assert_eq!(instance_org, None);
+    }
+
+    #[tokio::test]
+    async fn redeem_works_once_and_second_redeem_is_refused() {
+        let Some(db) = test_db().await else { return };
+        let registry = PgNodeRegistry::new(db);
+        let (pool, token) = pool_and_token(&registry).await;
+        let secret = "secret-one";
+        let record = registry
+            .redeem_join_token(&token, sha256_bytes(secret), &hello("1.0.0", 8))
+            .await
+            .expect("redeems")
+            .expect("token is valid");
+        assert_eq!(record.pool_id, pool);
+        assert_eq!(record.agent_version, "1.0.0");
+        assert_eq!(record.capabilities, capabilities("fake"));
+        assert_eq!(record.capacity, capacity(8));
+        assert_eq!(
+            record.labels,
+            BTreeMap::from([("region".into(), "home".into())])
+        );
+        assert!(!record.online);
+        assert_eq!(record.last_heartbeat_at, None);
+
+        let second = registry
+            .redeem_join_token(&token, sha256_bytes("secret-two"), &hello("1.0.0", 8))
+            .await
+            .expect("redeem runs");
+        assert_eq!(second, None);
+        assert_eq!(registry.list().await.expect("lists").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn expired_token_is_refused() {
+        let Some(db) = test_db().await else { return };
+        let registry = PgNodeRegistry::new(db);
+        let pool = registry
+            .create_pool(None, "default")
+            .await
+            .expect("creates pool");
+        let token = registry
+            .create_join_token(pool, Duration::seconds(-1))
+            .await
+            .expect("creates join token");
+        let result = registry
+            .redeem_join_token(&token, sha256_bytes("secret"), &hello("1.0.0", 8))
+            .await
+            .expect("redeem runs");
+        assert_eq!(result, None);
+        assert!(registry.list().await.expect("lists").is_empty());
+    }
+
+    #[tokio::test]
+    async fn authenticate_with_right_secret_updates_hello_fields() {
+        let Some(db) = test_db().await else { return };
+        let registry = PgNodeRegistry::new(db);
+        let (_, token) = pool_and_token(&registry).await;
+        let secret = "right-secret";
+        let registered = registry
+            .redeem_join_token(&token, sha256_bytes(secret), &hello("1.0.0", 8))
+            .await
+            .expect("redeems")
+            .expect("token is valid");
+
+        let updated_hello = NodeHello {
+            agent_version: "2.0.0".to_owned(),
+            capabilities: capabilities("firecracker"),
+            capacity: capacity(4),
+            labels: BTreeMap::from([("zone".to_owned(), "eu".to_owned())]),
+        };
+        let updated = registry
+            .authenticate(registered.node_id, sha256_bytes(secret), &updated_hello)
+            .await
+            .expect("authenticates")
+            .expect("secret is right");
+        assert_eq!(updated.agent_version, "2.0.0");
+        assert_eq!(updated.capabilities, capabilities("firecracker"));
+        assert_eq!(updated.capacity, capacity(4));
+        assert_eq!(
+            updated.labels,
+            BTreeMap::from([("zone".to_owned(), "eu".to_owned())])
+        );
+
+        let listed = registry.list().await.expect("lists");
+        assert_eq!(listed, vec![updated]);
+    }
+
+    #[tokio::test]
+    async fn authenticate_refuses_wrong_secret_and_unknown_node() {
+        let Some(db) = test_db().await else { return };
+        let registry = PgNodeRegistry::new(db);
+        let (_, token) = pool_and_token(&registry).await;
+        let registered = registry
+            .redeem_join_token(&token, sha256_bytes("right-secret"), &hello("1.0.0", 8))
+            .await
+            .expect("redeems")
+            .expect("token is valid");
+
+        let wrong = registry
+            .authenticate(
+                registered.node_id,
+                sha256_bytes("wrong-secret"),
+                &hello("2.0.0", 4),
+            )
+            .await
+            .expect("authenticate runs");
+        assert_eq!(wrong, None);
+        let unknown = registry
+            .authenticate(
+                NodeId::new(),
+                sha256_bytes("right-secret"),
+                &hello("2.0.0", 4),
+            )
+            .await
+            .expect("authenticate runs");
+        assert_eq!(unknown, None);
+
+        let listed = registry.list().await.expect("lists");
+        assert_eq!(listed[0].agent_version, "1.0.0");
+        assert_eq!(listed[0].capacity, capacity(8));
+    }
+
+    #[tokio::test]
+    async fn set_online_and_heartbeat_are_reflected_by_list() {
+        let Some(db) = test_db().await else { return };
+        let registry = PgNodeRegistry::new(db);
+        let (_, token) = pool_and_token(&registry).await;
+        let registered = registry
+            .redeem_join_token(&token, sha256_bytes("secret"), &hello("1.0.0", 8))
+            .await
+            .expect("redeems")
+            .expect("token is valid");
+
+        registry
+            .set_online(registered.node_id, true)
+            .await
+            .expect("sets online");
+        let node = &registry.list().await.expect("lists")[0];
+        assert!(node.online);
+
+        registry
+            .heartbeat(registered.node_id, capacity(3))
+            .await
+            .expect("records heartbeat");
+        let node = &registry.list().await.expect("lists")[0];
+        assert_eq!(node.capacity, capacity(3));
+        assert!(node.last_heartbeat_at.is_some());
+
+        registry
+            .set_online(registered.node_id, false)
+            .await
+            .expect("sets offline");
+        let node = &registry.list().await.expect("lists")[0];
+        assert!(!node.online);
+    }
+
+    #[tokio::test]
+    async fn concurrent_redeems_of_one_token_create_exactly_one_node() {
+        let Some(db) = test_db().await else { return };
+        let registry = PgNodeRegistry::new(db);
+        let (_, token) = pool_and_token(&registry).await;
+        let first_hello = hello("1.0.0", 8);
+        let second_hello = hello("1.0.0", 4);
+
+        let (first, second) = tokio::join!(
+            registry.redeem_join_token(&token, sha256_bytes("secret-a"), &first_hello),
+            registry.redeem_join_token(&token, sha256_bytes("secret-b"), &second_hello),
+        );
+        let first = first.expect("first redeem runs");
+        let second = second.expect("second redeem runs");
+        assert!(first.is_some() ^ second.is_some());
+        assert_eq!(registry.list().await.expect("lists").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn database_stores_neither_token_nor_secret_in_clear_text() {
+        let Some(db) = test_db().await else { return };
+        let registry = PgNodeRegistry::new(db.clone());
+        let (_, token) = pool_and_token(&registry).await;
+        let secret = "node-secret-value";
+        let record = registry
+            .redeem_join_token(&token, sha256_bytes(secret), &hello("1.0.0", 8))
+            .await
+            .expect("redeems")
+            .expect("token is valid");
+
+        let token_row: String =
+            sqlx::query_scalar("SELECT row_to_json(t)::text FROM node_join_tokens t")
+                .fetch_one(db.pool())
+                .await
+                .expect("reads token row");
+        assert!(!token_row.contains(&token));
+        assert!(!token_row.contains(secret));
+
+        let node_row: String =
+            sqlx::query_scalar("SELECT row_to_json(n)::text FROM nodes n WHERE id = $1")
+                .bind(record.node_id.as_uuid())
+                .fetch_one(db.pool())
+                .await
+                .expect("reads node row");
+        assert!(!node_row.contains(&token));
+        assert!(!node_row.contains(secret));
+
+        let stored_token_hash: Vec<u8> =
+            sqlx::query_scalar("SELECT token_sha256 FROM node_join_tokens")
+                .fetch_one(db.pool())
+                .await
+                .expect("reads token hash");
+        assert_eq!(stored_token_hash, sha256_bytes(&token).to_vec());
+        let stored_secret_hash: Vec<u8> =
+            sqlx::query_scalar("SELECT secret_sha256 FROM nodes WHERE id = $1")
+                .bind(record.node_id.as_uuid())
+                .fetch_one(db.pool())
+                .await
+                .expect("reads secret hash");
+        assert_eq!(stored_secret_hash, sha256_bytes(secret).to_vec());
+    }
+}
