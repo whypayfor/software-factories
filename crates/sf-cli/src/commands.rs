@@ -989,6 +989,7 @@ mod tests {
                 keep: true,
                 prompt: "p",
                 color: false,
+                verbose: false,
             },
             &mut out,
             &mut err,
@@ -1024,9 +1025,12 @@ mod tests {
         .await;
         let client = Client::new(base, "key");
         let mut out = Vec::new();
-        let error = sessions_prompt(&client, session_id, "hello", false, &mut out)
-            .await
-            .expect_err("ended session is rejected");
+        let mut err = Vec::new();
+        let error = sessions_prompt(
+            &client, session_id, "hello", false, false, &mut out, &mut err,
+        )
+        .await
+        .expect_err("ended session is rejected");
         let message = error.to_string();
         assert!(message.contains("409"), "error was {message}");
         assert!(message.contains("session has ended"), "error was {message}");
