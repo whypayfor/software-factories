@@ -63,6 +63,29 @@ pub enum BackendEvent {
     },
 }
 
+/// A connection opened from inside a computer to its node.
+///
+/// Computers have no network of their own. Anything they need from outside
+/// (the inference gateway, and later filtered internet egress) is reached by
+/// dialling a numbered port on the node, which decides where the bytes go.
+pub struct GuestDial {
+    /// The computer that opened the connection.
+    pub computer: ComputerId,
+    /// The port it dialled; see `sf_proto::GATEWAY_VSOCK_PORT`.
+    pub port: u32,
+    /// The connection.
+    pub stream: Box<dyn GuestStream>,
+}
+
+impl std::fmt::Debug for GuestDial {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GuestDial")
+            .field("computer", &self.computer)
+            .field("port", &self.port)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Runs computers on one node.
 ///
 /// Implementations must be safe to call concurrently for different computers.
@@ -108,4 +131,8 @@ pub trait ComputeBackend: Send + Sync + 'static {
 
     /// Unsolicited state changes. Called once, at startup.
     fn events(&self) -> BoxStream<'static, BackendEvent>;
+
+    /// Connections opened from inside computers. Called once, at startup; a
+    /// backend whose computers cannot dial out returns an empty stream.
+    fn guest_dials(&self) -> BoxStream<'static, GuestDial>;
 }

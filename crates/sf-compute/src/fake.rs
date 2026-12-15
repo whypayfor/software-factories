@@ -19,7 +19,7 @@ use sf_core::{
 };
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
-use crate::{BackendError, BackendEvent, BackendResult, ComputeBackend, GuestStream};
+use crate::{BackendError, BackendEvent, BackendResult, ComputeBackend, GuestDial, GuestStream};
 
 /// Callback invoked with a computer id and the guest end of a new stream.
 pub type GuestHandler = Arc<dyn Fn(ComputerId, tokio::io::DuplexStream) + Send + Sync>;
@@ -30,6 +30,7 @@ pub struct FakeBackend {
     capabilities: BackendCapabilities,
     guest: GuestHandler,
     event_tx: UnboundedSender<BackendEvent>,
+    dial_tx: UnboundedSender<GuestDial>,
     state: Mutex<State>,
 }
 
@@ -37,20 +38,24 @@ struct State {
     computers: HashMap<ComputerId, ComputerState>,
     snapshots: HashMap<SnapshotId, SnapshotInfo>,
     events_rx: Option<UnboundedReceiver<BackendEvent>>,
+    dials_rx: Option<UnboundedReceiver<GuestDial>>,
 }
 
 impl FakeBackend {
     /// Creates a fake backend with the given capabilities and guest handler.
     pub fn new(capabilities: BackendCapabilities, guest: GuestHandler) -> Self {
         let (event_tx, events_rx) = mpsc::unbounded_channel();
+        let (dial_tx, dials_rx) = mpsc::unbounded_channel();
         Self {
             capabilities,
             guest,
             event_tx,
+            dial_tx,
             state: Mutex::new(State {
                 computers: HashMap::new(),
                 snapshots: HashMap::new(),
                 events_rx: Some(events_rx),
+                dials_rx: Some(dials_rx),
             }),
         }
     }
@@ -74,6 +79,19 @@ impl FakeBackend {
         let BackendEvent::StateChanged { id, state } = &event;
         self.lock().computers.insert(*id, state.clone());
         let _ = self.event_tx.send(event);
+    }
+
+    /// Simulates a computer dialling `port` on its node, and returns the
+    /// computer's end of the connection. The node's end appears on
+    /// [`ComputeBackend::guest_dials`].
+    pub fn inject_dial(&self, computer: ComputerId, port: u32) -> tokio::io::DuplexStream {
+        let (guest, node) = tokio::io::duplex(64 * 1024);
+        let _ = self.dial_tx.send(GuestDial {
+            computer,
+            port,
+            stream: Box::new(node),
+        });
+        guest
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -212,6 +230,17 @@ impl ComputeBackend for FakeBackend {
             None => stream::empty().boxed(),
         }
     }
+
+    fn guest_dials(&self) -> BoxStream<'static, GuestDial> {
+        let receiver = self.lock().dials_rx.take();
+        match receiver {
+            Some(receiver) => stream::unfold(receiver, |mut receiver| async move {
+                receiver.recv().await.map(|dial| (dial, receiver))
+            })
+            .boxed(),
+            None => stream::empty().boxed(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -277,6 +306,27 @@ mod tests {
         assert!(caps.pause);
         assert!(caps.fork);
         assert!(caps.docker_in_guest);
+    }
+
+    #[tokio::test]
+    async fn injected_dial_reaches_guest_dials_and_carries_bytes() {
+        let backend = FakeBackend::new(
+            FakeBackend::default_capabilities(),
+            Arc::new(|_id, stream| drop(stream)),
+        );
+        let mut dials = backend.guest_dials();
+        let computer = ComputerId::new();
+
+        let mut guest = backend.inject_dial(computer, 53);
+        let dial = dials.next().await.expect("dial arrives");
+        assert_eq!(dial.computer, computer);
+        assert_eq!(dial.port, 53);
+
+        let mut node = dial.stream;
+        guest.write_all(b"ping").await.expect("guest writes");
+        let mut buf = [0_u8; 4];
+        node.read_exact(&mut buf).await.expect("node reads");
+        assert_eq!(&buf, b"ping");
     }
 
     #[tokio::test]

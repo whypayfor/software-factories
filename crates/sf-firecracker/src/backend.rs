@@ -12,7 +12,9 @@ use futures::{
     StreamExt,
     stream::{self, BoxStream},
 };
-use sf_compute::{BackendError, BackendEvent, BackendResult, ComputeBackend, GuestStream};
+use sf_compute::{
+    BackendError, BackendEvent, BackendResult, ComputeBackend, GuestDial, GuestStream,
+};
 use sf_core::{
     compute::{
         Arch, BackendCapabilities, BootSource, ComputerSpec, ComputerState, IsolationLevel,
@@ -678,6 +680,11 @@ impl ComputeBackend for FirecrackerBackend {
             .boxed(),
             None => stream::empty().boxed(),
         }
+    }
+
+    fn guest_dials(&self) -> BoxStream<'static, GuestDial> {
+        // Guest-initiated vsock connections are not accepted yet.
+        stream::empty().boxed()
     }
 }
 
