@@ -12,6 +12,11 @@ use futures::{
     StreamExt,
     stream::{self, BoxStream},
 };
+use nix::{
+    errno::Errno,
+    sys::signal::{Signal, kill},
+    unistd::Pid,
+};
 use sf_compute::{
     BackendError, BackendEvent, BackendResult, ComputeBackend, GuestDial, GuestStream,
 };
@@ -45,6 +50,8 @@ const API_POLL: Duration = Duration::from_millis(20);
 const GUEST_WAIT: Duration = Duration::from_secs(10);
 const GUEST_POLL: Duration = Duration::from_millis(50);
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(5);
+const RECOVERY_WAIT: Duration = Duration::from_secs(5);
+const RECOVERY_POLL: Duration = Duration::from_millis(20);
 const GUEST_CID: u32 = 3;
 const CONSOLE_TAIL_LINES: usize = 20;
 
@@ -72,6 +79,7 @@ struct Inner {
     event_tx: mpsc::UnboundedSender<BackendEvent>,
     dial_tx: mpsc::UnboundedSender<GuestDial>,
     state: Mutex<State>,
+    recovered: Mutex<Vec<ComputerId>>,
 }
 
 struct State {
@@ -186,6 +194,7 @@ impl FirecrackerBackend {
                 config.state_dir.display()
             ))
         })?;
+        let recovered = recover_leftovers(&config.state_dir)?;
         let arch = if cfg!(target_arch = "x86_64") {
             Arch::X86_64
         } else {
@@ -214,8 +223,40 @@ impl FirecrackerBackend {
                     events_rx: Some(events_rx),
                     dials_rx: Some(dials_rx),
                 }),
+                recovered: Mutex::new(recovered),
             }),
         })
+    }
+
+    /// Returns and clears the ids of computers cleaned up at startup.
+    pub fn take_recovered(&self) -> Vec<ComputerId> {
+        let mut recovered = self
+            .inner
+            .recovered
+            .lock()
+            .expect("recovered mutex poisoned");
+        std::mem::take(&mut *recovered)
+    }
+
+    /// Kills every running VM process and waits for each one to exit.
+    pub async fn shutdown(&self) {
+        let entries: Vec<(ComputerId, Option<VmProcess>, Option<GatewayListener>)> = {
+            let mut state = self.lock();
+            state
+                .computers
+                .drain()
+                .map(|(id, entry)| (id, entry.process, entry.listener))
+                .collect()
+        };
+        for (id, process, listener) in entries {
+            if let Some(process) = process {
+                process.kill().await;
+                tracing::info!(computer_id = %id, "stopped firecracker for shutdown");
+            }
+            if let Some(listener) = listener {
+                listener.shutdown().await;
+            }
+        }
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -821,6 +862,101 @@ impl Drop for FirecrackerBackend {
         }
         drop(processes);
     }
+}
+
+fn recover_leftovers(state_dir: &Path) -> Result<Vec<ComputerId>, BackendError> {
+    let entries = std::fs::read_dir(state_dir).map_err(|error| {
+        other(format!(
+            "failed to read state directory {}: {error}",
+            state_dir.display()
+        ))
+    })?;
+    let mut recovered = Vec::new();
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                tracing::warn!(error = %error, "failed to read state directory entry");
+                continue;
+            }
+        };
+        let is_dir = matches!(entry.file_type(), Ok(file_type) if file_type.is_dir());
+        if !is_dir {
+            continue;
+        }
+        let path = entry.path();
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            tracing::warn!(path = %path.display(), "skipping leftover state with a non-utf8 name");
+            continue;
+        };
+        let Ok(id) = name.parse::<ComputerId>() else {
+            tracing::warn!(path = %path.display(), "skipping leftover state with an unknown name");
+            continue;
+        };
+        kill_processes_using(&path.join("api.sock"));
+        match std::fs::remove_dir_all(&path) {
+            Ok(()) => recovered.push(id),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => recovered.push(id),
+            Err(error) => {
+                tracing::warn!(
+                    computer_id = %id,
+                    error = %error,
+                    "failed to remove leftover computer directory"
+                );
+            }
+        }
+    }
+    Ok(recovered)
+}
+
+fn kill_processes_using(api_sock: &Path) {
+    let needle = api_sock.to_string_lossy();
+    let pids = find_processes_using(needle.as_bytes());
+    for pid in &pids {
+        match kill(Pid::from_raw(*pid), Signal::SIGKILL) {
+            Ok(()) | Err(Errno::ESRCH) => {}
+            Err(error) => {
+                tracing::warn!(pid = *pid, error = %error, "failed to kill leftover firecracker process");
+            }
+        }
+    }
+    let deadline = std::time::Instant::now() + RECOVERY_WAIT;
+    while !find_processes_using(needle.as_bytes()).is_empty()
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(RECOVERY_POLL);
+    }
+    if !find_processes_using(needle.as_bytes()).is_empty() {
+        tracing::warn!(
+            api_sock = %api_sock.display(),
+            "leftover firecracker process did not exit within {}s",
+            RECOVERY_WAIT.as_secs()
+        );
+    }
+}
+
+fn find_processes_using(needle: &[u8]) -> Vec<i32> {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    let self_pid = i32::try_from(std::process::id()).ok();
+    let mut pids = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<i32>() else {
+            continue;
+        };
+        if pid <= 0 || Some(pid) == self_pid {
+            continue;
+        }
+        let Ok(cmdline) = std::fs::read(entry.path().join("cmdline")) else {
+            continue;
+        };
+        if !needle.is_empty() && cmdline.windows(needle.len()).any(|window| window == needle) {
+            pids.push(pid);
+        }
+    }
+    pids
 }
 
 fn other(message: impl Into<String>) -> BackendError {
