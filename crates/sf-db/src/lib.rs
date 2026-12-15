@@ -14,6 +14,8 @@ pub mod event_store;
 pub mod job_queue;
 /// Postgres connection pool, errors and migrations.
 pub mod pool;
+/// Postgres model provider credentials and prices.
+pub mod providers;
 /// Postgres session repository.
 pub mod sessions;
 /// Postgres tenancy repository.
@@ -30,6 +32,9 @@ pub use event_bus::PgEventBus;
 pub use event_store::PgEventStore;
 pub use job_queue::PgJobQueue;
 pub use pool::{Db, DbError};
+pub use providers::{
+    ModelPriceRow, ProviderKind, ProviderRow, Providers, ResolvedProvider, SecretKey,
+};
 pub use sessions::{NewSession, Sessions};
 pub use tenancy::{Bootstrap, Org, Project, Tenancy, User};
 pub use testing::{insert_test_node, insert_test_pool, insert_test_session, test_db};

@@ -16,6 +16,7 @@ sf-core.workspace = true
 sf-proto.workspace = true
 sf-compute.workspace = true
 sf-db.workspace = true
+sf-gateway.workspace = true
 async-trait.workspace = true
 axum.workspace = true
 futures.workspace = true
