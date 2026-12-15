@@ -190,7 +190,10 @@ pub enum ControlMessage {
     },
     /// Do something and answer with [`NodeMessage::CommandResult`].
     Command {
-        /// Id echoed in the result. Commands are idempotent per id.
+        /// Id echoed in the result. Commands are idempotent per id: a node
+        /// that receives an id it has already handled returns the earlier
+        /// outcome without acting again. Ids must therefore be unique across
+        /// connections and control plane restarts, not just per connection.
         command_id: u64,
         /// What to do.
         command: Command,
