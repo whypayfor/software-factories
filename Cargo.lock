@@ -1278,10 +1278,16 @@ name = "sf-db"
 version = "0.0.0"
 dependencies = [
  "async-trait",
+ "futures",
+ "serde_json",
  "sf-core",
  "sf-proto",
  "sqlx",
+ "thiserror",
+ "time",
  "tokio",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -1530,6 +1536,7 @@ dependencies = [
  "sqlx-postgres",
  "sqlx-sqlite",
  "syn 2.0.119",
+ "thiserror",
  "tokio",
  "url",
 ]
