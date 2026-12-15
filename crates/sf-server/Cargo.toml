@@ -31,5 +31,6 @@ uuid.workspace = true
 
 [dev-dependencies]
 http-body-util.workspace = true
+sf-node = { path = "../sf-node" }
 tokio-tungstenite.workspace = true
 tower.workspace = true

@@ -2008,6 +2008,7 @@ dependencies = [
  "serde_json",
  "sf-compute",
  "sf-core",
+ "sf-node",
  "sf-proto",
  "sha2",
  "thiserror",
