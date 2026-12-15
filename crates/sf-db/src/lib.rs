@@ -1,5 +1,7 @@
 //! Postgres schema, migrations and implementations of the `sf-core` storage traits.
 
+/// Postgres API key repository and resolution.
+pub mod api_keys;
 /// Filesystem implementation of the blob store.
 pub mod blob_store;
 /// Postgres implementation of the event bus.
@@ -10,15 +12,19 @@ pub mod event_store;
 pub mod job_queue;
 /// Postgres connection pool, errors and migrations.
 pub mod pool;
+/// Postgres tenancy repository.
+pub mod tenancy;
 /// Test support for creating isolated schemas and fixtures.
 pub mod testing;
 /// Postgres implementation of the usage ledger.
 pub mod usage_ledger;
 
+pub use api_keys::ApiKeys;
 pub use blob_store::FsBlobStore;
 pub use event_bus::PgEventBus;
 pub use event_store::PgEventStore;
 pub use job_queue::PgJobQueue;
 pub use pool::{Db, DbError};
+pub use tenancy::{Bootstrap, Org, Project, Tenancy, User};
 pub use testing::{insert_test_session, test_db};
 pub use usage_ledger::PgUsageLedger;
