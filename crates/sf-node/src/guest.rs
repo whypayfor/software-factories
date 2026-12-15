@@ -1,0 +1,968 @@
+//! Guest link connections managed by the node agent.
+
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::{Arc, Mutex},
+};
+
+use bytes::Bytes;
+use sf_compute::{BackendError, ComputeBackend, GuestStream as ComputeGuestStream};
+use sf_core::{
+    ids::{ComputerId, SessionId},
+    session::NewSessionEvent,
+};
+use sf_proto::{
+    PROTOCOL_VERSION,
+    codec::{GuestLinkSink, GuestLinkStream, Incoming, NodeSide},
+    guest::{GuestRequest, GuestResponse, TerminalSize},
+};
+use tokio::{
+    sync::{mpsc, oneshot},
+    task::JoinHandle,
+};
+use tokio_util::sync::CancellationToken;
+
+const LINK_CHANNEL_CAPACITY: usize = 256;
+const STREAM_CHANNEL_CAPACITY: usize = 256;
+const INITIAL_STREAM_ID: u32 = 2;
+
+type NodeSink = GuestLinkSink<Box<dyn ComputeGuestStream>, GuestRequest>;
+type NodeStream = GuestLinkStream<Box<dyn ComputeGuestStream>, GuestResponse>;
+
+/// An update from a guest link that belongs to a session.
+#[derive(Debug, Clone, PartialEq)]
+pub enum GuestUpdate {
+    /// Events produced by a session's agent.
+    SessionEvents {
+        /// The session.
+        session_id: SessionId,
+        /// Local sequence number of the first event.
+        first_local_seq: u64,
+        /// The events.
+        events: Vec<NewSessionEvent>,
+    },
+    /// A live-only event from a session's agent, unsequenced.
+    SessionLive {
+        /// The session.
+        session_id: SessionId,
+        /// The event.
+        event: NewSessionEvent,
+    },
+    /// A session-level request failed in the guest.
+    SessionError {
+        /// The session.
+        session_id: SessionId,
+        /// Human-readable cause.
+        message: String,
+    },
+}
+
+/// Why a guest link operation failed.
+#[derive(Debug, thiserror::Error)]
+pub enum GuestError {
+    /// The compute backend could not provide a guest stream.
+    #[error(transparent)]
+    Backend(#[from] BackendError),
+    /// The guest link handshake or protocol failed.
+    #[error("guest protocol error: {0}")]
+    Protocol(String),
+    /// The guest link is closed or broken.
+    #[error("guest link closed: {0}")]
+    Closed(String),
+}
+
+/// One item delivered for a registered guest stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StreamEvent {
+    /// Bytes from the guest.
+    Data(Bytes),
+    /// A process started on the stream exited.
+    Exited {
+        /// Exit code, or `128 + signal` when killed by a signal.
+        code: i32,
+    },
+    /// The stream failed.
+    Error(String),
+}
+
+/// A cloneable handle to a registered guest stream.
+#[derive(Clone)]
+pub struct GuestStreamHandle {
+    inner: Arc<LinkInner>,
+    out_tx: mpsc::Sender<LinkOut>,
+    registration: Arc<StreamRegistration>,
+}
+
+impl GuestStreamHandle {
+    /// Returns the guest stream id.
+    pub fn stream_id(&self) -> u32 {
+        self.registration.stream_id
+    }
+
+    /// Sends stream data, where an empty payload closes the input side.
+    pub async fn send_data(&self, data: Bytes) -> Result<(), GuestError> {
+        send_data(&self.inner, &self.out_tx, self.registration.stream_id, data).await
+    }
+
+    /// Writes a request to the guest link.
+    pub async fn send_request(&self, request: GuestRequest) -> Result<(), GuestError> {
+        send_request(&self.inner, &self.out_tx, request).await
+    }
+
+    /// Removes the stream's registrations from its link.
+    pub fn forget(&self) {
+        self.registration.forget();
+    }
+}
+
+/// An open guest stream and its event receiver.
+pub struct GuestStream {
+    handle: GuestStreamHandle,
+    events: mpsc::Receiver<StreamEvent>,
+}
+
+impl GuestStream {
+    /// Returns the guest stream id.
+    pub fn stream_id(&self) -> u32 {
+        self.handle.stream_id()
+    }
+
+    /// Returns a cloneable handle for sending to the stream.
+    pub fn handle(&self) -> GuestStreamHandle {
+        self.handle.clone()
+    }
+
+    /// Receives the next event, or `None` when the link closes the stream.
+    pub async fn recv(&mut self) -> Option<StreamEvent> {
+        self.events.recv().await
+    }
+
+    /// Sends stream data, where an empty payload closes the input side.
+    pub async fn send_data(&self, data: Bytes) -> Result<(), GuestError> {
+        self.handle.send_data(data).await
+    }
+
+    /// Writes a request to the guest link.
+    pub async fn send_request(&self, request: GuestRequest) -> Result<(), GuestError> {
+        self.handle.send_request(request).await
+    }
+
+    /// Removes the stream's registrations from its link.
+    pub fn forget(&self) {
+        self.handle.forget();
+    }
+}
+
+/// Manages one lazily opened guest link per running computer.
+pub struct GuestConnections {
+    backend: Arc<dyn ComputeBackend>,
+    updates: mpsc::Sender<GuestUpdate>,
+    slots: Mutex<HashMap<ComputerId, Arc<ComputerSlot>>>,
+}
+
+struct ComputerSlot {
+    link: tokio::sync::Mutex<Option<Arc<Link>>>,
+}
+
+struct Link {
+    inner: Arc<LinkInner>,
+    out_tx: mpsc::Sender<LinkOut>,
+    tasks: Mutex<Vec<JoinHandle<()>>>,
+}
+
+impl Drop for Link {
+    fn drop(&mut self) {
+        self.inner.cancel.cancel();
+        self.inner.fail_streams("guest link closed");
+        let tasks: Vec<JoinHandle<()>> = self
+            .tasks
+            .lock()
+            .expect("link tasks mutex poisoned")
+            .drain(..)
+            .collect();
+        for task in tasks {
+            task.abort();
+        }
+    }
+}
+
+struct LinkInner {
+    computer_id: ComputerId,
+    cancel: CancellationToken,
+    state: Mutex<LinkStreams>,
+    updates: mpsc::Sender<GuestUpdate>,
+}
+
+impl LinkInner {
+    fn fail_streams(&self, message: &str) {
+        let senders: Vec<mpsc::Sender<StreamEvent>> = {
+            let mut state = self.state.lock().expect("link streams mutex poisoned");
+            state.streams.drain().map(|(_, tx)| tx).collect()
+        };
+        for tx in senders {
+            let _ = tx.try_send(StreamEvent::Error(message.to_owned()));
+        }
+    }
+}
+
+struct LinkStreams {
+    next_stream_id: u32,
+    streams: HashMap<u32, mpsc::Sender<StreamEvent>>,
+}
+
+struct StreamRegistration {
+    inner: Arc<LinkInner>,
+    stream_id: u32,
+    ids: Vec<u32>,
+}
+
+impl StreamRegistration {
+    fn forget(&self) {
+        let mut state = self
+            .inner
+            .state
+            .lock()
+            .expect("link streams mutex poisoned");
+        for id in &self.ids {
+            state.streams.remove(id);
+        }
+    }
+}
+
+impl Drop for StreamRegistration {
+    fn drop(&mut self) {
+        self.forget();
+    }
+}
+
+enum LinkOut {
+    Message {
+        request: GuestRequest,
+        done: Option<oneshot::Sender<Result<(), String>>>,
+    },
+    Data {
+        stream_id: u32,
+        data: Bytes,
+    },
+}
+
+impl Link {
+    fn is_closed(&self) -> bool {
+        self.inner.cancel.is_cancelled()
+    }
+
+    fn shutdown(&self, reason: &str) {
+        self.inner.cancel.cancel();
+        self.inner.fail_streams(reason);
+        let tasks: Vec<JoinHandle<()>> = self
+            .tasks
+            .lock()
+            .expect("link tasks mutex poisoned")
+            .drain(..)
+            .collect();
+        for task in tasks {
+            task.abort();
+        }
+    }
+
+    async fn send_request(&self, request: GuestRequest) -> Result<(), GuestError> {
+        send_request(&self.inner, &self.out_tx, request).await
+    }
+
+    fn allocate_stream(
+        &self,
+        secondary: bool,
+    ) -> Result<(GuestStreamHandle, mpsc::Receiver<StreamEvent>), GuestError> {
+        if self.is_closed() {
+            return Err(GuestError::Closed("guest link is closed".to_owned()));
+        }
+        let mut state = self
+            .inner
+            .state
+            .lock()
+            .expect("link streams mutex poisoned");
+        let stream_id = state.next_stream_id;
+        let next = stream_id
+            .checked_add(2)
+            .ok_or_else(|| GuestError::Protocol("guest stream ids exhausted".to_owned()))?;
+        state.next_stream_id = next;
+        let (tx, rx) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
+        state.streams.insert(stream_id, tx.clone());
+        let mut ids = vec![stream_id];
+        if secondary {
+            state.streams.insert(stream_id + 1, tx);
+            ids.push(stream_id + 1);
+        }
+        drop(state);
+        let registration = Arc::new(StreamRegistration {
+            inner: Arc::clone(&self.inner),
+            stream_id,
+            ids,
+        });
+        Ok((
+            GuestStreamHandle {
+                inner: Arc::clone(&self.inner),
+                out_tx: self.out_tx.clone(),
+                registration,
+            },
+            rx,
+        ))
+    }
+}
+
+impl GuestConnections {
+    /// Creates a connection manager backed by `backend`.
+    pub fn new(backend: Arc<dyn ComputeBackend>, updates: mpsc::Sender<GuestUpdate>) -> Self {
+        Self {
+            backend,
+            updates,
+            slots: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Opens an exec stream on `computer_id`.
+    pub async fn exec(
+        &self,
+        computer_id: ComputerId,
+        argv: Vec<String>,
+        cwd: Option<String>,
+        pty: Option<TerminalSize>,
+    ) -> Result<GuestStream, GuestError> {
+        let link = self.link(computer_id).await?;
+        let (handle, events) = link.allocate_stream(pty.is_none())?;
+        let request = GuestRequest::Exec {
+            stream_id: handle.stream_id(),
+            argv,
+            env: BTreeMap::new(),
+            cwd,
+            pty,
+        };
+        if let Err(error) = handle.send_request(request).await {
+            handle.forget();
+            return Err(error);
+        }
+        Ok(GuestStream { handle, events })
+    }
+
+    /// Opens a TCP connection stream to a port inside `computer_id`.
+    pub async fn tcp_connect(
+        &self,
+        computer_id: ComputerId,
+        port: u16,
+    ) -> Result<GuestStream, GuestError> {
+        let link = self.link(computer_id).await?;
+        let (handle, events) = link.allocate_stream(false)?;
+        let request = GuestRequest::TcpConnect {
+            stream_id: handle.stream_id(),
+            port,
+        };
+        if let Err(error) = handle.send_request(request).await {
+            handle.forget();
+            return Err(error);
+        }
+        Ok(GuestStream { handle, events })
+    }
+
+    /// Writes a session-level request to `computer_id`'s guest link.
+    pub async fn send_request(
+        &self,
+        computer_id: ComputerId,
+        request: GuestRequest,
+    ) -> Result<(), GuestError> {
+        let link = self.link(computer_id).await?;
+        link.send_request(request).await
+    }
+
+    /// Drops the guest link for `computer_id`, closing all its streams.
+    pub async fn close(&self, computer_id: ComputerId) {
+        let slot = {
+            let slots = self.slots.lock().expect("guest slots mutex poisoned");
+            slots.get(&computer_id).cloned()
+        };
+        let Some(slot) = slot else {
+            return;
+        };
+        let link = slot.link.lock().await.take();
+        if let Some(link) = link {
+            link.shutdown("computer closed");
+        }
+    }
+
+    async fn link(&self, computer_id: ComputerId) -> Result<Arc<Link>, GuestError> {
+        let slot = {
+            let mut slots = self.slots.lock().expect("guest slots mutex poisoned");
+            Arc::clone(slots.entry(computer_id).or_insert_with(|| {
+                Arc::new(ComputerSlot {
+                    link: tokio::sync::Mutex::new(None),
+                })
+            }))
+        };
+        let mut guard = slot.link.lock().await;
+        if let Some(link) = guard.as_ref()
+            && !link.is_closed()
+        {
+            return Ok(Arc::clone(link));
+        }
+        *guard = None;
+        let link = self.connect(computer_id).await?;
+        *guard = Some(Arc::clone(&link));
+        Ok(link)
+    }
+
+    async fn connect(&self, computer_id: ComputerId) -> Result<Arc<Link>, GuestError> {
+        let stream = self.backend.connect_guest(computer_id).await?;
+        let mut link = NodeSide::new(stream);
+        link.send(&GuestRequest::Hello {
+            protocol_version: PROTOCOL_VERSION,
+        })
+        .await
+        .map_err(|error| GuestError::Protocol(format!("failed to send hello: {error}")))?;
+        match link
+            .recv()
+            .await
+            .map_err(|error| GuestError::Protocol(format!("failed to read hello: {error}")))?
+        {
+            Some(Incoming::Message(GuestResponse::Hello {
+                protocol_version, ..
+            })) => {
+                if protocol_version != PROTOCOL_VERSION {
+                    return Err(GuestError::Protocol(format!(
+                        "protocol version mismatch: guest speaks {protocol_version}, node speaks {PROTOCOL_VERSION}"
+                    )));
+                }
+            }
+            Some(Incoming::Message(other)) => {
+                return Err(GuestError::Protocol(format!(
+                    "expected hello response, got {other:?}"
+                )));
+            }
+            Some(Incoming::Data { .. }) => {
+                return Err(GuestError::Protocol(
+                    "expected hello response, got stream data".to_owned(),
+                ));
+            }
+            None => {
+                return Err(GuestError::Closed(
+                    "guest closed before hello response".to_owned(),
+                ));
+            }
+        }
+        let (sink, reader) = link.split();
+        let (out_tx, out_rx) = mpsc::channel::<LinkOut>(LINK_CHANNEL_CAPACITY);
+        let inner = Arc::new(LinkInner {
+            computer_id,
+            cancel: CancellationToken::new(),
+            state: Mutex::new(LinkStreams {
+                next_stream_id: INITIAL_STREAM_ID,
+                streams: HashMap::new(),
+            }),
+            updates: self.updates.clone(),
+        });
+        let writer_inner = Arc::clone(&inner);
+        let writer = tokio::spawn(async move {
+            writer_task(writer_inner, sink, out_rx).await;
+        });
+        let reader_inner = Arc::clone(&inner);
+        let reader = tokio::spawn(async move {
+            reader_task(reader_inner, reader).await;
+        });
+        Ok(Arc::new(Link {
+            inner,
+            out_tx,
+            tasks: Mutex::new(vec![writer, reader]),
+        }))
+    }
+}
+
+async fn send_request(
+    inner: &LinkInner,
+    out_tx: &mpsc::Sender<LinkOut>,
+    request: GuestRequest,
+) -> Result<(), GuestError> {
+    if inner.cancel.is_cancelled() {
+        return Err(GuestError::Closed("guest link is closed".to_owned()));
+    }
+    let (done_tx, done_rx) = oneshot::channel();
+    out_tx
+        .send(LinkOut::Message {
+            request,
+            done: Some(done_tx),
+        })
+        .await
+        .map_err(|_| GuestError::Closed("guest link writer stopped".to_owned()))?;
+    match done_rx.await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(message)) => Err(GuestError::Closed(message)),
+        Err(_) => Err(GuestError::Closed("guest link writer stopped".to_owned())),
+    }
+}
+
+async fn send_data(
+    inner: &LinkInner,
+    out_tx: &mpsc::Sender<LinkOut>,
+    stream_id: u32,
+    data: Bytes,
+) -> Result<(), GuestError> {
+    if inner.cancel.is_cancelled() {
+        return Err(GuestError::Closed("guest link is closed".to_owned()));
+    }
+    out_tx
+        .send(LinkOut::Data { stream_id, data })
+        .await
+        .map_err(|_| GuestError::Closed("guest link writer stopped".to_owned()))
+}
+
+fn fail_link(inner: &LinkInner, reason: &str) {
+    inner.cancel.cancel();
+    inner.fail_streams(reason);
+}
+
+async fn writer_task(
+    inner: Arc<LinkInner>,
+    mut sink: NodeSink,
+    mut out_rx: mpsc::Receiver<LinkOut>,
+) {
+    loop {
+        let item = tokio::select! {
+            _ = inner.cancel.cancelled() => break,
+            item = out_rx.recv() => item,
+        };
+        let Some(item) = item else {
+            fail_link(&inner, "guest link closed");
+            break;
+        };
+        match item {
+            LinkOut::Message { request, done } => {
+                let result = tokio::select! {
+                    _ = inner.cancel.cancelled() => Err("guest link closed".to_owned()),
+                    result = sink.send(&request) => result.map_err(|error| error.to_string()),
+                };
+                match result {
+                    Ok(()) => {
+                        if let Some(done) = done {
+                            let _ = done.send(Ok(()));
+                        }
+                    }
+                    Err(error) => {
+                        if let Some(done) = done {
+                            let _ = done.send(Err(error.clone()));
+                        }
+                        if !inner.cancel.is_cancelled() {
+                            tracing::warn!(
+                                computer_id = %inner.computer_id,
+                                error = %error,
+                                "guest link write failed"
+                            );
+                            fail_link(&inner, &format!("guest link write failed: {error}"));
+                        }
+                        break;
+                    }
+                }
+            }
+            LinkOut::Data { stream_id, data } => {
+                let result = tokio::select! {
+                    _ = inner.cancel.cancelled() => break,
+                    result = sink.send_data(stream_id, data) => result,
+                };
+                if let Err(error) = result {
+                    tracing::warn!(
+                        computer_id = %inner.computer_id,
+                        error = %error,
+                        "guest link data write failed"
+                    );
+                    fail_link(&inner, &format!("guest link write failed: {error}"));
+                    break;
+                }
+            }
+        }
+    }
+}
+
+async fn reader_task(inner: Arc<LinkInner>, mut stream: NodeStream) {
+    loop {
+        let incoming = tokio::select! {
+            _ = inner.cancel.cancelled() => break,
+            incoming = stream.recv() => incoming,
+        };
+        match incoming {
+            Ok(Some(Incoming::Data { stream_id, data })) => {
+                let tx = {
+                    let state = inner.state.lock().expect("link streams mutex poisoned");
+                    state.streams.get(&stream_id).cloned()
+                };
+                let Some(tx) = tx else {
+                    continue;
+                };
+                let result = tokio::select! {
+                    _ = inner.cancel.cancelled() => break,
+                    result = tx.send(StreamEvent::Data(data)) => result,
+                };
+                if result.is_err() {
+                    let mut state = inner.state.lock().expect("link streams mutex poisoned");
+                    state.streams.remove(&stream_id);
+                }
+            }
+            Ok(Some(Incoming::Message(message))) => match message {
+                GuestResponse::Hello { .. } => {}
+                GuestResponse::Exited { stream_id, code } => {
+                    let tx = take_stream_pair(&inner, stream_id);
+                    if let Some(tx) = tx {
+                        let _ = tokio::select! {
+                            _ = inner.cancel.cancelled() => break,
+                            result = tx.send(StreamEvent::Exited { code }) => result,
+                        };
+                    }
+                }
+                GuestResponse::StreamError { stream_id, message } => {
+                    let tx = take_stream_pair(&inner, stream_id);
+                    if let Some(tx) = tx {
+                        let _ = tokio::select! {
+                            _ = inner.cancel.cancelled() => break,
+                            result = tx.send(StreamEvent::Error(message)) => result,
+                        };
+                    }
+                }
+                GuestResponse::SessionEvents {
+                    session_id,
+                    first_local_seq,
+                    events,
+                } => {
+                    let update = GuestUpdate::SessionEvents {
+                        session_id,
+                        first_local_seq,
+                        events,
+                    };
+                    let result = tokio::select! {
+                        _ = inner.cancel.cancelled() => break,
+                        result = inner.updates.send(update) => result,
+                    };
+                    if result.is_err() {
+                        fail_link(&inner, "guest update channel closed");
+                        break;
+                    }
+                }
+                GuestResponse::SessionLive { session_id, event } => {
+                    // Live events may be dropped: never block the link on them.
+                    let _ = inner
+                        .updates
+                        .try_send(GuestUpdate::SessionLive { session_id, event });
+                }
+                GuestResponse::SessionError {
+                    session_id,
+                    message,
+                } => {
+                    let update = GuestUpdate::SessionError {
+                        session_id,
+                        message,
+                    };
+                    let result = tokio::select! {
+                        _ = inner.cancel.cancelled() => break,
+                        result = inner.updates.send(update) => result,
+                    };
+                    if result.is_err() {
+                        fail_link(&inner, "guest update channel closed");
+                        break;
+                    }
+                }
+            },
+            Ok(None) => {
+                fail_link(&inner, "guest link closed");
+                break;
+            }
+            Err(error) => {
+                tracing::warn!(
+                    computer_id = %inner.computer_id,
+                    error = %error,
+                    "guest link read failed"
+                );
+                fail_link(&inner, &format!("guest link read failed: {error}"));
+                break;
+            }
+        }
+    }
+}
+
+fn take_stream_pair(inner: &LinkInner, stream_id: u32) -> Option<mpsc::Sender<StreamEvent>> {
+    let mut state = inner.state.lock().expect("link streams mutex poisoned");
+    if stream_id.is_multiple_of(2) {
+        let tx = state.streams.remove(&stream_id);
+        state.streams.remove(&(stream_id + 1));
+        tx
+    } else {
+        let tx = state.streams.remove(&stream_id);
+        state.streams.remove(&(stream_id - 1));
+        tx
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{sync::Arc, time::Duration};
+
+    use sf_compute::{ComputeBackend, fake::FakeBackend};
+    use sf_core::{
+        compute::{BootSource, ComputerSpec, EgressPolicy, IsolationLevel, Resources, Retention},
+        ids::{ComputerId, SessionId},
+        session::NewSessionEvent,
+    };
+    use sf_proto::{
+        PROTOCOL_VERSION,
+        codec::{GuestSide, Incoming},
+        guest::{GuestRequest, GuestResponse},
+        node::{Command, CommandOutcome, ErrorCode, NodeMessage},
+    };
+    use tokio::sync::mpsc;
+
+    use super::*;
+    use crate::{dispatch::Dispatcher, link::guest_update_to_message};
+
+    const TEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+    fn spec() -> ComputerSpec {
+        ComputerSpec {
+            boot: BootSource::Oci {
+                reference: "ghcr.io/acme/dev".to_owned(),
+                digest: "sha256:abc".to_owned(),
+            },
+            resources: Resources {
+                vcpus: 1,
+                memory_mib: 512,
+                disk_gib: 1,
+            },
+            retention: Retention::Ephemeral { ttl_secs: 60 },
+            egress: EgressPolicy::default(),
+            env: Default::default(),
+            min_isolation: IsolationLevel::Container,
+            arch: None,
+            node_selector: Default::default(),
+        }
+    }
+
+    fn sample_event() -> NewSessionEvent {
+        serde_json::from_value(serde_json::json!({
+            "ts": "1970-01-01T00:00:00Z",
+            "type": "run.started"
+        }))
+        .expect("valid event json")
+    }
+
+    fn guest_backend<F>(handler: F) -> Arc<FakeBackend>
+    where
+        F: Fn(ComputerId, tokio::io::DuplexStream) + Send + Sync + 'static,
+    {
+        Arc::new(FakeBackend::new(
+            FakeBackend::default_capabilities(),
+            Arc::new(handler),
+        ))
+    }
+
+    async fn running_computer(backend: &FakeBackend) -> ComputerId {
+        let id = ComputerId::new();
+        backend.create(id, spec()).await.expect("create");
+        backend.start(id).await.expect("start");
+        id
+    }
+
+    #[tokio::test]
+    async fn session_events_become_node_message_and_events_ack_reaches_guest() {
+        tokio::time::timeout(TEST_TIMEOUT, async {
+            let session_id = SessionId::new();
+            let event = sample_event();
+            let (ack_tx, mut ack_rx) = mpsc::unbounded_channel();
+            let backend = guest_backend(move |_id, stream| {
+                let ack_tx = ack_tx.clone();
+                let event = event.clone();
+                tokio::spawn(async move {
+                    let mut guest = GuestSide::new(stream);
+                    loop {
+                        match guest.recv().await {
+                            Ok(Some(Incoming::Message(GuestRequest::Hello { .. }))) => {
+                                guest
+                                    .send(&GuestResponse::Hello {
+                                        protocol_version: PROTOCOL_VERSION,
+                                        agent_version: "test".to_owned(),
+                                    })
+                                    .await
+                                    .expect("send hello");
+                            }
+                            Ok(Some(Incoming::Message(GuestRequest::SessionStart {
+                                session_id,
+                                ..
+                            }))) => {
+                                guest
+                                    .send(&GuestResponse::SessionEvents {
+                                        session_id,
+                                        first_local_seq: 5,
+                                        events: vec![event.clone()],
+                                    })
+                                    .await
+                                    .expect("send events");
+                            }
+                            Ok(Some(Incoming::Message(GuestRequest::EventsAck {
+                                session_id,
+                                local_seq,
+                            }))) => {
+                                let _ = ack_tx.send((session_id, local_seq));
+                            }
+                            Ok(Some(_)) => {}
+                            Ok(None) | Err(_) => break,
+                        }
+                    }
+                });
+            });
+            let computer_id = running_computer(&backend).await;
+            let (updates_tx, mut updates_rx) = mpsc::channel(8);
+            let guests = Arc::new(GuestConnections::new(backend.clone(), updates_tx));
+            let dispatcher = Dispatcher::new(backend.clone(), Arc::clone(&guests));
+
+            let outcome = dispatcher
+                .handle(
+                    1,
+                    Command::StartSession {
+                        computer_id,
+                        session_id,
+                        agent: "opencode".to_owned(),
+                        model: "openai/gpt".to_owned(),
+                        gateway_url: "http://gateway".to_owned(),
+                        gateway_token: "token".to_owned(),
+                        cwd: "/workspace".to_owned(),
+                    },
+                )
+                .await;
+            assert_eq!(outcome, CommandOutcome::Ok);
+
+            let update = tokio::time::timeout(Duration::from_secs(5), updates_rx.recv())
+                .await
+                .expect("update timeout")
+                .expect("update channel");
+            assert_eq!(
+                update,
+                GuestUpdate::SessionEvents {
+                    session_id,
+                    first_local_seq: 5,
+                    events: vec![sample_event()],
+                }
+            );
+            let message = guest_update_to_message(update).expect("node message");
+            assert_eq!(
+                message,
+                NodeMessage::SessionEvents {
+                    session_id,
+                    first_local_seq: 5,
+                    events: vec![sample_event()],
+                }
+            );
+
+            dispatcher
+                .events_ack(session_id, 5)
+                .await
+                .expect("send events ack");
+            let ack = tokio::time::timeout(Duration::from_secs(5), ack_rx.recv())
+                .await
+                .expect("ack timeout")
+                .expect("ack channel");
+            assert_eq!(ack, (session_id, 5));
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[tokio::test]
+    async fn stream_ids_are_not_reused_on_the_same_link() {
+        tokio::time::timeout(TEST_TIMEOUT, async {
+            let (ids_tx, mut ids_rx) = mpsc::unbounded_channel();
+            let backend = guest_backend(move |_id, stream| {
+                let ids_tx = ids_tx.clone();
+                tokio::spawn(async move {
+                    let mut guest = GuestSide::new(stream);
+                    loop {
+                        match guest.recv().await {
+                            Ok(Some(Incoming::Message(GuestRequest::Hello { .. }))) => {
+                                guest
+                                    .send(&GuestResponse::Hello {
+                                        protocol_version: PROTOCOL_VERSION,
+                                        agent_version: "test".to_owned(),
+                                    })
+                                    .await
+                                    .expect("send hello");
+                            }
+                            Ok(Some(Incoming::Message(GuestRequest::Exec {
+                                stream_id, ..
+                            }))) => {
+                                let _ = ids_tx.send(stream_id);
+                                guest
+                                    .send(&GuestResponse::Exited { stream_id, code: 0 })
+                                    .await
+                                    .expect("send exited");
+                            }
+                            Ok(Some(_)) => {}
+                            Ok(None) | Err(_) => break,
+                        }
+                    }
+                });
+            });
+            let computer_id = running_computer(&backend).await;
+            let (updates_tx, _updates_rx) = mpsc::channel(8);
+            let guests = GuestConnections::new(backend.clone(), updates_tx);
+
+            let mut first = guests
+                .exec(computer_id, vec!["true".into()], None, None)
+                .await
+                .expect("first exec");
+            assert_eq!(first.stream_id(), 2);
+            assert_eq!(first.recv().await, Some(StreamEvent::Exited { code: 0 }));
+            first.forget();
+
+            let mut second = guests
+                .exec(
+                    computer_id,
+                    vec!["true".into()],
+                    None,
+                    Some(TerminalSize { cols: 80, rows: 24 }),
+                )
+                .await
+                .expect("second exec");
+            assert_eq!(second.stream_id(), 4);
+            assert_eq!(second.recv().await, Some(StreamEvent::Exited { code: 0 }));
+            second.forget();
+
+            let first_id = tokio::time::timeout(Duration::from_secs(5), ids_rx.recv())
+                .await
+                .expect("first id timeout")
+                .expect("first id");
+            let second_id = tokio::time::timeout(Duration::from_secs(5), ids_rx.recv())
+                .await
+                .expect("second id timeout")
+                .expect("second id");
+            assert_eq!((first_id, second_id), (2, 4));
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[tokio::test]
+    async fn prompt_for_unknown_session_is_not_found() {
+        tokio::time::timeout(TEST_TIMEOUT, async {
+            let backend = guest_backend(|_id, stream| drop(stream));
+            let (updates_tx, _updates_rx) = mpsc::channel(8);
+            let guests = Arc::new(GuestConnections::new(backend.clone(), updates_tx));
+            let dispatcher = Dispatcher::new(backend, guests);
+            let outcome = dispatcher
+                .handle(
+                    1,
+                    Command::Prompt {
+                        session_id: SessionId::new(),
+                        run_id: sf_core::ids::RunId::new(),
+                        text: "hello".to_owned(),
+                    },
+                )
+                .await;
+            match outcome {
+                CommandOutcome::Error { code, .. } => assert_eq!(code, ErrorCode::NotFound),
+                other => panic!("expected not found, got {other:?}"),
+            }
+        })
+        .await
+        .expect("test timed out");
+    }
+}

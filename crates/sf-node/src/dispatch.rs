@@ -6,17 +6,23 @@ use std::{
 };
 
 use sf_compute::{BackendError, ComputeBackend};
-use sf_core::ids::ComputerId;
-use sf_proto::node::{Command, CommandOutcome, ErrorCode};
+use sf_core::ids::{ComputerId, SessionId};
+use sf_proto::{
+    guest::GuestRequest,
+    node::{Command, CommandOutcome, ErrorCode},
+};
+
+use crate::guest::{GuestConnections, GuestError};
 
 const MAX_CACHED_COMMANDS: usize = 1024;
-const SESSIONS_UNSUPPORTED: &str = "sessions are not supported by this node agent build";
 
 /// Executes commands against a compute backend, caching outcomes by command id.
 pub struct Dispatcher {
     backend: Arc<dyn ComputeBackend>,
+    guests: Arc<GuestConnections>,
     cache: Mutex<CommandCache>,
     computer_locks: Mutex<HashMap<ComputerId, Arc<tokio::sync::Mutex<()>>>>,
+    sessions: Mutex<HashMap<SessionId, ComputerId>>,
 }
 
 struct CommandCache {
@@ -25,16 +31,54 @@ struct CommandCache {
 }
 
 impl Dispatcher {
-    /// Creates a dispatcher backed by `backend`.
-    pub fn new(backend: Arc<dyn ComputeBackend>) -> Self {
+    /// Creates a dispatcher backed by `backend` and `guests`.
+    pub fn new(backend: Arc<dyn ComputeBackend>, guests: Arc<GuestConnections>) -> Self {
         Self {
             backend,
+            guests,
             cache: Mutex::new(CommandCache {
                 order: VecDeque::new(),
                 outcomes: HashMap::new(),
             }),
             computer_locks: Mutex::new(HashMap::new()),
+            sessions: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Sends an events acknowledgement to the session's computer.
+    pub async fn events_ack(
+        &self,
+        session_id: SessionId,
+        local_seq: u64,
+    ) -> Result<(), GuestError> {
+        let Some(computer_id) = self.session_computer(session_id) else {
+            tracing::debug!(session_id = %session_id, "events ack for unknown session");
+            return Ok(());
+        };
+        self.guests
+            .send_request(
+                computer_id,
+                GuestRequest::EventsAck {
+                    session_id,
+                    local_seq,
+                },
+            )
+            .await
+    }
+
+    fn session_computer(&self, session_id: SessionId) -> Option<ComputerId> {
+        self.sessions
+            .lock()
+            .expect("session map mutex poisoned")
+            .get(&session_id)
+            .copied()
+    }
+
+    fn remember_session(&self, session_id: SessionId, computer_id: ComputerId) {
+        self.sessions
+            .lock()
+            .expect("session map mutex poisoned")
+            .insert(session_id, computer_id);
     }
 
     /// Handles one command, returning the cached outcome when `command_id` repeats.
@@ -119,10 +163,18 @@ impl Dispatcher {
                 unit_outcome(self.backend.start(computer_id).await)
             }
             Command::StopComputer { computer_id, mode } => {
-                unit_outcome(self.backend.stop(computer_id, mode).await)
+                let outcome = unit_outcome(self.backend.stop(computer_id, mode).await);
+                if matches!(outcome, CommandOutcome::Ok) {
+                    self.guests.close(computer_id).await;
+                }
+                outcome
             }
             Command::DestroyComputer { computer_id } => {
-                unit_outcome(self.backend.destroy(computer_id).await)
+                let outcome = unit_outcome(self.backend.destroy(computer_id).await);
+                if matches!(outcome, CommandOutcome::Ok) {
+                    self.guests.close(computer_id).await;
+                }
+                outcome
             }
             Command::SnapshotComputer {
                 computer_id,
@@ -136,13 +188,82 @@ impl Dispatcher {
                 Ok(info) => CommandOutcome::Snapshot(info),
                 Err(error) => error_outcome(error),
             },
-            Command::StartSession { .. }
-            | Command::Prompt { .. }
-            | Command::CancelRun { .. }
-            | Command::RespondApproval { .. } => CommandOutcome::Error {
-                code: ErrorCode::Unsupported,
-                message: SESSIONS_UNSUPPORTED.to_owned(),
-            },
+            Command::StartSession {
+                computer_id,
+                session_id,
+                agent,
+                model,
+                gateway_url,
+                gateway_token,
+                cwd,
+            } => {
+                let request = GuestRequest::SessionStart {
+                    session_id,
+                    agent,
+                    model,
+                    gateway_url,
+                    gateway_token,
+                    cwd,
+                };
+                match self.guests.send_request(computer_id, request).await {
+                    Ok(()) => {
+                        self.remember_session(session_id, computer_id);
+                        CommandOutcome::Ok
+                    }
+                    Err(error) => guest_error_outcome(error),
+                }
+            }
+            Command::Prompt {
+                session_id,
+                run_id,
+                text,
+            } => {
+                self.send_session_request(
+                    session_id,
+                    GuestRequest::SessionPrompt {
+                        session_id,
+                        run_id,
+                        text,
+                    },
+                )
+                .await
+            }
+            Command::CancelRun { session_id } => {
+                self.send_session_request(session_id, GuestRequest::SessionCancel { session_id })
+                    .await
+            }
+            Command::RespondApproval {
+                session_id,
+                approval_id,
+                allowed,
+            } => {
+                self.send_session_request(
+                    session_id,
+                    GuestRequest::ApprovalRespond {
+                        session_id,
+                        approval_id,
+                        allowed,
+                    },
+                )
+                .await
+            }
+        }
+    }
+
+    async fn send_session_request(
+        &self,
+        session_id: SessionId,
+        request: GuestRequest,
+    ) -> CommandOutcome {
+        let Some(computer_id) = self.session_computer(session_id) else {
+            return CommandOutcome::Error {
+                code: ErrorCode::NotFound,
+                message: "unknown session".to_owned(),
+            };
+        };
+        match self.guests.send_request(computer_id, request).await {
+            Ok(()) => CommandOutcome::Ok,
+            Err(error) => guest_error_outcome(error),
         }
     }
 }
@@ -184,9 +305,21 @@ fn error_outcome(error: BackendError) -> CommandOutcome {
     }
 }
 
+fn guest_error_outcome(error: GuestError) -> CommandOutcome {
+    match error {
+        GuestError::Backend(error) => error_outcome(error),
+        other => CommandOutcome::Error {
+            code: ErrorCode::Internal,
+            message: other.to_string(),
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+
+    use std::time::Duration;
 
     use sf_compute::fake::FakeBackend;
     use sf_core::{
@@ -196,9 +329,16 @@ mod tests {
         },
         ids::{ApprovalId, ComputerId, RunId, SessionId, SnapshotId},
     };
-    use sf_proto::node::CommandOutcome;
+    use sf_proto::{
+        PROTOCOL_VERSION,
+        codec::{GuestSide, Incoming},
+        guest::{GuestRequest, GuestResponse},
+        node::CommandOutcome,
+    };
+    use tokio::sync::mpsc;
 
     use super::*;
+    use crate::guest::GuestConnections;
 
     fn spec() -> ComputerSpec {
         ComputerSpec {
@@ -228,7 +368,10 @@ mod tests {
     }
 
     fn new_dispatcher(backend: Arc<FakeBackend>) -> Dispatcher {
-        Dispatcher::new(backend)
+        let (updates_tx, mut updates_rx) = mpsc::channel(16);
+        tokio::spawn(async move { while updates_rx.recv().await.is_some() {} });
+        let guests = Arc::new(GuestConnections::new(backend.clone(), updates_tx));
+        Dispatcher::new(backend, guests)
     }
 
     fn assert_error_code(outcome: CommandOutcome, expected: ErrorCode) -> String {
@@ -471,41 +614,162 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn session_commands_are_unsupported() {
-        let dispatcher = new_dispatcher(backend());
-        let session_id = SessionId::new();
-        let commands = [
-            Command::StartSession {
-                computer_id: ComputerId::new(),
-                session_id,
-                agent: "opencode".to_owned(),
-                model: "openai/gpt".to_owned(),
-                gateway_url: "http://gateway".to_owned(),
-                gateway_token: "token".to_owned(),
-                cwd: "/workspace".to_owned(),
-            },
-            Command::Prompt {
-                session_id,
-                run_id: RunId::new(),
-                text: "hello".to_owned(),
-            },
-            Command::CancelRun { session_id },
-            Command::RespondApproval {
-                session_id,
-                approval_id: ApprovalId::new(),
-                allowed: true,
-            },
-        ];
+    async fn session_commands_for_unknown_session_return_not_found() {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let dispatcher = new_dispatcher(backend());
+            let session_id = SessionId::new();
+            let commands = [
+                Command::Prompt {
+                    session_id,
+                    run_id: RunId::new(),
+                    text: "hello".to_owned(),
+                },
+                Command::CancelRun { session_id },
+                Command::RespondApproval {
+                    session_id,
+                    approval_id: ApprovalId::new(),
+                    allowed: true,
+                },
+            ];
 
-        for (index, command) in commands.into_iter().enumerate() {
-            let outcome = dispatcher.handle(index as u64 + 1, command).await;
-            assert_eq!(
-                outcome,
-                CommandOutcome::Error {
-                    code: ErrorCode::Unsupported,
-                    message: "sessions are not supported by this node agent build".to_owned(),
+            for (index, command) in commands.into_iter().enumerate() {
+                let outcome = dispatcher.handle(index as u64 + 1, command).await;
+                match outcome {
+                    CommandOutcome::Error { code, .. } => assert_eq!(code, ErrorCode::NotFound),
+                    other => panic!("expected not found, got {other:?}"),
                 }
+            }
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[tokio::test]
+    async fn session_commands_are_forwarded_to_the_guest() {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let (request_tx, mut request_rx) = mpsc::unbounded_channel();
+            let fake = Arc::new(FakeBackend::new(
+                FakeBackend::default_capabilities(),
+                Arc::new(move |_id, stream| {
+                    let request_tx = request_tx.clone();
+                    tokio::spawn(async move {
+                        let mut guest = GuestSide::new(stream);
+                        loop {
+                            match guest.recv().await {
+                                Ok(Some(Incoming::Message(GuestRequest::Hello { .. }))) => {
+                                    guest
+                                        .send(&GuestResponse::Hello {
+                                            protocol_version: PROTOCOL_VERSION,
+                                            agent_version: "test".to_owned(),
+                                        })
+                                        .await
+                                        .expect("send hello");
+                                }
+                                Ok(Some(Incoming::Message(request))) => {
+                                    let _ = request_tx.send(request);
+                                }
+                                Ok(Some(Incoming::Data { .. })) => {}
+                                Ok(None) | Err(_) => break,
+                            }
+                        }
+                    });
+                }),
+            ));
+            let (updates_tx, mut updates_rx) = mpsc::channel(16);
+            tokio::spawn(async move { while updates_rx.recv().await.is_some() {} });
+            let guests = Arc::new(GuestConnections::new(fake.clone(), updates_tx));
+            let dispatcher = Dispatcher::new(fake.clone(), guests);
+            let computer_id = ComputerId::new();
+            fake.create(computer_id, spec()).await.expect("create");
+            fake.start(computer_id).await.expect("start");
+            let session_id = SessionId::new();
+
+            assert_eq!(
+                dispatcher
+                    .handle(
+                        1,
+                        Command::StartSession {
+                            computer_id,
+                            session_id,
+                            agent: "opencode".to_owned(),
+                            model: "openai/gpt".to_owned(),
+                            gateway_url: "http://gateway".to_owned(),
+                            gateway_token: "token".to_owned(),
+                            cwd: "/workspace".to_owned(),
+                        },
+                    )
+                    .await,
+                CommandOutcome::Ok
             );
-        }
+            let run_id = RunId::new();
+            let approval_id = ApprovalId::new();
+            assert_eq!(
+                dispatcher
+                    .handle(
+                        2,
+                        Command::Prompt {
+                            session_id,
+                            run_id,
+                            text: "hello".to_owned(),
+                        },
+                    )
+                    .await,
+                CommandOutcome::Ok
+            );
+            assert_eq!(
+                dispatcher
+                    .handle(3, Command::CancelRun { session_id })
+                    .await,
+                CommandOutcome::Ok
+            );
+            assert_eq!(
+                dispatcher
+                    .handle(
+                        4,
+                        Command::RespondApproval {
+                            session_id,
+                            approval_id,
+                            allowed: true,
+                        },
+                    )
+                    .await,
+                CommandOutcome::Ok
+            );
+
+            let mut requests = Vec::new();
+            for _ in 0..4 {
+                let request = tokio::time::timeout(Duration::from_secs(5), request_rx.recv())
+                    .await
+                    .expect("request timeout")
+                    .expect("request channel");
+                requests.push(request);
+            }
+            assert_eq!(
+                requests,
+                vec![
+                    GuestRequest::SessionStart {
+                        session_id,
+                        agent: "opencode".to_owned(),
+                        model: "openai/gpt".to_owned(),
+                        gateway_url: "http://gateway".to_owned(),
+                        gateway_token: "token".to_owned(),
+                        cwd: "/workspace".to_owned(),
+                    },
+                    GuestRequest::SessionPrompt {
+                        session_id,
+                        run_id,
+                        text: "hello".to_owned(),
+                    },
+                    GuestRequest::SessionCancel { session_id },
+                    GuestRequest::ApprovalRespond {
+                        session_id,
+                        approval_id,
+                        allowed: true,
+                    },
+                ]
+            );
+        })
+        .await
+        .expect("test timed out");
     }
 }
