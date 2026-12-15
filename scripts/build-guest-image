@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+# Builds a development guest image for the Firecracker backend:
+#   .sf/guest/vmlinux      guest kernel (Firecracker's CI kernel, x86_64)
+#   .sf/guest/rootfs.ext4  root filesystem: static busybox + sf-guest as init
+#
+# This is a development image, not the product's default environment: it has
+# no package manager, no agent harness and no network setup. Run inside
+# `nix develop` (needs mkfs.ext4, cargo, nix).
+set -euo pipefail
+
+root="$(cd "$(dirname "$0")/.." && pwd)"
+out="$root/.sf/guest"
+kernel_url="https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/v1.15/x86_64/vmlinux-6.1.155"
+kernel_sha256="e20e46d0c36c55c0d1014eb20576171b3f3d922260d9f792017aeff53af3d4f2"
+size="${SF_GUEST_ROOTFS_SIZE:-512M}"
+
+if [ "$(uname -m)" != "x86_64" ]; then
+  echo "build-guest-image: only x86_64 is supported so far" >&2
+  exit 1
+fi
+
+mkdir -p "$out"
+
+if [ ! -f "$out/vmlinux" ]; then
+  echo "fetching guest kernel"
+  curl -fsSL -o "$out/vmlinux.tmp" "$kernel_url"
+  echo "$kernel_sha256  $out/vmlinux.tmp" | sha256sum -c - >/dev/null
+  mv "$out/vmlinux.tmp" "$out/vmlinux"
+fi
+
+echo "building sf-guest"
+cargo build --quiet --release -p sf-guest --manifest-path "$root/Cargo.toml"
+guest_bin="$root/target/release/sf-guest"
+
+busybox="$(nix build nixpkgs#pkgsStatic.busybox --no-link --print-out-paths)"
+
+stage="$(mktemp -d "$out/stage.XXXXXX")"
+trap 'chmod -R u+w "$stage" 2>/dev/null; rm -rf "$stage"' EXIT
+
+mkdir -p "$stage"/{bin,dev,proc,sys,tmp,run,etc,root,usr/bin,workspace}
+install -m 0755 "$busybox/bin/busybox" "$stage/bin/busybox"
+for applet in $("$busybox/bin/busybox" --list); do
+  [ -e "$stage/bin/$applet" ] || ln -s busybox "$stage/bin/$applet"
+done
+install -m 0755 "$guest_bin" "$stage/usr/bin/sf-guest"
+
+# sf-guest is dynamically linked against libraries in the Nix store; copy each
+# one to the same path inside the image.
+ldd "$guest_bin" | grep -o '/nix/store/[^ ]*' | sort -u | while read -r lib; do
+  real="$(readlink -f "$lib")"
+  mkdir -p "$stage$(dirname "$real")" "$stage$(dirname "$lib")"
+  [ -e "$stage$real" ] || install -m 0755 "$real" "$stage$real"
+  [ "$lib" = "$real" ] || [ -e "$stage$lib" ] || ln -s "$real" "$stage$lib"
+done
+
+cat > "$stage/etc/passwd" <<'PASSWD'
+root:x:0:0:root:/root:/bin/sh
+PASSWD
+
+cat > "$stage/init" <<'INIT'
+#!/bin/sh
+export PATH=/bin:/usr/bin
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev 2>/dev/null
+mkdir -p /dev/pts /dev/shm
+mount -t devpts devpts /dev/pts
+mount -t tmpfs tmpfs /tmp
+mount -t tmpfs tmpfs /run
+hostname computer
+ip link set lo up
+export HOME=/root
+cd /workspace
+echo "sf: starting guest agent"
+exec /usr/bin/sf-guest --listen vsock:52
+INIT
+chmod 0755 "$stage/init"
+
+rm -f "$out/rootfs.ext4.tmp"
+mkfs.ext4 -q -d "$stage" -L sfroot "$out/rootfs.ext4.tmp" "$size"
+mv "$out/rootfs.ext4.tmp" "$out/rootfs.ext4"
+
+echo "kernel: $out/vmlinux"
+echo "rootfs: $out/rootfs.ext4"
