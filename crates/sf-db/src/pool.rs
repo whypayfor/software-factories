@@ -47,7 +47,8 @@ pub enum DbError {
     Migrate(#[from] sqlx::migrate::MigrateError),
 }
 
-pub(crate) fn store_error(err: sqlx::Error) -> StoreError {
+/// Maps a `sqlx` error to a [`StoreError`].
+pub fn store_error(err: sqlx::Error) -> StoreError {
     if matches!(&err, sqlx::Error::RowNotFound) {
         return StoreError::NotFound;
     }
