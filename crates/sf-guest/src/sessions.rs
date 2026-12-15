@@ -672,13 +672,23 @@ impl SessionActor {
                 }
             },
             Err(error) => {
-                self.emit_durable(
-                    Some(run.run_id),
-                    EventBody::RunFailed {
-                        error: error.to_string(),
-                    },
-                )
-                .await;
+                if is_budget_error(&error) {
+                    self.emit_durable(
+                        Some(run.run_id),
+                        EventBody::RunCompleted {
+                            stop_reason: StopReason::BudgetExhausted,
+                        },
+                    )
+                    .await;
+                } else {
+                    self.emit_durable(
+                        Some(run.run_id),
+                        EventBody::RunFailed {
+                            error: error.to_string(),
+                        },
+                    )
+                    .await;
+                }
             }
         }
     }
@@ -1026,6 +1036,16 @@ impl SessionActor {
     }
 }
 
+fn is_budget_error(error: &AcpError) -> bool {
+    match error {
+        AcpError::Rpc { message, .. } => {
+            let lower = message.to_ascii_lowercase();
+            lower.contains("budget exhausted") || lower.contains("budget_exhausted")
+        }
+        _ => false,
+    }
+}
+
 fn parse_stop_reason(value: &Value) -> Result<StopReason, String> {
     let reason = value
         .get("stopReason")
@@ -1105,4 +1125,144 @@ fn truncate_output(text: &str) -> String {
         end -= 1;
     }
     text[..end].to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        path::{Path, PathBuf},
+        time::Duration,
+    };
+
+    use sf_core::ids::{RunId, SessionId};
+    use sf_core::session::{EventBody, StopReason};
+    use sf_proto::codec::{Incoming, MAX_DATA_CHUNK, NodeSide};
+    use sf_proto::guest::{GuestRequest, GuestResponse};
+    use tokio::io::DuplexStream;
+
+    use super::*;
+
+    const TEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+    fn find_on_path(program: &str) -> Option<PathBuf> {
+        let path = std::env::var_os("PATH")?;
+        for dir in std::env::split_paths(&path) {
+            let candidate = dir.join(program);
+            if candidate.is_file() {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    if let Ok(metadata) = candidate.metadata()
+                        && metadata.permissions().mode() & 0o111 != 0
+                    {
+                        return Some(candidate);
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    return Some(candidate);
+                }
+            }
+        }
+        None
+    }
+
+    fn fake_agent_command() -> Option<Vec<String>> {
+        let python = find_on_path("python3")?;
+        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fake_agent.py");
+        Some(vec![
+            python.to_string_lossy().into_owned(),
+            script.to_string_lossy().into_owned(),
+        ])
+    }
+
+    async fn recv_message(node: &mut NodeSide<DuplexStream>) -> GuestResponse {
+        match node.recv().await.expect("recv") {
+            Some(Incoming::Message(message)) => message,
+            Some(Incoming::Data { stream_id, data }) => {
+                panic!(
+                    "expected message, got {} bytes on stream {stream_id}",
+                    data.len()
+                )
+            }
+            None => panic!("connection closed while waiting for a message"),
+        }
+    }
+
+    #[tokio::test]
+    async fn budget_exhausted_prompt_completes_run_with_budget_exhausted() {
+        let Some(command) = fake_agent_command() else {
+            return;
+        };
+        tokio::time::timeout(TEST_TIMEOUT, async {
+            let host = Arc::new(SessionHost::with_agent_commands(
+                [("opencode".to_owned(), command)].into_iter().collect(),
+            ));
+            let (node_io, guest_io) = tokio::io::duplex(MAX_DATA_CHUNK * 8);
+            let server = tokio::spawn(crate::server::serve(guest_io, host));
+            let mut node = NodeSide::new(node_io);
+            let session_id = SessionId::new();
+            node.send(&GuestRequest::SessionStart {
+                session_id,
+                agent: "opencode".into(),
+                model: "test-model".into(),
+                gateway_url: "http://127.0.0.1:8080".into(),
+                gateway_token: "secret-gateway-token".into(),
+                cwd: "/tmp".into(),
+            })
+            .await
+            .expect("send session start");
+
+            loop {
+                if let GuestResponse::SessionEvents { events, .. } = recv_message(&mut node).await
+                    && events
+                        .iter()
+                        .any(|event| matches!(event.body, EventBody::SessionStarted { .. }))
+                {
+                    break;
+                }
+            }
+
+            node.send(&GuestRequest::SessionPrompt {
+                session_id,
+                run_id: RunId::new(),
+                text: "broke".into(),
+            })
+            .await
+            .expect("send session prompt");
+
+            let terminal = loop {
+                if let GuestResponse::SessionEvents { events, .. } = recv_message(&mut node).await {
+                    let mut found = None;
+                    for event in events {
+                        if matches!(
+                            event.body,
+                            EventBody::RunCompleted { .. }
+                                | EventBody::RunFailed { .. }
+                                | EventBody::SessionEnded { .. }
+                        ) {
+                            found = Some(event.body);
+                        }
+                    }
+                    if let Some(body) = found {
+                        break body;
+                    }
+                }
+            };
+            assert_eq!(
+                terminal,
+                EventBody::RunCompleted {
+                    stop_reason: StopReason::BudgetExhausted
+                }
+            );
+
+            drop(node);
+            server
+                .await
+                .expect("serve task panicked")
+                .expect("serve returned an error");
+        })
+        .await
+        .expect("test timed out");
+    }
 }
