@@ -8,6 +8,7 @@
 //! Both links are versioned by [`PROTOCOL_VERSION`]. A peer that receives a
 //! hello with a different major version closes the connection.
 
+pub mod codec;
 pub mod frame;
 pub mod guest;
 pub mod node;
