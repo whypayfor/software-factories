@@ -1301,6 +1301,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn host_command_override_launches_the_given_agent() {
+        let Some(command) = fake_agent_command() else {
+            return;
+        };
+        let argv: Vec<String> = serde_json::from_str(&command).expect("command is a json array");
+        tokio::time::timeout(TEST_TIMEOUT, async {
+            let host = Arc::new(SessionHost::with_agent_commands(
+                [("opencode".to_owned(), argv)].into_iter().collect(),
+            ));
+            let mut client = SessionClient::new(host);
+            let session_id = SessionId::new();
+            client.start_session(session_id, "test-model").await;
+            client.prompt(session_id, RunId::new(), "hello").await;
+            client
+                .wait_for_last(|body| matches!(body, EventBody::RunCompleted { .. }))
+                .await;
+
+            assert!(client.collected.errors.is_empty());
+            let bodies = client.bodies();
+            assert!(bodies.iter().any(|body| matches!(
+                body,
+                EventBody::MessageCompleted { role: Role::Assistant, text, .. } if text == "hello world"
+            )));
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[tokio::test]
     async fn session_hello_streams_deltas_and_completes() {
         if !enter_fake_agent("server::tests::session_hello_streams_deltas_and_completes") {
             return;

@@ -1,7 +1,7 @@
 //! Session host: launches ACP agents, drives them and turns their output into session events.
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
@@ -40,6 +40,9 @@ pub(crate) struct SessionStart {
 /// Owns running sessions and their agents, shared by every guest connection.
 pub struct SessionHost {
     inner: Arc<Mutex<HostInner>>,
+    /// Agent name to command line (program then arguments), replacing the
+    /// built-in command for that agent.
+    agent_commands: Arc<BTreeMap<String, Vec<String>>>,
 }
 
 struct HostInner {
@@ -132,10 +135,21 @@ impl SessionHost {
     /// Creates a host with no running sessions.
     #[must_use]
     pub fn new() -> Self {
+        Self::with_agent_commands(BTreeMap::new())
+    }
+
+    /// Creates a host that launches the given agents with the given command
+    /// lines (program then arguments) instead of their built-in commands.
+    ///
+    /// The agent's environment (its gateway configuration) is unchanged. This
+    /// is how tests substitute a scripted agent.
+    #[must_use]
+    pub fn with_agent_commands(agent_commands: BTreeMap<String, Vec<String>>) -> Self {
         Self {
             inner: Arc::new(Mutex::new(HostInner {
                 sessions: HashMap::new(),
             })),
+            agent_commands: Arc::new(agent_commands),
         }
     }
 
@@ -212,13 +226,20 @@ impl SessionHost {
         &self,
         request: &SessionStart,
     ) -> Result<(AcpConnection, String), String> {
-        let command = agent_command(
+        let mut command = agent_command(
             &request.agent,
             &request.model,
             &request.gateway_url,
             &request.gateway_token,
         )
         .map_err(|error| error.to_string())?;
+        if let Some(argv) = self.agent_commands.get(&request.agent) {
+            let (program, args) = argv
+                .split_first()
+                .ok_or_else(|| format!("command override for agent {} is empty", request.agent))?;
+            command.program = program.clone();
+            command.args = args.to_vec();
+        }
         let connection =
             AcpConnection::spawn(&command, &request.cwd).map_err(|error| error.to_string())?;
         let client = connection.client();
