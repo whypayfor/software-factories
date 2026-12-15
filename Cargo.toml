@@ -26,6 +26,7 @@ axum = { version = "0.8.9", features = ["ws", "macros"] }
 bytes = { version = "1.12", features = ["serde"] }
 clap = { version = "4.6", features = ["derive", "env"] }
 futures = "0.3.34"
+http-body-util = "0.1"
 reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "rustls"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
@@ -35,6 +36,7 @@ time = { version = "0.3.55", features = ["serde", "formatting", "parsing", "macr
 tokio = { version = "1.54", features = ["full"] }
 tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
 tokio-util = { version = "0.7", features = ["rt", "codec", "io"] }
+tower = { version = "0.5", features = ["util"] }
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 uuid = { version = "1.29", features = ["v7", "serde"] }

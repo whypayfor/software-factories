@@ -1,1 +1,3 @@
 //! Control plane: HTTP API, scheduler, session orchestration and the node hub.
+
+pub mod http;
