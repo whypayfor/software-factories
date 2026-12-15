@@ -1038,6 +1038,39 @@ data: [DONE]\n\
     }
 
     #[tokio::test]
+    async fn request_body_larger_than_two_mebibytes_is_forwarded() {
+        let (base_url, requests) = spawn_upstream(MockResponse {
+            status: StatusCode::OK,
+            content_type: Some("application/json"),
+            body: ANTHROPIC_JSON.as_bytes().to_vec(),
+        })
+        .await;
+        let session = SessionId::new();
+        let backend = Arc::new(TestBackend::new(
+            Some(grant(session, Policy::default())),
+            Some(upstream(
+                ProviderKind::Anthropic,
+                base_url,
+                "claude-sonnet-4",
+            )),
+        ));
+        let token = token_for(session);
+        let content = "a".repeat(3 * 1024 * 1024);
+        let body = format!(
+            r#"{{"model":"anthropic/claude","max_tokens":64,"messages":[{{"role":"user","content":"{content}"}}]}}"#
+        );
+        let response = send_request(
+            gateway(Arc::clone(&backend)),
+            post_request("/anthropic/v1/messages", &[("x-api-key", &token)], &body),
+        )
+        .await;
+        let (status, _, _) = collect_response(response).await;
+        assert_eq!(status, StatusCode::OK);
+        let recorded = requests.lock().expect("requests lock");
+        assert_eq!(recorded.len(), 1);
+    }
+
+    #[tokio::test]
     async fn anthropic_non_streaming_success_rewrites_model_and_records_usage() {
         let (base_url, requests) = spawn_upstream(MockResponse {
             status: StatusCode::OK,
