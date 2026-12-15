@@ -1,0 +1,716 @@
+//! Firecracker `ComputeBackend` implementation.
+
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, MutexGuard},
+    time::Duration,
+};
+
+use async_trait::async_trait;
+use futures::{
+    StreamExt,
+    stream::{self, BoxStream},
+};
+use sf_compute::{BackendError, BackendEvent, BackendResult, ComputeBackend, GuestStream};
+use sf_core::{
+    compute::{
+        Arch, BackendCapabilities, BootSource, ComputerSpec, ComputerState, IsolationLevel,
+        SnapshotInfo, StopMode,
+    },
+    ids::{ComputerId, SnapshotId},
+};
+use sf_proto::{
+    GUEST_VSOCK_PORT, PROTOCOL_VERSION,
+    codec::{Incoming, NodeSide},
+    guest::{GuestRequest, GuestResponse},
+};
+use tokio::{
+    sync::mpsc,
+    time::{Instant, sleep},
+};
+
+use crate::{
+    api::{BootSource as ApiBootSource, Drive, FirecrackerApi, MachineConfig, Vsock},
+    vm::{VmProcess, connect_guest_stream},
+};
+
+const BOOT_ARGS: &str = "console=ttyS0 reboot=k panic=1 pci=off init=/init root=/dev/vda rw quiet";
+const API_WAIT: Duration = Duration::from_secs(5);
+const API_POLL: Duration = Duration::from_millis(20);
+const GUEST_WAIT: Duration = Duration::from_secs(10);
+const GUEST_POLL: Duration = Duration::from_millis(50);
+const SHUTDOWN_WAIT: Duration = Duration::from_secs(5);
+const GUEST_CID: u32 = 3;
+const CONSOLE_TAIL_LINES: usize = 20;
+
+/// Configuration for a Firecracker backend.
+#[derive(Debug, Clone)]
+pub struct FirecrackerConfig {
+    /// Path to the `firecracker` binary.
+    pub firecracker_bin: PathBuf,
+    /// Path to the guest kernel image.
+    pub kernel_path: PathBuf,
+    /// Path to the base root filesystem image.
+    pub rootfs_path: PathBuf,
+    /// Directory holding per-computer state.
+    pub state_dir: PathBuf,
+}
+
+/// A `ComputeBackend` that runs each computer as a Firecracker microVM.
+pub struct FirecrackerBackend {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    capabilities: BackendCapabilities,
+    config: FirecrackerConfig,
+    event_tx: mpsc::UnboundedSender<BackendEvent>,
+    state: Mutex<State>,
+}
+
+struct State {
+    computers: HashMap<ComputerId, ComputerEntry>,
+    events_rx: Option<mpsc::UnboundedReceiver<BackendEvent>>,
+}
+
+struct ComputerEntry {
+    state: ComputerState,
+    spec: ComputerSpec,
+    process: Option<VmProcess>,
+}
+
+enum StartFailure {
+    Timeout(String),
+    Other(String),
+}
+
+impl StartFailure {
+    fn into_error(self, console: String) -> BackendError {
+        match self {
+            Self::Timeout(message) => {
+                BackendError::Transient(format!("{message}; console log:\n{console}"))
+            }
+            Self::Other(message) => other(format!("{message}; console log:\n{console}")),
+        }
+    }
+}
+
+impl FirecrackerBackend {
+    /// Creates a backend after checking its configured paths exist.
+    pub fn new(config: FirecrackerConfig) -> Result<Self, BackendError> {
+        for (label, path) in [
+            ("firecracker binary", &config.firecracker_bin),
+            ("kernel", &config.kernel_path),
+            ("rootfs", &config.rootfs_path),
+        ] {
+            if !path.exists() {
+                return Err(other(format!("{label} does not exist: {}", path.display())));
+            }
+        }
+        std::fs::create_dir_all(&config.state_dir).map_err(|error| {
+            other(format!(
+                "failed to create state directory {}: {error}",
+                config.state_dir.display()
+            ))
+        })?;
+        let arch = if cfg!(target_arch = "x86_64") {
+            Arch::X86_64
+        } else {
+            Arch::Aarch64
+        };
+        let capabilities = BackendCapabilities {
+            backend: "firecracker".to_owned(),
+            isolation: IsolationLevel::MicroVm,
+            arch,
+            disk_snapshot: false,
+            memory_snapshot: false,
+            pause: true,
+            fork: false,
+            docker_in_guest: false,
+        };
+        let (event_tx, events_rx) = mpsc::unbounded_channel();
+        Ok(Self {
+            inner: Arc::new(Inner {
+                capabilities,
+                config,
+                event_tx,
+                state: Mutex::new(State {
+                    computers: HashMap::new(),
+                    events_rx: Some(events_rx),
+                }),
+            }),
+        })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.inner.state.lock().expect("state mutex poisoned")
+    }
+
+    fn dir(&self, id: ComputerId) -> PathBuf {
+        self.inner.config.state_dir.join(id.to_string())
+    }
+
+    async fn start_stopped(&self, id: ComputerId, spec: ComputerSpec) -> BackendResult<()> {
+        let dir = self.dir(id);
+        let api_sock = dir.join("api.sock");
+        let vsock_sock = dir.join("v.sock");
+        let console_path = dir.join("console.log");
+        let disk = dir.join("disk.ext4");
+        let _ = std::fs::remove_file(&api_sock);
+        let _ = std::fs::remove_file(&vsock_sock);
+
+        let id_hex = id.as_uuid().simple().to_string();
+        let args = [
+            "--api-sock".to_owned(),
+            api_sock.to_string_lossy().into_owned(),
+            "--id".to_owned(),
+            id_hex,
+        ];
+        let process =
+            match VmProcess::spawn(&self.inner.config.firecracker_bin, args, &console_path) {
+                Ok(process) => process,
+                Err(error) => {
+                    return Err(other(format!(
+                        "failed to spawn firecracker for {id}: {error}"
+                    )));
+                }
+            };
+        {
+            let mut state = self.lock();
+            let entry = state.computers.get_mut(&id).ok_or(BackendError::NotFound)?;
+            entry.state = ComputerState::Creating;
+            entry.process = Some(process.clone());
+        }
+        self.spawn_watcher(id, &process);
+        tracing::info!(computer_id = %id, pid = process.pid(), "starting firecracker");
+
+        let boot = self
+            .boot_vm(&process, &spec, &api_sock, &vsock_sock, &disk)
+            .await;
+        match boot {
+            Ok(()) => {
+                let started = {
+                    let mut state = self.lock();
+                    if let Some(entry) = state.computers.get_mut(&id)
+                        && entry
+                            .process
+                            .as_ref()
+                            .is_some_and(|p| p.token() == process.token())
+                    {
+                        entry.state = ComputerState::Running;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if started {
+                    return Ok(());
+                }
+                process.kill().await;
+                Err(other(format!("computer {id} disappeared while starting")))
+            }
+            Err(failure) => {
+                process.mark_intentional_stop();
+                process.kill().await;
+                let tail = console_tail(&console_path);
+                {
+                    let mut state = self.lock();
+                    if let Some(entry) = state.computers.get_mut(&id) {
+                        if entry
+                            .process
+                            .as_ref()
+                            .is_some_and(|p| p.token() == process.token())
+                        {
+                            entry.process = None;
+                        }
+                        entry.state = ComputerState::Stopped;
+                    }
+                }
+                Err(failure.into_error(tail))
+            }
+        }
+    }
+
+    async fn boot_vm(
+        &self,
+        process: &VmProcess,
+        spec: &ComputerSpec,
+        api_sock: &Path,
+        vsock_sock: &Path,
+        disk: &Path,
+    ) -> Result<(), StartFailure> {
+        let api = FirecrackerApi::new(api_sock);
+        let deadline = Instant::now() + API_WAIT;
+        loop {
+            match api.instance_info().await {
+                Ok(_) => break,
+                Err(error) => {
+                    if process.has_exited() {
+                        return Err(StartFailure::Other(format!(
+                            "firecracker exited before api socket was ready: {error}"
+                        )));
+                    }
+                    if Instant::now() >= deadline {
+                        return Err(StartFailure::Timeout(format!(
+                            "firecracker api did not become ready within {}s: {error}",
+                            API_WAIT.as_secs()
+                        )));
+                    }
+                    sleep(API_POLL).await;
+                }
+            }
+        }
+
+        api.put_machine_config(&MachineConfig {
+            vcpu_count: u32::from(spec.resources.vcpus),
+            mem_size_mib: spec.resources.memory_mib,
+            smt: None,
+            track_dirty_pages: None,
+        })
+        .await
+        .map_err(|error| StartFailure::Other(format!("put machine config failed: {error}")))?;
+        api.put_boot_source(&ApiBootSource {
+            kernel_image_path: self.inner.config.kernel_path.to_string_lossy().into_owned(),
+            boot_args: Some(BOOT_ARGS.to_owned()),
+            initrd_path: None,
+        })
+        .await
+        .map_err(|error| StartFailure::Other(format!("put boot source failed: {error}")))?;
+        api.put_drive(&Drive {
+            drive_id: "rootfs".to_owned(),
+            path_on_host: Some(disk.to_string_lossy().into_owned()),
+            is_root_device: true,
+            is_read_only: Some(false),
+        })
+        .await
+        .map_err(|error| StartFailure::Other(format!("put drive failed: {error}")))?;
+        api.put_vsock(&Vsock {
+            guest_cid: GUEST_CID,
+            uds_path: vsock_sock.to_string_lossy().into_owned(),
+        })
+        .await
+        .map_err(|error| StartFailure::Other(format!("put vsock failed: {error}")))?;
+        api.start_instance()
+            .await
+            .map_err(|error| StartFailure::Other(format!("start instance failed: {error}")))?;
+
+        let deadline = Instant::now() + GUEST_WAIT;
+        let mut last_error = String::new();
+        loop {
+            if process.has_exited() {
+                return Err(StartFailure::Other(
+                    "firecracker exited before the guest agent became reachable".to_owned(),
+                ));
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(StartFailure::Timeout(format!(
+                    "guest agent did not answer hello within {}s: {last_error}",
+                    GUEST_WAIT.as_secs()
+                )));
+            }
+            let attempt = async {
+                let stream = connect_guest_stream(vsock_sock, GUEST_VSOCK_PORT)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let mut link = NodeSide::new(stream);
+                link.send(&GuestRequest::Hello {
+                    protocol_version: PROTOCOL_VERSION,
+                })
+                .await
+                .map_err(|error| error.to_string())?;
+                match link.recv().await.map_err(|error| error.to_string())? {
+                    Some(Incoming::Message(GuestResponse::Hello { .. })) => Ok(()),
+                    Some(other) => Err(format!("unexpected guest reply: {other:?}")),
+                    None => Err("guest closed the connection before replying".to_owned()),
+                }
+            };
+            match tokio::time::timeout(remaining, attempt).await {
+                Ok(Ok(())) => return Ok(()),
+                Ok(Err(error)) => last_error = error,
+                Err(_) => last_error = "hello timed out".to_owned(),
+            }
+            if Instant::now() >= deadline {
+                return Err(StartFailure::Timeout(format!(
+                    "guest agent did not answer hello within {}s: {last_error}",
+                    GUEST_WAIT.as_secs()
+                )));
+            }
+            sleep(GUEST_POLL).await;
+        }
+    }
+
+    fn spawn_watcher(&self, id: ComputerId, process: &VmProcess) {
+        let inner = Arc::clone(&self.inner);
+        let token = process.token();
+        let stop_flag = process.stop_flag();
+        let mut exit_rx = process.exit_receiver();
+        tokio::spawn(async move {
+            if !*exit_rx.borrow() {
+                while exit_rx.changed().await.is_ok() {
+                    if *exit_rx.borrow() {
+                        break;
+                    }
+                }
+            }
+            if !*exit_rx.borrow() || stop_flag.load(std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
+            let failed = ComputerState::Failed {
+                reason: "firecracker exited unexpectedly".to_owned(),
+            };
+            let event = {
+                let mut state = inner.state.lock().expect("state mutex poisoned");
+                let Some(entry) = state.computers.get_mut(&id) else {
+                    return;
+                };
+                if !entry.process.as_ref().is_some_and(|p| p.token() == token) {
+                    return;
+                }
+                entry.process = None;
+                entry.state = failed.clone();
+                Some(BackendEvent::StateChanged { id, state: failed })
+            };
+            tracing::warn!(computer_id = %id, "firecracker exited unexpectedly");
+            if let Some(event) = event {
+                let _ = inner.event_tx.send(event);
+            }
+        });
+    }
+
+    fn finish_stop(&self, id: ComputerId, process: &VmProcess) {
+        let mut state = self.lock();
+        if let Some(entry) = state.computers.get_mut(&id) {
+            if entry
+                .process
+                .as_ref()
+                .is_some_and(|p| p.token() == process.token())
+            {
+                entry.process = None;
+            }
+            entry.state = ComputerState::Stopped;
+        }
+    }
+}
+
+#[async_trait]
+impl ComputeBackend for FirecrackerBackend {
+    fn capabilities(&self) -> &BackendCapabilities {
+        &self.inner.capabilities
+    }
+
+    /// Creates a computer directory and copies the configured base rootfs.
+    ///
+    /// `BootSource::Oci` image references are ignored for now: every computer
+    /// boots the configured base rootfs.
+    async fn create(&self, id: ComputerId, spec: ComputerSpec) -> BackendResult<()> {
+        if let BootSource::Snapshot { .. } = &spec.boot {
+            return Err(BackendError::Unsupported("boot from snapshot"));
+        }
+        let dir = self.dir(id);
+        {
+            let mut state = self.lock();
+            if let Some(current) = state.computers.get(&id) {
+                return Err(BackendError::InvalidState(format!(
+                    "computer {id} already exists in state {:?}",
+                    current.state
+                )));
+            }
+            state.computers.insert(
+                id,
+                ComputerEntry {
+                    state: ComputerState::Creating,
+                    spec: spec.clone(),
+                    process: None,
+                },
+            );
+        }
+        let result: BackendResult<()> = async {
+            tokio::fs::create_dir_all(&dir).await.map_err(|error| {
+                other(format!(
+                    "failed to create computer directory {}: {error}",
+                    dir.display()
+                ))
+            })?;
+            let disk = dir.join("disk.ext4");
+            let status = tokio::process::Command::new("cp")
+                .arg("--reflink=auto")
+                .arg(&self.inner.config.rootfs_path)
+                .arg(&disk)
+                .status()
+                .await
+                .map_err(|error| other(format!("failed to run cp: {error}")))?;
+            if !status.success() {
+                return Err(other(format!("cp failed with status {status}")));
+            }
+            Ok(())
+        }
+        .await;
+        match result {
+            Ok(()) => {
+                let mut state = self.lock();
+                if let Some(entry) = state.computers.get_mut(&id) {
+                    entry.state = ComputerState::Stopped;
+                }
+                Ok(())
+            }
+            Err(error) => {
+                let _ = tokio::fs::remove_dir_all(&dir).await;
+                self.lock().computers.remove(&id);
+                Err(error)
+            }
+        }
+    }
+
+    async fn start(&self, id: ComputerId) -> BackendResult<()> {
+        enum Action {
+            Boot(ComputerSpec),
+            Resume(VmProcess),
+        }
+        let action = {
+            let state = self.lock();
+            let entry = state.computers.get(&id).ok_or(BackendError::NotFound)?;
+            match &entry.state {
+                ComputerState::Stopped => Action::Boot(entry.spec.clone()),
+                ComputerState::Paused => {
+                    let process = entry.process.clone().ok_or_else(|| {
+                        BackendError::InvalidState(format!(
+                            "computer {id} is paused without a running process"
+                        ))
+                    })?;
+                    Action::Resume(process)
+                }
+                other => {
+                    return Err(BackendError::InvalidState(format!(
+                        "cannot start computer {id} from state {other:?}"
+                    )));
+                }
+            }
+        };
+        match action {
+            Action::Boot(spec) => self.start_stopped(id, spec).await,
+            Action::Resume(process) => {
+                let api = FirecrackerApi::new(self.dir(id).join("api.sock"));
+                if let Err(error) = api.resume().await {
+                    let tail = console_tail(&self.dir(id).join("console.log"));
+                    return Err(other(format!(
+                        "failed to resume firecracker for {id}: {error}; console log:\n{tail}"
+                    )));
+                }
+                let mut state = self.lock();
+                let entry = state.computers.get_mut(&id).ok_or(BackendError::NotFound)?;
+                if entry
+                    .process
+                    .as_ref()
+                    .is_some_and(|p| p.token() == process.token())
+                {
+                    entry.state = ComputerState::Running;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    async fn stop(&self, id: ComputerId, mode: StopMode) -> BackendResult<()> {
+        if mode == StopMode::Suspend {
+            let exists = self.lock().computers.contains_key(&id);
+            return if exists {
+                Err(BackendError::Unsupported("suspend"))
+            } else {
+                Err(BackendError::NotFound)
+            };
+        }
+        let (current, process) = {
+            let state = self.lock();
+            let entry = state.computers.get(&id).ok_or(BackendError::NotFound)?;
+            (entry.state.clone(), entry.process.clone())
+        };
+        match (mode, &current) {
+            (StopMode::Pause, ComputerState::Running) => {
+                let process = process.ok_or_else(|| {
+                    BackendError::InvalidState(format!(
+                        "computer {id} is running without a firecracker process"
+                    ))
+                })?;
+                let api = FirecrackerApi::new(self.dir(id).join("api.sock"));
+                if let Err(error) = api.pause().await {
+                    let tail = console_tail(&self.dir(id).join("console.log"));
+                    return Err(other(format!(
+                        "failed to pause firecracker for {id}: {error}; console log:\n{tail}"
+                    )));
+                }
+                let mut state = self.lock();
+                let entry = state.computers.get_mut(&id).ok_or(BackendError::NotFound)?;
+                if entry
+                    .process
+                    .as_ref()
+                    .is_some_and(|p| p.token() == process.token())
+                {
+                    entry.state = ComputerState::Paused;
+                }
+                Ok(())
+            }
+            (StopMode::Shutdown, ComputerState::Running) => {
+                let process = process.ok_or_else(|| {
+                    BackendError::InvalidState(format!(
+                        "computer {id} is running without a firecracker process"
+                    ))
+                })?;
+                process.mark_intentional_stop();
+                let api = FirecrackerApi::new(self.dir(id).join("api.sock"));
+                let send_result = api.send_ctrl_alt_del().await;
+                let exited = if send_result.is_ok() {
+                    process.wait_exit(SHUTDOWN_WAIT).await
+                } else {
+                    false
+                };
+                if !exited {
+                    process.kill().await;
+                }
+                self.finish_stop(id, &process);
+                match send_result {
+                    Ok(()) => Ok(()),
+                    Err(error) => {
+                        let tail = console_tail(&self.dir(id).join("console.log"));
+                        Err(other(format!(
+                            "failed to send ctrl-alt-del to {id}: {error}; console log:\n{tail}"
+                        )))
+                    }
+                }
+            }
+            (StopMode::Shutdown, ComputerState::Paused) => {
+                let process = process.ok_or_else(|| {
+                    BackendError::InvalidState(format!(
+                        "computer {id} is paused without a firecracker process"
+                    ))
+                })?;
+                process.kill().await;
+                self.finish_stop(id, &process);
+                Ok(())
+            }
+            (StopMode::Kill, ComputerState::Running | ComputerState::Paused) => {
+                let process = process.ok_or_else(|| {
+                    BackendError::InvalidState(format!(
+                        "computer {id} is running without a firecracker process"
+                    ))
+                })?;
+                process.kill().await;
+                self.finish_stop(id, &process);
+                Ok(())
+            }
+            _ => Err(BackendError::InvalidState(format!(
+                "cannot stop computer {id} with {mode:?} from state {current:?}"
+            ))),
+        }
+    }
+
+    async fn destroy(&self, id: ComputerId) -> BackendResult<()> {
+        let process = {
+            let mut state = self.lock();
+            state.computers.remove(&id).and_then(|entry| entry.process)
+        };
+        if let Some(process) = process {
+            process.mark_intentional_stop();
+            process.kill().await;
+        }
+        let dir = self.dir(id);
+        match tokio::fs::remove_dir_all(&dir).await {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                tracing::warn!(
+                    computer_id = %id,
+                    error = %error,
+                    "failed to remove computer directory"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    async fn state(&self, id: ComputerId) -> BackendResult<ComputerState> {
+        let state = self.lock();
+        state
+            .computers
+            .get(&id)
+            .map(|entry| entry.state.clone())
+            .ok_or(BackendError::NotFound)
+    }
+
+    async fn snapshot(
+        &self,
+        _id: ComputerId,
+        _snapshot: SnapshotId,
+        _include_memory: bool,
+    ) -> BackendResult<SnapshotInfo> {
+        Err(BackendError::Unsupported("snapshot"))
+    }
+
+    async fn delete_snapshot(&self, _snapshot: SnapshotId) -> BackendResult<()> {
+        Ok(())
+    }
+
+    async fn connect_guest(&self, id: ComputerId) -> BackendResult<Box<dyn GuestStream>> {
+        let vsock_sock = {
+            let state = self.lock();
+            let entry = state.computers.get(&id).ok_or(BackendError::NotFound)?;
+            if entry.state != ComputerState::Running {
+                return Err(BackendError::InvalidState(format!(
+                    "cannot connect to guest of computer {id} in state {:?}",
+                    entry.state
+                )));
+            }
+            self.dir(id).join("v.sock")
+        };
+        let stream = connect_guest_stream(&vsock_sock, GUEST_VSOCK_PORT)
+            .await
+            .map_err(|error| other(format!("failed to connect to guest of {id}: {error}")))?;
+        Ok(Box::new(stream))
+    }
+
+    fn events(&self) -> BoxStream<'static, BackendEvent> {
+        let receiver = self.lock().events_rx.take();
+        match receiver {
+            Some(receiver) => stream::unfold(receiver, |mut receiver| async move {
+                receiver.recv().await.map(|event| (event, receiver))
+            })
+            .boxed(),
+            None => stream::empty().boxed(),
+        }
+    }
+}
+
+impl Drop for FirecrackerBackend {
+    fn drop(&mut self) {
+        let processes: Vec<VmProcess> = {
+            let mut state = self.inner.state.lock().expect("state mutex poisoned");
+            state
+                .computers
+                .drain()
+                .filter_map(|(_, entry)| entry.process)
+                .collect()
+        };
+        for process in &processes {
+            process.mark_intentional_stop();
+        }
+        drop(processes);
+    }
+}
+
+fn other(message: impl Into<String>) -> BackendError {
+    let message = message.into();
+    BackendError::Other(message.into())
+}
+
+fn console_tail(path: &Path) -> String {
+    let contents = std::fs::read_to_string(path).unwrap_or_default();
+    let lines: Vec<&str> = contents.lines().collect();
+    let start = lines.len().saturating_sub(CONSOLE_TAIL_LINES);
+    let tail = lines[start..].join("\n");
+    if tail.is_empty() {
+        "(empty console.log)".to_owned()
+    } else {
+        tail
+    }
+}

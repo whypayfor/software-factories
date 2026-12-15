@@ -1,0 +1,556 @@
+//! Boot integration tests for the Firecracker backend.
+
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
+};
+
+use bytes::Bytes;
+use futures::StreamExt;
+use sf_compute::{BackendError, BackendEvent, ComputeBackend, GuestStream};
+use sf_core::{
+    compute::{
+        BootSource, ComputerSpec, ComputerState, EgressPolicy, IsolationLevel, Resources,
+        Retention, StopMode,
+    },
+    ids::{ComputerId, SnapshotId},
+};
+use sf_firecracker::{FirecrackerBackend, FirecrackerConfig};
+use sf_proto::{
+    PROTOCOL_VERSION,
+    codec::{Incoming, NodeSide},
+    guest::{GuestRequest, GuestResponse},
+};
+
+const TEST_TIMEOUT: Duration = Duration::from_secs(60);
+
+static NEXT_STATE_DIR: AtomicU64 = AtomicU64::new(0);
+
+struct TempState {
+    path: PathBuf,
+}
+
+impl TempState {
+    fn new() -> Self {
+        let counter = NEXT_STATE_DIR.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "sf-firecracker-boot-{}-{counter}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        Self { path }
+    }
+}
+
+impl Drop for TempState {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+struct Harness {
+    state: TempState,
+    config: FirecrackerConfig,
+}
+
+fn harness() -> Option<Harness> {
+    let firecracker_bin = std::env::var_os("SF_TEST_FC_BIN")?;
+    let kernel_path = std::env::var_os("SF_TEST_FC_KERNEL")?;
+    let rootfs_path = std::env::var_os("SF_TEST_FC_ROOTFS")?;
+    let state = TempState::new();
+    let config = FirecrackerConfig {
+        firecracker_bin: PathBuf::from(firecracker_bin),
+        kernel_path: PathBuf::from(kernel_path),
+        rootfs_path: PathBuf::from(rootfs_path),
+        state_dir: state.path.clone(),
+    };
+    Some(Harness { state, config })
+}
+
+fn spec() -> ComputerSpec {
+    ComputerSpec {
+        boot: BootSource::Oci {
+            reference: "local".to_owned(),
+            digest: "sha256:0".to_owned(),
+        },
+        resources: Resources {
+            vcpus: 2,
+            memory_mib: 512,
+            disk_gib: 1,
+        },
+        retention: Retention::Ephemeral { ttl_secs: 60 },
+        egress: EgressPolicy::default(),
+        env: BTreeMap::new(),
+        min_isolation: IsolationLevel::MicroVm,
+        arch: None,
+        node_selector: BTreeMap::new(),
+    }
+}
+
+type Link = NodeSide<Box<dyn GuestStream>>;
+
+async fn connect(backend: &FirecrackerBackend, id: ComputerId) -> Link {
+    let stream = backend.connect_guest(id).await.expect("connect guest");
+    let mut link = NodeSide::new(stream);
+    link.send(&GuestRequest::Hello {
+        protocol_version: PROTOCOL_VERSION,
+    })
+    .await
+    .expect("send hello");
+    match link.recv().await.expect("recv hello") {
+        Some(Incoming::Message(GuestResponse::Hello { .. })) => link,
+        other => panic!("expected hello response, got {other:?}"),
+    }
+}
+
+async fn exec(link: &mut Link, stream_id: u32, argv: &[&str]) -> (Vec<u8>, Vec<u8>, i32) {
+    link.send(&GuestRequest::Exec {
+        stream_id,
+        argv: argv.iter().map(|arg| (*arg).to_owned()).collect(),
+        env: BTreeMap::new(),
+        cwd: None,
+        pty: None,
+    })
+    .await
+    .expect("send exec");
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    loop {
+        match link.recv().await.expect("recv exec") {
+            Some(Incoming::Data {
+                stream_id: id,
+                data,
+            }) if id == stream_id => {
+                if !data.is_empty() {
+                    stdout.extend_from_slice(&data);
+                }
+            }
+            Some(Incoming::Data {
+                stream_id: id,
+                data,
+            }) if id == stream_id + 1 => {
+                if !data.is_empty() {
+                    stderr.extend_from_slice(&data);
+                }
+            }
+            Some(Incoming::Message(GuestResponse::Exited {
+                stream_id: id,
+                code,
+            })) if id == stream_id => return (stdout, stderr, code),
+            Some(Incoming::Message(GuestResponse::StreamError {
+                stream_id: id,
+                message,
+            })) => panic!("unexpected stream error on {id}: {message}"),
+            Some(other) => panic!("unexpected exec item: {other:?}"),
+            None => panic!("connection closed before process exited"),
+        }
+    }
+}
+
+async fn write_file(backend: &FirecrackerBackend, id: ComputerId, path: &str, contents: &[u8]) {
+    let mut link = connect(backend, id).await;
+    link.send(&GuestRequest::WriteFile {
+        stream_id: 2,
+        path: path.to_owned(),
+        mode: 0o644,
+    })
+    .await
+    .expect("send write file");
+    link.send_data(2, Bytes::copy_from_slice(contents))
+        .await
+        .expect("send file contents");
+    link.send_data(2, Bytes::new())
+        .await
+        .expect("close file stream");
+    match link.recv().await.expect("recv write file") {
+        Some(Incoming::Data { stream_id: 2, data }) if data.is_empty() => {}
+        Some(Incoming::Data { stream_id: 2, data }) => {
+            panic!("unexpected data back during write: {} bytes", data.len())
+        }
+        Some(Incoming::Message(GuestResponse::StreamError { stream_id, message })) => {
+            panic!("write file failed on stream {stream_id}: {message}")
+        }
+        Some(other) => panic!("unexpected write file reply: {other:?}"),
+        None => panic!("connection closed during write file"),
+    }
+}
+
+async fn read_file(
+    backend: &FirecrackerBackend,
+    id: ComputerId,
+    path: &str,
+) -> Result<Vec<u8>, String> {
+    let mut link = connect(backend, id).await;
+    link.send(&GuestRequest::ReadFile {
+        stream_id: 2,
+        path: path.to_owned(),
+    })
+    .await
+    .expect("send read file");
+    let mut contents = Vec::new();
+    loop {
+        match link.recv().await.expect("recv read file") {
+            Some(Incoming::Data { stream_id: 2, data }) => {
+                if data.is_empty() {
+                    return Ok(contents);
+                }
+                contents.extend_from_slice(&data);
+            }
+            Some(Incoming::Message(GuestResponse::StreamError {
+                stream_id: 2,
+                message,
+            })) => return Err(message),
+            Some(other) => panic!("unexpected read file reply: {other:?}"),
+            None => panic!("connection closed during read file"),
+        }
+    }
+}
+
+fn find_firecracker_pid(api_sock: &Path) -> Option<u32> {
+    let needle = api_sock.to_string_lossy();
+    let entries = std::fs::read_dir("/proc").ok()?;
+    for entry in entries.flatten() {
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        let Ok(cmdline) = std::fs::read(entry.path().join("cmdline")) else {
+            continue;
+        };
+        if cmdline
+            .split(|byte| *byte == 0)
+            .any(|arg| arg == needle.as_bytes())
+        {
+            return Some(pid);
+        }
+    }
+    None
+}
+
+fn api_sock(state_dir: &Path, id: ComputerId) -> PathBuf {
+    state_dir.join(id.to_string()).join("api.sock")
+}
+
+#[tokio::test]
+async fn boots_and_runs_a_command_in_the_guest() {
+    let Some(harness) = harness() else { return };
+    let config = harness.config.clone();
+    let _state = harness.state;
+    tokio::time::timeout(TEST_TIMEOUT, async move {
+        let backend = FirecrackerBackend::new(config).expect("create backend");
+        let id = ComputerId::new();
+        backend.create(id, spec()).await.expect("create");
+        backend.start(id).await.expect("start");
+        assert_eq!(
+            backend.state(id).await.expect("state"),
+            ComputerState::Running
+        );
+
+        let mut link = connect(&backend, id).await;
+        let (stdout, stderr, code) =
+            exec(&mut link, 2, &["sh", "-c", "echo hello from $(uname -s)"]).await;
+        assert_eq!(stdout, b"hello from Linux\n");
+        assert_eq!(stderr, b"");
+        assert_eq!(code, 0);
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test]
+async fn file_written_in_one_connection_is_read_in_another() {
+    let Some(harness) = harness() else { return };
+    let config = harness.config.clone();
+    let _state = harness.state;
+    tokio::time::timeout(TEST_TIMEOUT, async move {
+        let backend = FirecrackerBackend::new(config).expect("create backend");
+        let id = ComputerId::new();
+        backend.create(id, spec()).await.expect("create");
+        backend.start(id).await.expect("start");
+
+        let contents = b"written over one connection\n";
+        write_file(&backend, id, "/workspace/shared.txt", contents).await;
+        let read = read_file(&backend, id, "/workspace/shared.txt")
+            .await
+            .expect("read file");
+        assert_eq!(read, contents);
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test]
+async fn pause_rejects_guest_connections_until_resumed() {
+    let Some(harness) = harness() else { return };
+    let config = harness.config.clone();
+    let _state = harness.state;
+    tokio::time::timeout(TEST_TIMEOUT, async move {
+        let backend = FirecrackerBackend::new(config).expect("create backend");
+        let id = ComputerId::new();
+        backend.create(id, spec()).await.expect("create");
+        backend.start(id).await.expect("start");
+
+        backend.stop(id, StopMode::Pause).await.expect("pause");
+        assert_eq!(
+            backend.state(id).await.expect("state"),
+            ComputerState::Paused
+        );
+        match backend.connect_guest(id).await {
+            Err(BackendError::InvalidState(_)) => {}
+            Err(other) => panic!("expected invalid state error, got {other:?}"),
+            Ok(_) => panic!("expected invalid state error, got a stream"),
+        }
+
+        backend.start(id).await.expect("resume");
+        assert_eq!(
+            backend.state(id).await.expect("state"),
+            ComputerState::Running
+        );
+        let mut link = connect(&backend, id).await;
+        let (stdout, _, code) = exec(&mut link, 2, &["sh", "-c", "echo resumed"]).await;
+        assert_eq!(stdout, b"resumed\n");
+        assert_eq!(code, 0);
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test]
+async fn shutdown_stops_process_and_keeps_disk() {
+    let Some(harness) = harness() else { return };
+    let config = harness.config.clone();
+    let state_dir = harness.state.path.clone();
+    let _state = harness.state;
+    tokio::time::timeout(TEST_TIMEOUT, async move {
+        let backend = FirecrackerBackend::new(config).expect("create backend");
+        let id = ComputerId::new();
+        backend.create(id, spec()).await.expect("create");
+        backend.start(id).await.expect("start");
+
+        let contents = b"survived a clean shutdown\n";
+        write_file(&backend, id, "/workspace/persist.txt", contents).await;
+        let mut link = connect(&backend, id).await;
+        let (_, _, code) = exec(&mut link, 2, &["sync"]).await;
+        assert_eq!(code, 0);
+        let sock = api_sock(&state_dir, id);
+        assert!(
+            find_firecracker_pid(&sock).is_some(),
+            "firecracker process should be running"
+        );
+
+        backend
+            .stop(id, StopMode::Shutdown)
+            .await
+            .expect("shutdown");
+        assert_eq!(
+            backend.state(id).await.expect("state"),
+            ComputerState::Stopped
+        );
+        assert!(
+            find_firecracker_pid(&sock).is_none(),
+            "firecracker process should be gone after shutdown"
+        );
+
+        backend.start(id).await.expect("start again");
+        assert_eq!(
+            backend.state(id).await.expect("state"),
+            ComputerState::Running
+        );
+        let read = read_file(&backend, id, "/workspace/persist.txt")
+            .await
+            .expect("read persisted file");
+        assert_eq!(read, contents);
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test]
+async fn kill_then_destroy_removes_state_and_unknown_destroy_succeeds() {
+    let Some(harness) = harness() else { return };
+    let config = harness.config.clone();
+    let state_dir = harness.state.path.clone();
+    let _state = harness.state;
+    tokio::time::timeout(TEST_TIMEOUT, async move {
+        let backend = FirecrackerBackend::new(config).expect("create backend");
+        let id = ComputerId::new();
+        backend.create(id, spec()).await.expect("create");
+        backend.start(id).await.expect("start");
+
+        backend.stop(id, StopMode::Kill).await.expect("kill");
+        assert_eq!(
+            backend.state(id).await.expect("state"),
+            ComputerState::Stopped
+        );
+        assert!(find_firecracker_pid(&api_sock(&state_dir, id)).is_none());
+        let computer_dir = state_dir.join(id.to_string());
+        assert!(computer_dir.exists(), "disk should remain after kill");
+
+        backend.destroy(id).await.expect("destroy");
+        assert!(!computer_dir.exists(), "destroy removes the directory");
+        assert!(matches!(
+            backend.state(id).await,
+            Err(BackendError::NotFound)
+        ));
+
+        backend
+            .destroy(ComputerId::new())
+            .await
+            .expect("destroy unknown id");
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test]
+async fn external_kill_reports_failed_state_and_event() {
+    let Some(harness) = harness() else { return };
+    let config = harness.config.clone();
+    let state_dir = harness.state.path.clone();
+    let _state = harness.state;
+    tokio::time::timeout(TEST_TIMEOUT, async move {
+        let backend = FirecrackerBackend::new(config).expect("create backend");
+        let id = ComputerId::new();
+        backend.create(id, spec()).await.expect("create");
+        backend.start(id).await.expect("start");
+
+        let mut events = backend.events();
+        let pid = find_firecracker_pid(&api_sock(&state_dir, id))
+            .expect("firecracker process should be running");
+        let status = std::process::Command::new("kill")
+            .arg("-9")
+            .arg(pid.to_string())
+            .status()
+            .expect("run kill");
+        assert!(status.success(), "kill -9 failed with {status}");
+
+        let event = tokio::time::timeout(Duration::from_secs(10), events.next())
+            .await
+            .expect("event timed out")
+            .expect("event stream ended");
+        let expected = ComputerState::Failed {
+            reason: "firecracker exited unexpectedly".to_owned(),
+        };
+        assert_eq!(
+            event,
+            BackendEvent::StateChanged {
+                id,
+                state: expected.clone(),
+            }
+        );
+        assert_eq!(backend.state(id).await.expect("state"), expected);
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test]
+async fn two_computers_do_not_share_files() {
+    let Some(harness) = harness() else { return };
+    let config = harness.config.clone();
+    let _state = harness.state;
+    tokio::time::timeout(TEST_TIMEOUT, async move {
+        let backend = FirecrackerBackend::new(config).expect("create backend");
+        let first = ComputerId::new();
+        let second = ComputerId::new();
+        backend.create(first, spec()).await.expect("create first");
+        backend.create(second, spec()).await.expect("create second");
+        let (first_start, second_start) = tokio::join!(backend.start(first), backend.start(second));
+        first_start.expect("start first");
+        second_start.expect("start second");
+        assert_eq!(
+            backend.state(first).await.expect("first state"),
+            ComputerState::Running
+        );
+        assert_eq!(
+            backend.state(second).await.expect("second state"),
+            ComputerState::Running
+        );
+
+        write_file(&backend, first, "/workspace/from-first.txt", b"first\n").await;
+        write_file(&backend, second, "/workspace/from-second.txt", b"second\n").await;
+
+        assert_eq!(
+            read_file(&backend, first, "/workspace/from-first.txt")
+                .await
+                .expect("read first file"),
+            b"first\n"
+        );
+        assert_eq!(
+            read_file(&backend, second, "/workspace/from-second.txt")
+                .await
+                .expect("read second file"),
+            b"second\n"
+        );
+        assert!(
+            read_file(&backend, second, "/workspace/from-first.txt")
+                .await
+                .is_err(),
+            "second computer should not see the first computer's file"
+        );
+        assert!(
+            read_file(&backend, first, "/workspace/from-second.txt")
+                .await
+                .is_err(),
+            "first computer should not see the second computer's file"
+        );
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test]
+async fn unsupported_operations_and_duplicate_create_are_rejected() {
+    let Some(harness) = harness() else { return };
+    let config = harness.config.clone();
+    let _state = harness.state;
+    tokio::time::timeout(TEST_TIMEOUT, async move {
+        let backend = FirecrackerBackend::new(config).expect("create backend");
+        let id = ComputerId::new();
+        backend.create(id, spec()).await.expect("create");
+
+        let duplicate = backend.create(id, spec()).await.expect_err("duplicate");
+        assert!(
+            matches!(duplicate, BackendError::InvalidState(_)),
+            "expected invalid state, got {duplicate:?}"
+        );
+
+        let snapshot = backend
+            .snapshot(id, SnapshotId::new(), false)
+            .await
+            .expect_err("snapshot unsupported");
+        match snapshot {
+            BackendError::Unsupported(message) => assert_eq!(message, "snapshot"),
+            other => panic!("expected unsupported snapshot, got {other:?}"),
+        }
+        backend
+            .delete_snapshot(SnapshotId::new())
+            .await
+            .expect("delete snapshot succeeds");
+
+        let suspend = backend
+            .stop(id, StopMode::Suspend)
+            .await
+            .expect_err("suspend unsupported");
+        match suspend {
+            BackendError::Unsupported(message) => assert_eq!(message, "suspend"),
+            other => panic!("expected unsupported suspend, got {other:?}"),
+        }
+
+        let mut snapshot_spec = spec();
+        snapshot_spec.boot = BootSource::Snapshot {
+            id: SnapshotId::new(),
+        };
+        let snapshot_create = backend
+            .create(ComputerId::new(), snapshot_spec)
+            .await
+            .expect_err("snapshot boot unsupported");
+        match snapshot_create {
+            BackendError::Unsupported(message) => assert_eq!(message, "boot from snapshot"),
+            other => panic!("expected unsupported boot from snapshot, got {other:?}"),
+        }
+    })
+    .await
+    .expect("test timed out");
+}

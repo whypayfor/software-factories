@@ -1905,7 +1905,9 @@ dependencies = [
 name = "sf-firecracker"
 version = "0.0.0"
 dependencies = [
+ "async-trait",
  "bytes",
+ "futures",
  "http-body-util",
  "hyper",
  "hyper-util",
@@ -1913,8 +1915,10 @@ dependencies = [
  "serde_json",
  "sf-compute",
  "sf-core",
+ "sf-proto",
  "thiserror",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
