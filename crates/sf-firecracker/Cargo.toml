@@ -14,6 +14,10 @@ workspace = true
 [dependencies]
 sf-core.workspace = true
 sf-compute.workspace = true
+sf-proto.workspace = true
+async-trait.workspace = true
+futures.workspace = true
+tracing.workspace = true
 bytes.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
@@ -24,4 +28,5 @@ thiserror.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
+sf-proto.workspace = true
 hyper = { workspace = true, features = ["server"] }
