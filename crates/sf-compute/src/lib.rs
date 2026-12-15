@@ -6,6 +6,8 @@
 //! byte stream returned by [`ComputeBackend::connect_guest`]. The guest
 //! protocol is therefore written once and shared by every backend.
 
+pub mod fake;
+
 use async_trait::async_trait;
 use futures::stream::BoxStream;
 use sf_core::{
