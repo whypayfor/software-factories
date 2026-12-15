@@ -15,3 +15,6 @@ pub mod node;
 
 /// Version of both links. Bump when a message changes incompatibly.
 pub const PROTOCOL_VERSION: u32 = 1;
+
+/// Vsock port the guest agent listens on inside every computer.
+pub const GUEST_VSOCK_PORT: u32 = 52;
