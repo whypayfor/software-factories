@@ -1294,7 +1294,11 @@ dependencies = [
 name = "sf-gateway"
 version = "0.0.0"
 dependencies = [
+ "bytes",
+ "serde",
+ "serde_json",
  "sf-core",
+ "thiserror",
 ]
 
 [[package]]
