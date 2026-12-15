@@ -49,6 +49,26 @@ pub trait EventStore: Send + Sync + 'static {
         events: Vec<NewSessionEvent>,
     ) -> StoreResult<Vec<SessionEvent>>;
 
+    /// Appends events relayed from a guest agent, dropping redeliveries.
+    ///
+    /// `first_local_seq` is the guest's sequence number of `events[0]`; the
+    /// rest follow consecutively. Events whose local sequence number is at or
+    /// below the session's stored high-water mark are skipped. The remaining
+    /// events are appended and the high-water mark advanced, atomically.
+    /// Returns the newly stored events (empty when all were duplicates).
+    ///
+    /// Fails with [`StoreError::Conflict`] when `first_local_seq` is more
+    /// than one past the high-water mark, because events would be missing.
+    async fn append_from_guest(
+        &self,
+        session: SessionId,
+        first_local_seq: u64,
+        events: Vec<NewSessionEvent>,
+    ) -> StoreResult<Vec<SessionEvent>>;
+
+    /// The guest sequence number up to which events are stored, or 0.
+    async fn last_local_seq(&self, session: SessionId) -> StoreResult<u64>;
+
     /// Reads up to `limit` events with `seq > after_seq`, in order.
     async fn read(
         &self,
