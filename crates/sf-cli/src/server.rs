@@ -20,6 +20,8 @@ pub enum ServerCommand {
     AddProvider(AddProviderArgs),
     /// Set the price of a model, used to turn token counts into cost
     SetPrice(SetPriceArgs),
+    /// Add or remove prepaid credit for an org
+    GrantCredit(GrantCreditArgs),
 }
 
 /// Connection to the database.
@@ -165,6 +167,19 @@ pub struct SetPriceArgs {
     output: f64,
 }
 
+/// Arguments of `sf server grant-credit`.
+#[derive(Args)]
+pub struct GrantCreditArgs {
+    #[command(flatten)]
+    database: DatabaseArgs,
+    /// Org slug
+    #[arg(long)]
+    org: String,
+    /// Amount in dollars; negative values remove credit
+    #[arg(long, allow_negative_numbers = true)]
+    dollars: f64,
+}
+
 async fn connect(args: &DatabaseArgs) -> anyhow::Result<Db> {
     let db = Db::connect(&args.database_url, 5)
         .await
@@ -188,6 +203,19 @@ fn dollars_to_micros(dollars: f64) -> anyhow::Result<u64> {
         reason = "range checked above"
     )]
     Ok(micros as u64)
+}
+
+fn signed_dollars_to_micros(dollars: f64) -> anyhow::Result<i64> {
+    if !dollars.is_finite() {
+        bail!("a credit amount must be a finite number");
+    }
+    let micros = (dollars * 1_000_000.0).round();
+    if micros.abs() > 9.0e15 {
+        bail!("credit amount is too large");
+    }
+    // Checked above: finite and far below i64::MAX.
+    #[expect(clippy::cast_possible_truncation, reason = "range checked above")]
+    Ok(micros as i64)
 }
 
 /// Runs an `sf server` subcommand.
@@ -286,12 +314,28 @@ pub async fn run(command: ServerCommand) -> anyhow::Result<()> {
             println!("price for {} stored", args.model);
             Ok(())
         }
+        ServerCommand::GrantCredit(args) => {
+            let db = connect(&args.database).await?;
+            let tenancy = Tenancy::new(db);
+            let org = tenancy
+                .get_org_by_slug(&args.org)
+                .await?
+                .with_context(|| format!("no org with slug {}", args.org))?;
+            let delta = signed_dollars_to_micros(args.dollars)?;
+            let balance = tenancy
+                .add_credit(org.id, delta)
+                .await
+                .context("failed to add credit")?;
+            let dollars = balance as f64 / 1_000_000.0;
+            println!("org {} credit: ${dollars:.2}", org.slug);
+            Ok(())
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::dollars_to_micros;
+    use super::{dollars_to_micros, signed_dollars_to_micros};
 
     #[test]
     fn dollars_convert_to_micro_dollars() {
@@ -305,5 +349,14 @@ mod tests {
         assert!(dollars_to_micros(-1.0).is_err());
         assert!(dollars_to_micros(f64::NAN).is_err());
         assert!(dollars_to_micros(f64::INFINITY).is_err());
+    }
+
+    #[test]
+    fn credit_amounts_convert_with_sign() {
+        assert_eq!(signed_dollars_to_micros(0.0).ok(), Some(0));
+        assert_eq!(signed_dollars_to_micros(2.5).ok(), Some(2_500_000));
+        assert_eq!(signed_dollars_to_micros(-1.25).ok(), Some(-1_250_000));
+        assert!(signed_dollars_to_micros(f64::NAN).is_err());
+        assert!(signed_dollars_to_micros(f64::NEG_INFINITY).is_err());
     }
 }

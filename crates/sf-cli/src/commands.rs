@@ -57,6 +57,8 @@ pub struct RunOptions<'a> {
     pub prompt: &'a str,
     /// Whether to colour output.
     pub color: bool,
+    /// Whether to print one usage line per model call.
+    pub verbose: bool,
 }
 
 /// Checks the credentials with `/v1/whoami` and writes the config file.
@@ -112,7 +114,7 @@ pub async fn run(
         writeln!(out, "{}", session.id)?;
         return Ok(0);
     }
-    let mut renderer = Renderer::new(options.color);
+    let mut renderer = Renderer::new(options.color, options.verbose);
     let stream = client.stream_events(session.id, 0);
     futures::pin_mut!(stream);
     let mut cancel_sent = false;
@@ -151,6 +153,7 @@ pub async fn run(
             }
         }
     };
+    renderer.write_cost_summary(err)?;
     writeln!(err, "{}", session.id)?;
     Ok(exit_code)
 }
@@ -215,9 +218,10 @@ pub async fn sessions_logs(
     session: SessionId,
     follow: bool,
     color: bool,
+    verbose: bool,
     out: &mut impl Write,
 ) -> Result<(), CommandError> {
-    let mut renderer = Renderer::new(color);
+    let mut renderer = Renderer::new(color, verbose);
     let mut after = 0_u64;
     let mut ended = false;
     loop {
@@ -264,25 +268,30 @@ pub async fn sessions_prompt(
     session: SessionId,
     text: &str,
     color: bool,
+    verbose: bool,
     out: &mut impl Write,
-) -> Result<(), CommandError> {
+    err: &mut impl Write,
+) -> Result<i32, CommandError> {
     let before = client.events(session, 0, Some(1)).await?;
     client.send_prompt(session, text).await?;
-    let mut renderer = Renderer::new(color);
+    let mut renderer = Renderer::new(color, verbose);
     let stream = client.stream_events(session, before.last_seq);
     futures::pin_mut!(stream);
+    let mut exit_code = 0;
     while let Some(item) = stream.next().await {
         match item? {
             StreamItem::Event(event) => {
                 renderer.render(&event, out)?;
                 out.flush()?;
-                if run_exit_code(&event.body).is_some() {
+                if let Some(code) = run_exit_code(&event.body) {
+                    exit_code = code;
                     break;
                 }
             }
         }
     }
-    Ok(())
+    renderer.write_cost_summary(err)?;
+    Ok(exit_code)
 }
 
 /// Cancels a session's current run.
@@ -872,6 +881,7 @@ mod tests {
                 keep: false,
                 prompt: "hi",
                 color: false,
+                verbose: false,
             },
             &mut out,
             &mut err,
@@ -881,11 +891,11 @@ mod tests {
         assert_eq!(code, 0);
         assert_eq!(
             String::from_utf8(out).expect("utf8"),
-            "Hello\n▸ cargo test [in_progress]\n▸ cargo test [completed]\nplan: read (completed) write (pending)\nmodel anthropic/claude: $0.0015\n"
+            "Hello\n▸ cargo test [in_progress]\n▸ cargo test [completed]\nplan: read (completed) write (pending)\n"
         );
         assert_eq!(
             String::from_utf8(err).expect("utf8"),
-            format!("{session_id}\n")
+            format!("cost: $0.0015 (1 model calls)\n{session_id}\n")
         );
         let requests = recorded.lock().expect("recorded lock").clone();
         assert_eq!(requests.len(), 2);
@@ -933,6 +943,7 @@ mod tests {
                 keep: false,
                 prompt: "p",
                 color: false,
+                verbose: false,
             },
             &mut out,
             &mut err,
@@ -1053,6 +1064,7 @@ mod tests {
                 keep: false,
                 prompt: "p",
                 color: false,
+                verbose: false,
             },
             &mut out,
             &mut err,
@@ -1060,6 +1072,14 @@ mod tests {
         .await
         .expect("run");
         assert_eq!(code, 2);
+        assert_eq!(
+            String::from_utf8(out).expect("utf8"),
+            "run stopped: the budget is exhausted. The session reached its cost cap, or the organisation has no credit and no model provider of its own.\n"
+        );
+        assert_eq!(
+            String::from_utf8(err).expect("utf8"),
+            format!("{session_id}\n")
+        );
     }
 
     #[test]
@@ -1266,12 +1286,17 @@ mod tests {
         sessions_show(&client, session_id, false, &mut out)
             .await
             .expect("show");
-        sessions_logs(&client, session_id, false, false, &mut out)
+        sessions_logs(&client, session_id, false, false, false, &mut out)
             .await
             .expect("logs");
-        sessions_prompt(&client, session_id, "hello", false, &mut out)
-            .await
-            .expect("prompt");
+        let mut err = Vec::new();
+        let code = sessions_prompt(
+            &client, session_id, "hello", false, false, &mut out, &mut err,
+        )
+        .await
+        .expect("prompt");
+        assert_eq!(code, 0);
+        assert!(err.is_empty());
         sessions_cancel(&client, session_id).await.expect("cancel");
         sessions_answer(&client, session_id, approval_id, true)
             .await

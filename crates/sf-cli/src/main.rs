@@ -34,6 +34,9 @@ struct Cli {
     /// Colourise output
     #[arg(long, global = true)]
     color: bool,
+    /// Print one usage line per model call
+    #[arg(long, global = true)]
+    verbose: bool,
     #[command(subcommand)]
     command: Command,
 }
@@ -291,6 +294,7 @@ async fn run() -> Result<i32, CommandError> {
                     keep: args.keep,
                     prompt: &args.prompt,
                     color,
+                    verbose: cli.verbose,
                 },
                 &mut stdout,
                 &mut stderr,
@@ -308,12 +312,21 @@ async fn run() -> Result<i32, CommandError> {
                 Ok(0)
             }
             SessionsCommand::Logs { id, follow } => {
-                commands::sessions_logs(&client, id, follow, color, &mut stdout).await?;
+                commands::sessions_logs(&client, id, follow, color, cli.verbose, &mut stdout)
+                    .await?;
                 Ok(0)
             }
             SessionsCommand::Prompt { id, text } => {
-                commands::sessions_prompt(&client, id, &text, color, &mut stdout).await?;
-                Ok(0)
+                commands::sessions_prompt(
+                    &client,
+                    id,
+                    &text,
+                    color,
+                    cli.verbose,
+                    &mut stdout,
+                    &mut stderr,
+                )
+                .await
             }
             SessionsCommand::Cancel { id } => {
                 commands::sessions_cancel(&client, id).await?;

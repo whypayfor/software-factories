@@ -129,6 +129,23 @@ impl Tenancy {
         row.as_ref().map(org_from_row).transpose()
     }
 
+    /// Adds `delta_micros` to the org's credit balance and returns the new balance.
+    pub async fn add_credit(&self, org: OrgId, delta_micros: i64) -> StoreResult<i64> {
+        let row = sqlx::query(
+            "UPDATE orgs
+             SET credit_micros = credit_micros + $2
+             WHERE id = $1
+             RETURNING credit_micros",
+        )
+        .bind(org.as_uuid())
+        .bind(delta_micros)
+        .fetch_optional(self.db.pool())
+        .await
+        .store()?
+        .ok_or(StoreError::NotFound)?;
+        row.try_get("credit_micros").store()
+    }
+
     /// Creates a user.
     pub async fn create_user(
         &self,
@@ -447,6 +464,43 @@ mod tests {
             tenancy.list_projects(org.id).await.expect("lists projects"),
             vec![api, project]
         );
+    }
+
+    #[tokio::test]
+    async fn add_credit_adds_subtracts_and_rejects_unknown_org() {
+        let Some(db) = test_db().await else { return };
+        let tenancy = Tenancy::new(db);
+
+        let org = tenancy
+            .create_org("acme", "Acme")
+            .await
+            .expect("creates org");
+        assert_eq!(
+            tenancy
+                .add_credit(org.id, 2_500_000)
+                .await
+                .expect("adds credit"),
+            2_500_000
+        );
+        assert_eq!(
+            tenancy
+                .add_credit(org.id, -1_000_000)
+                .await
+                .expect("removes credit"),
+            1_500_000
+        );
+        let stored = tenancy
+            .get_org_by_slug("acme")
+            .await
+            .expect("gets org")
+            .expect("org exists");
+        assert_eq!(stored.credit_micros, 1_500_000);
+
+        let missing = tenancy
+            .add_credit(OrgId::new(), 100)
+            .await
+            .expect_err("unknown org fails");
+        assert!(matches!(missing, StoreError::NotFound));
     }
 
     #[tokio::test]

@@ -86,6 +86,12 @@ impl ComputerResponse {
             started_at: row.started_at,
         }
     }
+
+    fn with_state(mut self, state: &'static str) -> Self {
+        self.state = state;
+        self.reason = None;
+        self
+    }
 }
 
 async fn resolve_project(
@@ -242,7 +248,14 @@ pub(super) async fn stop(
         mode: request.mode,
     };
     send_lifecycle_command(&state, &row, command).await?;
-    reload_computer(&state, row.id).await
+    let implied_state = match request.mode {
+        StopMode::Pause => "paused",
+        StopMode::Suspend => "suspended",
+        StopMode::Shutdown | StopMode::Kill => "stopped",
+    };
+    Ok(Json(
+        ComputerResponse::from_row(row).with_state(implied_state),
+    ))
 }
 
 /// Starts a computer by sending a command to its node.
@@ -257,7 +270,7 @@ pub(super) async fn start(
         computer_id: row.id,
     };
     send_lifecycle_command(&state, &row, command).await?;
-    reload_computer(&state, row.id).await
+    Ok(Json(ComputerResponse::from_row(row).with_state("running")))
 }
 
 async fn send_lifecycle_command(
@@ -280,14 +293,6 @@ async fn send_lifecycle_command(
             Err(ApiError::Conflict("unexpected snapshot outcome".to_owned()))
         }
     }
-}
-
-async fn reload_computer(
-    state: &AppState,
-    id: ComputerId,
-) -> Result<Json<ComputerResponse>, ApiError> {
-    let row = state.computers.get(id).await?.ok_or(ApiError::NotFound)?;
-    Ok(Json(ComputerResponse::from_row(row)))
 }
 
 /// Destroys a computer, marking it destroyed even if its node is unreachable.
@@ -967,6 +972,95 @@ mod tests {
         assert_eq!(status, StatusCode::CONFLICT);
         assert_eq!(body["error"]["code"], "conflict");
         assert_eq!(body["error"]["message"], "not found");
+
+        node_env.node.stop().await.expect("node stops");
+    }
+
+    #[tokio::test]
+    async fn stop_and_start_responses_carry_the_implied_state_for_each_mode() {
+        let Some(env) = test_env().await else { return };
+        let node_env = NodeEnv::start(env).await;
+        let env = &node_env.env;
+        let id = create_computer(env, &create_body(Some("dev"), None)).await;
+
+        let scheduler = Scheduler::new(
+            Computers::new(env.db.clone()),
+            Arc::clone(&env.state.pools) as Arc<dyn NodeRegistry>,
+            env.state.hub.clone(),
+        );
+        assert_eq!(scheduler.run_once().await.expect("runs scheduler"), 1);
+        wait_until(
+            || async {
+                env.state
+                    .computers
+                    .get(id)
+                    .await
+                    .expect("gets computer")
+                    .is_some_and(|row| row.state == ComputerState::Running)
+            },
+            WAIT_TIMEOUT,
+        )
+        .await;
+
+        for (mode, expected_name, expected_state) in [
+            ("pause", "paused", ComputerState::Paused),
+            ("suspend", "suspended", ComputerState::Suspended),
+            ("shutdown", "stopped", ComputerState::Stopped),
+            ("kill", "stopped", ComputerState::Stopped),
+        ] {
+            let (status, stopped) = send_json(
+                &env.state,
+                "POST",
+                &format!("/v1/computers/{id}/stop"),
+                Some(&env.owner_key),
+                Some(&json!({"mode": mode})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "mode {mode} gave {stopped}");
+            assert_eq!(
+                stopped["state"], expected_name,
+                "mode {mode} response was {stopped}"
+            );
+            let state_for_wait = expected_state.clone();
+            wait_until(
+                move || {
+                    let state = state_for_wait.clone();
+                    async move {
+                        env.state
+                            .computers
+                            .get(id)
+                            .await
+                            .expect("gets computer")
+                            .is_some_and(|row| row.state == state)
+                    }
+                },
+                WAIT_TIMEOUT,
+            )
+            .await;
+
+            let (status, started) = send_json(
+                &env.state,
+                "POST",
+                &format!("/v1/computers/{id}/start"),
+                Some(&env.owner_key),
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "start gave {started}");
+            assert_eq!(started["state"], "running");
+            wait_until(
+                || async {
+                    env.state
+                        .computers
+                        .get(id)
+                        .await
+                        .expect("gets computer")
+                        .is_some_and(|row| row.state == ComputerState::Running)
+                },
+                WAIT_TIMEOUT,
+            )
+            .await;
+        }
 
         node_env.node.stop().await.expect("node stops");
     }
