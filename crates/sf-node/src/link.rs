@@ -1,9 +1,9 @@
 //! Node link to the control plane.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::BTreeMap,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -19,7 +19,7 @@ use sf_proto::{
 use tokio::{
     net::TcpStream,
     sync::mpsc,
-    task::{JoinHandle, JoinSet},
+    task::JoinHandle,
     time::{Instant, MissedTickBehavior},
 };
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungstenite::Message};
@@ -33,7 +33,6 @@ const MAX_BACKOFF: Duration = Duration::from_secs(30);
 const TUNNELS_UNSUPPORTED: &str = "tunnels are not supported by this node agent build";
 
 type NodeWebSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
-type ComputerLocks = Mutex<HashMap<ComputerId, Arc<tokio::sync::Mutex<()>>>>;
 
 /// Configuration for the node agent's control plane link.
 #[derive(Debug, Clone)]
@@ -258,9 +257,6 @@ async fn run_connection(
         tokio::time::interval_at(Instant::now() + heartbeat_period, heartbeat_period);
     heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
-    let locks: ComputerLocks = Mutex::new(HashMap::new());
-    let mut tasks = JoinSet::new();
-
     let end = loop {
         tokio::select! {
             _ = shutdown.cancelled() => {
@@ -281,13 +277,10 @@ async fn run_connection(
                                 let backend = Arc::clone(backend);
                                 let dispatcher = Arc::clone(dispatcher);
                                 let out_tx = out_tx.clone();
-                                let lock = command_computer_id(&command)
-                                    .map(|id| computer_lock(&locks, id));
-                                tasks.spawn(async move {
-                                    let _guard = match lock {
-                                        Some(lock) => Some(lock.lock_owned().await),
-                                        None => None,
-                                    };
+                                // Detached on purpose: a command keeps running if the
+                                // connection drops, so a retry after reconnect finds its
+                                // outcome instead of a half-applied operation.
+                                tokio::spawn(async move {
                                     let outcome = dispatcher.handle(command_id, command.clone()).await;
                                     if out_tx
                                         .send(NodeMessage::CommandResult {
@@ -369,18 +362,8 @@ async fn run_connection(
                     break ConnectionEnd::Disconnected;
                 }
             }
-            Some(result) = tasks.join_next(), if !tasks.is_empty() => {
-                if let Err(error) = result
-                    && error.is_panic()
-                {
-                    tracing::error!("command task panicked");
-                }
-            }
         }
     };
-
-    tasks.abort_all();
-    while tasks.join_next().await.is_some() {}
 
     match end {
         ConnectionEnd::Shutdown => {
@@ -399,20 +382,6 @@ async fn run_connection(
     Ok(end)
 }
 
-fn command_computer_id(command: &Command) -> Option<ComputerId> {
-    match command {
-        Command::CreateComputer { computer_id, .. }
-        | Command::StartComputer { computer_id }
-        | Command::StopComputer { computer_id, .. }
-        | Command::DestroyComputer { computer_id }
-        | Command::SnapshotComputer { computer_id, .. }
-        | Command::StartSession { computer_id, .. } => Some(*computer_id),
-        Command::Prompt { .. } | Command::CancelRun { .. } | Command::RespondApproval { .. } => {
-            None
-        }
-    }
-}
-
 fn lifecycle_computer_id(command: &Command) -> Option<ComputerId> {
     match command {
         Command::CreateComputer { computer_id, .. }
@@ -426,15 +395,6 @@ fn lifecycle_computer_id(command: &Command) -> Option<ComputerId> {
 
 fn outcome_is_success(outcome: &CommandOutcome) -> bool {
     matches!(outcome, CommandOutcome::Ok | CommandOutcome::Snapshot(_))
-}
-
-fn computer_lock(locks: &ComputerLocks, id: ComputerId) -> Arc<tokio::sync::Mutex<()>> {
-    let mut locks = locks.lock().expect("computer locks mutex poisoned");
-    Arc::clone(
-        locks
-            .entry(id)
-            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
-    )
 }
 
 fn next_backoff(current: Duration) -> Duration {

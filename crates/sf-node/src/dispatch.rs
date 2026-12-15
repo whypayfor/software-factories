@@ -6,6 +6,7 @@ use std::{
 };
 
 use sf_compute::{BackendError, ComputeBackend};
+use sf_core::ids::ComputerId;
 use sf_proto::node::{Command, CommandOutcome, ErrorCode};
 
 const MAX_CACHED_COMMANDS: usize = 1024;
@@ -15,6 +16,7 @@ const SESSIONS_UNSUPPORTED: &str = "sessions are not supported by this node agen
 pub struct Dispatcher {
     backend: Arc<dyn ComputeBackend>,
     cache: Mutex<CommandCache>,
+    computer_locks: Mutex<HashMap<ComputerId, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 struct CommandCache {
@@ -31,17 +33,47 @@ impl Dispatcher {
                 order: VecDeque::new(),
                 outcomes: HashMap::new(),
             }),
+            computer_locks: Mutex::new(HashMap::new()),
         }
     }
 
     /// Handles one command, returning the cached outcome when `command_id` repeats.
     pub async fn handle(&self, command_id: u64, command: Command) -> CommandOutcome {
+        // Commands for one computer run one at a time. A retry of a command
+        // that is still running waits here, then finds the cached outcome.
+        let lock = command_computer_id(&command).map(|id| self.computer_lock(id));
+        let _guard = match &lock {
+            Some(lock) => Some(lock.lock().await),
+            None => None,
+        };
         if let Some(outcome) = self.cached_outcome(command_id) {
             return outcome;
         }
+        let destroyed = match &command {
+            Command::DestroyComputer { computer_id } => Some(*computer_id),
+            _ => None,
+        };
         let outcome = self.execute(command).await;
+        if let Some(computer_id) = destroyed {
+            self.forget_computer_lock(computer_id);
+        }
         self.remember_outcome(command_id, outcome.clone());
         outcome
+    }
+
+    fn computer_lock(&self, id: ComputerId) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self
+            .computer_locks
+            .lock()
+            .expect("computer locks mutex poisoned");
+        Arc::clone(locks.entry(id).or_default())
+    }
+
+    fn forget_computer_lock(&self, id: ComputerId) {
+        self.computer_locks
+            .lock()
+            .expect("computer locks mutex poisoned")
+            .remove(&id);
     }
 
     fn cached_outcome(&self, command_id: u64) -> Option<CommandOutcome> {
@@ -111,6 +143,20 @@ impl Dispatcher {
                 code: ErrorCode::Unsupported,
                 message: SESSIONS_UNSUPPORTED.to_owned(),
             },
+        }
+    }
+}
+
+fn command_computer_id(command: &Command) -> Option<ComputerId> {
+    match command {
+        Command::CreateComputer { computer_id, .. }
+        | Command::StartComputer { computer_id }
+        | Command::StopComputer { computer_id, .. }
+        | Command::DestroyComputer { computer_id }
+        | Command::SnapshotComputer { computer_id, .. }
+        | Command::StartSession { computer_id, .. } => Some(*computer_id),
+        Command::Prompt { .. } | Command::CancelRun { .. } | Command::RespondApproval { .. } => {
+            None
         }
     }
 }
@@ -193,6 +239,26 @@ mod tests {
             }
             other => panic!("expected error outcome, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn concurrent_retry_of_a_command_runs_it_once() {
+        let backend = backend();
+        let dispatcher = new_dispatcher(Arc::clone(&backend));
+        let computer_id = ComputerId::new();
+        let command = Command::CreateComputer {
+            computer_id,
+            spec: spec(),
+        };
+
+        let (first, second) = tokio::join!(
+            dispatcher.handle(7, command.clone()),
+            dispatcher.handle(7, command),
+        );
+
+        // A second run of the same create would fail with `InvalidState`.
+        assert_eq!(first, CommandOutcome::Ok);
+        assert_eq!(second, CommandOutcome::Ok);
     }
 
     #[tokio::test]
