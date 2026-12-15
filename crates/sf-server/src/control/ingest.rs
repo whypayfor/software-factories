@@ -1,6 +1,7 @@
 //! Ingestion of node reports into storage, sessions and the event bus.
 
 use std::{
+    collections::HashMap,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
 };
@@ -27,6 +28,17 @@ pub struct ControlEvents {
     event_bus: Arc<dyn EventBus>,
     node_loss_grace: Duration,
     hub: Arc<Mutex<Option<NodeHub>>>,
+    /// Per-session facts needed on the hot path, so a message delta does not
+    /// cost a database query. Entries are dropped when a session ends.
+    session_cache: Arc<Mutex<HashMap<SessionId, CachedSession>>>,
+}
+
+#[derive(Clone, Copy)]
+struct CachedSession {
+    /// Node hosting the session's computer when the entry was loaded.
+    node: NodeId,
+    /// Sequence number of the last stored event.
+    last_seq: u64,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -76,6 +88,71 @@ impl ControlEvents {
             event_bus,
             node_loss_grace,
             hub: Arc::new(Mutex::new(None)),
+            session_cache: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// Returns the cached facts for `session` if `node` is the node hosting
+    /// its computer, loading them on first use.
+    ///
+    /// Nodes are not trusted to name arbitrary sessions: a node in one org's
+    /// private pool must not be able to write into another org's session.
+    async fn session_on_node(&self, node: NodeId, session: SessionId) -> Option<CachedSession> {
+        if let Some(cached) = lock(&self.session_cache).get(&session).copied()
+            && cached.node == node
+        {
+            return Some(cached);
+        }
+        let computer_id = match self.sessions.get(session).await {
+            Ok(Some(row)) => row.computer_id?,
+            Ok(None) => return None,
+            Err(error) => {
+                warn!(session_id = %session, error = %error, "failed to load session");
+                return None;
+            }
+        };
+        let hosting_node = match self.computers.get(computer_id).await {
+            Ok(Some(row)) => row.node_id?,
+            Ok(None) => return None,
+            Err(error) => {
+                warn!(computer_id = %computer_id, error = %error, "failed to load computer");
+                return None;
+            }
+        };
+        if hosting_node != node {
+            return None;
+        }
+        let last_seq = match self.event_store.last_seq(session).await {
+            Ok(last_seq) => last_seq,
+            Err(error) => {
+                warn!(session_id = %session, error = %error, "failed to read session last seq");
+                return None;
+            }
+        };
+        let cached = CachedSession { node, last_seq };
+        lock(&self.session_cache).insert(session, cached);
+        Some(cached)
+    }
+
+    fn remember_last_seq(&self, session: SessionId, last_seq: u64) {
+        if let Some(cached) = lock(&self.session_cache).get_mut(&session) {
+            cached.last_seq = last_seq;
+        }
+    }
+
+    fn forget_session(&self, session: SessionId) {
+        lock(&self.session_cache).remove(&session);
+    }
+
+    /// Whether `node` is the node the computer is assigned to.
+    async fn computer_on_node(&self, node: NodeId, computer: ComputerId) -> bool {
+        match self.computers.get(computer).await {
+            Ok(Some(row)) => row.node_id == Some(node),
+            Ok(None) => false,
+            Err(error) => {
+                warn!(computer_id = %computer, error = %error, "failed to load computer");
+                false
+            }
         }
     }
 
@@ -105,14 +182,25 @@ impl ControlEvents {
                     reason: Some(reason.to_owned()),
                 },
             };
-            if let Err(error) = self.event_store.append(session.id, vec![event]).await {
-                warn!(
+            match self.event_store.append(session.id, vec![event]).await {
+                Ok(stored) => {
+                    if let Some(last) = stored.last()
+                        && let Err(error) = self
+                            .event_bus
+                            .publish(session.id, BusMessage::Appended { last_seq: last.seq })
+                            .await
+                    {
+                        warn!(session_id = %session.id, error = %error, "failed to publish session end");
+                    }
+                }
+                Err(error) => warn!(
                     computer_id = %computer_id,
                     session_id = %session.id,
                     error = %error,
                     "failed to append session.ended event"
-                );
+                ),
             }
+            self.forget_session(session.id);
             if let Err(error) = self
                 .sessions
                 .set_status(session.id, SessionStatus::Failed)
@@ -162,6 +250,14 @@ impl ControlEvents {
 impl NodeEvents for ControlEvents {
     async fn computer_state(&self, node: NodeId, report: ComputerReport) {
         let computer_id = report.computer_id;
+        if !self.computer_on_node(node, computer_id).await {
+            warn!(
+                node_id = %node,
+                computer_id = %computer_id,
+                "ignoring state report for a computer not assigned to this node"
+            );
+            return;
+        }
         if let Err(error) = self.computers.set_state(computer_id, &report.state).await {
             warn!(
                 node_id = %node,
@@ -183,6 +279,14 @@ impl NodeEvents for ControlEvents {
         first_local_seq: u64,
         events: Vec<NewSessionEvent>,
     ) -> Option<u64> {
+        if self.session_on_node(node, session).await.is_none() {
+            warn!(
+                node_id = %node,
+                session_id = %session,
+                "ignoring events for a session not hosted on this node"
+            );
+            return None;
+        }
         let count = events.len() as u64;
         let ack = first_local_seq.saturating_add(count).saturating_sub(1);
         match self
@@ -192,6 +296,7 @@ impl NodeEvents for ControlEvents {
         {
             Ok(stored) => {
                 if let Some(last) = stored.last() {
+                    self.remember_last_seq(session, last.seq);
                     if let Err(error) = self
                         .event_bus
                         .publish(session, BusMessage::Appended { last_seq: last.seq })
@@ -205,6 +310,9 @@ impl NodeEvents for ControlEvents {
                         );
                     }
                     for event in &stored {
+                        if matches!(event.body, EventBody::SessionEnded { .. }) {
+                            self.forget_session(session);
+                        }
                         if let Some(status) = status_for_event(&event.body)
                             && let Err(error) = self.sessions.set_status(session, status).await
                         {
@@ -244,18 +352,10 @@ impl NodeEvents for ControlEvents {
     }
 
     async fn session_live(&self, node: NodeId, session: SessionId, event: NewSessionEvent) {
-        let last_seq = match self.event_store.last_seq(session).await {
-            Ok(last_seq) => last_seq,
-            Err(error) => {
-                warn!(
-                    node_id = %node,
-                    session_id = %session,
-                    error = %error,
-                    "failed to read session last seq for live event"
-                );
-                return;
-            }
+        let Some(cached) = self.session_on_node(node, session).await else {
+            return;
         };
+        let last_seq = cached.last_seq;
         let session_event = SessionEvent {
             session_id: session,
             seq: last_seq,
@@ -355,6 +455,92 @@ mod tests {
         }
     }
 
+    /// Assigns the computer to a new node in `pool` and returns that node.
+    async fn assign_to_node(
+        env: &IngestEnv,
+        pool: sf_core::ids::PoolId,
+        computer: sf_core::ids::ComputerId,
+    ) -> NodeId {
+        let node = insert_test_node(&env.db, pool).await;
+        assert!(
+            env.computers
+                .assign_node(computer, node)
+                .await
+                .expect("assigns node")
+        );
+        node
+    }
+
+    /// Gives the session a computer hosted on a new node and returns that node.
+    async fn host_session(
+        env: &IngestEnv,
+        org: sf_core::ids::OrgId,
+        project: sf_core::ids::ProjectId,
+        user: UserId,
+        session: sf_core::ids::SessionId,
+    ) -> NodeId {
+        let pool = insert_test_pool(&env.db, Some(org)).await;
+        let computer = create_computer(&env.db, pool, org, project, user, test_spec()).await;
+        let node = assign_to_node(env, pool, computer.id).await;
+        assert!(
+            env.sessions
+                .attach_computer(session, computer.id)
+                .await
+                .expect("attaches computer")
+        );
+        node
+    }
+
+    #[tokio::test]
+    async fn reports_from_a_node_that_does_not_host_the_session_are_ignored() {
+        let Some(db) = test_db().await else { return };
+        let env = setup(db, Duration::from_millis(200)).await;
+        let (org, project, user) = fixtures(&env.db).await;
+        let session = create_session(&env.db, org, project, user).await;
+        let host = host_session(&env, org, project, user, session.id).await;
+        let other_pool = insert_test_pool(&env.db, None).await;
+        let intruder = insert_test_node(&env.db, other_pool).await;
+        assert_ne!(host, intruder);
+
+        let ack = env
+            .events
+            .session_events(intruder, session.id, 1, vec![event(EventBody::RunStarted)])
+            .await;
+
+        assert_eq!(ack, None);
+        let stored = env.store.read(session.id, 0, 10).await.expect("reads");
+        assert!(stored.is_empty());
+    }
+
+    #[tokio::test]
+    async fn state_report_from_a_node_that_does_not_host_the_computer_is_ignored() {
+        let Some(db) = test_db().await else { return };
+        let env = setup(db, Duration::from_millis(200)).await;
+        let (org, project, user) = fixtures(&env.db).await;
+        let pool = insert_test_pool(&env.db, Some(org)).await;
+        let computer = create_computer(&env.db, pool, org, project, user, test_spec()).await;
+        let _host = assign_to_node(&env, pool, computer.id).await;
+        let intruder = insert_test_node(&env.db, pool).await;
+
+        env.events
+            .computer_state(
+                intruder,
+                ComputerReport {
+                    computer_id: computer.id,
+                    state: ComputerState::Destroyed,
+                },
+            )
+            .await;
+
+        let row = env
+            .computers
+            .get(computer.id)
+            .await
+            .expect("gets computer")
+            .expect("computer exists");
+        assert_eq!(row.state, ComputerState::Creating);
+    }
+
     fn event(body: EventBody) -> NewSessionEvent {
         NewSessionEvent {
             run_id: None,
@@ -369,6 +555,7 @@ mod tests {
         let env = setup(db, Duration::from_millis(200)).await;
         let (org, project, user) = fixtures(&env.db).await;
         let session = create_session(&env.db, org, project, user).await;
+        let node = host_session(&env, org, project, user, session.id).await;
         let mut stream = env.bus.subscribe(session.id).await.expect("subscribes");
 
         let events = vec![
@@ -379,10 +566,7 @@ mod tests {
                 text: "hello".to_owned(),
             }),
         ];
-        let ack = env
-            .events
-            .session_events(NodeId::new(), session.id, 1, events)
-            .await;
+        let ack = env.events.session_events(node, session.id, 1, events).await;
         assert_eq!(ack, Some(2));
 
         let stored = env.store.read(session.id, 0, 10).await.expect("reads");
@@ -418,6 +602,7 @@ mod tests {
         let env = setup(db, Duration::from_millis(200)).await;
         let (org, project, user) = fixtures(&env.db).await;
         let session = create_session(&env.db, org, project, user).await;
+        let node = host_session(&env, org, project, user, session.id).await;
         let batch = vec![
             event(EventBody::RunStarted),
             event(EventBody::RunCompleted {
@@ -427,15 +612,12 @@ mod tests {
 
         let first = env
             .events
-            .session_events(NodeId::new(), session.id, 1, batch.clone())
+            .session_events(node, session.id, 1, batch.clone())
             .await;
         assert_eq!(first, Some(2));
         assert_eq!(env.store.last_seq(session.id).await.expect("last seq"), 2);
 
-        let second = env
-            .events
-            .session_events(NodeId::new(), session.id, 1, batch)
-            .await;
+        let second = env.events.session_events(node, session.id, 1, batch).await;
         assert_eq!(second, first);
         assert_eq!(
             env.store
@@ -454,11 +636,12 @@ mod tests {
         let env = setup(db, Duration::from_millis(200)).await;
         let (org, project, user) = fixtures(&env.db).await;
         let session = create_session(&env.db, org, project, user).await;
+        let node = host_session(&env, org, project, user, session.id).await;
 
         let first = env
             .events
             .session_events(
-                NodeId::new(),
+                node,
                 session.id,
                 1,
                 vec![
@@ -475,12 +658,7 @@ mod tests {
 
         let gap = env
             .events
-            .session_events(
-                NodeId::new(),
-                session.id,
-                4,
-                vec![event(EventBody::RunStarted)],
-            )
+            .session_events(node, session.id, 4, vec![event(EventBody::RunStarted)])
             .await;
         assert_eq!(gap, Some(2));
         assert_eq!(
@@ -567,6 +745,7 @@ mod tests {
 
         for (initial, body, expected) in cases {
             let session = create_session(&env.db, org, project, user).await;
+            let node = host_session(&env, org, project, user, session.id).await;
             if initial != SessionStatus::Starting {
                 assert!(
                     env.sessions
@@ -577,7 +756,7 @@ mod tests {
             }
             let ack = env
                 .events
-                .session_events(NodeId::new(), session.id, 1, vec![event(body)])
+                .session_events(node, session.id, 1, vec![event(body)])
                 .await;
             assert_eq!(ack, Some(1));
             let stored = env
@@ -596,6 +775,7 @@ mod tests {
         let env = setup(db, Duration::from_millis(200)).await;
         let (org, project, user) = fixtures(&env.db).await;
         let session = create_session(&env.db, org, project, user).await;
+        let node = host_session(&env, org, project, user, session.id).await;
         env.store
             .append(
                 session.id,
@@ -618,7 +798,7 @@ mod tests {
             text: "hel".to_owned(),
         });
         env.events
-            .session_live(NodeId::new(), session.id, live.clone())
+            .session_live(node, session.id, live.clone())
             .await;
 
         let message = tokio::time::timeout(WAIT_TIMEOUT, stream.next())
@@ -653,6 +833,7 @@ mod tests {
         let (org, project, user) = fixtures(&env.db).await;
         let pool = insert_test_pool(&env.db, Some(org)).await;
         let computer = create_computer(&env.db, pool, org, project, user, test_spec()).await;
+        let node = assign_to_node(&env, pool, computer.id).await;
         let active = create_session(&env.db, org, project, user).await;
         let finished = create_session(&env.db, org, project, user).await;
         assert!(
@@ -678,7 +859,7 @@ mod tests {
 
         env.events
             .computer_state(
-                NodeId::new(),
+                node,
                 ComputerReport {
                     computer_id: computer.id,
                     state: ComputerState::Failed {
@@ -744,6 +925,7 @@ mod tests {
 
         for state in [ComputerState::Stopped, ComputerState::Destroyed] {
             let computer = create_computer(&env.db, pool, org, project, user, test_spec()).await;
+            let node = assign_to_node(&env, pool, computer.id).await;
             let session = create_session(&env.db, org, project, user).await;
             assert!(
                 env.sessions
@@ -758,7 +940,7 @@ mod tests {
 
             env.events
                 .computer_state(
-                    NodeId::new(),
+                    node,
                     ComputerReport {
                         computer_id: computer.id,
                         state: state.clone(),
