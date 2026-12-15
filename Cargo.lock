@@ -1905,7 +1905,19 @@ name = "sf-cli"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "axum",
+ "bytes",
+ "clap",
+ "futures",
+ "reqwest",
+ "serde",
+ "serde_json",
  "sf-core",
+ "thiserror",
+ "time",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

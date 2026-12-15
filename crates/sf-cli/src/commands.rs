@@ -1,0 +1,1433 @@
+//! Implementations of the `sf` client commands.
+
+use std::{io::Write, path::Path};
+
+use futures::StreamExt;
+use serde::Serialize;
+use sf_core::{
+    authz::Principal,
+    compute::StopMode,
+    ids::{ApprovalId, ComputerId, SessionId},
+    session::{EventBody, SessionStatus, StopReason},
+};
+
+use crate::{
+    client::{
+        Client, ClientError, ComputerResponse, CreateComputerRequest, CreateSessionRequest,
+        SessionResponse, StreamItem,
+    },
+    config::{Config, ConfigError, write_config},
+    render::Renderer,
+};
+
+/// Errors from running a CLI command.
+#[derive(Debug, thiserror::Error)]
+pub enum CommandError {
+    /// Configuration was missing or could not be read or written.
+    #[error(transparent)]
+    Config(#[from] ConfigError),
+    /// An API call failed.
+    #[error(transparent)]
+    Client(#[from] ClientError),
+    /// Writing command output failed.
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    /// Serializing JSON output failed.
+    #[error("failed to serialize json: {0}")]
+    Json(#[from] serde_json::Error),
+    /// No model was supplied for a run.
+    #[error("missing model: pass --model or set SF_MODEL")]
+    MissingModel,
+}
+
+/// Options for `sf run`.
+#[derive(Debug, Clone)]
+pub struct RunOptions<'a> {
+    /// Project slug.
+    pub project: &'a str,
+    /// Model as `provider/model`.
+    pub model: &'a str,
+    /// Optional session title.
+    pub title: Option<&'a str>,
+    /// Print the session id and return without streaming.
+    pub detach: bool,
+    /// Initial prompt.
+    pub prompt: &'a str,
+    /// Whether to colour output.
+    pub color: bool,
+}
+
+/// Checks the credentials with `/v1/whoami` and writes the config file.
+pub async fn login(
+    client: &Client,
+    config: &Config,
+    config_path: &Path,
+) -> Result<(), CommandError> {
+    client.whoami().await?;
+    write_config(config_path, config)?;
+    Ok(())
+}
+
+/// Prints the authenticated principal and permissions.
+pub async fn whoami(client: &Client, out: &mut impl Write) -> Result<(), CommandError> {
+    let whoami = client.whoami().await?;
+    let principal = match whoami.principal {
+        Principal::User(id) => format!("user {id}"),
+        Principal::ServiceAccount(id) => format!("service account {id}"),
+    };
+    writeln!(out, "principal: {principal}")?;
+    writeln!(
+        out,
+        "org: {}",
+        whoami
+            .org
+            .map_or_else(|| "-".to_owned(), |org| org.to_string())
+    )?;
+    writeln!(out, "instance admin: {}", whoami.instance_admin)?;
+    writeln!(out, "permissions: {}", whoami.permissions.join(", "))?;
+    Ok(())
+}
+
+/// Creates a session, streams its events and returns the process exit code.
+pub async fn run(
+    client: &Client,
+    options: RunOptions<'_>,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> Result<i32, CommandError> {
+    let session = client
+        .create_session(
+            options.project,
+            &CreateSessionRequest {
+                model: options.model.to_owned(),
+                prompt: Some(options.prompt.to_owned()),
+                title: options.title.map(str::to_owned),
+            },
+        )
+        .await?;
+    if options.detach {
+        writeln!(out, "{}", session.id)?;
+        return Ok(0);
+    }
+    let mut renderer = Renderer::new(options.color);
+    let stream = client.stream_events(session.id, 0);
+    futures::pin_mut!(stream);
+    let mut cancel_sent = false;
+    let mut ctrl_c = Box::pin(tokio::signal::ctrl_c());
+    let exit_code = loop {
+        tokio::select! {
+            item = stream.next() => {
+                let Some(item) = item else { break 2; };
+                match item? {
+                    StreamItem::Event(event) => {
+                        renderer.render(&event, out)?;
+                        out.flush()?;
+                        if let Some(code) = run_exit_code(&event.body) {
+                            break code;
+                        }
+                    }
+                }
+            }
+            signal = &mut ctrl_c => {
+                match signal {
+                    Ok(()) => {
+                        if cancel_sent {
+                            writeln!(err, "{}", session.id)?;
+                            return Ok(130);
+                        }
+                        cancel_sent = true;
+                        if let Err(error) = client.cancel_session(session.id).await {
+                            writeln!(err, "error: {error}")?;
+                        }
+                        ctrl_c = Box::pin(tokio::signal::ctrl_c());
+                    }
+                    Err(_) => {
+                        ctrl_c = Box::pin(tokio::signal::ctrl_c());
+                    }
+                }
+            }
+        }
+    };
+    writeln!(err, "{}", session.id)?;
+    Ok(exit_code)
+}
+
+/// Maps a terminal run event to the `sf run` exit code, if it ends the run.
+#[must_use]
+pub fn run_exit_code(body: &EventBody) -> Option<i32> {
+    match body {
+        EventBody::RunCompleted { stop_reason } => Some(if *stop_reason == StopReason::EndTurn {
+            0
+        } else {
+            2
+        }),
+        EventBody::RunFailed { .. } | EventBody::SessionEnded { .. } => Some(2),
+        _ => None,
+    }
+}
+
+/// Lists sessions in a project.
+pub async fn sessions_list(
+    client: &Client,
+    project: &str,
+    json: bool,
+    out: &mut impl Write,
+) -> Result<(), CommandError> {
+    let sessions = client.list_sessions(project).await?;
+    if json {
+        return write_json(out, &sessions);
+    }
+    writeln!(out, "ID\tSTATUS\tMODEL\tTITLE")?;
+    for session in sessions {
+        writeln!(
+            out,
+            "{}\t{}\t{}\t{}",
+            session.id,
+            session_status(session.status),
+            session.model,
+            session.title
+        )?;
+    }
+    Ok(())
+}
+
+/// Shows one session.
+pub async fn sessions_show(
+    client: &Client,
+    session: SessionId,
+    json: bool,
+    out: &mut impl Write,
+) -> Result<(), CommandError> {
+    let session = client.get_session(session).await?;
+    if json {
+        return write_json(out, &session);
+    }
+    print_session(&session, out)?;
+    Ok(())
+}
+
+/// Renders stored events for a session, optionally following the live stream.
+pub async fn sessions_logs(
+    client: &Client,
+    session: SessionId,
+    follow: bool,
+    color: bool,
+    out: &mut impl Write,
+) -> Result<(), CommandError> {
+    let mut renderer = Renderer::new(color);
+    let mut after = 0_u64;
+    let mut ended = false;
+    loop {
+        let page = client.events(session, after, Some(500)).await?;
+        let last_seq = page.last_seq;
+        if page.events.is_empty() {
+            break;
+        }
+        let mut max_seq = after;
+        for event in page.events {
+            if matches!(event.body, EventBody::SessionEnded { .. }) {
+                ended = true;
+            }
+            renderer.render(&event, out)?;
+            max_seq = max_seq.max(event.seq);
+        }
+        after = max_seq;
+        if after >= last_seq {
+            break;
+        }
+    }
+    if follow && !ended {
+        let stream = client.stream_events(session, after);
+        futures::pin_mut!(stream);
+        while let Some(item) = stream.next().await {
+            match item? {
+                StreamItem::Event(event) => {
+                    let ended = matches!(event.body, EventBody::SessionEnded { .. });
+                    renderer.render(&event, out)?;
+                    out.flush()?;
+                    if ended {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Sends a prompt and streams the new run's events until it ends.
+pub async fn sessions_prompt(
+    client: &Client,
+    session: SessionId,
+    text: &str,
+    color: bool,
+    out: &mut impl Write,
+) -> Result<(), CommandError> {
+    let before = client.events(session, 0, Some(1)).await?;
+    client.send_prompt(session, text).await?;
+    let mut renderer = Renderer::new(color);
+    let stream = client.stream_events(session, before.last_seq);
+    futures::pin_mut!(stream);
+    while let Some(item) = stream.next().await {
+        match item? {
+            StreamItem::Event(event) => {
+                renderer.render(&event, out)?;
+                out.flush()?;
+                if run_exit_code(&event.body).is_some() {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Cancels a session's current run.
+pub async fn sessions_cancel(client: &Client, session: SessionId) -> Result<(), CommandError> {
+    client.cancel_session(session).await?;
+    Ok(())
+}
+
+/// Answers an approval request for a session.
+pub async fn sessions_answer(
+    client: &Client,
+    session: SessionId,
+    approval_id: ApprovalId,
+    allowed: bool,
+) -> Result<(), CommandError> {
+    client
+        .answer_approval(session, approval_id, allowed)
+        .await?;
+    Ok(())
+}
+
+/// Lists computers in a project.
+pub async fn computers_list(
+    client: &Client,
+    project: &str,
+    json: bool,
+    out: &mut impl Write,
+) -> Result<(), CommandError> {
+    let computers = client.list_computers(project).await?;
+    if json {
+        return write_json(out, &computers);
+    }
+    writeln!(out, "ID\tNAME\tSTATE\tPERSISTENT")?;
+    for computer in computers {
+        writeln!(
+            out,
+            "{}\t{}\t{}\t{}",
+            computer.id,
+            computer.name.as_deref().unwrap_or("-"),
+            computer.state,
+            computer.persistent
+        )?;
+    }
+    Ok(())
+}
+
+/// Shows one computer.
+pub async fn computers_show(
+    client: &Client,
+    computer: ComputerId,
+    json: bool,
+    out: &mut impl Write,
+) -> Result<(), CommandError> {
+    let computer = client.get_computer(computer).await?;
+    if json {
+        return write_json(out, &computer);
+    }
+    print_computer(&computer, out)?;
+    Ok(())
+}
+
+/// Creates a computer.
+pub async fn computers_create(
+    client: &Client,
+    project: &str,
+    request: &CreateComputerRequest,
+    out: &mut impl Write,
+) -> Result<(), CommandError> {
+    let computer = client.create_computer(project, request).await?;
+    print_computer(&computer, out)?;
+    Ok(())
+}
+
+/// Stops a computer.
+pub async fn computers_stop(
+    client: &Client,
+    computer: ComputerId,
+    mode: StopMode,
+    out: &mut impl Write,
+) -> Result<(), CommandError> {
+    let computer = client.stop_computer(computer, mode).await?;
+    print_computer(&computer, out)?;
+    Ok(())
+}
+
+/// Starts a computer.
+pub async fn computers_start(
+    client: &Client,
+    computer: ComputerId,
+    out: &mut impl Write,
+) -> Result<(), CommandError> {
+    let computer = client.start_computer(computer).await?;
+    print_computer(&computer, out)?;
+    Ok(())
+}
+
+/// Destroys a computer.
+pub async fn computers_rm(client: &Client, computer: ComputerId) -> Result<(), CommandError> {
+    client.delete_computer(computer).await?;
+    Ok(())
+}
+
+fn write_json<T: Serialize>(out: &mut impl Write, value: &T) -> Result<(), CommandError> {
+    let text = serde_json::to_string_pretty(value)?;
+    writeln!(out, "{text}")?;
+    Ok(())
+}
+
+fn print_session(session: &SessionResponse, out: &mut impl Write) -> Result<(), CommandError> {
+    writeln!(out, "id: {}", session.id)?;
+    writeln!(out, "status: {}", session_status(session.status))?;
+    writeln!(out, "title: {}", session.title)?;
+    writeln!(out, "model: {}", session.model)?;
+    writeln!(out, "agent: {}", session.agent)?;
+    writeln!(
+        out,
+        "computer: {}",
+        session
+            .computer_id
+            .map_or_else(|| "-".to_owned(), |id| id.to_string())
+    )?;
+    writeln!(out, "created: {}", session.created_at)?;
+    Ok(())
+}
+
+fn print_computer(computer: &ComputerResponse, out: &mut impl Write) -> Result<(), CommandError> {
+    writeln!(out, "id: {}", computer.id)?;
+    writeln!(out, "name: {}", computer.name.as_deref().unwrap_or("-"))?;
+    writeln!(out, "state: {}", computer.state)?;
+    if let Some(reason) = &computer.reason {
+        writeln!(out, "reason: {reason}")?;
+    }
+    writeln!(out, "persistent: {}", computer.persistent)?;
+    writeln!(
+        out,
+        "resources: {} vcpus, {} MiB memory, {} GiB disk",
+        computer.resources.vcpus, computer.resources.memory_mib, computer.resources.disk_gib
+    )?;
+    writeln!(
+        out,
+        "node: {}",
+        computer
+            .node_id
+            .map_or_else(|| "-".to_owned(), |id| id.to_string())
+    )?;
+    writeln!(out, "created: {}", computer.created_at)?;
+    Ok(())
+}
+
+fn session_status(status: SessionStatus) -> &'static str {
+    match status {
+        SessionStatus::Starting => "starting",
+        SessionStatus::Running => "running",
+        SessionStatus::Idle => "idle",
+        SessionStatus::AwaitingApproval => "awaiting_approval",
+        SessionStatus::Completed => "completed",
+        SessionStatus::Cancelled => "cancelled",
+        SessionStatus::Failed => "failed",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        collections::HashMap,
+        os::unix::fs::PermissionsExt,
+        path::PathBuf,
+        sync::{Arc, Mutex},
+        time::{SystemTime, UNIX_EPOCH},
+    };
+
+    use axum::{
+        Router,
+        body::{Body, to_bytes},
+        extract::{Request, State},
+        http::header,
+        response::Response,
+    };
+    use bytes::Bytes;
+    use futures::StreamExt;
+    use serde::Serialize;
+    use serde_json::{Value, json};
+    use sf_core::{
+        compute::{Resources, StopMode},
+        ids::{ApprovalId, ComputerId, OrgId, ProjectId, RunId, SessionId, UserId},
+        session::{
+            Channel, EventBody, PlanEntry, Role, SessionEvent, StopReason, TokenUsage, ToolKind,
+            ToolStatus,
+        },
+    };
+    use time::OffsetDateTime;
+    use tokio::net::TcpListener;
+
+    use super::*;
+    use crate::{
+        client::CreateComputerRequest,
+        config::{self, ConfigValues},
+    };
+
+    #[derive(Debug, Clone)]
+    struct RecordedRequest {
+        method: String,
+        path: String,
+        query: Option<String>,
+        headers: HashMap<String, String>,
+        body: String,
+    }
+
+    #[derive(Clone)]
+    struct MockReply {
+        status: u16,
+        content_type: Option<&'static str>,
+        chunks: Vec<String>,
+    }
+
+    impl MockReply {
+        fn json(status: u16, value: impl Serialize) -> Self {
+            Self {
+                status,
+                content_type: Some("application/json"),
+                chunks: vec![serde_json::to_string(&value).expect("serializes")],
+            }
+        }
+
+        fn sse(chunks: Vec<String>) -> Self {
+            Self {
+                status: 200,
+                content_type: Some("text/event-stream"),
+                chunks,
+            }
+        }
+
+        fn empty(status: u16) -> Self {
+            Self {
+                status,
+                content_type: None,
+                chunks: Vec::new(),
+            }
+        }
+    }
+
+    type Responder = Arc<dyn Fn(&RecordedRequest) -> MockReply + Send + Sync>;
+
+    #[derive(Clone)]
+    struct MockState {
+        recorded: Arc<Mutex<Vec<RecordedRequest>>>,
+        responder: Responder,
+    }
+
+    async fn mock_handler(State(state): State<MockState>, request: Request) -> Response {
+        let method = request.method().to_string();
+        let uri = request.uri().clone();
+        let headers: HashMap<String, String> = request
+            .headers()
+            .iter()
+            .filter_map(|(name, value)| {
+                value
+                    .to_str()
+                    .ok()
+                    .map(|value| (name.as_str().to_owned(), value.to_owned()))
+            })
+            .collect();
+        let body_bytes = to_bytes(request.into_body(), usize::MAX)
+            .await
+            .unwrap_or_default();
+        let recorded = RecordedRequest {
+            method,
+            path: uri.path().to_owned(),
+            query: uri.query().map(str::to_owned),
+            headers,
+            body: String::from_utf8_lossy(&body_bytes).into_owned(),
+        };
+        state
+            .recorded
+            .lock()
+            .expect("recorded lock")
+            .push(recorded.clone());
+        let reply = (state.responder)(&recorded);
+        let stream = futures::stream::iter(
+            reply
+                .chunks
+                .into_iter()
+                .map(|chunk| Ok::<Bytes, std::io::Error>(Bytes::from(chunk))),
+        );
+        let mut builder = Response::builder().status(reply.status);
+        if let Some(content_type) = reply.content_type {
+            builder = builder.header(header::CONTENT_TYPE, content_type);
+        }
+        builder
+            .body(Body::from_stream(stream))
+            .expect("response builds")
+    }
+
+    async fn start_mock<F>(responder: F) -> (String, Arc<Mutex<Vec<RecordedRequest>>>)
+    where
+        F: Fn(&RecordedRequest) -> MockReply + Send + Sync + 'static,
+    {
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let state = MockState {
+            recorded: Arc::clone(&recorded),
+            responder: Arc::new(responder),
+        };
+        let app = Router::new().fallback(mock_handler).with_state(state);
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("binds listener");
+        let address = listener.local_addr().expect("listener address");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://{address}"), recorded)
+    }
+
+    fn session_json(id: SessionId) -> Value {
+        json!({
+            "id": id.to_string(),
+            "org_id": OrgId::new().to_string(),
+            "project_id": ProjectId::new().to_string(),
+            "created_by": {"kind": "user", "id": UserId::new().to_string()},
+            "computer_id": null,
+            "agent": "opencode",
+            "model": "anthropic/claude",
+            "status": "running",
+            "title": "Test",
+            "created_at": "2026-01-01T00:00:00Z",
+        })
+    }
+
+    fn computer_json(id: ComputerId, state: &str) -> Value {
+        json!({
+            "id": id.to_string(),
+            "project_id": ProjectId::new().to_string(),
+            "name": "dev",
+            "state": state,
+            "persistent": false,
+            "resources": {"vcpus": 2, "memory_mib": 1024, "disk_gib": 10},
+            "node_id": null,
+            "created_at": "2026-01-01T00:00:00Z",
+            "started_at": null,
+        })
+    }
+
+    fn event(seq: u64, session: SessionId, body: EventBody) -> SessionEvent {
+        SessionEvent {
+            session_id: session,
+            seq,
+            run_id: None,
+            ts: OffsetDateTime::UNIX_EPOCH,
+            body,
+        }
+    }
+
+    fn sse(event: &SessionEvent, with_id: bool) -> String {
+        let value = serde_json::to_value(event).expect("serializes");
+        let kind = value
+            .get("type")
+            .and_then(Value::as_str)
+            .expect("event type");
+        let data = serde_json::to_string(event).expect("serializes");
+        let mut text = String::new();
+        if with_id {
+            text.push_str(&format!("id: {}\n", event.seq));
+        }
+        text.push_str(&format!("event: {kind}\ndata: {data}\n\n"));
+        text
+    }
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        std::env::temp_dir().join(format!("sf-cli-test-{}-{name}-{nanos}", std::process::id()))
+    }
+
+    #[tokio::test]
+    async fn login_checks_key_and_writes_0600_file() {
+        let user_id = UserId::new();
+        let org_id = OrgId::new();
+        let (base, recorded) = start_mock(move |request| {
+            if request.method == "GET"
+                && request.path == "/v1/whoami"
+                && request.headers.get("authorization").map(String::as_str) == Some("Bearer good")
+            {
+                MockReply::json(
+                    200,
+                    json!({
+                        "principal": {"kind": "user", "id": user_id.to_string()},
+                        "org": org_id.to_string(),
+                        "instance_admin": false,
+                        "permissions": ["sessions.create"],
+                    }),
+                )
+            } else {
+                MockReply::json(
+                    401,
+                    json!({"error": {"code": "unauthorized", "message": "unauthorized"}}),
+                )
+            }
+        })
+        .await;
+        let dir = temp_dir("login");
+        let path = dir.join("config.json");
+        let config = config::resolve_config(
+            ConfigValues {
+                url: Some(base.clone()),
+                api_key: Some("good".to_owned()),
+                project: Some("web".to_owned()),
+            },
+            ConfigValues::default(),
+            ConfigValues::default(),
+            &path,
+        )
+        .expect("resolves");
+        let client = Client::new(config.url.clone(), config.api_key.clone());
+        login(&client, &config, &path).await.expect("login");
+        let mode = std::fs::metadata(&path)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+        let stored: Value =
+            serde_json::from_slice(&std::fs::read(&path).expect("read")).expect("json");
+        assert_eq!(
+            stored,
+            json!({"url": base, "api_key": "good", "project": "web"})
+        );
+
+        let bad_path = dir.join("bad").join("config.json");
+        let bad_config = config::resolve_config(
+            ConfigValues {
+                url: Some(base.clone()),
+                api_key: Some("bad".to_owned()),
+                project: None,
+            },
+            ConfigValues::default(),
+            ConfigValues::default(),
+            &bad_path,
+        )
+        .expect("resolves");
+        let bad_client = Client::new(bad_config.url.clone(), bad_config.api_key.clone());
+        let error = login(&bad_client, &bad_config, &bad_path)
+            .await
+            .expect_err("bad key rejected");
+        assert!(error.to_string().contains("unauthorized"), "error {error}");
+        assert!(!bad_path.exists());
+        let requests = recorded.lock().expect("recorded lock").clone();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(
+            requests[0].headers.get("authorization").map(String::as_str),
+            Some("Bearer good")
+        );
+        assert_eq!(
+            requests[1].headers.get("authorization").map(String::as_str),
+            Some("Bearer bad")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn run_sends_request_and_renders_exact_stream() {
+        let session_id = SessionId::new();
+        let events = vec![
+            event(
+                1,
+                session_id,
+                EventBody::MessageDelta {
+                    role: Role::Assistant,
+                    channel: Channel::Text,
+                    text: "Hel".to_owned(),
+                },
+            ),
+            event(
+                2,
+                session_id,
+                EventBody::MessageDelta {
+                    role: Role::Assistant,
+                    channel: Channel::Text,
+                    text: "lo".to_owned(),
+                },
+            ),
+            event(
+                3,
+                session_id,
+                EventBody::MessageCompleted {
+                    role: Role::Assistant,
+                    channel: Channel::Text,
+                    text: "Hello".to_owned(),
+                },
+            ),
+            event(
+                4,
+                session_id,
+                EventBody::ToolCall {
+                    tool_call_id: "call-1".to_owned(),
+                    title: "cargo test".to_owned(),
+                    kind: ToolKind::Execute,
+                    status: ToolStatus::InProgress,
+                    output: None,
+                    output_blob: None,
+                },
+            ),
+            event(
+                5,
+                session_id,
+                EventBody::ToolCall {
+                    tool_call_id: "call-1".to_owned(),
+                    title: "cargo test".to_owned(),
+                    kind: ToolKind::Execute,
+                    status: ToolStatus::InProgress,
+                    output: None,
+                    output_blob: None,
+                },
+            ),
+            event(
+                6,
+                session_id,
+                EventBody::ToolCall {
+                    tool_call_id: "call-1".to_owned(),
+                    title: "cargo test".to_owned(),
+                    kind: ToolKind::Execute,
+                    status: ToolStatus::Completed,
+                    output: None,
+                    output_blob: None,
+                },
+            ),
+            event(
+                7,
+                session_id,
+                EventBody::PlanUpdated {
+                    entries: vec![
+                        PlanEntry {
+                            content: "read".to_owned(),
+                            status: "completed".to_owned(),
+                        },
+                        PlanEntry {
+                            content: "write".to_owned(),
+                            status: "pending".to_owned(),
+                        },
+                    ],
+                },
+            ),
+            event(
+                8,
+                session_id,
+                EventBody::ModelUsage {
+                    model: "anthropic/claude".to_owned(),
+                    usage: TokenUsage {
+                        input_tokens: 10,
+                        cached_input_tokens: 0,
+                        output_tokens: 5,
+                        cost_micros: 1500,
+                    },
+                },
+            ),
+            event(
+                9,
+                session_id,
+                EventBody::RunCompleted {
+                    stop_reason: StopReason::EndTurn,
+                },
+            ),
+        ];
+        let sse_body: String = events.iter().map(|event| sse(event, true)).collect();
+        let (base, recorded) = start_mock(move |request| {
+            if request.method == "POST" && request.path == "/v1/projects/web/sessions" {
+                MockReply::json(201, session_json(session_id))
+            } else if request.method == "GET"
+                && request.path == format!("/v1/sessions/{session_id}/events/stream")
+            {
+                MockReply::sse(vec![sse_body.clone()])
+            } else {
+                MockReply::empty(404)
+            }
+        })
+        .await;
+        let client = Client::new(base, "key");
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run(
+            &client,
+            RunOptions {
+                project: "web",
+                model: "anthropic/claude",
+                title: Some("T"),
+                detach: false,
+                prompt: "hi",
+                color: false,
+            },
+            &mut out,
+            &mut err,
+        )
+        .await
+        .expect("run");
+        assert_eq!(code, 0);
+        assert_eq!(
+            String::from_utf8(out).expect("utf8"),
+            "Hello\n▸ cargo test [in_progress]\n▸ cargo test [completed]\nplan: read (completed) write (pending)\nmodel anthropic/claude: $0.0015\n"
+        );
+        assert_eq!(
+            String::from_utf8(err).expect("utf8"),
+            format!("{session_id}\n")
+        );
+        let requests = recorded.lock().expect("recorded lock").clone();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].method, "POST");
+        assert_eq!(requests[0].path, "/v1/projects/web/sessions");
+        let body: Value = serde_json::from_str(&requests[0].body).expect("json body");
+        assert_eq!(
+            body,
+            json!({"model": "anthropic/claude", "prompt": "hi", "title": "T"})
+        );
+        assert_eq!(requests[1].method, "GET");
+        assert_eq!(
+            requests[1].path,
+            format!("/v1/sessions/{session_id}/events/stream")
+        );
+        assert_eq!(requests[1].query.as_deref(), Some("after_seq=0"));
+    }
+
+    #[tokio::test]
+    async fn run_detach_prints_session_id_without_streaming() {
+        let session_id = SessionId::new();
+        let (base, recorded) = start_mock(move |request| {
+            if request.method == "POST" && request.path == "/v1/projects/web/sessions" {
+                MockReply::json(201, session_json(session_id))
+            } else {
+                MockReply::empty(404)
+            }
+        })
+        .await;
+        let client = Client::new(base, "key");
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run(
+            &client,
+            RunOptions {
+                project: "web",
+                model: "m",
+                title: None,
+                detach: true,
+                prompt: "p",
+                color: false,
+            },
+            &mut out,
+            &mut err,
+        )
+        .await
+        .expect("run");
+        assert_eq!(code, 0);
+        assert_eq!(
+            String::from_utf8(out).expect("utf8"),
+            format!("{session_id}\n")
+        );
+        assert!(err.is_empty());
+        let requests = recorded.lock().expect("recorded lock").clone();
+        assert_eq!(requests.len(), 1);
+        let body: Value = serde_json::from_str(&requests[0].body).expect("json body");
+        assert_eq!(body, json!({"model": "m", "prompt": "p"}));
+    }
+
+    #[tokio::test]
+    async fn run_returns_exit_code_two_for_other_outcomes() {
+        let session_id = SessionId::new();
+        let events = [event(
+            1,
+            session_id,
+            EventBody::RunCompleted {
+                stop_reason: StopReason::BudgetExhausted,
+            },
+        )];
+        let sse_body: String = events.iter().map(|event| sse(event, true)).collect();
+        let (base, _) = start_mock(move |request| {
+            if request.method == "POST" && request.path == "/v1/projects/web/sessions" {
+                MockReply::json(201, session_json(session_id))
+            } else {
+                MockReply::sse(vec![sse_body.clone()])
+            }
+        })
+        .await;
+        let client = Client::new(base, "key");
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run(
+            &client,
+            RunOptions {
+                project: "web",
+                model: "m",
+                title: None,
+                detach: false,
+                prompt: "p",
+                color: false,
+            },
+            &mut out,
+            &mut err,
+        )
+        .await
+        .expect("run");
+        assert_eq!(code, 2);
+    }
+
+    #[test]
+    fn exit_code_mapping_matches_stop_reason() {
+        assert_eq!(
+            run_exit_code(&EventBody::RunCompleted {
+                stop_reason: StopReason::EndTurn
+            }),
+            Some(0)
+        );
+        for reason in [
+            StopReason::MaxTokens,
+            StopReason::MaxTurnRequests,
+            StopReason::Refusal,
+            StopReason::Cancelled,
+            StopReason::BudgetExhausted,
+        ] {
+            assert_eq!(
+                run_exit_code(&EventBody::RunCompleted {
+                    stop_reason: reason
+                }),
+                Some(2)
+            );
+        }
+        assert_eq!(
+            run_exit_code(&EventBody::RunFailed {
+                error: "boom".to_owned()
+            }),
+            Some(2)
+        );
+        assert_eq!(
+            run_exit_code(&EventBody::SessionEnded {
+                status: SessionStatus::Completed,
+                reason: None
+            }),
+            Some(2)
+        );
+        assert_eq!(run_exit_code(&EventBody::RunStarted), None);
+    }
+
+    #[tokio::test]
+    async fn stream_reconnects_with_last_event_id_without_duplicates() {
+        let session_id = SessionId::new();
+        let first = event(
+            1,
+            session_id,
+            EventBody::MessageCompleted {
+                role: Role::Assistant,
+                channel: Channel::Text,
+                text: "one".to_owned(),
+            },
+        );
+        let second = event(
+            2,
+            session_id,
+            EventBody::MessageCompleted {
+                role: Role::Assistant,
+                channel: Channel::Text,
+                text: "two".to_owned(),
+            },
+        );
+        let ended = event(
+            3,
+            session_id,
+            EventBody::SessionEnded {
+                status: SessionStatus::Completed,
+                reason: None,
+            },
+        );
+        let first_body = sse(&first, true);
+        let second_body = format!(
+            "{}{}{}",
+            sse(&first, true),
+            sse(&second, true),
+            sse(&ended, true)
+        );
+        let (base, recorded) = start_mock(move |request| {
+            if request.headers.get("last-event-id").map(String::as_str) == Some("1") {
+                MockReply::sse(vec![second_body.clone()])
+            } else {
+                MockReply::sse(vec![first_body.clone()])
+            }
+        })
+        .await;
+        let client = Client::new(base, "key");
+        let stream = client.stream_events(session_id, 0);
+        futures::pin_mut!(stream);
+        let mut seqs = Vec::new();
+        while let Some(item) = stream.next().await {
+            match item.expect("stream item") {
+                StreamItem::Event(event) => seqs.push(event.seq),
+            }
+        }
+        assert_eq!(seqs, vec![1, 2, 3]);
+        let requests = recorded.lock().expect("recorded lock").clone();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].headers.get("last-event-id"), None);
+        assert_eq!(
+            requests[1].headers.get("last-event-id").map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(requests[1].query.as_deref(), Some("after_seq=1"));
+    }
+
+    #[tokio::test]
+    async fn api_errors_surface_message() {
+        let (base, _) = start_mock(|_| {
+            MockReply::json(
+                404,
+                json!({"error": {"code": "not_found", "message": "session missing"}}),
+            )
+        })
+        .await;
+        let client = Client::new(base, "key");
+        let error = client
+            .get_session(SessionId::new())
+            .await
+            .expect_err("request fails");
+        match error {
+            ClientError::Api {
+                status,
+                code,
+                message,
+            } => {
+                assert_eq!(status, 404);
+                assert_eq!(code, "not_found");
+                assert_eq!(message, "session missing");
+            }
+            other => panic!("unexpected error {other:?}"),
+        }
+        let mut out = Vec::new();
+        let error = sessions_show(&client, SessionId::new(), false, &mut out)
+            .await
+            .expect_err("command fails");
+        assert!(error.to_string().contains("session missing"));
+    }
+
+    #[tokio::test]
+    async fn sessions_commands_send_expected_requests() {
+        let session_id = SessionId::new();
+        let approval_id = ApprovalId::new();
+        let run_id = RunId::new();
+        let stored = event(
+            1,
+            session_id,
+            EventBody::MessageCompleted {
+                role: Role::Assistant,
+                channel: Channel::Text,
+                text: "stored".to_owned(),
+            },
+        );
+        let stream_body = format!(
+            "{}{}",
+            sse(&event(2, session_id, EventBody::RunStarted), true),
+            sse(
+                &event(
+                    3,
+                    session_id,
+                    EventBody::RunCompleted {
+                        stop_reason: StopReason::EndTurn,
+                    }
+                ),
+                true
+            )
+        );
+        let (base, recorded) = start_mock(move |request| {
+            if request.method == "GET" && request.path == "/v1/projects/web/sessions" {
+                MockReply::json(200, json!([session_json(session_id)]))
+            } else if request.method == "GET"
+                && request.path == format!("/v1/sessions/{session_id}")
+            {
+                MockReply::json(200, session_json(session_id))
+            } else if request.method == "GET"
+                && request.path == format!("/v1/sessions/{session_id}/events")
+            {
+                if request.query.as_deref().unwrap_or("").contains("limit=1") {
+                    MockReply::json(200, json!({"events": [], "last_seq": 0}))
+                } else {
+                    MockReply::json(200, json!({"events": [stored], "last_seq": 1}))
+                }
+            } else if request.method == "GET"
+                && request.path == format!("/v1/sessions/{session_id}/events/stream")
+            {
+                MockReply::sse(vec![stream_body.clone()])
+            } else if request.method == "POST"
+                && request.path == format!("/v1/sessions/{session_id}/prompts")
+            {
+                MockReply::json(202, json!({"run_id": run_id.to_string()}))
+            } else if request.method == "POST"
+                && (request.path == format!("/v1/sessions/{session_id}/cancel")
+                    || request.path == format!("/v1/sessions/{session_id}/approvals/{approval_id}"))
+            {
+                MockReply::empty(204)
+            } else {
+                MockReply::empty(404)
+            }
+        })
+        .await;
+        let client = Client::new(base, "key");
+        let mut out = Vec::new();
+        sessions_list(&client, "web", false, &mut out)
+            .await
+            .expect("list");
+        sessions_show(&client, session_id, false, &mut out)
+            .await
+            .expect("show");
+        sessions_logs(&client, session_id, false, false, &mut out)
+            .await
+            .expect("logs");
+        sessions_prompt(&client, session_id, "hello", false, &mut out)
+            .await
+            .expect("prompt");
+        sessions_cancel(&client, session_id).await.expect("cancel");
+        sessions_answer(&client, session_id, approval_id, true)
+            .await
+            .expect("approve");
+        sessions_answer(&client, session_id, approval_id, false)
+            .await
+            .expect("deny");
+
+        let requests = recorded.lock().expect("recorded lock").clone();
+        assert_eq!(requests.len(), 9);
+        assert_eq!(
+            (requests[0].method.as_str(), requests[0].path.as_str()),
+            ("GET", "/v1/projects/web/sessions")
+        );
+        assert_eq!(
+            (requests[1].method.as_str(), requests[1].path.as_str()),
+            ("GET", format!("/v1/sessions/{session_id}").as_str())
+        );
+        assert_eq!(
+            (requests[2].method.as_str(), requests[2].path.as_str()),
+            ("GET", format!("/v1/sessions/{session_id}/events").as_str())
+        );
+        assert_eq!(requests[2].query.as_deref(), Some("after_seq=0&limit=500"));
+        assert_eq!(
+            (requests[3].method.as_str(), requests[3].path.as_str()),
+            ("GET", format!("/v1/sessions/{session_id}/events").as_str())
+        );
+        assert_eq!(requests[3].query.as_deref(), Some("after_seq=0&limit=1"));
+        assert_eq!(requests[4].method, "POST");
+        assert_eq!(
+            requests[4].path,
+            format!("/v1/sessions/{session_id}/prompts")
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&requests[4].body).expect("json"),
+            json!({"text": "hello"})
+        );
+        assert_eq!(requests[5].method, "GET");
+        assert_eq!(
+            requests[5].path,
+            format!("/v1/sessions/{session_id}/events/stream")
+        );
+        assert_eq!(requests[5].query.as_deref(), Some("after_seq=0"));
+        assert_eq!(
+            (requests[6].method.as_str(), requests[6].path.as_str()),
+            ("POST", format!("/v1/sessions/{session_id}/cancel").as_str())
+        );
+        assert_eq!(requests[6].body, "");
+        assert_eq!(requests[7].method, "POST");
+        assert_eq!(
+            requests[7].path,
+            format!("/v1/sessions/{session_id}/approvals/{approval_id}")
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&requests[7].body).expect("json"),
+            json!({"allowed": true})
+        );
+        assert_eq!(requests[8].method, "POST");
+        assert_eq!(
+            requests[8].path,
+            format!("/v1/sessions/{session_id}/approvals/{approval_id}")
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&requests[8].body).expect("json"),
+            json!({"allowed": false})
+        );
+        for request in &requests {
+            assert_eq!(
+                request.headers.get("authorization").map(String::as_str),
+                Some("Bearer key")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn computers_commands_send_expected_requests() {
+        let computer_id = ComputerId::new();
+        let (base, recorded) = start_mock(move |request| {
+            if request.method == "GET" && request.path == "/v1/projects/web/computers" {
+                MockReply::json(200, json!([computer_json(computer_id, "pending")]))
+            } else if request.method == "GET"
+                && request.path == format!("/v1/computers/{computer_id}")
+            {
+                MockReply::json(200, computer_json(computer_id, "running"))
+            } else if request.method == "POST" && request.path == "/v1/projects/web/computers" {
+                MockReply::json(201, computer_json(computer_id, "pending"))
+            } else if request.method == "POST"
+                && request.path == format!("/v1/computers/{computer_id}/stop")
+            {
+                MockReply::json(200, computer_json(computer_id, "stopped"))
+            } else if request.method == "POST"
+                && request.path == format!("/v1/computers/{computer_id}/start")
+            {
+                MockReply::json(200, computer_json(computer_id, "running"))
+            } else if request.method == "DELETE"
+                && request.path == format!("/v1/computers/{computer_id}")
+            {
+                MockReply::empty(204)
+            } else {
+                MockReply::empty(404)
+            }
+        })
+        .await;
+        let client = Client::new(base, "key");
+        let mut out = Vec::new();
+        computers_list(&client, "web", false, &mut out)
+            .await
+            .expect("list");
+        computers_show(&client, computer_id, false, &mut out)
+            .await
+            .expect("show");
+        computers_create(
+            &client,
+            "web",
+            &CreateComputerRequest {
+                name: Some("dev".to_owned()),
+                resources: Resources {
+                    vcpus: 2,
+                    memory_mib: 1024,
+                    disk_gib: 10,
+                },
+                persistent: Some(true),
+            },
+            &mut out,
+        )
+        .await
+        .expect("create");
+        computers_stop(&client, computer_id, StopMode::Shutdown, &mut out)
+            .await
+            .expect("stop");
+        computers_start(&client, computer_id, &mut out)
+            .await
+            .expect("start");
+        computers_rm(&client, computer_id).await.expect("rm");
+
+        let requests = recorded.lock().expect("recorded lock").clone();
+        assert_eq!(requests.len(), 6);
+        assert_eq!(
+            (requests[0].method.as_str(), requests[0].path.as_str()),
+            ("GET", "/v1/projects/web/computers")
+        );
+        assert_eq!(
+            (requests[1].method.as_str(), requests[1].path.as_str()),
+            ("GET", format!("/v1/computers/{computer_id}").as_str())
+        );
+        assert_eq!(requests[2].method, "POST");
+        assert_eq!(requests[2].path, "/v1/projects/web/computers");
+        assert_eq!(
+            serde_json::from_str::<Value>(&requests[2].body).expect("json"),
+            json!({
+                "name": "dev",
+                "resources": {"vcpus": 2, "memory_mib": 1024, "disk_gib": 10},
+                "persistent": true,
+            })
+        );
+        assert_eq!(requests[3].method, "POST");
+        assert_eq!(
+            requests[3].path,
+            format!("/v1/computers/{computer_id}/stop")
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&requests[3].body).expect("json"),
+            json!({"mode": "shutdown"})
+        );
+        assert_eq!(requests[4].method, "POST");
+        assert_eq!(
+            requests[4].path,
+            format!("/v1/computers/{computer_id}/start")
+        );
+        assert_eq!(requests[4].body, "");
+        assert_eq!(requests[5].method, "DELETE");
+        assert_eq!(requests[5].path, format!("/v1/computers/{computer_id}"));
+        assert_eq!(requests[5].body, "");
+    }
+
+    #[tokio::test]
+    async fn json_flags_print_valid_json() {
+        let session_id = SessionId::new();
+        let computer_id = ComputerId::new();
+        let session = session_json(session_id);
+        let computer = computer_json(computer_id, "running");
+        let session_for_mock = session.clone();
+        let computer_for_mock = computer.clone();
+        let (base, _) = start_mock(move |request| {
+            if request.method == "GET" && request.path == "/v1/projects/web/sessions" {
+                MockReply::json(200, json!([session_for_mock.clone()]))
+            } else if request.method == "GET"
+                && request.path == format!("/v1/sessions/{session_id}")
+            {
+                MockReply::json(200, session_for_mock.clone())
+            } else if request.method == "GET" && request.path == "/v1/projects/web/computers" {
+                MockReply::json(200, json!([computer_for_mock.clone()]))
+            } else if request.method == "GET"
+                && request.path == format!("/v1/computers/{computer_id}")
+            {
+                MockReply::json(200, computer_for_mock.clone())
+            } else {
+                MockReply::empty(404)
+            }
+        })
+        .await;
+        let client = Client::new(base, "key");
+
+        let mut out = Vec::new();
+        sessions_list(&client, "web", true, &mut out)
+            .await
+            .expect("sessions list");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&out).expect("json"),
+            json!([session.clone()])
+        );
+
+        let mut out = Vec::new();
+        sessions_show(&client, session_id, true, &mut out)
+            .await
+            .expect("sessions show");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&out).expect("json"),
+            session
+        );
+
+        let mut out = Vec::new();
+        computers_list(&client, "web", true, &mut out)
+            .await
+            .expect("computers list");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&out).expect("json"),
+            json!([computer.clone()])
+        );
+
+        let mut out = Vec::new();
+        computers_show(&client, computer_id, true, &mut out)
+            .await
+            .expect("computers show");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&out).expect("json"),
+            computer
+        );
+    }
+}
