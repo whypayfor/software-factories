@@ -1278,6 +1278,7 @@ name = "sf-db"
 version = "0.0.0"
 dependencies = [
  "async-trait",
+ "bytes",
  "futures",
  "serde_json",
  "sf-core",
