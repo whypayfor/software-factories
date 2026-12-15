@@ -55,6 +55,9 @@ pub(crate) fn guest_update_to_message(update: GuestUpdate) -> Option<NodeMessage
             first_local_seq,
             events,
         }),
+        GuestUpdate::SessionLive { session_id, event } => {
+            Some(NodeMessage::SessionLive { session_id, event })
+        }
         GuestUpdate::SessionError {
             session_id,
             message,

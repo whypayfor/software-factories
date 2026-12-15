@@ -41,6 +41,13 @@ pub enum GuestUpdate {
         /// The events.
         events: Vec<NewSessionEvent>,
     },
+    /// A live-only event from a session's agent, unsequenced.
+    SessionLive {
+        /// The session.
+        session_id: SessionId,
+        /// The event.
+        event: NewSessionEvent,
+    },
     /// A session-level request failed in the guest.
     SessionError {
         /// The session.
@@ -633,6 +640,12 @@ async fn reader_task(inner: Arc<LinkInner>, mut stream: NodeStream) {
                         fail_link(&inner, "guest update channel closed");
                         break;
                     }
+                }
+                GuestResponse::SessionLive { session_id, event } => {
+                    // Live events may be dropped: never block the link on them.
+                    let _ = inner
+                        .updates
+                        .try_send(GuestUpdate::SessionLive { session_id, event });
                 }
                 GuestResponse::SessionError {
                     session_id,
