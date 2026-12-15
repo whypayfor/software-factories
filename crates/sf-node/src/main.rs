@@ -1,10 +1,15 @@
 //! Node agent: runs on a pool host, dials the control plane and hosts computers.
 
-use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
-use anyhow::Context;
+use anyhow::{Context, anyhow, bail};
 use clap::{Parser, ValueEnum};
 use sf_compute::{ComputeBackend, fake::FakeBackend};
+use sf_firecracker::{FirecrackerBackend, FirecrackerConfig};
 use sf_node::link::{LinkConfig, run};
 use sf_proto::node::Capacity;
 use tokio_util::sync::CancellationToken;
@@ -13,6 +18,7 @@ use tracing_subscriber::EnvFilter;
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum BackendKind {
     Fake,
+    Firecracker,
 }
 
 #[derive(Debug, Parser)]
@@ -31,8 +37,31 @@ struct Args {
     #[arg(long = "label", value_name = "KEY=VALUE")]
     labels: Vec<String>,
     /// Compute backend to run computers with.
-    #[arg(long, value_enum, default_value_t = BackendKind::Fake)]
+    #[arg(
+        long,
+        value_enum,
+        env = "SF_NODE_BACKEND",
+        default_value_t = BackendKind::Firecracker
+    )]
     backend: BackendKind,
+    /// Path to the firecracker binary, resolved on PATH when it has no directory.
+    #[arg(long, env = "SF_NODE_FIRECRACKER_BIN", default_value = "firecracker")]
+    firecracker_bin: PathBuf,
+    /// Path to the guest kernel image, required for the firecracker backend.
+    #[arg(long, env = "SF_NODE_KERNEL")]
+    kernel: Option<PathBuf>,
+    /// Path to the base root filesystem, required for the firecracker backend.
+    #[arg(long, env = "SF_NODE_ROOTFS")]
+    rootfs: Option<PathBuf>,
+    /// Total vCPUs advertised to the scheduler, defaulting to the host CPU count.
+    #[arg(long, env = "SF_NODE_VCPUS")]
+    vcpus: Option<u32>,
+    /// Total memory in MiB advertised to the scheduler, defaulting to 75% of MemTotal.
+    #[arg(long, env = "SF_NODE_MEMORY_MIB")]
+    memory_mib: Option<u64>,
+    /// Total disk in GiB advertised to the scheduler.
+    #[arg(long, env = "SF_NODE_DISK_GIB", default_value_t = 50)]
+    disk_gib: u64,
 }
 
 #[tokio::main]
@@ -55,10 +84,38 @@ async fn main() -> anyhow::Result<()> {
     std::fs::create_dir_all(&args.state_dir)
         .with_context(|| format!("failed to create state dir {}", args.state_dir.display()))?;
 
+    let vcpus = match args.vcpus {
+        Some(vcpus) => vcpus,
+        None => default_vcpus()?,
+    };
+    let memory_mib = match args.memory_mib {
+        Some(memory_mib) => memory_mib,
+        None => default_memory_mib()?,
+    };
+    let disk_gib = args.disk_gib;
+
     let backend: Arc<dyn ComputeBackend> = match args.backend {
         BackendKind::Fake => {
             let guest: sf_compute::fake::GuestHandler = Arc::new(|_id, stream| drop(stream));
             Arc::new(FakeBackend::new(FakeBackend::default_capabilities(), guest))
+        }
+        BackendKind::Firecracker => {
+            let kernel = args.kernel.as_deref().ok_or_else(|| {
+                anyhow!("missing required --kernel (or SF_NODE_KERNEL) for the firecracker backend")
+            })?;
+            let rootfs = args.rootfs.as_deref().ok_or_else(|| {
+                anyhow!("missing required --rootfs (or SF_NODE_ROOTFS) for the firecracker backend")
+            })?;
+            let firecracker_bin = resolve_on_path(&args.firecracker_bin)?;
+            let config = FirecrackerConfig {
+                firecracker_bin,
+                kernel_path: kernel.to_path_buf(),
+                rootfs_path: rootfs.to_path_buf(),
+                state_dir: args.state_dir.join("vms"),
+            };
+            let backend = FirecrackerBackend::new(config)
+                .context("failed to create the firecracker backend")?;
+            Arc::new(backend)
         }
     };
 
@@ -68,12 +125,12 @@ async fn main() -> anyhow::Result<()> {
         identity_path: args.state_dir.join("identity.json"),
         labels,
         capacity: Capacity {
-            vcpus_total: 4,
-            vcpus_free: 4,
-            memory_mib_total: 8192,
-            memory_mib_free: 8192,
-            disk_gib_total: 100,
-            disk_gib_free: 100,
+            vcpus_total: vcpus,
+            vcpus_free: vcpus,
+            memory_mib_total: memory_mib,
+            memory_mib_free: memory_mib,
+            disk_gib_total: disk_gib,
+            disk_gib_free: disk_gib,
         },
     };
 
@@ -90,4 +147,45 @@ async fn main() -> anyhow::Result<()> {
         .await
         .context("node link failed")?;
     Ok(())
+}
+
+fn default_vcpus() -> anyhow::Result<u32> {
+    let count = std::thread::available_parallelism()
+        .context("failed to determine the host CPU count")?
+        .get();
+    u32::try_from(count).context("host CPU count does not fit in u32")
+}
+
+fn default_memory_mib() -> anyhow::Result<u64> {
+    let contents =
+        std::fs::read_to_string("/proc/meminfo").context("failed to read /proc/meminfo")?;
+    let total_kib = contents
+        .lines()
+        .find_map(|line| {
+            let rest = line.strip_prefix("MemTotal:")?;
+            rest.split_whitespace().next()?.parse::<u64>().ok()
+        })
+        .ok_or_else(|| anyhow!("failed to find MemTotal in /proc/meminfo"))?;
+    Ok(total_kib.saturating_mul(75) / 100 / 1024)
+}
+
+fn resolve_on_path(program: &Path) -> anyhow::Result<PathBuf> {
+    if program.components().count() > 1 || program.is_absolute() {
+        if program.is_file() {
+            return Ok(program.to_path_buf());
+        }
+        bail!("firecracker binary does not exist: {}", program.display());
+    }
+    let path = std::env::var_os("PATH")
+        .context("PATH is not set while resolving the firecracker binary")?;
+    for dir in std::env::split_paths(&path) {
+        let candidate = dir.join(program);
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+    bail!(
+        "firecracker binary {:?} was not found on PATH",
+        program.display()
+    )
 }

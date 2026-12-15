@@ -23,6 +23,7 @@ workspace = true
 sf-core.workspace = true
 sf-proto.workspace = true
 sf-compute.workspace = true
+sf-firecracker.workspace = true
 bytes.workspace = true
 anyhow.workspace = true
 tokio.workspace = true

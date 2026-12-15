@@ -1,0 +1,815 @@
+//! End-to-end tests of the node agent with real Firecracker microVMs.
+
+use std::{
+    collections::BTreeMap,
+    future::Future,
+    path::PathBuf,
+    pin::Pin,
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+
+use async_trait::async_trait;
+use axum::{
+    Router,
+    extract::{
+        State,
+        ws::{Message as WsMessage, WebSocket, WebSocketUpgrade},
+    },
+    response::Response,
+    routing::any,
+};
+use sf_core::{
+    compute::{
+        BootSource, ComputerSpec, ComputerState, EgressPolicy, IsolationLevel, Resources,
+        Retention, StopMode,
+    },
+    ids::{ComputerId, NodeId, PoolId, SessionId},
+    session::NewSessionEvent,
+};
+use sf_firecracker::{FirecrackerBackend, FirecrackerConfig};
+use sf_node::link::{LinkConfig, LinkError, run};
+use sf_proto::node::{
+    Capacity, Command, CommandOutcome, ComputerReport, ControlMessage, NodeMessage, TunnelTarget,
+};
+use sf_server::nodes::{
+    HubConfig, MemoryNodeRegistry, NodeEvents, NodeHub, NodeRecord, NodeRegistry, router,
+};
+use time::OffsetDateTime;
+use tokio::{net::TcpListener, sync::mpsc, task::JoinHandle};
+use tokio_util::sync::CancellationToken;
+
+const JOIN_TOKEN: &str = "firecracker-e2e-token";
+const WAIT_TIMEOUT: Duration = Duration::from_secs(10);
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
+const TEST_TIMEOUT: Duration = Duration::from_secs(90);
+
+static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+
+struct TempState {
+    path: PathBuf,
+}
+
+impl TempState {
+    fn new() -> Self {
+        let counter = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("sf-fc-{}-{counter}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).expect("create temp state dir");
+        Self { path }
+    }
+}
+
+impl Drop for TempState {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+struct FcHarness {
+    state: TempState,
+    config: FirecrackerConfig,
+}
+
+fn firecracker_harness() -> Option<FcHarness> {
+    let firecracker_bin = std::env::var_os("SF_TEST_FC_BIN")?;
+    let kernel_path = std::env::var_os("SF_TEST_FC_KERNEL")?;
+    let rootfs_path = std::env::var_os("SF_TEST_FC_ROOTFS")?;
+    let state = TempState::new();
+    let config = FirecrackerConfig {
+        firecracker_bin: PathBuf::from(firecracker_bin),
+        kernel_path: PathBuf::from(kernel_path),
+        rootfs_path: PathBuf::from(rootfs_path),
+        state_dir: state.path.join("vms"),
+    };
+    Some(FcHarness { state, config })
+}
+
+fn spec() -> ComputerSpec {
+    ComputerSpec {
+        boot: BootSource::Oci {
+            reference: "local".to_owned(),
+            digest: "sha256:0".to_owned(),
+        },
+        resources: Resources {
+            vcpus: 1,
+            memory_mib: 256,
+            disk_gib: 1,
+        },
+        retention: Retention::Ephemeral { ttl_secs: 60 },
+        egress: EgressPolicy::default(),
+        env: BTreeMap::new(),
+        min_isolation: IsolationLevel::MicroVm,
+        arch: None,
+        node_selector: BTreeMap::new(),
+    }
+}
+
+fn test_capacity() -> Capacity {
+    Capacity {
+        vcpus_total: 4,
+        vcpus_free: 4,
+        memory_mib_total: 8192,
+        memory_mib_free: 8192,
+        disk_gib_total: 100,
+        disk_gib_free: 100,
+    }
+}
+
+#[derive(Default)]
+struct RecordingEvents {
+    computer_states: Mutex<Vec<(NodeId, ComputerReport)>>,
+    offline: Mutex<Vec<NodeId>>,
+}
+
+impl RecordingEvents {
+    fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+        mutex.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn recorded_computer_states(&self) -> Vec<(NodeId, ComputerReport)> {
+        Self::lock(&self.computer_states).clone()
+    }
+}
+
+#[async_trait]
+impl NodeEvents for RecordingEvents {
+    async fn computer_state(&self, node: NodeId, report: ComputerReport) {
+        Self::lock(&self.computer_states).push((node, report));
+    }
+
+    async fn session_events(
+        &self,
+        _node: NodeId,
+        _session: SessionId,
+        _first_local_seq: u64,
+        _events: Vec<NewSessionEvent>,
+    ) -> Option<u64> {
+        None
+    }
+
+    async fn session_live(&self, _node: NodeId, _session: SessionId, _event: NewSessionEvent) {}
+
+    async fn node_offline(&self, node: NodeId) {
+        Self::lock(&self.offline).push(node);
+    }
+}
+
+struct HubEnv {
+    hub: NodeHub,
+    registry: Arc<MemoryNodeRegistry>,
+    events: Arc<RecordingEvents>,
+    url: String,
+    server: JoinHandle<()>,
+}
+
+impl HubEnv {
+    async fn start() -> Self {
+        let registry = Arc::new(MemoryNodeRegistry::default());
+        let events = Arc::new(RecordingEvents::default());
+        let hub = NodeHub::new(
+            registry.clone(),
+            events.clone(),
+            HubConfig {
+                heartbeat_secs: 1,
+                lease_secs: 5,
+            },
+        );
+        let app = router(hub.clone());
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind test listener");
+        let addr = listener.local_addr().expect("test listener address");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        registry.add_join_token(
+            JOIN_TOKEN,
+            PoolId::new(),
+            OffsetDateTime::now_utc() + time::Duration::seconds(60),
+        );
+        Self {
+            hub,
+            registry,
+            events,
+            url: format!("ws://{addr}/v1/node/connect"),
+            server,
+        }
+    }
+
+    async fn wait_online(&self) -> NodeRecord {
+        wait_until(
+            || async {
+                self.registry
+                    .list()
+                    .await
+                    .expect("list succeeds")
+                    .iter()
+                    .any(|node| node.online)
+            },
+            WAIT_TIMEOUT,
+        )
+        .await;
+        self.registry
+            .list()
+            .await
+            .expect("list succeeds")
+            .into_iter()
+            .find(|node| node.online)
+            .expect("online node")
+    }
+}
+
+impl Drop for HubEnv {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
+struct RunningNode {
+    shutdown: CancellationToken,
+    task: JoinHandle<Result<(), LinkError>>,
+}
+
+impl RunningNode {
+    async fn stop(self) -> Result<(), LinkError> {
+        self.shutdown.cancel();
+        match tokio::time::timeout(Duration::from_secs(10), self.task).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(error)) => panic!("node task failed: {error}"),
+            Err(_) => panic!("node task did not stop in time"),
+        }
+    }
+}
+
+fn spawn_node(
+    url: String,
+    identity_path: PathBuf,
+    backend: Arc<FirecrackerBackend>,
+) -> RunningNode {
+    let config = LinkConfig {
+        url,
+        join_token: Some(JOIN_TOKEN.to_owned()),
+        identity_path,
+        labels: BTreeMap::new(),
+        capacity: test_capacity(),
+    };
+    let shutdown = CancellationToken::new();
+    let task_shutdown = shutdown.clone();
+    let backend: Arc<dyn sf_compute::ComputeBackend> = backend;
+    let task = tokio::spawn(async move { run(config, backend, task_shutdown).await });
+    RunningNode { shutdown, task }
+}
+
+async fn wait_until<F, Fut>(mut condition: F, timeout: Duration)
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = bool>,
+{
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if condition().await {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "condition was not met within {timeout:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn wait_for_state(
+    events: &RecordingEvents,
+    computer_id: ComputerId,
+    expected: ComputerState,
+) {
+    wait_until(
+        || async {
+            events
+                .recorded_computer_states()
+                .iter()
+                .any(|(_, report)| report.computer_id == computer_id && report.state == expected)
+        },
+        WAIT_TIMEOUT,
+    )
+    .await;
+}
+
+type SocketFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
+type SocketHandler = Arc<dyn Fn(WebSocket, usize) -> SocketFuture + Send + Sync>;
+
+#[derive(Clone)]
+struct TestState {
+    connections: Arc<AtomicU64>,
+    handler: SocketHandler,
+}
+
+async fn upgrade(ws: WebSocketUpgrade, State(state): State<TestState>) -> Response {
+    ws.on_upgrade(move |socket| async move {
+        let index = state.connections.fetch_add(1, Ordering::Relaxed) as usize;
+        (state.handler)(socket, index).await;
+    })
+}
+
+fn test_app<F, Fut>(handler: F) -> Router
+where
+    F: Fn(WebSocket, usize) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    let state = TestState {
+        connections: Arc::new(AtomicU64::new(0)),
+        handler: Arc::new(move |socket, index| Box::pin(handler(socket, index))),
+    };
+    Router::new().route("/ws", any(upgrade)).with_state(state)
+}
+
+struct TestServer {
+    url: String,
+    task: JoinHandle<()>,
+}
+
+impl Drop for TestServer {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn serve(app: Router) -> TestServer {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind test listener");
+    let addr = listener.local_addr().expect("test listener address");
+    let task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    TestServer {
+        url: format!("ws://{addr}/ws"),
+        task,
+    }
+}
+
+async fn recv_node(socket: &mut WebSocket) -> NodeMessage {
+    loop {
+        match socket.recv().await {
+            Some(Ok(WsMessage::Text(text))) => {
+                return serde_json::from_str(text.as_str()).expect("node message json");
+            }
+            Some(Ok(_)) => {}
+            Some(Err(error)) => panic!("websocket error: {error}"),
+            None => panic!("websocket closed before node message"),
+        }
+    }
+}
+
+async fn send_control(socket: &mut WebSocket, message: ControlMessage) {
+    let text = serde_json::to_string(&message).expect("serialize control message");
+    socket
+        .send(WsMessage::Text(text.into()))
+        .await
+        .expect("send control message");
+}
+
+enum ControlAction {
+    Send(ControlMessage),
+    SendBinary(Vec<u8>),
+}
+
+struct RawControl {
+    actions: mpsc::UnboundedSender<ControlAction>,
+    messages: mpsc::UnboundedReceiver<NodeMessage>,
+    binary: mpsc::UnboundedReceiver<Vec<u8>>,
+}
+
+impl RawControl {
+    fn send(&self, message: ControlMessage) {
+        let _ = self.actions.send(ControlAction::Send(message));
+    }
+
+    fn send_binary(&self, tunnel_id: u64, payload: &[u8]) {
+        let mut frame = Vec::with_capacity(8 + payload.len());
+        frame.extend_from_slice(&tunnel_id.to_be_bytes());
+        frame.extend_from_slice(payload);
+        let _ = self.actions.send(ControlAction::SendBinary(frame));
+    }
+
+    async fn next_message(&mut self) -> NodeMessage {
+        tokio::time::timeout(COMMAND_TIMEOUT, self.messages.recv())
+            .await
+            .expect("node message timeout")
+            .expect("node message channel")
+    }
+
+    async fn next_binary(&mut self) -> (u64, Vec<u8>) {
+        let frame = tokio::time::timeout(COMMAND_TIMEOUT, self.binary.recv())
+            .await
+            .expect("binary frame timeout")
+            .expect("binary frame channel");
+        split_frame(&frame)
+    }
+}
+
+fn split_frame(frame: &[u8]) -> (u64, Vec<u8>) {
+    let (id_bytes, payload) = frame
+        .split_at_checked(8)
+        .expect("binary frame has tunnel id");
+    let mut id = [0u8; 8];
+    id.copy_from_slice(id_bytes);
+    (u64::from_be_bytes(id), payload.to_vec())
+}
+
+async fn start_raw_control() -> (TestServer, RawControl) {
+    let (action_tx, action_rx) = mpsc::unbounded_channel::<ControlAction>();
+    let action_rx = Arc::new(Mutex::new(Some(action_rx)));
+    let (message_tx, message_rx) = mpsc::unbounded_channel::<NodeMessage>();
+    let (binary_tx, binary_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let app = test_app(move |mut socket, _index| {
+        let action_rx = Arc::clone(&action_rx);
+        let message_tx = message_tx.clone();
+        let binary_tx = binary_tx.clone();
+        async move {
+            let hello = recv_node(&mut socket).await;
+            let _ = message_tx.send(hello);
+            send_control(
+                &mut socket,
+                ControlMessage::Welcome {
+                    node_id: NodeId::new(),
+                    secret: None,
+                    heartbeat_secs: 60,
+                    lease_secs: 120,
+                },
+            )
+            .await;
+            let actions = action_rx.lock().expect("action mutex").take();
+            let Some(mut actions) = actions else {
+                while socket.recv().await.is_some() {}
+                return;
+            };
+            loop {
+                tokio::select! {
+                    action = actions.recv() => {
+                        match action {
+                            Some(ControlAction::Send(message)) => {
+                                send_control(&mut socket, message).await;
+                            }
+                            Some(ControlAction::SendBinary(bytes)) => {
+                                socket
+                                    .send(WsMessage::Binary(bytes.into()))
+                                    .await
+                                    .expect("send binary frame");
+                            }
+                            None => return,
+                        }
+                    }
+                    incoming = socket.recv() => {
+                        match incoming {
+                            Some(Ok(WsMessage::Text(text))) => {
+                                if let Ok(message) =
+                                    serde_json::from_str::<NodeMessage>(text.as_str())
+                                {
+                                    let _ = message_tx.send(message);
+                                }
+                            }
+                            Some(Ok(WsMessage::Binary(bytes))) => {
+                                let _ = binary_tx.send(bytes.to_vec());
+                            }
+                            Some(Ok(_)) => {}
+                            Some(Err(_)) | None => return,
+                        }
+                    }
+                }
+            }
+        }
+    });
+    let server = serve(app).await;
+    (
+        server,
+        RawControl {
+            actions: action_tx,
+            messages: message_rx,
+            binary: binary_rx,
+        },
+    )
+}
+
+async fn raw_create_running(control: &mut RawControl, command_id: u64, computer_id: ComputerId) {
+    control.send(ControlMessage::Command {
+        command_id,
+        command: Command::CreateComputer {
+            computer_id,
+            spec: spec(),
+        },
+    });
+    let mut got_result = false;
+    let mut got_running = false;
+    while !got_result || !got_running {
+        match control.next_message().await {
+            NodeMessage::CommandResult {
+                command_id: id,
+                result,
+            } if id == command_id => {
+                assert_eq!(result, CommandOutcome::Ok);
+                got_result = true;
+            }
+            NodeMessage::ComputerState(report)
+                if report.computer_id == computer_id && report.state == ComputerState::Running =>
+            {
+                got_running = true;
+            }
+            _ => {}
+        }
+    }
+}
+
+async fn raw_destroy(control: &mut RawControl, command_id: u64, computer_id: ComputerId) {
+    control.send(ControlMessage::Command {
+        command_id,
+        command: Command::DestroyComputer { computer_id },
+    });
+    loop {
+        if let NodeMessage::CommandResult {
+            command_id: id,
+            result,
+        } = control.next_message().await
+            && id == command_id
+        {
+            assert_eq!(result, CommandOutcome::Ok);
+            return;
+        }
+    }
+}
+
+#[tokio::test]
+async fn create_and_destroy_computer_through_hub() {
+    let Some(harness) = firecracker_harness() else {
+        return;
+    };
+    let FcHarness { state, config } = harness;
+    tokio::time::timeout(TEST_TIMEOUT, async move {
+        let identity_path = state.path.join("identity.json");
+        let backend =
+            Arc::new(FirecrackerBackend::new(config).expect("create firecracker backend"));
+        let env = HubEnv::start().await;
+        let node = spawn_node(env.url.clone(), identity_path, backend);
+        let record = env.wait_online().await;
+        let node_id = record.node_id;
+        let computer_id = ComputerId::new();
+
+        let outcome = env
+            .hub
+            .send_command(
+                node_id,
+                Command::CreateComputer {
+                    computer_id,
+                    spec: spec(),
+                },
+                COMMAND_TIMEOUT,
+            )
+            .await
+            .expect("create command succeeds");
+        assert_eq!(outcome, CommandOutcome::Ok);
+        wait_for_state(&env.events, computer_id, ComputerState::Running).await;
+
+        let outcome = env
+            .hub
+            .send_command(
+                node_id,
+                Command::DestroyComputer { computer_id },
+                COMMAND_TIMEOUT,
+            )
+            .await
+            .expect("destroy command succeeds");
+        assert_eq!(outcome, CommandOutcome::Ok);
+        wait_for_state(&env.events, computer_id, ComputerState::Destroyed).await;
+
+        node.stop().await.expect("node stops");
+        drop(state);
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test]
+async fn exec_tunnel_returns_output_and_exit_code_through_microvm() {
+    let Some(harness) = firecracker_harness() else {
+        return;
+    };
+    let FcHarness { state, config } = harness;
+    tokio::time::timeout(TEST_TIMEOUT, async move {
+        let identity_path = state.path.join("identity.json");
+        let backend =
+            Arc::new(FirecrackerBackend::new(config).expect("create firecracker backend"));
+        let (server, mut control) = start_raw_control().await;
+        let node = spawn_node(server.url.clone(), identity_path, backend);
+        assert!(matches!(
+            control.next_message().await,
+            NodeMessage::Hello { .. }
+        ));
+        let computer_id = ComputerId::new();
+        raw_create_running(&mut control, 1, computer_id).await;
+
+        control.send(ControlMessage::OpenTunnel {
+            tunnel_id: 1,
+            computer_id,
+            target: TunnelTarget::Exec {
+                argv: vec![
+                    "sh".into(),
+                    "-c".into(),
+                    "echo hello from $(uname -s); exit 7".into(),
+                ],
+                cwd: None,
+            },
+        });
+        let mut output = Vec::new();
+        while output.len() < b"hello from Linux\n".len() {
+            let (id, payload) = control.next_binary().await;
+            assert_eq!(id, 1);
+            output.extend_from_slice(&payload);
+        }
+        assert_eq!(output, b"hello from Linux\n");
+
+        match control.next_message().await {
+            NodeMessage::TunnelExited {
+                tunnel_id: 1,
+                code: 7,
+            } => {}
+            other => panic!("expected TunnelExited with code 7, got {other:?}"),
+        }
+        match control.next_message().await {
+            NodeMessage::TunnelClosed {
+                tunnel_id: 1,
+                error: None,
+            } => {}
+            other => panic!("expected TunnelClosed without error, got {other:?}"),
+        }
+
+        raw_destroy(&mut control, 2, computer_id).await;
+        node.stop().await.expect("node stops");
+        drop(state);
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test]
+async fn terminal_tunnel_runs_shell_and_close_stops_output() {
+    let Some(harness) = firecracker_harness() else {
+        return;
+    };
+    let FcHarness { state, config } = harness;
+    tokio::time::timeout(TEST_TIMEOUT, async move {
+        let identity_path = state.path.join("identity.json");
+        let backend =
+            Arc::new(FirecrackerBackend::new(config).expect("create firecracker backend"));
+        let (server, mut control) = start_raw_control().await;
+        let node = spawn_node(server.url.clone(), identity_path, backend);
+        assert!(matches!(
+            control.next_message().await,
+            NodeMessage::Hello { .. }
+        ));
+        let computer_id = ComputerId::new();
+        raw_create_running(&mut control, 1, computer_id).await;
+
+        control.send(ControlMessage::OpenTunnel {
+            tunnel_id: 3,
+            computer_id,
+            target: TunnelTarget::Terminal {
+                argv: vec!["sh".into()],
+                cols: 80,
+                rows: 24,
+            },
+        });
+        control.send_binary(3, b"echo $((6*7))\n");
+        let mut output = Vec::new();
+        while !output.windows(2).any(|window| window == b"42") {
+            let (id, payload) = control.next_binary().await;
+            assert_eq!(id, 3);
+            output.extend_from_slice(&payload);
+        }
+
+        // Drain output that was already in flight before closing the tunnel.
+        loop {
+            match tokio::time::timeout(Duration::from_millis(200), control.binary.recv()).await {
+                Ok(Some(frame)) => {
+                    let (id, _) = split_frame(&frame);
+                    assert_eq!(id, 3);
+                }
+                Ok(None) => break,
+                Err(_) => break,
+            }
+        }
+        control.send(ControlMessage::CloseTunnel { tunnel_id: 3 });
+        let quiet = tokio::time::timeout(Duration::from_millis(500), async {
+            loop {
+                tokio::select! {
+                    frame = control.binary.recv() => {
+                        match frame {
+                            Some(frame) => {
+                                let (id, _) = split_frame(&frame);
+                                if id == 3 {
+                                    panic!("received a binary frame for a closed tunnel");
+                                }
+                            }
+                            None => break,
+                        }
+                    }
+                    message = control.messages.recv() => {
+                        match message {
+                            Some(NodeMessage::TunnelExited { tunnel_id: 3, .. })
+                            | Some(NodeMessage::TunnelClosed { tunnel_id: 3, .. }) => {
+                                panic!("received a tunnel message for a closed tunnel");
+                            }
+                            Some(_) => {}
+                            None => break,
+                        }
+                    }
+                }
+            }
+        })
+        .await;
+        assert!(
+            quiet.is_err(),
+            "expected no further frames for the closed tunnel"
+        );
+
+        raw_destroy(&mut control, 2, computer_id).await;
+        node.stop().await.expect("node stops");
+        drop(state);
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test]
+async fn open_tunnel_after_kill_returns_error() {
+    let Some(harness) = firecracker_harness() else {
+        return;
+    };
+    let FcHarness { state, config } = harness;
+    tokio::time::timeout(TEST_TIMEOUT, async move {
+        let identity_path = state.path.join("identity.json");
+        let backend =
+            Arc::new(FirecrackerBackend::new(config).expect("create firecracker backend"));
+        let (server, mut control) = start_raw_control().await;
+        let node = spawn_node(server.url.clone(), identity_path, backend);
+        assert!(matches!(
+            control.next_message().await,
+            NodeMessage::Hello { .. }
+        ));
+        let computer_id = ComputerId::new();
+        raw_create_running(&mut control, 1, computer_id).await;
+
+        control.send(ControlMessage::Command {
+            command_id: 2,
+            command: Command::StopComputer {
+                computer_id,
+                mode: StopMode::Kill,
+            },
+        });
+        let mut got_result = false;
+        let mut got_stopped = false;
+        while !got_result || !got_stopped {
+            match control.next_message().await {
+                NodeMessage::CommandResult {
+                    command_id: 2,
+                    result,
+                } => {
+                    assert_eq!(result, CommandOutcome::Ok);
+                    got_result = true;
+                }
+                NodeMessage::ComputerState(report)
+                    if report.computer_id == computer_id
+                        && report.state == ComputerState::Stopped =>
+                {
+                    got_stopped = true;
+                }
+                _ => {}
+            }
+        }
+
+        control.send(ControlMessage::OpenTunnel {
+            tunnel_id: 4,
+            computer_id,
+            target: TunnelTarget::Exec {
+                argv: vec!["true".into()],
+                cwd: None,
+            },
+        });
+        match control.next_message().await {
+            NodeMessage::TunnelClosed {
+                tunnel_id: 4,
+                error: Some(error),
+            } => assert!(!error.is_empty()),
+            other => panic!("expected TunnelClosed with an error, got {other:?}"),
+        }
+
+        raw_destroy(&mut control, 3, computer_id).await;
+        node.stop().await.expect("node stops");
+        drop(state);
+    })
+    .await
+    .expect("test timed out");
+}
