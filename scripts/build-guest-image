@@ -72,7 +72,7 @@ ip link set lo up
 export HOME=/root
 cd /workspace
 echo "sf: starting guest agent"
-exec /usr/bin/sf-guest --listen vsock:52
+exec /usr/bin/sf-guest --listen vsock:52 --gateway-proxy 127.0.0.1:7080
 INIT
 chmod 0755 "$stage/init"
 

@@ -37,6 +37,7 @@ nix = { version = "0.32", features = ["signal", "process"] }
 pty-process = { version = "0.5", features = ["async"] }
 rand = "0.10.5"
 reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "rustls"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 sha2 = "0.11.3"
@@ -44,13 +45,16 @@ sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio",
 thiserror = "2.0.21"
 time = { version = "0.3.55", features = ["serde", "formatting", "parsing", "macros"] }
 tokio = { version = "1.54", features = ["full"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
 tokio-util = { version = "0.7", features = ["rt", "codec", "io"] }
 tokio-vsock = "0.7"
 tower = { version = "0.5", features = ["util"] }
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+url = "2"
 uuid = { version = "1.29", features = ["v7", "serde"] }
+webpki-roots = "1"
 
 [workspace.lints.rust]
 unsafe_code = "deny"

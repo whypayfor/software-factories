@@ -1,10 +1,10 @@
 //! Guest agent: runs inside a computer, serves exec, terminals and files, and drives the ACP harness.
 
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::{collections::BTreeMap, net::SocketAddr, path::PathBuf, sync::Arc};
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
+use sf_proto::GATEWAY_VSOCK_PORT;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::UnixListener;
 use tracing_subscriber::EnvFilter;
@@ -14,6 +14,9 @@ struct Args {
     /// Listen address: `unix:<path>` or `vsock:<port>`.
     #[arg(long)]
     listen: String,
+    /// Local TCP address for the gateway proxy, for example `127.0.0.1:7080`.
+    #[arg(long)]
+    gateway_proxy: Option<SocketAddr>,
 }
 
 #[tokio::main]
@@ -23,7 +26,23 @@ async fn main() -> Result<()> {
         .init();
 
     let args = Args::parse();
-    let host = Arc::new(sf_guest::SessionHost::new());
+    let host = match args.gateway_proxy {
+        Some(address) => {
+            tokio::spawn(async move {
+                if let Err(error) = sf_guest::gateway_proxy::run(address, GATEWAY_VSOCK_PORT).await
+                {
+                    tracing::error!(error = %error, "gateway proxy failed");
+                }
+            });
+            Arc::new(sf_guest::SessionHost::with_options(
+                sf_guest::SessionHostOptions {
+                    agent_commands: BTreeMap::new(),
+                    gateway_override: Some(address.to_string()),
+                },
+            ))
+        }
+        None => Arc::new(sf_guest::SessionHost::new()),
+    };
     if let Some(path) = args.listen.strip_prefix("unix:") {
         serve_unix(PathBuf::from(path), host).await
     } else if let Some(port) = args.listen.strip_prefix("vsock:") {

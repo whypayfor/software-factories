@@ -23,12 +23,14 @@ use sf_core::{
     ids::{ComputerId, SnapshotId},
 };
 use sf_proto::{
-    GUEST_VSOCK_PORT, PROTOCOL_VERSION,
+    GATEWAY_VSOCK_PORT, GUEST_VSOCK_PORT, PROTOCOL_VERSION,
     codec::{Incoming, NodeSide},
     guest::{GuestRequest, GuestResponse},
 };
 use tokio::{
-    sync::mpsc,
+    net::UnixListener,
+    sync::{mpsc, oneshot},
+    task::JoinHandle,
     time::{Instant, sleep},
 };
 
@@ -68,18 +70,86 @@ struct Inner {
     capabilities: BackendCapabilities,
     config: FirecrackerConfig,
     event_tx: mpsc::UnboundedSender<BackendEvent>,
+    dial_tx: mpsc::UnboundedSender<GuestDial>,
     state: Mutex<State>,
 }
 
 struct State {
     computers: HashMap<ComputerId, ComputerEntry>,
     events_rx: Option<mpsc::UnboundedReceiver<BackendEvent>>,
+    dials_rx: Option<mpsc::UnboundedReceiver<GuestDial>>,
 }
 
 struct ComputerEntry {
     state: ComputerState,
     spec: ComputerSpec,
     process: Option<VmProcess>,
+    listener: Option<GatewayListener>,
+}
+
+struct GatewayListener {
+    stop: Option<oneshot::Sender<()>>,
+    task: JoinHandle<()>,
+}
+
+struct RemoveFileOnDrop(PathBuf);
+
+impl Drop for RemoveFileOnDrop {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+impl GatewayListener {
+    fn start(
+        computer: ComputerId,
+        socket_path: &Path,
+        dial_tx: mpsc::UnboundedSender<GuestDial>,
+    ) -> std::io::Result<Self> {
+        let _ = std::fs::remove_file(socket_path);
+        let listener = UnixListener::bind(socket_path)?;
+        let path = socket_path.to_path_buf();
+        let (stop_tx, mut stop_rx) = oneshot::channel();
+        let task = tokio::spawn(async move {
+            let _guard = RemoveFileOnDrop(path);
+            loop {
+                tokio::select! {
+                    _ = &mut stop_rx => break,
+                    accepted = listener.accept() => {
+                        match accepted {
+                            Ok((stream, _)) => {
+                                let dial = GuestDial {
+                                    computer,
+                                    port: GATEWAY_VSOCK_PORT,
+                                    stream: Box::new(stream),
+                                };
+                                if dial_tx.send(dial).is_err() {
+                                    break;
+                                }
+                            }
+                            Err(error) => {
+                                tracing::warn!(
+                                    computer_id = %computer,
+                                    error = %error,
+                                    "gateway vsock listener accept failed"
+                                );
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        Ok(Self {
+            stop: Some(stop_tx),
+            task,
+        })
+    }
+
+    async fn shutdown(mut self) {
+        drop(self.stop.take());
+        let _ = (&mut self.task).await;
+    }
 }
 
 enum StartFailure {
@@ -132,14 +202,17 @@ impl FirecrackerBackend {
             docker_in_guest: false,
         };
         let (event_tx, events_rx) = mpsc::unbounded_channel();
+        let (dial_tx, dials_rx) = mpsc::unbounded_channel();
         Ok(Self {
             inner: Arc::new(Inner {
                 capabilities,
                 config,
                 event_tx,
+                dial_tx,
                 state: Mutex::new(State {
                     computers: HashMap::new(),
                     events_rx: Some(events_rx),
+                    dials_rx: Some(dials_rx),
                 }),
             }),
         })
@@ -178,11 +251,23 @@ impl FirecrackerBackend {
                     )));
                 }
             };
+        let gateway_sock = dir.join(format!("v.sock_{GATEWAY_VSOCK_PORT}"));
+        let listener = match GatewayListener::start(id, &gateway_sock, self.inner.dial_tx.clone()) {
+            Ok(listener) => listener,
+            Err(error) => {
+                process.mark_intentional_stop();
+                process.kill().await;
+                return Err(other(format!(
+                    "failed to listen for guest gateway connections for {id}: {error}"
+                )));
+            }
+        };
         {
             let mut state = self.lock();
             let entry = state.computers.get_mut(&id).ok_or(BackendError::NotFound)?;
             entry.state = ComputerState::Creating;
             entry.process = Some(process.clone());
+            entry.listener = Some(listener);
         }
         self.spawn_watcher(id, &process);
         tracing::info!(computer_id = %id, pid = process.pid(), "starting firecracker");
@@ -216,8 +301,9 @@ impl FirecrackerBackend {
                 process.mark_intentional_stop();
                 process.kill().await;
                 let tail = console_tail(&console_path);
-                {
+                let listener = {
                     let mut state = self.lock();
+                    let mut listener = None;
                     if let Some(entry) = state.computers.get_mut(&id) {
                         if entry
                             .process
@@ -225,9 +311,14 @@ impl FirecrackerBackend {
                             .is_some_and(|p| p.token() == process.token())
                         {
                             entry.process = None;
+                            listener = entry.listener.take();
                         }
                         entry.state = ComputerState::Stopped;
                     }
+                    listener
+                };
+                if let Some(listener) = listener {
+                    listener.shutdown().await;
                 }
                 Err(failure.into_error(tail))
             }
@@ -362,7 +453,7 @@ impl FirecrackerBackend {
             let failed = ComputerState::Failed {
                 reason: "firecracker exited unexpectedly".to_owned(),
             };
-            let event = {
+            let (event, listener) = {
                 let mut state = inner.state.lock().expect("state mutex poisoned");
                 let Some(entry) = state.computers.get_mut(&id) else {
                     return;
@@ -372,26 +463,40 @@ impl FirecrackerBackend {
                 }
                 entry.process = None;
                 entry.state = failed.clone();
-                Some(BackendEvent::StateChanged { id, state: failed })
+                (
+                    Some(BackendEvent::StateChanged { id, state: failed }),
+                    entry.listener.take(),
+                )
             };
             tracing::warn!(computer_id = %id, "firecracker exited unexpectedly");
+            if let Some(listener) = listener {
+                listener.shutdown().await;
+            }
             if let Some(event) = event {
                 let _ = inner.event_tx.send(event);
             }
         });
     }
 
-    fn finish_stop(&self, id: ComputerId, process: &VmProcess) {
-        let mut state = self.lock();
-        if let Some(entry) = state.computers.get_mut(&id) {
-            if entry
-                .process
-                .as_ref()
-                .is_some_and(|p| p.token() == process.token())
-            {
-                entry.process = None;
+    async fn finish_stop(&self, id: ComputerId, process: &VmProcess) {
+        let listener = {
+            let mut state = self.lock();
+            let mut listener = None;
+            if let Some(entry) = state.computers.get_mut(&id) {
+                if entry
+                    .process
+                    .as_ref()
+                    .is_some_and(|p| p.token() == process.token())
+                {
+                    entry.process = None;
+                    listener = entry.listener.take();
+                }
+                entry.state = ComputerState::Stopped;
             }
-            entry.state = ComputerState::Stopped;
+            listener
+        };
+        if let Some(listener) = listener {
+            listener.shutdown().await;
         }
     }
 }
@@ -425,6 +530,7 @@ impl ComputeBackend for FirecrackerBackend {
                     state: ComputerState::Creating,
                     spec: spec.clone(),
                     process: None,
+                    listener: None,
                 },
             );
         }
@@ -570,7 +676,7 @@ impl ComputeBackend for FirecrackerBackend {
                 if !exited {
                     process.kill().await;
                 }
-                self.finish_stop(id, &process);
+                self.finish_stop(id, &process).await;
                 match send_result {
                     Ok(()) => Ok(()),
                     Err(error) => {
@@ -588,7 +694,7 @@ impl ComputeBackend for FirecrackerBackend {
                     ))
                 })?;
                 process.kill().await;
-                self.finish_stop(id, &process);
+                self.finish_stop(id, &process).await;
                 Ok(())
             }
             (StopMode::Kill, ComputerState::Running | ComputerState::Paused) => {
@@ -598,7 +704,7 @@ impl ComputeBackend for FirecrackerBackend {
                     ))
                 })?;
                 process.kill().await;
-                self.finish_stop(id, &process);
+                self.finish_stop(id, &process).await;
                 Ok(())
             }
             _ => Err(BackendError::InvalidState(format!(
@@ -608,13 +714,19 @@ impl ComputeBackend for FirecrackerBackend {
     }
 
     async fn destroy(&self, id: ComputerId) -> BackendResult<()> {
-        let process = {
+        let (process, listener) = {
             let mut state = self.lock();
-            state.computers.remove(&id).and_then(|entry| entry.process)
+            match state.computers.remove(&id) {
+                Some(entry) => (entry.process, entry.listener),
+                None => (None, None),
+            }
         };
         if let Some(process) = process {
             process.mark_intentional_stop();
             process.kill().await;
+        }
+        if let Some(listener) = listener {
+            listener.shutdown().await;
         }
         let dir = self.dir(id);
         match tokio::fs::remove_dir_all(&dir).await {
@@ -683,8 +795,14 @@ impl ComputeBackend for FirecrackerBackend {
     }
 
     fn guest_dials(&self) -> BoxStream<'static, GuestDial> {
-        // Guest-initiated vsock connections are not accepted yet.
-        stream::empty().boxed()
+        let receiver = self.lock().dials_rx.take();
+        match receiver {
+            Some(receiver) => stream::unfold(receiver, |mut receiver| async move {
+                receiver.recv().await.map(|dial| (dial, receiver))
+            })
+            .boxed(),
+            None => stream::empty().boxed(),
+        }
     }
 }
 

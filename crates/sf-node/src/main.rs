@@ -10,7 +10,10 @@ use anyhow::{Context, anyhow, bail};
 use clap::{Parser, ValueEnum};
 use sf_compute::{ComputeBackend, fake::FakeBackend};
 use sf_firecracker::{FirecrackerBackend, FirecrackerConfig};
-use sf_node::link::{LinkConfig, run};
+use sf_node::{
+    egress::{EgressTarget, run_egress},
+    link::{LinkConfig, run},
+};
 use sf_proto::node::Capacity;
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
@@ -143,9 +146,19 @@ async fn main() -> anyhow::Result<()> {
         }
     });
 
-    run(config, backend, shutdown)
-        .await
-        .context("node link failed")?;
+    let egress_target = EgressTarget::parse(&config.url)
+        .context("failed to derive egress target from the control plane url")?;
+    let egress_task = tokio::spawn(run_egress(
+        backend.guest_dials(),
+        egress_target,
+        shutdown.clone(),
+    ));
+    let link_shutdown = shutdown.clone();
+    let link_result = run(config, backend, link_shutdown).await;
+    shutdown.cancel();
+    let egress_result = egress_task.await;
+    link_result.context("node link failed")?;
+    egress_result.context("egress task panicked")?;
     Ok(())
 }
 
