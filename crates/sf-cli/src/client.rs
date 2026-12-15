@@ -64,6 +64,9 @@ pub struct CreateSessionRequest {
     /// Optional title.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    /// Whether to end the session once its runs complete.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end_when_idle: Option<bool>,
 }
 
 /// Response from `POST /v1/sessions/{id}/prompts`.

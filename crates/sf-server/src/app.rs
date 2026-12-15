@@ -22,7 +22,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     control::{
-        OrchestratorConfig, SessionOrchestrator, ingest::ControlEvents, scheduler::Scheduler,
+        OrchestratorConfig, Reaper, SessionOrchestrator, ingest::ControlEvents,
+        scheduler::Scheduler,
     },
     http::{AppState, auth::Authenticator, router as api_router},
     nodes::{HubConfig, NodeHub, router as node_router},
@@ -96,6 +97,7 @@ pub struct Server {
     listen: SocketAddr,
     scheduler: Scheduler,
     orchestrator: Arc<SessionOrchestrator>,
+    reaper: Reaper,
     _blob_store: Arc<dyn BlobStore>,
 }
 
@@ -127,6 +129,11 @@ impl Server {
         let orchestrator_task = tokio::spawn(async move {
             orchestrator.run(orchestrator_shutdown).await;
         });
+        let reaper_shutdown = shutdown.clone();
+        let reaper = self.reaper;
+        let reaper_task = tokio::spawn(async move {
+            reaper.run(reaper_shutdown).await;
+        });
         let serve_shutdown = shutdown.clone();
         let serve = axum::serve(listener, self.router)
             .with_graceful_shutdown(async move { serve_shutdown.cancelled().await })
@@ -134,6 +141,7 @@ impl Server {
         shutdown.cancel();
         let _ = scheduler_task.await;
         let _ = orchestrator_task.await;
+        let _ = reaper_task.await;
         serve.map_err(AppError::Io)
     }
 }
@@ -176,6 +184,13 @@ pub async fn build(config: ServerConfig) -> Result<Server, AppError> {
     );
     control_events.set_hub(hub.clone());
     let scheduler = Scheduler::new(Computers::new(db.clone()), registry.clone(), hub.clone());
+    let reaper = Reaper::new(
+        Computers::new(db.clone()),
+        Sessions::new(db.clone()),
+        Arc::clone(&event_store),
+        Arc::clone(&event_bus),
+        hub.clone(),
+    );
     let gateway_url = format!("{}/gateway", config.public_url.trim_end_matches('/'));
     let orchestrator = Arc::new(SessionOrchestrator::new(
         Sessions::new(db.clone()),
@@ -227,6 +242,7 @@ pub async fn build(config: ServerConfig) -> Result<Server, AppError> {
         listen: config.listen,
         scheduler,
         orchestrator,
+        reaper,
         _blob_store: blob_store,
     })
 }

@@ -204,6 +204,67 @@ impl Sessions {
         rows.iter().map(session_from_row).collect()
     }
 
+    /// Lists all sessions attached to `computer`, oldest first.
+    pub async fn list_on_computer(&self, computer: ComputerId) -> StoreResult<Vec<Session>> {
+        let rows = sqlx::query(
+            "SELECT id, org_id, project_id, computer_id, created_by_user_id,
+                    created_by_service_account_id, agent, model, status, policy, title,
+                    created_at
+             FROM sessions
+             WHERE computer_id = $1
+             ORDER BY created_at ASC, id ASC",
+        )
+        .bind(computer.as_uuid())
+        .fetch_all(self.db.pool())
+        .await
+        .store()?;
+        rows.iter().map(session_from_row).collect()
+    }
+
+    /// Sets whether the session ends after its current run completes.
+    ///
+    /// Returns whether a row was updated.
+    pub async fn set_end_when_idle(&self, id: SessionId, end_when_idle: bool) -> StoreResult<bool> {
+        let result = sqlx::query("UPDATE sessions SET end_when_idle = $2 WHERE id = $1")
+            .bind(id.as_uuid())
+            .bind(end_when_idle)
+            .execute(self.db.pool())
+            .await
+            .store()?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Returns whether the session ends after its current run completes.
+    ///
+    /// Missing sessions report `false`.
+    pub async fn end_when_idle(&self, id: SessionId) -> StoreResult<bool> {
+        let value: Option<bool> =
+            sqlx::query_scalar("SELECT end_when_idle FROM sessions WHERE id = $1")
+                .bind(id.as_uuid())
+                .fetch_optional(self.db.pool())
+                .await
+                .store()?;
+        Ok(value.unwrap_or(false))
+    }
+
+    /// Returns whether a prompt job is waiting for `session`.
+    pub async fn has_pending_prompt(&self, session: SessionId) -> StoreResult<bool> {
+        let pending: bool = sqlx::query_scalar(
+            "SELECT EXISTS(
+                 SELECT 1
+                 FROM jobs
+                 WHERE queue = 'session_prompt'
+                   AND payload->>'session_id' = $1
+                   AND (leased_until IS NULL OR leased_until <= now())
+             )",
+        )
+        .bind(session.to_string())
+        .fetch_one(self.db.pool())
+        .await
+        .store()?;
+        Ok(pending)
+    }
+
     /// Creates a pending approval request for `session`.
     pub async fn create_approval(
         &self,

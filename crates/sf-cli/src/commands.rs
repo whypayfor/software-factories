@@ -51,6 +51,8 @@ pub struct RunOptions<'a> {
     pub title: Option<&'a str>,
     /// Print the session id and return without streaming.
     pub detach: bool,
+    /// Keep the session open for more prompts after the run.
+    pub keep: bool,
     /// Initial prompt.
     pub prompt: &'a str,
     /// Whether to colour output.
@@ -102,6 +104,7 @@ pub async fn run(
                 model: options.model.to_owned(),
                 prompt: Some(options.prompt.to_owned()),
                 title: options.title.map(str::to_owned),
+                end_when_idle: (!options.keep).then_some(true),
             },
         )
         .await?;
@@ -866,6 +869,7 @@ mod tests {
                 model: "anthropic/claude",
                 title: Some("T"),
                 detach: false,
+                keep: false,
                 prompt: "hi",
                 color: false,
             },
@@ -890,7 +894,12 @@ mod tests {
         let body: Value = serde_json::from_str(&requests[0].body).expect("json body");
         assert_eq!(
             body,
-            json!({"model": "anthropic/claude", "prompt": "hi", "title": "T"})
+            json!({
+                "model": "anthropic/claude",
+                "prompt": "hi",
+                "title": "T",
+                "end_when_idle": true,
+            })
         );
         assert_eq!(requests[1].method, "GET");
         assert_eq!(
@@ -921,6 +930,7 @@ mod tests {
                 model: "m",
                 title: None,
                 detach: true,
+                keep: false,
                 prompt: "p",
                 color: false,
             },
@@ -938,7 +948,77 @@ mod tests {
         let requests = recorded.lock().expect("recorded lock").clone();
         assert_eq!(requests.len(), 1);
         let body: Value = serde_json::from_str(&requests[0].body).expect("json body");
+        assert_eq!(
+            body,
+            json!({"model": "m", "prompt": "p", "end_when_idle": true})
+        );
+    }
+
+    #[tokio::test]
+    async fn run_keep_omits_end_when_idle() {
+        let session_id = SessionId::new();
+        let (base, recorded) = start_mock(move |request| {
+            if request.method == "POST" && request.path == "/v1/projects/web/sessions" {
+                MockReply::json(201, session_json(session_id))
+            } else {
+                MockReply::empty(404)
+            }
+        })
+        .await;
+        let client = Client::new(base, "key");
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run(
+            &client,
+            RunOptions {
+                project: "web",
+                model: "m",
+                title: None,
+                detach: true,
+                keep: true,
+                prompt: "p",
+                color: false,
+            },
+            &mut out,
+            &mut err,
+        )
+        .await
+        .expect("run");
+        assert_eq!(code, 0);
+        let requests = recorded.lock().expect("recorded lock").clone();
+        assert_eq!(requests.len(), 1);
+        let body: Value = serde_json::from_str(&requests[0].body).expect("json body");
         assert_eq!(body, json!({"model": "m", "prompt": "p"}));
+    }
+
+    #[tokio::test]
+    async fn sessions_prompt_reports_conflict_for_ended_session() {
+        let session_id = SessionId::new();
+        let (base, _) = start_mock(move |request| {
+            if request.method == "GET"
+                && request.path == format!("/v1/sessions/{session_id}/events")
+            {
+                MockReply::json(200, json!({"events": [], "last_seq": 0}))
+            } else if request.method == "POST"
+                && request.path == format!("/v1/sessions/{session_id}/prompts")
+            {
+                MockReply::json(
+                    409,
+                    json!({"error": {"code": "conflict", "message": "session has ended"}}),
+                )
+            } else {
+                MockReply::empty(404)
+            }
+        })
+        .await;
+        let client = Client::new(base, "key");
+        let mut out = Vec::new();
+        let error = sessions_prompt(&client, session_id, "hello", false, &mut out)
+            .await
+            .expect_err("ended session is rejected");
+        let message = error.to_string();
+        assert!(message.contains("409"), "error was {message}");
+        assert!(message.contains("session has ended"), "error was {message}");
     }
 
     #[tokio::test]
@@ -970,6 +1050,7 @@ mod tests {
                 model: "m",
                 title: None,
                 detach: false,
+                keep: false,
                 prompt: "p",
                 color: false,
             },

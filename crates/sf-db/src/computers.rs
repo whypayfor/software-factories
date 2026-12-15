@@ -226,6 +226,23 @@ impl Computers {
         Ok(result.rows_affected() > 0)
     }
 
+    /// Lists ephemeral computers that are neither destroyed nor failed, oldest
+    /// first.
+    pub async fn list_live_ephemeral(&self) -> StoreResult<Vec<ComputerRow>> {
+        let rows = sqlx::query(
+            "SELECT id, org_id, project_id, pool_id, node_id, name, spec, persistent,
+                    state, state_reason, created_by_user_id, created_by_service_account_id,
+                    created_at, started_at, destroyed_at
+             FROM computers
+             WHERE persistent = false AND state NOT IN ('destroyed', 'failed')
+             ORDER BY created_at ASC, id ASC",
+        )
+        .fetch_all(self.db.pool())
+        .await
+        .store()?;
+        rows.iter().map(computer_from_row).collect()
+    }
+
     /// Lists computers on `node` that are neither destroyed nor failed.
     pub async fn list_live_on_node(&self, node: NodeId) -> StoreResult<Vec<ComputerRow>> {
         let rows = sqlx::query(

@@ -82,6 +82,8 @@ pub(super) struct CreateSessionRequest {
     title: Option<String>,
     agent: Option<String>,
     resources: Option<SessionResourcesRequest>,
+    #[serde(default)]
+    end_when_idle: bool,
 }
 
 #[derive(Deserialize)]
@@ -343,6 +345,7 @@ pub(super) async fn create(
             policy,
             resources,
             prompt: request.prompt,
+            end_when_idle: request.end_when_idle,
         })
         .await
         .map_err(map_orchestrator_error)?;
@@ -838,6 +841,56 @@ mod tests {
                 memory_mib: 1024,
                 disk_gib: 5,
             }
+        );
+    }
+
+    #[tokio::test]
+    async fn create_session_passes_end_when_idle_through() {
+        let Some(env) = test_env().await else { return };
+        create_pool(&env).await;
+
+        let (status, created) = send_json(
+            &env.state,
+            "POST",
+            "/v1/projects/web/sessions",
+            Some(&env.owner_key),
+            Some(&json!({"model": "test/model", "end_when_idle": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "response was {created}");
+        let id: SessionId = created["id"]
+            .as_str()
+            .expect("id is string")
+            .parse()
+            .expect("session id parses");
+        assert!(
+            env.state
+                .sessions
+                .end_when_idle(id)
+                .await
+                .expect("reads end_when_idle")
+        );
+
+        let (status, defaulted) = send_json(
+            &env.state,
+            "POST",
+            "/v1/projects/web/sessions",
+            Some(&env.owner_key),
+            Some(&json!({"model": "test/model"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "response was {defaulted}");
+        let defaulted_id: SessionId = defaulted["id"]
+            .as_str()
+            .expect("id is string")
+            .parse()
+            .expect("session id parses");
+        assert!(
+            !env.state
+                .sessions
+                .end_when_idle(defaulted_id)
+                .await
+                .expect("reads end_when_idle")
         );
     }
 
