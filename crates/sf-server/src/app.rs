@@ -1,0 +1,885 @@
+//! Whole-server assembly: configuration, component wiring, serving and bootstrap.
+
+use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
+
+use axum::Router;
+use sf_core::{
+    authz::Principal,
+    compute::IsolationLevel,
+    store::{BlobStore, EventBus, EventStore, JobQueue, StoreError, UsageLedger},
+};
+use sf_db::{
+    ApiKeys, Computers, Db, DbError, FsBlobStore, PgEventBus, PgEventStore, PgJobQueue,
+    PgUsageLedger, Providers, SecretKey, Sessions, Tenancy,
+};
+use sf_gateway::{
+    proxy::{GatewayState, router as gateway_router},
+    token::{TokenError, TokenSigner},
+    upstream::GatewayBackend,
+};
+use tokio::net::TcpListener;
+use tokio_util::sync::CancellationToken;
+
+use crate::{
+    control::{
+        OrchestratorConfig, SessionOrchestrator, ingest::ControlEvents, scheduler::Scheduler,
+    },
+    http::{AppState, auth::Authenticator, router as api_router},
+    nodes::{HubConfig, NodeHub, router as node_router},
+    pg::{PgAuthenticator, PgGatewayBackend, PgNodeRegistry},
+};
+
+/// Configuration for assembling a whole control-plane server.
+#[derive(Debug, Clone)]
+pub struct ServerConfig {
+    /// Postgres connection URL.
+    pub database_url: String,
+    /// Address to bind the HTTP server to.
+    pub listen: SocketAddr,
+    /// Public base URL computers use to reach this server.
+    pub public_url: String,
+    /// Exactly 64 hexadecimal characters used for credentials and tokens.
+    pub secret_key_hex: String,
+    /// Directory for blob storage.
+    pub blob_dir: PathBuf,
+    /// Interval between node heartbeats, in seconds.
+    pub heartbeat_secs: u32,
+    /// Heartbeat silence after which a node is considered lost, in seconds.
+    pub lease_secs: u32,
+    /// Delay before marking a disconnected node's computers lost.
+    pub node_loss_grace: Duration,
+    /// Minimum isolation required by new sessions.
+    pub default_min_isolation: IsolationLevel,
+    /// Directory inside a computer where agents start. `/workspace` in the
+    /// guest image.
+    pub workspace_dir: String,
+}
+
+/// The rows created by [`bootstrap`].
+pub struct BootstrapOutput {
+    /// API key for the bootstrap admin.
+    pub api_key: String,
+    /// One-time node join token for the default pool.
+    pub join_token: String,
+    /// Slug of the first org.
+    pub org_slug: String,
+    /// Slug of the first project.
+    pub project_slug: String,
+}
+
+/// Why the server could not be built, started or bootstrapped.
+#[derive(Debug, thiserror::Error)]
+pub enum AppError {
+    /// The database could not be reached or migrated.
+    #[error(transparent)]
+    Database(#[from] DbError),
+    /// A storage operation failed.
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    /// The configured secret key is not 64 hexadecimal characters.
+    #[error("invalid secret_key_hex: expected 64 hexadecimal characters")]
+    InvalidSecretKey,
+    /// The gateway token secret was rejected.
+    #[error(transparent)]
+    Token(#[from] TokenError),
+    /// The server could not bind or serve.
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    /// The instance has already been bootstrapped.
+    #[error("already bootstrapped")]
+    AlreadyBootstrapped,
+}
+
+/// A fully assembled control-plane server.
+pub struct Server {
+    router: Router,
+    listen: SocketAddr,
+    scheduler: Scheduler,
+    orchestrator: Arc<SessionOrchestrator>,
+    _blob_store: Arc<dyn BlobStore>,
+}
+
+impl Server {
+    /// Returns a clone of the server's combined HTTP router.
+    pub fn router(&self) -> Router {
+        self.router.clone()
+    }
+
+    /// Binds the configured address and serves until `shutdown` is cancelled.
+    pub async fn run(self, shutdown: CancellationToken) -> Result<(), AppError> {
+        let listener = TcpListener::bind(self.listen).await?;
+        self.serve_on(listener, shutdown).await
+    }
+
+    /// Serves on an existing listener until `shutdown` is cancelled.
+    pub async fn serve_on(
+        self,
+        listener: TcpListener,
+        shutdown: CancellationToken,
+    ) -> Result<(), AppError> {
+        let scheduler_shutdown = shutdown.clone();
+        let scheduler = self.scheduler;
+        let scheduler_task = tokio::spawn(async move {
+            scheduler.run(scheduler_shutdown).await;
+        });
+        let orchestrator_shutdown = shutdown.clone();
+        let orchestrator = self.orchestrator;
+        let orchestrator_task = tokio::spawn(async move {
+            orchestrator.run(orchestrator_shutdown).await;
+        });
+        let serve_shutdown = shutdown.clone();
+        let serve = axum::serve(listener, self.router)
+            .with_graceful_shutdown(async move { serve_shutdown.cancelled().await })
+            .await;
+        shutdown.cancel();
+        let _ = scheduler_task.await;
+        let _ = orchestrator_task.await;
+        serve.map_err(AppError::Io)
+    }
+}
+
+/// Connects to the database and assembles every control-plane component.
+pub async fn build(config: ServerConfig) -> Result<Server, AppError> {
+    let secret_key =
+        SecretKey::from_hex(&config.secret_key_hex).map_err(|_| AppError::InvalidSecretKey)?;
+    let secret_bytes =
+        hex::decode(&config.secret_key_hex).map_err(|_| AppError::InvalidSecretKey)?;
+    if secret_bytes.len() != 32 {
+        return Err(AppError::InvalidSecretKey);
+    }
+    let signer = Arc::new(TokenSigner::new(&secret_bytes)?);
+
+    let db = Db::connect(&config.database_url, 10).await?;
+    db.migrate().await?;
+
+    let event_store: Arc<dyn EventStore> = Arc::new(PgEventStore::new(db.clone()));
+    let event_bus: Arc<dyn EventBus> = Arc::new(PgEventBus::start(db.clone()).await?);
+    let jobs: Arc<dyn JobQueue> = Arc::new(PgJobQueue::new(db.clone()));
+    let ledger: Arc<dyn UsageLedger> = Arc::new(PgUsageLedger::new(db.clone()));
+    let tenancy = Tenancy::new(db.clone());
+    let providers = Providers::new(db.clone(), secret_key);
+    let registry = Arc::new(PgNodeRegistry::new(db.clone()));
+    let control_events = Arc::new(ControlEvents::new(
+        Computers::new(db.clone()),
+        Sessions::new(db.clone()),
+        Arc::clone(&event_store),
+        Arc::clone(&event_bus),
+        config.node_loss_grace,
+    ));
+    let hub = NodeHub::new(
+        registry.clone(),
+        control_events.clone(),
+        HubConfig {
+            heartbeat_secs: config.heartbeat_secs,
+            lease_secs: config.lease_secs,
+        },
+    );
+    control_events.set_hub(hub.clone());
+    let scheduler = Scheduler::new(Computers::new(db.clone()), registry.clone(), hub.clone());
+    let gateway_url = format!("{}/gateway", config.public_url.trim_end_matches('/'));
+    let orchestrator = Arc::new(SessionOrchestrator::new(
+        Sessions::new(db.clone()),
+        Computers::new(db.clone()),
+        Arc::clone(&registry),
+        hub.clone(),
+        Arc::clone(&jobs),
+        Arc::clone(&event_store),
+        Arc::clone(&event_bus),
+        Arc::clone(&signer),
+        OrchestratorConfig {
+            gateway_url,
+            token_ttl: time::Duration::hours(1),
+            workspace_dir: config.workspace_dir.clone(),
+        },
+    ));
+    let gateway_backend: Arc<dyn GatewayBackend> = Arc::new(PgGatewayBackend::new(
+        db.clone(),
+        providers,
+        Sessions::new(db.clone()),
+        Arc::clone(&ledger),
+        Arc::clone(&event_store),
+        Arc::clone(&event_bus),
+    ));
+    let gateway_state = GatewayState {
+        backend: gateway_backend,
+        signer,
+        http: reqwest::Client::new(),
+    };
+    let authenticator: Arc<dyn Authenticator> = Arc::new(PgAuthenticator::new(db.clone()));
+    let state = AppState {
+        authenticator,
+        tenancy: Arc::new(tenancy),
+        computers: Arc::new(Computers::new(db.clone())),
+        sessions: Arc::new(Sessions::new(db)),
+        pools: registry,
+        events: event_store,
+        bus: event_bus,
+        hub: hub.clone(),
+        orchestrator: Arc::clone(&orchestrator),
+        default_min_isolation: config.default_min_isolation,
+    };
+    let router = api_router(state)
+        .merge(node_router(hub))
+        .nest("/gateway", gateway_router(gateway_state));
+    let blob_store: Arc<dyn BlobStore> = Arc::new(FsBlobStore::new(config.blob_dir));
+    Ok(Server {
+        router,
+        listen: config.listen,
+        scheduler,
+        orchestrator,
+        _blob_store: blob_store,
+    })
+}
+
+/// Creates the first admin, org, project, API key, pool and join token.
+pub async fn bootstrap(
+    db: &Db,
+    admin_email: &str,
+    org_slug: &str,
+    project_slug: &str,
+) -> Result<BootstrapOutput, AppError> {
+    let tenancy = Tenancy::new(db.clone());
+    let bootstrap = match tenancy.bootstrap(admin_email, org_slug, project_slug).await {
+        Ok(value) => value,
+        Err(StoreError::Conflict(message)) if message == "already bootstrapped" => {
+            return Err(AppError::AlreadyBootstrapped);
+        }
+        Err(error) => return Err(AppError::Store(error)),
+    };
+    let keys = ApiKeys::new(db.clone());
+    let (_, api_key) = keys
+        .create(
+            bootstrap.org.id,
+            Principal::User(bootstrap.user.id),
+            "bootstrap",
+            None,
+            None,
+        )
+        .await?;
+    let registry = PgNodeRegistry::new(db.clone());
+    let pool = registry.create_pool(None, "default").await?;
+    let join_token = registry
+        .create_join_token(pool, time::Duration::hours(24))
+        .await?;
+    Ok(BootstrapOutput {
+        api_key,
+        join_token,
+        org_slug: bootstrap.org.slug,
+        project_slug: bootstrap.project.slug,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        collections::BTreeMap,
+        net::SocketAddr,
+        path::{Path, PathBuf},
+        sync::Arc,
+        time::Duration,
+    };
+
+    use axum::Router;
+    use serde_json::{Value, json};
+    use sf_compute::{ComputeBackend, fake::FakeBackend};
+    use sf_core::{
+        authz::Principal,
+        compute::IsolationLevel,
+        ids::{ComputerId, SessionId},
+        policy::Policy,
+    };
+    use sf_db::{
+        Db, ModelPriceRow, NewSession, ProviderKind, Providers, SecretKey, Sessions, Tenancy,
+        test_db,
+    };
+    use sf_gateway::token::TokenSigner;
+    use sf_guest::SessionHost;
+    use sf_node::link::{LinkConfig, LinkError, run};
+    use sf_proto::node::Capacity;
+    use time::OffsetDateTime;
+    use tokio::{net::TcpListener, task::JoinHandle};
+    use tokio_util::sync::CancellationToken;
+
+    use super::{AppError, ServerConfig, bootstrap, build};
+
+    const SECRET_HEX: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const WAIT_TIMEOUT: Duration = Duration::from_secs(20);
+    const READ_TIMEOUT: Duration = Duration::from_secs(20);
+
+    const OPENAI_JSON: &str = r#"{"id":"chatcmpl-1","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1000,"completion_tokens":250,"total_tokens":1250,"prompt_tokens_details":{"cached_tokens":400}}}"#;
+
+    fn temp_path(label: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "sf-server-app-{label}-{}",
+            uuid::Uuid::now_v7().simple()
+        ))
+    }
+
+    struct IdentityFile {
+        dir: PathBuf,
+        path: PathBuf,
+    }
+
+    impl IdentityFile {
+        fn new(label: &str) -> Self {
+            let dir = temp_path(label);
+            std::fs::create_dir_all(&dir).expect("creates identity directory");
+            let path = dir.join("identity.json");
+            Self { dir, path }
+        }
+    }
+
+    impl Drop for IdentityFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    struct RunningNode {
+        shutdown: CancellationToken,
+        task: JoinHandle<Result<(), LinkError>>,
+    }
+
+    impl RunningNode {
+        async fn stop(self) {
+            self.shutdown.cancel();
+            match tokio::time::timeout(Duration::from_secs(5), self.task).await {
+                Ok(Ok(Ok(()))) => {}
+                Ok(Ok(Err(error))) => panic!("node task failed: {error}"),
+                Ok(Err(error)) => panic!("node task join failed: {error}"),
+                Err(_) => panic!("node task did not stop in time"),
+            }
+        }
+    }
+
+    struct RunningServer {
+        addr: SocketAddr,
+        shutdown: CancellationToken,
+        task: JoinHandle<Result<(), AppError>>,
+    }
+
+    impl RunningServer {
+        async fn start(db: &Db, isolation: IsolationLevel) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("binds test listener");
+            let addr = listener.local_addr().expect("test listener address");
+            let config = ServerConfig {
+                database_url: test_database_url(db).await,
+                listen: addr,
+                public_url: format!("http://{addr}"),
+                secret_key_hex: SECRET_HEX.to_owned(),
+                blob_dir: temp_path("blobs"),
+                heartbeat_secs: 1,
+                lease_secs: 5,
+                node_loss_grace: Duration::from_millis(200),
+                default_min_isolation: isolation,
+                // The fake backend runs the guest server on this host.
+                workspace_dir: std::env::temp_dir().to_string_lossy().into_owned(),
+            };
+            let server = build(config).await.expect("builds server");
+            let shutdown = CancellationToken::new();
+            let task_shutdown = shutdown.clone();
+            let task = tokio::spawn(async move { server.serve_on(listener, task_shutdown).await });
+            Self {
+                addr,
+                shutdown,
+                task,
+            }
+        }
+
+        async fn stop(self) {
+            self.shutdown.cancel();
+            match tokio::time::timeout(Duration::from_secs(5), self.task).await {
+                Ok(Ok(Ok(()))) => {}
+                Ok(Ok(Err(error))) => panic!("server task failed: {error}"),
+                Ok(Err(error)) => panic!("server task join failed: {error}"),
+                Err(_) => panic!("server did not stop in time"),
+            }
+        }
+    }
+
+    async fn test_database_url(db: &Db) -> String {
+        let schema: String = sqlx::query_scalar("SELECT current_schema()")
+            .fetch_one(db.pool())
+            .await
+            .expect("reads current schema");
+        let base = std::env::var("SF_TEST_DATABASE_URL").expect("test database url is set");
+        let separator = if base.contains('?') { '&' } else { '?' };
+        format!("{base}{separator}options%5Bsearch_path%5D={schema}")
+    }
+
+    fn find_on_path(program: &str) -> Option<PathBuf> {
+        let path = std::env::var_os("PATH")?;
+        for dir in std::env::split_paths(&path) {
+            let candidate = dir.join(program);
+            if candidate.is_file() {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    if let Ok(metadata) = candidate.metadata()
+                        && metadata.permissions().mode() & 0o111 != 0
+                    {
+                        return Some(candidate);
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    return Some(candidate);
+                }
+            }
+        }
+        None
+    }
+
+    #[derive(Debug, Default)]
+    struct SseMessage {
+        id: Option<String>,
+        event: Option<String>,
+        data: Option<String>,
+    }
+
+    fn parse_sse_block(block: &str) -> SseMessage {
+        let mut message = SseMessage::default();
+        for line in block.lines() {
+            if let Some(value) = line.strip_prefix("id: ") {
+                message.id = Some(value.to_owned());
+            } else if let Some(value) = line.strip_prefix("event: ") {
+                message.event = Some(value.to_owned());
+            } else if let Some(value) = line.strip_prefix("data: ") {
+                match &mut message.data {
+                    Some(data) => {
+                        data.push('\n');
+                        data.push_str(value);
+                    }
+                    None => message.data = Some(value.to_owned()),
+                }
+            }
+        }
+        message
+    }
+
+    struct SseReader {
+        response: reqwest::Response,
+        buffer: String,
+    }
+
+    impl SseReader {
+        fn new(response: reqwest::Response) -> Self {
+            Self {
+                response,
+                buffer: String::new(),
+            }
+        }
+
+        async fn next(&mut self) -> Option<SseMessage> {
+            loop {
+                if let Some(position) = self.buffer.find("\n\n") {
+                    let block = self.buffer[..position].to_owned();
+                    self.buffer.drain(..position + 2);
+                    if block.is_empty() || block.starts_with(':') {
+                        continue;
+                    }
+                    return Some(parse_sse_block(&block));
+                }
+                let chunk = tokio::time::timeout(READ_TIMEOUT, self.response.chunk())
+                    .await
+                    .expect("sse chunk arrives before timeout")
+                    .expect("sse chunk is ok");
+                let bytes = chunk?;
+                self.buffer
+                    .push_str(std::str::from_utf8(&bytes).expect("sse chunk is utf8"));
+            }
+        }
+    }
+
+    async fn collect_until(reader: &mut SseReader, event_name: &str) -> Vec<SseMessage> {
+        let mut messages = Vec::new();
+        loop {
+            let message = reader.next().await.expect("sse stream yields events");
+            let done = message.event.as_deref() == Some(event_name);
+            messages.push(message);
+            if done {
+                return messages;
+            }
+        }
+    }
+
+    async fn wait_for_field(
+        client: &reqwest::Client,
+        url: &str,
+        token: &str,
+        field: &str,
+        expected: &str,
+    ) {
+        let deadline = tokio::time::Instant::now() + WAIT_TIMEOUT;
+        loop {
+            let response = client
+                .get(url)
+                .bearer_auth(token)
+                .send()
+                .await
+                .expect("poll request succeeds");
+            assert_eq!(response.status().as_u16(), 200);
+            let value: Value = response.json().await.expect("poll response is json");
+            if value[field].as_str() == Some(expected) {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{field} did not become {expected}, last value was {value}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    async fn mock_upstream() -> String {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("binds mock upstream");
+        let addr = listener.local_addr().expect("mock upstream address");
+        let app = Router::new().fallback(|| async {
+            (
+                [(axum::http::header::CONTENT_TYPE, "application/json")],
+                OPENAI_JSON,
+            )
+        });
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn whole_server_runs_session_through_node_and_streams_events() {
+        let Some(db) = test_db().await else { return };
+        let Some(python) = find_on_path("python3") else {
+            return;
+        };
+        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../sf-guest/tests/fake_agent.py");
+        let boot = bootstrap(&db, "admin@example.com", "acme", "web")
+            .await
+            .expect("bootstraps");
+        let server = RunningServer::start(&db, IsolationLevel::Container).await;
+        let base = format!("http://{}", server.addr);
+        let client = reqwest::Client::new();
+
+        let response = client
+            .post(format!("{base}/v1/projects/{}/sessions", boot.project_slug))
+            .bearer_auth(&boot.api_key)
+            .json(&json!({"model": "test/model", "prompt": "hello"}))
+            .send()
+            .await
+            .expect("create request succeeds");
+        assert_eq!(response.status().as_u16(), 201);
+        let created: Value = response.json().await.expect("create response is json");
+        let session_id: SessionId = created["id"]
+            .as_str()
+            .expect("id is string")
+            .parse()
+            .expect("session id parses");
+        let computer_id: ComputerId = created["computer_id"]
+            .as_str()
+            .expect("computer id is string")
+            .parse()
+            .expect("computer id parses");
+        assert_eq!(created["status"], "starting");
+
+        let stream_response = client
+            .get(format!("{base}/v1/sessions/{session_id}/events/stream"))
+            .bearer_auth(&boot.api_key)
+            .send()
+            .await
+            .expect("stream request succeeds");
+        assert_eq!(stream_response.status().as_u16(), 200);
+        let mut reader = SseReader::new(stream_response);
+
+        let host = Arc::new(SessionHost::with_agent_commands(BTreeMap::from([(
+            "opencode".to_owned(),
+            vec![
+                python.to_string_lossy().into_owned(),
+                script.to_string_lossy().into_owned(),
+            ],
+        )])));
+        let guest_host = Arc::clone(&host);
+        let guest: sf_compute::fake::GuestHandler = Arc::new(move |_id, stream| {
+            let host = Arc::clone(&guest_host);
+            tokio::spawn(async move {
+                let _ = sf_guest::serve(stream, host).await;
+            });
+        });
+        let backend: Arc<dyn ComputeBackend> =
+            Arc::new(FakeBackend::new(FakeBackend::default_capabilities(), guest));
+        let identity = IdentityFile::new("node");
+        let node_shutdown = CancellationToken::new();
+        let node_config = LinkConfig {
+            url: format!("ws://{}/v1/node/connect", server.addr),
+            join_token: Some(boot.join_token.clone()),
+            identity_path: identity.path.clone(),
+            labels: BTreeMap::new(),
+            capacity: Capacity {
+                vcpus_total: 8,
+                vcpus_free: 8,
+                memory_mib_total: 16384,
+                memory_mib_free: 16384,
+                disk_gib_total: 100,
+                disk_gib_free: 100,
+            },
+        };
+        let node_task_shutdown = node_shutdown.clone();
+        let node_task =
+            tokio::spawn(async move { run(node_config, backend, node_task_shutdown).await });
+        let node = RunningNode {
+            shutdown: node_shutdown,
+            task: node_task,
+        };
+
+        let first = collect_until(&mut reader, "run.completed").await;
+        let stored_types: Vec<&str> = first
+            .iter()
+            .filter(|message| message.id.is_some())
+            .map(|message| message.event.as_deref().unwrap_or(""))
+            .collect();
+        assert_eq!(
+            stored_types,
+            vec![
+                "session.started",
+                "run.started",
+                "message.completed",
+                "message.completed",
+                "run.completed",
+            ]
+        );
+        let delta_index = first
+            .iter()
+            .position(|message| {
+                message.event.as_deref() == Some("message.delta") && message.id.is_none()
+            })
+            .expect("a live message.delta is streamed");
+        let completed_index = first
+            .iter()
+            .rposition(|message| message.event.as_deref() == Some("run.completed"))
+            .expect("run completed");
+        assert!(
+            delta_index < completed_index,
+            "delta arrived after run.completed"
+        );
+        let assistant_texts: Vec<String> = first
+            .iter()
+            .filter_map(|message| {
+                if message.event.as_deref() != Some("message.completed") {
+                    return None;
+                }
+                let data: Value = serde_json::from_str(message.data.as_deref()?).ok()?;
+                (data["payload"]["role"] == "assistant")
+                    .then(|| data["payload"]["text"].as_str().unwrap_or("").to_owned())
+            })
+            .collect();
+        assert_eq!(assistant_texts, vec!["hello world".to_owned()]);
+        let last_id = first
+            .iter()
+            .rev()
+            .find_map(|message| message.id.clone())
+            .expect("stored event has an id");
+        drop(reader);
+
+        let response = client
+            .post(format!("{base}/v1/sessions/{session_id}/prompts"))
+            .bearer_auth(&boot.api_key)
+            .json(&json!({"text": "tool"}))
+            .send()
+            .await
+            .expect("prompt request succeeds");
+        assert_eq!(response.status().as_u16(), 202);
+        let prompt_body: Value = response.json().await.expect("prompt response is json");
+        assert!(prompt_body["run_id"].as_str().is_some());
+
+        let resumed = client
+            .get(format!("{base}/v1/sessions/{session_id}/events/stream"))
+            .bearer_auth(&boot.api_key)
+            .header("Last-Event-ID", &last_id)
+            .send()
+            .await
+            .expect("resumed stream request succeeds");
+        assert_eq!(resumed.status().as_u16(), 200);
+        let mut reader = SseReader::new(resumed);
+        let second = collect_until(&mut reader, "run.completed").await;
+        assert!(
+            second
+                .iter()
+                .any(|message| message.event.as_deref() == Some("tool.call"))
+        );
+        assert!(
+            second
+                .iter()
+                .any(|message| message.event.as_deref() == Some("run.completed"))
+        );
+        drop(reader);
+
+        wait_for_field(
+            &client,
+            &format!("{base}/v1/sessions/{session_id}"),
+            &boot.api_key,
+            "status",
+            "idle",
+        )
+        .await;
+        wait_for_field(
+            &client,
+            &format!("{base}/v1/computers/{computer_id}"),
+            &boot.api_key,
+            "state",
+            "running",
+        )
+        .await;
+
+        let response = client
+            .get(format!("{base}/v1/sessions/{session_id}"))
+            .send()
+            .await
+            .expect("unauthenticated request succeeds");
+        assert_eq!(response.status().as_u16(), 401);
+        let response = client
+            .get(format!("{base}/healthz"))
+            .send()
+            .await
+            .expect("health request succeeds");
+        assert_eq!(response.status().as_u16(), 200);
+
+        drop(client);
+        node.stop().await;
+        drop(host);
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn gateway_is_mounted_and_meters_provider_calls() {
+        let Some(db) = test_db().await else { return };
+        let boot = bootstrap(&db, "admin@example.com", "acme", "web")
+            .await
+            .expect("bootstraps");
+        let server = RunningServer::start(&db, IsolationLevel::MicroVm).await;
+        let tenancy = Tenancy::new(db.clone());
+        let org = tenancy
+            .get_org_by_slug(&boot.org_slug)
+            .await
+            .expect("gets org")
+            .expect("org exists");
+        let project = tenancy
+            .get_project_by_slug(org.id, &boot.project_slug)
+            .await
+            .expect("gets project")
+            .expect("project exists");
+        let user = tenancy
+            .get_user_by_email("admin@example.com")
+            .await
+            .expect("gets user")
+            .expect("user exists");
+        let upstream = mock_upstream().await;
+        let providers = Providers::new(
+            db.clone(),
+            SecretKey::from_hex(SECRET_HEX).expect("valid secret key"),
+        );
+        providers
+            .create(
+                Some(org.id),
+                "mock",
+                ProviderKind::OpenAiCompatible,
+                Some(&format!("{upstream}/v1")),
+                "sk-mock",
+            )
+            .await
+            .expect("creates provider");
+        providers
+            .set_price(
+                ProviderKind::OpenAiCompatible,
+                "gpt-test",
+                ModelPriceRow {
+                    input_micros_per_mtok: 3_000_000,
+                    cached_input_micros_per_mtok: 300_000,
+                    output_micros_per_mtok: 15_000_000,
+                },
+            )
+            .await
+            .expect("sets price");
+        let sessions = Sessions::new(db.clone());
+        let session = sessions
+            .create(NewSession {
+                org_id: org.id,
+                project_id: project.id,
+                created_by: Principal::User(user.id),
+                agent: "opencode".to_owned(),
+                model: "mock/gpt-test".to_owned(),
+                policy: Policy::default(),
+                title: "Gateway".to_owned(),
+            })
+            .await
+            .expect("creates session");
+        let secret_bytes = hex::decode(SECRET_HEX).expect("secret hex decodes");
+        let signer = TokenSigner::new(&secret_bytes).expect("valid signer secret");
+        let token = signer.mint(
+            session.id,
+            OffsetDateTime::now_utc() + time::Duration::minutes(5),
+        );
+        let client = reqwest::Client::new();
+        let response = client
+            .post(format!(
+                "http://{}/gateway/openai/v1/chat/completions",
+                server.addr
+            ))
+            .bearer_auth(&token)
+            .json(&json!({
+                "model": "mock/gpt-test",
+                "messages": [{"role": "user", "content": "hi"}],
+            }))
+            .send()
+            .await
+            .expect("gateway request succeeds");
+        assert_eq!(response.status().as_u16(), 200);
+        let body: Value = response.json().await.expect("gateway response is json");
+        assert_eq!(body["choices"][0]["message"]["content"], "hi");
+        let cost: i64 = sqlx::query_scalar("SELECT cost_micros FROM sessions WHERE id = $1")
+            .bind(session.id.as_uuid())
+            .fetch_one(db.pool())
+            .await
+            .expect("reads session cost");
+        assert_eq!(cost, 5670);
+        drop(client);
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn bootstrap_twice_returns_already_bootstrapped() {
+        let Some(db) = test_db().await else { return };
+        bootstrap(&db, "admin@example.com", "acme", "web")
+            .await
+            .expect("bootstraps");
+        match bootstrap(&db, "other@example.com", "other", "api").await {
+            Err(AppError::AlreadyBootstrapped) => {}
+            Err(error) => panic!("unexpected error: {error}"),
+            Ok(_) => panic!("second bootstrap succeeded"),
+        }
+    }
+
+    #[tokio::test]
+    async fn build_rejects_bad_secret_key() {
+        let config = ServerConfig {
+            database_url: "postgres:///unused".to_owned(),
+            listen: "127.0.0.1:0".parse().expect("valid listen address"),
+            public_url: "http://127.0.0.1".to_owned(),
+            secret_key_hex: "not-hex".to_owned(),
+            blob_dir: temp_path("blobs"),
+            heartbeat_secs: 1,
+            lease_secs: 5,
+            node_loss_grace: Duration::from_millis(200),
+            default_min_isolation: IsolationLevel::MicroVm,
+            workspace_dir: "/workspace".to_owned(),
+        };
+        let error = match build(config).await {
+            Ok(_) => panic!("bad secret key should fail"),
+            Err(error) => error,
+        };
+        assert!(matches!(error, AppError::InvalidSecretKey));
+        assert!(error.to_string().contains("secret_key_hex"));
+    }
+}

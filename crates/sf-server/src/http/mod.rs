@@ -10,11 +10,14 @@ mod sse;
 use std::sync::Arc;
 
 use axum::Router;
-use sf_core::store::{EventBus, EventStore};
+use sf_core::{
+    compute::IsolationLevel,
+    store::{EventBus, EventStore},
+};
 use sf_db::{Computers, Sessions, Tenancy};
 
 use self::auth::Authenticator;
-use crate::{nodes::NodeHub, pg::PgNodeRegistry};
+use crate::{control::SessionOrchestrator, nodes::NodeHub, pg::PgNodeRegistry};
 
 /// Shared state available to HTTP handlers.
 #[derive(Clone)]
@@ -35,6 +38,10 @@ pub struct AppState {
     pub bus: Arc<dyn EventBus>,
     /// Live node hub.
     pub hub: NodeHub,
+    /// Session orchestrator.
+    pub orchestrator: Arc<SessionOrchestrator>,
+    /// Minimum isolation required by new sessions.
+    pub default_min_isolation: IsolationLevel,
 }
 
 /// Builds the HTTP API router.
@@ -306,16 +313,22 @@ pub(crate) mod test_support {
     use serde_json::Value;
     use sf_core::{
         authz::{BuiltinRole, Principal},
+        compute::IsolationLevel,
         ids::{NodeId, OrgId, ProjectId, SessionId, UserId},
         policy::Policy,
         session::{NewSessionEvent, Session},
+        store::{EventBus, EventStore, JobQueue},
     };
-    use sf_db::{ApiKeys, Computers, Db, NewSession, PgEventStore, Sessions, Tenancy, test_db};
+    use sf_db::{
+        ApiKeys, Computers, Db, NewSession, PgEventStore, PgJobQueue, Sessions, Tenancy, test_db,
+    };
+    use sf_gateway::token::TokenSigner;
     use sf_proto::node::ComputerReport;
     use tower::ServiceExt;
 
     use super::{AppState, auth::Authenticator, router};
     use crate::{
+        control::{OrchestratorConfig, SessionOrchestrator},
         nodes::{HubConfig, NodeEvents, NodeHub, NodeRegistry},
         pg::{PgAuthenticator, PgNodeRegistry},
     };
@@ -347,9 +360,9 @@ pub(crate) mod test_support {
         let sessions = Arc::new(Sessions::new(db.clone()));
         let pools = Arc::new(PgNodeRegistry::new(db.clone()));
         let registry: Arc<dyn NodeRegistry> = pools.clone();
-        let events: Arc<dyn sf_core::store::EventStore> = Arc::new(PgEventStore::new(db));
-        let bus: Arc<dyn sf_core::store::EventBus> =
-            Arc::new(sf_core::memory::MemoryEventBus::default());
+        let events: Arc<dyn EventStore> = Arc::new(PgEventStore::new(db.clone()));
+        let bus: Arc<dyn EventBus> = Arc::new(sf_core::memory::MemoryEventBus::default());
+        let jobs: Arc<dyn JobQueue> = Arc::new(PgJobQueue::new(db.clone()));
         let hub = NodeHub::new(
             registry,
             Arc::new(NoopEvents),
@@ -358,6 +371,25 @@ pub(crate) mod test_support {
                 lease_secs: 5,
             },
         );
+        let signer = Arc::new(
+            TokenSigner::new(b"0123456789abcdef0123456789abcdef")
+                .expect("test secret is long enough"),
+        );
+        let orchestrator = Arc::new(SessionOrchestrator::new(
+            Sessions::new(db.clone()),
+            Computers::new(db),
+            pools.clone(),
+            hub.clone(),
+            jobs,
+            Arc::clone(&events),
+            Arc::clone(&bus),
+            signer,
+            OrchestratorConfig {
+                gateway_url: "http://gateway.test".to_owned(),
+                token_ttl: time::Duration::minutes(5),
+                workspace_dir: std::env::temp_dir().to_string_lossy().into_owned(),
+            },
+        ));
         AppState {
             authenticator,
             tenancy,
@@ -367,6 +399,8 @@ pub(crate) mod test_support {
             events,
             bus,
             hub,
+            orchestrator,
+            default_min_isolation: IsolationLevel::MicroVm,
         }
     }
 
