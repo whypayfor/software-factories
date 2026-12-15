@@ -89,9 +89,8 @@ mod tests {
             )
             .await
             .expect("creates key");
-        let state = AppState {
-            authenticator: Arc::new(PgAuthenticator::new(db)),
-        };
+        let state =
+            crate::http::test_support::state_with(db.clone(), Arc::new(PgAuthenticator::new(db)));
 
         let (status, body) = get_whoami(state.clone(), &format!("Bearer {key}")).await;
         assert_eq!(status, StatusCode::OK);

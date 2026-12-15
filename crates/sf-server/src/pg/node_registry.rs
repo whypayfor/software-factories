@@ -345,6 +345,74 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn default_pool_for_org_prefers_oldest_org_pool_then_oldest_instance_pool() {
+        let Some(db) = test_db().await else { return };
+        let registry = PgNodeRegistry::new(db.clone());
+        let tenancy = Tenancy::new(db.clone());
+        let acme = tenancy
+            .create_org("acme", "Acme")
+            .await
+            .expect("creates acme");
+        let globex = tenancy
+            .create_org("globex", "Globex")
+            .await
+            .expect("creates globex");
+        assert_eq!(
+            registry
+                .default_pool_for_org(acme.id)
+                .await
+                .expect("reads default pool"),
+            None
+        );
+
+        let old_instance = registry
+            .create_pool(None, "shared-old")
+            .await
+            .expect("creates old instance pool");
+        let new_instance = registry
+            .create_pool(None, "shared-new")
+            .await
+            .expect("creates new instance pool");
+        let org_pool = registry
+            .create_pool(Some(acme.id), "acme-private")
+            .await
+            .expect("creates org pool");
+        let newer_org_pool = registry
+            .create_pool(Some(acme.id), "acme-newer")
+            .await
+            .expect("creates newer org pool");
+        let base = OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(1_700_000_000);
+        for (id, offset) in [
+            (old_instance, 0),
+            (new_instance, 10),
+            (org_pool, 20),
+            (newer_org_pool, 30),
+        ] {
+            sqlx::query("UPDATE pools SET created_at = $2 WHERE id = $1")
+                .bind(id.as_uuid())
+                .bind(base + time::Duration::seconds(offset))
+                .execute(db.pool())
+                .await
+                .expect("sets pool created_at");
+        }
+
+        assert_eq!(
+            registry
+                .default_pool_for_org(acme.id)
+                .await
+                .expect("reads acme default pool"),
+            Some(org_pool)
+        );
+        assert_eq!(
+            registry
+                .default_pool_for_org(globex.id)
+                .await
+                .expect("reads globex default pool"),
+            Some(old_instance)
+        );
+    }
+
+    #[tokio::test]
     async fn redeem_works_once_and_second_redeem_is_refused() {
         let Some(db) = test_db().await else { return };
         let registry = PgNodeRegistry::new(db);

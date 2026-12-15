@@ -1,16 +1,36 @@
 //! HTTP routes and handlers.
 
-use axum::{Json, Router, routing::get};
+use axum::{
+    Json, Router,
+    routing::{get, post},
+};
 use serde::Serialize;
 use sf_core::{authz::Principal, ids::OrgId};
 
-use super::{AppState, auth::Auth, error::ApiError};
+use super::{AppState, auth::Auth, computers, error::ApiError, sessions};
 
 /// Builds the API router.
 pub(super) fn router(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
         .route("/v1/whoami", get(whoami))
+        .route(
+            "/v1/projects/{project}/computers",
+            get(computers::list).post(computers::create),
+        )
+        .route(
+            "/v1/computers/{id}",
+            get(computers::get).delete(computers::delete),
+        )
+        .route("/v1/computers/{id}/stop", post(computers::stop))
+        .route("/v1/computers/{id}/start", post(computers::start))
+        .route("/v1/projects/{project}/sessions", get(sessions::list))
+        .route("/v1/sessions/{id}", get(sessions::get))
+        .route("/v1/sessions/{id}/events", get(sessions::events))
+        .route(
+            "/v1/sessions/{id}/events/stream",
+            get(sessions::events_stream),
+        )
         .fallback(not_found)
         .with_state(state)
 }
