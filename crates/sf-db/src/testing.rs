@@ -3,7 +3,7 @@
 use std::fmt::Display;
 
 use sf_core::{
-    ids::{OrgId, ProjectId, SessionId, UserId},
+    ids::{NodeId, OrgId, PoolId, ProjectId, SessionId, UserId},
     policy::Policy,
 };
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
@@ -117,4 +117,57 @@ pub async fn insert_test_session(db: &Db) -> SessionId {
     );
 
     session_id
+}
+
+/// Inserts a test pool, optionally owned by `org_id`, and returns its id.
+pub async fn insert_test_pool(db: &Db, org_id: Option<OrgId>) -> PoolId {
+    let pool_id = PoolId::new();
+    let name = format!("test-pool-{}", pool_id.as_uuid().simple());
+    unwrap_or_panic(
+        sqlx::query("INSERT INTO pools (id, org_id, name) VALUES ($1, $2, $3)")
+            .bind(pool_id.as_uuid())
+            .bind(org_id.map(|id| id.as_uuid()))
+            .bind(name)
+            .execute(db.pool())
+            .await,
+        "failed to insert test pool",
+    );
+    pool_id
+}
+
+/// Inserts a test node in `pool_id` and returns its id.
+pub async fn insert_test_node(db: &Db, pool_id: PoolId) -> NodeId {
+    let node_id = NodeId::new();
+    let capabilities = serde_json::json!({
+        "backend": "fake",
+        "isolation": "micro_vm",
+        "arch": "x86_64",
+        "disk_snapshot": false,
+        "memory_snapshot": false,
+        "pause": false,
+        "fork": false,
+        "docker_in_guest": false,
+    });
+    let capacity = serde_json::json!({
+        "vcpus": 4,
+        "memory_mib": 4096,
+        "disk_gib": 20,
+    });
+    unwrap_or_panic(
+        sqlx::query(
+            "INSERT INTO nodes
+             (id, pool_id, secret_sha256, agent_version, capabilities, capacity)
+             VALUES ($1, $2, $3, $4, $5, $6)",
+        )
+        .bind(node_id.as_uuid())
+        .bind(pool_id.as_uuid())
+        .bind(Vec::<u8>::new())
+        .bind("test")
+        .bind(capabilities)
+        .bind(capacity)
+        .execute(db.pool())
+        .await,
+        "failed to insert test node",
+    );
+    node_id
 }

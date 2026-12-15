@@ -1,0 +1,960 @@
+//! Postgres-backed session repository.
+
+use sf_core::{
+    authz::Principal,
+    ids::{
+        ApprovalId, ArtifactId, ComputerId, OrgId, ProjectId, ServiceAccountId, SessionId, UserId,
+    },
+    policy::Policy,
+    session::{ArtifactKind, Session, SessionStatus},
+    store::{StoreError, StoreResult},
+};
+use sqlx::{Row, postgres::PgRow};
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use crate::pool::{Db, store_error};
+
+trait StoreExt<T> {
+    fn store(self) -> StoreResult<T>;
+}
+
+impl<T> StoreExt<T> for Result<T, sqlx::Error> {
+    fn store(self) -> StoreResult<T> {
+        self.map_err(store_error)
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("unknown session status: {0}")]
+struct UnknownSessionStatus(String);
+
+#[derive(Debug, thiserror::Error)]
+#[error("unknown artifact kind: {0}")]
+struct UnknownArtifactKind(String);
+
+#[derive(Debug, thiserror::Error)]
+#[error("row has an invalid created_by principal")]
+struct InvalidPrincipal;
+
+/// Fields needed to create a session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewSession {
+    /// Owning org.
+    pub org_id: OrgId,
+    /// Owning project.
+    pub project_id: ProjectId,
+    /// Who started the session.
+    pub created_by: Principal,
+    /// ACP agent to launch.
+    pub agent: String,
+    /// Model as `provider/model`.
+    pub model: String,
+    /// Policy resolved and frozen when the session started.
+    pub policy: Policy,
+    /// Short human-readable title.
+    pub title: String,
+}
+
+/// A Postgres-backed repository for sessions, approvals and artifacts.
+pub struct Sessions {
+    db: Db,
+}
+
+impl Sessions {
+    /// Creates a session repository backed by `db`.
+    #[must_use]
+    pub fn new(db: Db) -> Self {
+        Self { db }
+    }
+
+    /// Creates a session in the `starting` state with no computer attached.
+    pub async fn create(&self, new: NewSession) -> StoreResult<Session> {
+        let id = SessionId::new();
+        let policy_value =
+            serde_json::to_value(&new.policy).map_err(|err| StoreError::Backend(Box::new(err)))?;
+        let (user_id, service_account_id) = principal_columns(new.created_by);
+        let row = sqlx::query(
+            "INSERT INTO sessions
+             (id, org_id, project_id, created_by_user_id, created_by_service_account_id,
+              agent, model, status, policy, title)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+             RETURNING created_at",
+        )
+        .bind(id.as_uuid())
+        .bind(new.org_id.as_uuid())
+        .bind(new.project_id.as_uuid())
+        .bind(user_id)
+        .bind(service_account_id)
+        .bind(&new.agent)
+        .bind(&new.model)
+        .bind(session_status_as_str(SessionStatus::Starting))
+        .bind(policy_value)
+        .bind(&new.title)
+        .fetch_one(self.db.pool())
+        .await
+        .store()?;
+        let created_at: OffsetDateTime = row.try_get("created_at").store()?;
+        Ok(Session {
+            id,
+            org_id: new.org_id,
+            project_id: new.project_id,
+            created_by: new.created_by,
+            computer_id: None,
+            agent: new.agent,
+            model: new.model,
+            status: SessionStatus::Starting,
+            policy: new.policy,
+            title: new.title,
+            created_at,
+        })
+    }
+
+    /// Returns the session with `id`, if it exists.
+    pub async fn get(&self, id: SessionId) -> StoreResult<Option<Session>> {
+        let row = sqlx::query(
+            "SELECT id, org_id, project_id, computer_id, created_by_user_id,
+                    created_by_service_account_id, agent, model, status, policy, title,
+                    created_at
+             FROM sessions
+             WHERE id = $1",
+        )
+        .bind(id.as_uuid())
+        .fetch_optional(self.db.pool())
+        .await
+        .store()?;
+        row.as_ref().map(session_from_row).transpose()
+    }
+
+    /// Lists up to `limit` sessions in `project`, newest first.
+    pub async fn list_for_project(
+        &self,
+        project: ProjectId,
+        limit: u32,
+    ) -> StoreResult<Vec<Session>> {
+        let rows = sqlx::query(
+            "SELECT id, org_id, project_id, computer_id, created_by_user_id,
+                    created_by_service_account_id, agent, model, status, policy, title,
+                    created_at
+             FROM sessions
+             WHERE project_id = $1
+             ORDER BY created_at DESC, id DESC
+             LIMIT $2",
+        )
+        .bind(project.as_uuid())
+        .bind(i64::from(limit))
+        .fetch_all(self.db.pool())
+        .await
+        .store()?;
+        rows.iter().map(session_from_row).collect()
+    }
+
+    /// Attaches `computer` to the session with `id`, returning whether a row
+    /// was updated.
+    pub async fn attach_computer(&self, id: SessionId, computer: ComputerId) -> StoreResult<bool> {
+        let result = sqlx::query("UPDATE sessions SET computer_id = $2 WHERE id = $1")
+            .bind(id.as_uuid())
+            .bind(computer.as_uuid())
+            .execute(self.db.pool())
+            .await
+            .store()?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Updates a session's status.
+    ///
+    /// A session in a terminal status never changes again. Entering a
+    /// terminal status sets `ended_at` once. Returns whether a row was
+    /// updated.
+    pub async fn set_status(&self, id: SessionId, status: SessionStatus) -> StoreResult<bool> {
+        let result = sqlx::query(
+            "UPDATE sessions
+             SET status = $2,
+                 ended_at = CASE
+                     WHEN $3 THEN COALESCE(ended_at, now())
+                     ELSE ended_at
+                 END
+             WHERE id = $1
+               AND status NOT IN ('completed', 'cancelled', 'failed')",
+        )
+        .bind(id.as_uuid())
+        .bind(session_status_as_str(status))
+        .bind(status.is_terminal())
+        .execute(self.db.pool())
+        .await
+        .store()?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Lists non-terminal sessions attached to `computer`, oldest first.
+    pub async fn list_active_on_computer(&self, computer: ComputerId) -> StoreResult<Vec<Session>> {
+        let rows = sqlx::query(
+            "SELECT id, org_id, project_id, computer_id, created_by_user_id,
+                    created_by_service_account_id, agent, model, status, policy, title,
+                    created_at
+             FROM sessions
+             WHERE computer_id = $1
+               AND status NOT IN ('completed', 'cancelled', 'failed')
+             ORDER BY created_at ASC, id ASC",
+        )
+        .bind(computer.as_uuid())
+        .fetch_all(self.db.pool())
+        .await
+        .store()?;
+        rows.iter().map(session_from_row).collect()
+    }
+
+    /// Creates a pending approval request for `session`.
+    pub async fn create_approval(
+        &self,
+        session: SessionId,
+        summary: &str,
+    ) -> StoreResult<ApprovalId> {
+        let id = ApprovalId::new();
+        sqlx::query(
+            "INSERT INTO approvals (id, session_id, summary)
+             VALUES ($1, $2, $3)",
+        )
+        .bind(id.as_uuid())
+        .bind(session.as_uuid())
+        .bind(summary)
+        .execute(self.db.pool())
+        .await
+        .store()?;
+        Ok(id)
+    }
+
+    /// Records a decision on an undecided approval, returning whether it was
+    /// decided now.
+    pub async fn decide_approval(
+        &self,
+        id: ApprovalId,
+        allowed: bool,
+        decided_by: UserId,
+    ) -> StoreResult<bool> {
+        let result = sqlx::query(
+            "UPDATE approvals
+             SET allowed = $2,
+                 decided_by_user_id = $3,
+                 decided_at = now()
+             WHERE id = $1 AND allowed IS NULL",
+        )
+        .bind(id.as_uuid())
+        .bind(allowed)
+        .bind(decided_by.as_uuid())
+        .execute(self.db.pool())
+        .await
+        .store()?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Lists pending approvals for `session` as `(id, summary)`, oldest first.
+    pub async fn pending_approvals(
+        &self,
+        session: SessionId,
+    ) -> StoreResult<Vec<(ApprovalId, String)>> {
+        let rows = sqlx::query(
+            "SELECT id, summary
+             FROM approvals
+             WHERE session_id = $1 AND allowed IS NULL
+             ORDER BY created_at ASC, id ASC",
+        )
+        .bind(session.as_uuid())
+        .fetch_all(self.db.pool())
+        .await
+        .store()?;
+        rows.iter()
+            .map(|row| {
+                Ok((
+                    ApprovalId::from_uuid(row.try_get::<Uuid, _>("id").store()?),
+                    row.try_get("summary").store()?,
+                ))
+            })
+            .collect()
+    }
+
+    /// Records an artifact produced by `session`.
+    pub async fn add_artifact(
+        &self,
+        session: SessionId,
+        kind: ArtifactKind,
+        name: &str,
+        location: &str,
+    ) -> StoreResult<ArtifactId> {
+        let id = ArtifactId::new();
+        sqlx::query(
+            "INSERT INTO artifacts (id, session_id, kind, name, location)
+             VALUES ($1, $2, $3, $4, $5)",
+        )
+        .bind(id.as_uuid())
+        .bind(session.as_uuid())
+        .bind(artifact_kind_as_str(kind))
+        .bind(name)
+        .bind(location)
+        .execute(self.db.pool())
+        .await
+        .store()?;
+        Ok(id)
+    }
+
+    /// Lists artifacts for `session` as `(id, kind, name, location)`, oldest
+    /// first.
+    pub async fn list_artifacts(
+        &self,
+        session: SessionId,
+    ) -> StoreResult<Vec<(ArtifactId, ArtifactKind, String, String)>> {
+        let rows = sqlx::query(
+            "SELECT id, kind, name, location
+             FROM artifacts
+             WHERE session_id = $1
+             ORDER BY created_at ASC, id ASC",
+        )
+        .bind(session.as_uuid())
+        .fetch_all(self.db.pool())
+        .await
+        .store()?;
+        rows.iter()
+            .map(|row| {
+                let kind_name: String = row.try_get("kind").store()?;
+                Ok((
+                    ArtifactId::from_uuid(row.try_get::<Uuid, _>("id").store()?),
+                    artifact_kind_from_str(&kind_name)?,
+                    row.try_get("name").store()?,
+                    row.try_get("location").store()?,
+                ))
+            })
+            .collect()
+    }
+}
+
+fn principal_columns(principal: Principal) -> (Option<Uuid>, Option<Uuid>) {
+    match principal {
+        Principal::User(id) => (Some(id.as_uuid()), None),
+        Principal::ServiceAccount(id) => (None, Some(id.as_uuid())),
+    }
+}
+
+fn session_status_as_str(status: SessionStatus) -> &'static str {
+    match status {
+        SessionStatus::Starting => "starting",
+        SessionStatus::Running => "running",
+        SessionStatus::Idle => "idle",
+        SessionStatus::AwaitingApproval => "awaiting_approval",
+        SessionStatus::Completed => "completed",
+        SessionStatus::Cancelled => "cancelled",
+        SessionStatus::Failed => "failed",
+    }
+}
+
+fn session_status_from_str(status: &str) -> StoreResult<SessionStatus> {
+    match status {
+        "starting" => Ok(SessionStatus::Starting),
+        "running" => Ok(SessionStatus::Running),
+        "idle" => Ok(SessionStatus::Idle),
+        "awaiting_approval" => Ok(SessionStatus::AwaitingApproval),
+        "completed" => Ok(SessionStatus::Completed),
+        "cancelled" => Ok(SessionStatus::Cancelled),
+        "failed" => Ok(SessionStatus::Failed),
+        other => Err(StoreError::Backend(Box::new(UnknownSessionStatus(
+            other.to_owned(),
+        )))),
+    }
+}
+
+fn artifact_kind_as_str(kind: ArtifactKind) -> &'static str {
+    match kind {
+        ArtifactKind::File => "file",
+        ArtifactKind::Diff => "diff",
+        ArtifactKind::PullRequest => "pull_request",
+        ArtifactKind::Link => "link",
+    }
+}
+
+fn artifact_kind_from_str(kind: &str) -> StoreResult<ArtifactKind> {
+    match kind {
+        "file" => Ok(ArtifactKind::File),
+        "diff" => Ok(ArtifactKind::Diff),
+        "pull_request" => Ok(ArtifactKind::PullRequest),
+        "link" => Ok(ArtifactKind::Link),
+        other => Err(StoreError::Backend(Box::new(UnknownArtifactKind(
+            other.to_owned(),
+        )))),
+    }
+}
+
+fn session_from_row(row: &PgRow) -> StoreResult<Session> {
+    let status_name: String = row.try_get("status").store()?;
+    let status = session_status_from_str(&status_name)?;
+    let policy_value: serde_json::Value = row.try_get("policy").store()?;
+    let policy =
+        serde_json::from_value(policy_value).map_err(|err| StoreError::Backend(Box::new(err)))?;
+    Ok(Session {
+        id: SessionId::from_uuid(row.try_get::<Uuid, _>("id").store()?),
+        org_id: OrgId::from_uuid(row.try_get::<Uuid, _>("org_id").store()?),
+        project_id: ProjectId::from_uuid(row.try_get::<Uuid, _>("project_id").store()?),
+        created_by: principal_from_columns(row)?,
+        computer_id: row
+            .try_get::<Option<Uuid>, _>("computer_id")
+            .store()?
+            .map(ComputerId::from_uuid),
+        agent: row.try_get("agent").store()?,
+        model: row.try_get("model").store()?,
+        status,
+        policy,
+        title: row.try_get("title").store()?,
+        created_at: row.try_get("created_at").store()?,
+    })
+}
+
+fn principal_from_columns(row: &PgRow) -> StoreResult<Principal> {
+    let user_id = row
+        .try_get::<Option<Uuid>, _>("created_by_user_id")
+        .store()?;
+    let service_account_id = row
+        .try_get::<Option<Uuid>, _>("created_by_service_account_id")
+        .store()?;
+    match (user_id, service_account_id) {
+        (Some(id), None) => Ok(Principal::User(UserId::from_uuid(id))),
+        (None, Some(id)) => Ok(Principal::ServiceAccount(ServiceAccountId::from_uuid(id))),
+        _ => Err(StoreError::Backend(Box::new(InvalidPrincipal))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use sf_core::{
+        compute::{EgressDefault, EgressPolicy, IsolationLevel, Resources},
+        policy::{BoundaryRules, Decision},
+    };
+
+    use super::*;
+    use crate::computers::{Computers, NewComputer};
+    use crate::tenancy::Tenancy;
+    use crate::testing::{insert_test_pool, test_db};
+
+    fn test_policy() -> Policy {
+        Policy {
+            allowed_models: Some(vec!["anthropic/claude".into()]),
+            allowed_agents: Some(vec!["opencode".into()]),
+            egress: Some(EgressPolicy {
+                default: EgressDefault::Deny,
+                allow_hosts: vec!["github.com".into()],
+                deny_hosts: vec!["evil.example".into()],
+            }),
+            boundary: Some(BoundaryRules {
+                git_push: Decision::Ask,
+                credentialed_write: Decision::Deny,
+                mcp_write: Decision::Allow,
+            }),
+            max_resources: Some(Resources {
+                vcpus: 4,
+                memory_mib: 4096,
+                disk_gib: 20,
+            }),
+            min_isolation: Some(IsolationLevel::MicroVm),
+            max_session_cost_micros: Some(1_000_000),
+        }
+    }
+
+    async fn fixtures(db: &Db) -> (OrgId, ProjectId, UserId) {
+        let tenancy = Tenancy::new(db.clone());
+        let org = tenancy
+            .create_org("acme", "Acme")
+            .await
+            .expect("creates org");
+        let user = tenancy
+            .create_user("alice@example.com", "Alice", false)
+            .await
+            .expect("creates user");
+        let project = tenancy
+            .create_project(org.id, "web", "Web")
+            .await
+            .expect("creates project");
+        (org.id, project.id, user.id)
+    }
+
+    fn new_session(org: OrgId, project: ProjectId, user: UserId) -> NewSession {
+        NewSession {
+            org_id: org,
+            project_id: project,
+            created_by: Principal::User(user),
+            agent: "opencode".into(),
+            model: "anthropic/claude".into(),
+            policy: test_policy(),
+            title: "Fix the bug".into(),
+        }
+    }
+
+    async fn create_computer(db: &Db, org: OrgId, project: ProjectId, user: UserId) -> ComputerId {
+        let pool = insert_test_pool(db, Some(org)).await;
+        let spec = sf_core::compute::ComputerSpec {
+            boot: sf_core::compute::BootSource::Oci {
+                reference: "ghcr.io/acme/dev".into(),
+                digest: "sha256:abc".into(),
+            },
+            resources: Resources {
+                vcpus: 1,
+                memory_mib: 512,
+                disk_gib: 5,
+            },
+            retention: sf_core::compute::Retention::Ephemeral { ttl_secs: 60 },
+            egress: EgressPolicy::default(),
+            env: BTreeMap::new(),
+            min_isolation: IsolationLevel::MicroVm,
+            arch: None,
+            node_selector: BTreeMap::new(),
+        };
+        Computers::new(db.clone())
+            .create(NewComputer {
+                org_id: org,
+                project_id: project,
+                pool_id: pool,
+                name: None,
+                spec,
+                created_by: Principal::User(user),
+            })
+            .await
+            .expect("creates computer")
+            .id
+    }
+
+    async fn set_created_at(db: &Db, id: SessionId, at: OffsetDateTime) {
+        sqlx::query("UPDATE sessions SET created_at = $2 WHERE id = $1")
+            .bind(id.as_uuid())
+            .bind(at)
+            .execute(db.pool())
+            .await
+            .expect("sets created_at");
+    }
+
+    async fn ended_at(db: &Db, id: SessionId) -> Option<OffsetDateTime> {
+        sqlx::query_scalar("SELECT ended_at FROM sessions WHERE id = $1")
+            .bind(id.as_uuid())
+            .fetch_one(db.pool())
+            .await
+            .expect("reads ended_at")
+    }
+
+    #[tokio::test]
+    async fn create_and_get_round_trip_policy_and_principal() {
+        let Some(db) = test_db().await else { return };
+        let (org, project, user) = fixtures(&db).await;
+        let sessions = Sessions::new(db.clone());
+
+        let policy = test_policy();
+        let session = sessions
+            .create(new_session(org, project, user))
+            .await
+            .expect("creates session");
+        assert_eq!(session.org_id, org);
+        assert_eq!(session.project_id, project);
+        assert_eq!(session.created_by, Principal::User(user));
+        assert_eq!(session.computer_id, None);
+        assert_eq!(session.agent, "opencode");
+        assert_eq!(session.model, "anthropic/claude");
+        assert_eq!(session.status, SessionStatus::Starting);
+        assert_eq!(session.policy, policy);
+        assert_eq!(session.title, "Fix the bug");
+        assert_eq!(
+            sessions.get(session.id).await.expect("gets session"),
+            Some(session)
+        );
+        assert_eq!(
+            sessions
+                .get(SessionId::new())
+                .await
+                .expect("gets missing session"),
+            None
+        );
+
+        let service_account = ServiceAccountId::new();
+        sqlx::query("INSERT INTO service_accounts (id, org_id, name) VALUES ($1, $2, $3)")
+            .bind(service_account.as_uuid())
+            .bind(org.as_uuid())
+            .bind("bot")
+            .execute(db.pool())
+            .await
+            .expect("inserts service account");
+        let bot_session = sessions
+            .create(NewSession {
+                org_id: org,
+                project_id: project,
+                created_by: Principal::ServiceAccount(service_account),
+                agent: "opencode".into(),
+                model: "anthropic/claude".into(),
+                policy: Policy::default(),
+                title: "Bot work".into(),
+            })
+            .await
+            .expect("creates bot session");
+        assert_eq!(
+            bot_session.created_by,
+            Principal::ServiceAccount(service_account)
+        );
+        assert_eq!(
+            sessions
+                .get(bot_session.id)
+                .await
+                .expect("gets bot session"),
+            Some(bot_session)
+        );
+    }
+
+    #[tokio::test]
+    async fn list_for_project_is_newest_first_and_honours_limit() {
+        let Some(db) = test_db().await else { return };
+        let (org, project, user) = fixtures(&db).await;
+        let other_project = Tenancy::new(db.clone())
+            .create_project(org, "other", "Other")
+            .await
+            .expect("creates other project")
+            .id;
+        let sessions = Sessions::new(db.clone());
+
+        let first = sessions
+            .create(new_session(org, project, user))
+            .await
+            .expect("creates first");
+        let second = sessions
+            .create(new_session(org, project, user))
+            .await
+            .expect("creates second");
+        let third = sessions
+            .create(new_session(org, project, user))
+            .await
+            .expect("creates third");
+        sessions
+            .create(new_session(org, other_project, user))
+            .await
+            .expect("creates other");
+        let base = OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(1_700_000_000);
+        set_created_at(&db, first.id, base).await;
+        set_created_at(&db, second.id, base + time::Duration::seconds(10)).await;
+        set_created_at(&db, third.id, base + time::Duration::seconds(20)).await;
+
+        let listed = sessions
+            .list_for_project(project, 10)
+            .await
+            .expect("lists sessions");
+        assert_eq!(
+            listed.iter().map(|row| row.id).collect::<Vec<_>>(),
+            vec![third.id, second.id, first.id]
+        );
+        let limited = sessions
+            .list_for_project(project, 2)
+            .await
+            .expect("lists limited");
+        assert_eq!(
+            limited.iter().map(|row| row.id).collect::<Vec<_>>(),
+            vec![third.id, second.id]
+        );
+    }
+
+    #[tokio::test]
+    async fn attach_computer_links_the_session() {
+        let Some(db) = test_db().await else { return };
+        let (org, project, user) = fixtures(&db).await;
+        let sessions = Sessions::new(db.clone());
+        let session = sessions
+            .create(new_session(org, project, user))
+            .await
+            .expect("creates session");
+        let computer = create_computer(&db, org, project, user).await;
+
+        assert!(
+            sessions
+                .attach_computer(session.id, computer)
+                .await
+                .expect("attaches computer")
+        );
+        let attached = sessions
+            .get(session.id)
+            .await
+            .expect("gets session")
+            .expect("session exists");
+        assert_eq!(attached.computer_id, Some(computer));
+        assert!(
+            !sessions
+                .attach_computer(SessionId::new(), computer)
+                .await
+                .expect("missing session is false")
+        );
+    }
+
+    #[tokio::test]
+    async fn terminal_session_ignores_later_status_changes() {
+        let Some(db) = test_db().await else { return };
+        let (org, project, user) = fixtures(&db).await;
+        let sessions = Sessions::new(db.clone());
+        let session = sessions
+            .create(new_session(org, project, user))
+            .await
+            .expect("creates session");
+
+        assert!(
+            sessions
+                .set_status(session.id, SessionStatus::Running)
+                .await
+                .expect("sets running")
+        );
+        assert_eq!(ended_at(&db, session.id).await, None);
+        assert!(
+            sessions
+                .set_status(session.id, SessionStatus::Idle)
+                .await
+                .expect("sets idle")
+        );
+        assert!(
+            sessions
+                .set_status(session.id, SessionStatus::Completed)
+                .await
+                .expect("completes")
+        );
+        let completed_at = ended_at(&db, session.id).await.expect("ended_at is set");
+        assert_eq!(
+            sessions
+                .get(session.id)
+                .await
+                .expect("gets session")
+                .expect("session exists")
+                .status,
+            SessionStatus::Completed
+        );
+
+        assert!(
+            !sessions
+                .set_status(session.id, SessionStatus::Running)
+                .await
+                .expect("ignores running after completion")
+        );
+        assert!(
+            !sessions
+                .set_status(session.id, SessionStatus::Failed)
+                .await
+                .expect("ignores failed after completion")
+        );
+        assert_eq!(
+            sessions
+                .get(session.id)
+                .await
+                .expect("gets session")
+                .expect("session exists")
+                .status,
+            SessionStatus::Completed
+        );
+        assert_eq!(ended_at(&db, session.id).await, Some(completed_at));
+
+        let cancelled = sessions
+            .create(new_session(org, project, user))
+            .await
+            .expect("creates cancelled session");
+        assert!(
+            sessions
+                .set_status(cancelled.id, SessionStatus::Cancelled)
+                .await
+                .expect("cancels")
+        );
+        assert!(ended_at(&db, cancelled.id).await.is_some());
+        assert!(
+            !sessions
+                .set_status(cancelled.id, SessionStatus::Idle)
+                .await
+                .expect("ignores idle after cancel")
+        );
+        assert!(
+            !sessions
+                .set_status(SessionId::new(), SessionStatus::Running)
+                .await
+                .expect("missing session is false")
+        );
+    }
+
+    #[tokio::test]
+    async fn list_active_on_computer_returns_only_non_terminal_attached_sessions() {
+        let Some(db) = test_db().await else { return };
+        let (org, project, user) = fixtures(&db).await;
+        let sessions = Sessions::new(db.clone());
+        let computer = create_computer(&db, org, project, user).await;
+        let other_computer = create_computer(&db, org, project, user).await;
+
+        let running = sessions
+            .create(new_session(org, project, user))
+            .await
+            .expect("creates running");
+        let completed = sessions
+            .create(new_session(org, project, user))
+            .await
+            .expect("creates completed");
+        let starting = sessions
+            .create(new_session(org, project, user))
+            .await
+            .expect("creates starting");
+        let elsewhere = sessions
+            .create(new_session(org, project, user))
+            .await
+            .expect("creates elsewhere");
+        for (session, target) in [
+            (running.id, computer),
+            (completed.id, computer),
+            (starting.id, computer),
+            (elsewhere.id, other_computer),
+        ] {
+            assert!(
+                sessions
+                    .attach_computer(session, target)
+                    .await
+                    .expect("attaches")
+            );
+        }
+        sessions
+            .set_status(running.id, SessionStatus::Running)
+            .await
+            .expect("sets running");
+        sessions
+            .set_status(completed.id, SessionStatus::Completed)
+            .await
+            .expect("completes");
+        let base = OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(1_700_000_000);
+        set_created_at(&db, running.id, base).await;
+        set_created_at(&db, starting.id, base + time::Duration::seconds(10)).await;
+
+        let active = sessions
+            .list_active_on_computer(computer)
+            .await
+            .expect("lists active");
+        assert_eq!(
+            active.iter().map(|row| row.id).collect::<Vec<_>>(),
+            vec![running.id, starting.id]
+        );
+    }
+
+    #[tokio::test]
+    async fn decide_approval_works_once() {
+        let Some(db) = test_db().await else { return };
+        let (org, project, user) = fixtures(&db).await;
+        let sessions = Sessions::new(db.clone());
+        let session = sessions
+            .create(new_session(org, project, user))
+            .await
+            .expect("creates session");
+
+        let first = sessions
+            .create_approval(session.id, "push to main")
+            .await
+            .expect("creates first approval");
+        let second = sessions
+            .create_approval(session.id, "write to production")
+            .await
+            .expect("creates second approval");
+        assert_eq!(
+            sessions
+                .pending_approvals(session.id)
+                .await
+                .expect("lists pending"),
+            vec![
+                (first, "push to main".to_owned()),
+                (second, "write to production".to_owned())
+            ]
+        );
+
+        assert!(
+            sessions
+                .decide_approval(first, true, user)
+                .await
+                .expect("decides first")
+        );
+        assert!(
+            !sessions
+                .decide_approval(first, false, user)
+                .await
+                .expect("second decision is rejected")
+        );
+        assert_eq!(
+            sessions
+                .pending_approvals(session.id)
+                .await
+                .expect("lists pending"),
+            vec![(second, "write to production".to_owned())]
+        );
+        let stored: (bool, Option<Uuid>, Option<OffsetDateTime>) = sqlx::query_as(
+            "SELECT allowed, decided_by_user_id, decided_at FROM approvals WHERE id = $1",
+        )
+        .bind(first.as_uuid())
+        .fetch_one(db.pool())
+        .await
+        .expect("reads approval");
+        assert!(stored.0);
+        assert_eq!(stored.1, Some(user.as_uuid()));
+        assert!(stored.2.is_some());
+
+        assert!(
+            sessions
+                .decide_approval(second, false, user)
+                .await
+                .expect("denies second")
+        );
+        assert!(
+            sessions
+                .pending_approvals(session.id)
+                .await
+                .expect("lists pending")
+                .is_empty()
+        );
+        assert!(
+            !sessions
+                .decide_approval(ApprovalId::new(), true, user)
+                .await
+                .expect("missing approval is false")
+        );
+    }
+
+    #[tokio::test]
+    async fn artifacts_round_trip_every_kind() {
+        let Some(db) = test_db().await else { return };
+        let (org, project, user) = fixtures(&db).await;
+        let sessions = Sessions::new(db.clone());
+        let session = sessions
+            .create(new_session(org, project, user))
+            .await
+            .expect("creates session");
+
+        let kinds = [
+            ArtifactKind::File,
+            ArtifactKind::Diff,
+            ArtifactKind::PullRequest,
+            ArtifactKind::Link,
+        ];
+        let mut expected = Vec::new();
+        for (index, kind) in kinds.into_iter().enumerate() {
+            let name = format!("artifact-{index}");
+            let location = format!("blobs/{index}");
+            let id = sessions
+                .add_artifact(session.id, kind, &name, &location)
+                .await
+                .expect("adds artifact");
+            expected.push((id, kind, name, location));
+        }
+
+        assert_eq!(
+            sessions
+                .list_artifacts(session.id)
+                .await
+                .expect("lists artifacts"),
+            expected
+        );
+    }
+
+    #[test]
+    fn unknown_enum_values_are_backend_errors() {
+        assert!(matches!(
+            session_status_from_str("unknown"),
+            Err(StoreError::Backend(_))
+        ));
+        assert!(matches!(
+            artifact_kind_from_str("unknown"),
+            Err(StoreError::Backend(_))
+        ));
+    }
+}
