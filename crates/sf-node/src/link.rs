@@ -1195,9 +1195,11 @@ mod tests {
     }
 
     fn serving_backend() -> Arc<FakeBackend> {
-        let guest: sf_compute::fake::GuestHandler = Arc::new(|_id, stream| {
+        let host = Arc::new(sf_guest::SessionHost::new());
+        let guest: sf_compute::fake::GuestHandler = Arc::new(move |_id, stream| {
+            let host = Arc::clone(&host);
             tokio::spawn(async move {
-                let _ = sf_guest::serve(stream).await;
+                let _ = sf_guest::serve(stream, host).await;
             });
         });
         Arc::new(FakeBackend::new(FakeBackend::default_capabilities(), guest))

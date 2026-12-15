@@ -1,0 +1,130 @@
+//! Launching an ACP agent process.
+
+use std::collections::BTreeMap;
+
+/// A program and its arguments and extra environment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentCommand {
+    /// Executable to run.
+    pub program: String,
+    /// Arguments passed to the executable.
+    pub args: Vec<String>,
+    /// Extra environment variables set for the process.
+    pub env: BTreeMap<String, String>,
+}
+
+/// Why an agent command could not be built.
+#[derive(Debug, thiserror::Error)]
+pub enum LaunchError {
+    /// The agent name is not one this guest can launch.
+    #[error("unknown agent {0:?}")]
+    UnknownAgent(String),
+    /// The command override environment variable is not a JSON array of strings.
+    #[error("invalid command override {name}: {message}")]
+    InvalidCommandOverride {
+        /// Name of the environment variable.
+        name: String,
+        /// Why it was rejected.
+        message: String,
+    },
+    /// The provider config could not be encoded.
+    #[error("failed to encode agent config: {0}")]
+    Config(#[from] serde_json::Error),
+}
+
+/// Builds the command that launches `agent` with its model pointed at the gateway.
+pub fn agent_command(
+    agent: &str,
+    model: &str,
+    gateway_url: &str,
+    gateway_token: &str,
+) -> Result<AgentCommand, LaunchError> {
+    if agent != "opencode" {
+        return Err(LaunchError::UnknownAgent(agent.to_string()));
+    }
+
+    // OpenCode provider config shape: https://opencode.ai/docs/providers
+    // (custom OpenAI-compatible provider) and https://opencode.ai/docs/config
+    // (provider `settings`, including `apiKey`).
+    let config = serde_json::json!({
+        "$schema": "https://opencode.ai/config.json",
+        "providers": {
+            "sf": {
+                "name": "Software Factories",
+                "package": "@opencode/ai/providers/openai-compatible",
+                "settings": {
+                    "baseURL": format!("{}/openai/v1", gateway_url.trim_end_matches('/')),
+                    "apiKey": gateway_token,
+                },
+                "models": {
+                    model: {},
+                },
+            },
+        },
+    });
+    let mut env = BTreeMap::new();
+    env.insert(
+        "OPENCODE_CONFIG_CONTENT".to_string(),
+        serde_json::to_string(&config)?,
+    );
+
+    let mut program = "opencode".to_string();
+    let mut args = vec!["acp".to_string()];
+
+    let override_name = format!("SF_AGENT_COMMAND_{}", agent.to_uppercase());
+    if let Ok(raw) = std::env::var(&override_name) {
+        let argv: Vec<String> =
+            serde_json::from_str(&raw).map_err(|error| LaunchError::InvalidCommandOverride {
+                name: override_name.clone(),
+                message: error.to_string(),
+            })?;
+        let mut argv = argv.into_iter();
+        program = argv
+            .next()
+            .ok_or_else(|| LaunchError::InvalidCommandOverride {
+                name: override_name.clone(),
+                message: "command array is empty".to_string(),
+            })?;
+        args = argv.collect();
+    }
+
+    Ok(AgentCommand { program, args, env })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opencode_command_configures_sf_provider() {
+        let command = agent_command(
+            "opencode",
+            "anthropic/claude-sonnet",
+            "http://127.0.0.1:8080",
+            "secret-token",
+        )
+        .expect("opencode command builds");
+        assert_eq!(command.program, "opencode");
+        assert_eq!(command.args, vec!["acp".to_string()]);
+
+        let raw = command
+            .env
+            .get("OPENCODE_CONFIG_CONTENT")
+            .expect("config is set");
+        let config: serde_json::Value = serde_json::from_str(raw).expect("config is json");
+        let provider = &config["providers"]["sf"];
+        assert_eq!(
+            provider["settings"]["baseURL"],
+            "http://127.0.0.1:8080/openai/v1"
+        );
+        assert_eq!(provider["settings"]["apiKey"], "secret-token");
+        assert!(provider["models"].get("anthropic/claude-sonnet").is_some());
+    }
+
+    #[test]
+    fn unknown_agent_is_rejected() {
+        let error = agent_command("not-an-agent", "m", "http://gw", "tok")
+            .expect_err("unknown agent must fail");
+        assert!(matches!(error, LaunchError::UnknownAgent(name) if name == "not-an-agent"));
+    }
+}
