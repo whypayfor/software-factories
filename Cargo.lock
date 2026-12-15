@@ -2077,6 +2077,7 @@ dependencies = [
  "sf-db",
  "sf-firecracker",
  "sf-gateway",
+ "sf-guest",
  "sf-node",
  "sf-proto",
  "sha2",

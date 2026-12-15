@@ -36,6 +36,7 @@ uuid.workspace = true
 [dev-dependencies]
 http-body-util.workspace = true
 sf-firecracker.workspace = true
+sf-guest = { path = "../sf-guest" }
 sf-node = { path = "../sf-node" }
 tokio-tungstenite.workspace = true
 tower.workspace = true
