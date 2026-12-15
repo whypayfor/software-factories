@@ -2,19 +2,25 @@
 
 use axum::{
     Json,
-    extract::{Path, Query, State, rejection::QueryRejection},
-    http::HeaderMap,
+    extract::{
+        Path, Query, State,
+        rejection::{JsonRejection, QueryRejection},
+    },
+    http::{HeaderMap, StatusCode},
     response::Response,
 };
 use serde::{Deserialize, Serialize};
 use sf_core::{
     authz::{Permission, Principal},
-    ids::{ComputerId, ProjectId, SessionId},
+    compute::Resources,
+    ids::{ApprovalId, ComputerId, ProjectId, RunId, SessionId},
+    policy::Policy,
     session::{Session, SessionStatus},
 };
 use time::OffsetDateTime;
 
 use super::{AppState, auth::Auth, error::ApiError, sse};
+use crate::control::{NewSessionRequest, OrchestratorError};
 
 const LIST_LIMIT: u32 = 100;
 const DEFAULT_EVENT_LIMIT: u32 = 200;
@@ -67,6 +73,37 @@ pub(super) struct StreamQuery {
 pub(super) struct EventsResponse {
     events: Vec<sf_core::session::SessionEvent>,
     last_seq: u64,
+}
+
+#[derive(Deserialize)]
+pub(super) struct CreateSessionRequest {
+    model: String,
+    prompt: Option<String>,
+    title: Option<String>,
+    agent: Option<String>,
+    resources: Option<SessionResourcesRequest>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct SessionResourcesRequest {
+    vcpus: i64,
+    memory_mib: i64,
+    disk_gib: i64,
+}
+
+#[derive(Deserialize)]
+pub(super) struct PromptRequest {
+    text: String,
+}
+
+#[derive(Serialize)]
+pub(super) struct PromptResponse {
+    run_id: RunId,
+}
+
+#[derive(Deserialize)]
+pub(super) struct ApprovalRequest {
+    allowed: bool,
 }
 
 async fn resolve_project(
@@ -191,14 +228,214 @@ pub(super) async fn events_stream(
     sse::stream_response(&state, session.id, after_seq).await
 }
 
+fn map_orchestrator_error(error: OrchestratorError) -> ApiError {
+    match error {
+        OrchestratorError::ModelNotAllowed => ApiError::Forbidden,
+        OrchestratorError::NoPool => ApiError::Conflict("no pool available for org".to_owned()),
+        OrchestratorError::NotFound => ApiError::NotFound,
+        OrchestratorError::SessionEnded => ApiError::Conflict("session has ended".to_owned()),
+        OrchestratorError::NotRunning => ApiError::Conflict("session is not running".to_owned()),
+        OrchestratorError::Store(error) => ApiError::from(error),
+        OrchestratorError::Hub(error) => ApiError::Conflict(error.to_string()),
+        OrchestratorError::Command(message) => ApiError::Conflict(message),
+    }
+}
+
+fn resolve_resources(resources: Option<SessionResourcesRequest>) -> Result<Resources, ApiError> {
+    let Some(resources) = resources else {
+        return Ok(Resources {
+            vcpus: 2,
+            memory_mib: 2048,
+            disk_gib: 10,
+        });
+    };
+    if !(1..=64).contains(&resources.vcpus) {
+        return Err(ApiError::BadRequest(
+            "vcpus must be between 1 and 64".to_owned(),
+        ));
+    }
+    if !(128..=262_144).contains(&resources.memory_mib) {
+        return Err(ApiError::BadRequest(
+            "memory_mib must be between 128 and 262144".to_owned(),
+        ));
+    }
+    if !(1..=1024).contains(&resources.disk_gib) {
+        return Err(ApiError::BadRequest(
+            "disk_gib must be between 1 and 1024".to_owned(),
+        ));
+    }
+    let vcpus = u16::try_from(resources.vcpus)
+        .map_err(|_| ApiError::BadRequest("vcpus must be between 1 and 64".to_owned()))?;
+    let memory_mib = u32::try_from(resources.memory_mib)
+        .map_err(|_| ApiError::BadRequest("memory_mib is out of range".to_owned()))?;
+    let disk_gib = u32::try_from(resources.disk_gib)
+        .map_err(|_| ApiError::BadRequest("disk_gib is out of range".to_owned()))?;
+    Ok(Resources {
+        vcpus,
+        memory_mib,
+        disk_gib,
+    })
+}
+
+fn default_title(prompt: Option<&str>) -> String {
+    prompt
+        .map(|prompt| prompt.chars().take(80).collect::<String>())
+        .filter(|title| !title.is_empty())
+        .unwrap_or_else(|| "Untitled session".to_owned())
+}
+
+async fn load_managed_session(
+    state: &AppState,
+    auth: &Auth,
+    raw_id: &str,
+) -> Result<Session, ApiError> {
+    let id = raw_id
+        .parse::<SessionId>()
+        .map_err(|_| ApiError::BadRequest("invalid session id".to_owned()))?;
+    let session = state.sessions.get(id).await?.ok_or(ApiError::NotFound)?;
+    if Some(session.org_id) != auth.0.org {
+        return Err(ApiError::NotFound);
+    }
+    auth.require(Permission::SessionsCreate, Some(session.project_id))?;
+    if session.created_by != auth.0.principal
+        && !auth
+            .0
+            .can(Permission::SessionsManageAll, Some(session.project_id))
+    {
+        return Err(ApiError::Forbidden);
+    }
+    Ok(session)
+}
+
+/// Creates a session in the project.
+pub(super) async fn create(
+    State(state): State<AppState>,
+    auth: Auth,
+    Path(project_slug): Path<String>,
+    payload: Result<Json<CreateSessionRequest>, JsonRejection>,
+) -> Result<(StatusCode, Json<SessionResponse>), ApiError> {
+    let project = resolve_project(&state, &auth, &project_slug).await?;
+    auth.require(Permission::SessionsCreate, Some(project.id))?;
+    let Json(request) =
+        payload.map_err(|_| ApiError::BadRequest("invalid request body".to_owned()))?;
+    if request.model.trim().is_empty() {
+        return Err(ApiError::BadRequest("model must not be empty".to_owned()));
+    }
+    let resources = resolve_resources(request.resources)?;
+    let agent = request.agent.unwrap_or_else(|| "opencode".to_owned());
+    let title = request
+        .title
+        .unwrap_or_else(|| default_title(request.prompt.as_deref()));
+    let org = auth.0.org.ok_or(ApiError::NotFound)?;
+    let policy = Policy {
+        min_isolation: Some(state.default_min_isolation),
+        ..Policy::default()
+    };
+    let session = state
+        .orchestrator
+        .create(NewSessionRequest {
+            org_id: org,
+            project_id: project.id,
+            created_by: auth.0.principal,
+            agent,
+            model: request.model,
+            title,
+            policy,
+            resources,
+            prompt: request.prompt,
+        })
+        .await
+        .map_err(map_orchestrator_error)?;
+    Ok((
+        StatusCode::CREATED,
+        Json(SessionResponse::from_session(session)),
+    ))
+}
+
+/// Enqueues a prompt for a session.
+pub(super) async fn prompt(
+    State(state): State<AppState>,
+    auth: Auth,
+    Path(raw_id): Path<String>,
+    payload: Result<Json<PromptRequest>, JsonRejection>,
+) -> Result<(StatusCode, Json<PromptResponse>), ApiError> {
+    let session = load_managed_session(&state, &auth, &raw_id).await?;
+    let Json(request) =
+        payload.map_err(|_| ApiError::BadRequest("invalid request body".to_owned()))?;
+    if request.text.is_empty() {
+        return Err(ApiError::BadRequest("text must not be empty".to_owned()));
+    }
+    let run_id = state
+        .orchestrator
+        .prompt(session.id, request.text)
+        .await
+        .map_err(map_orchestrator_error)?;
+    Ok((StatusCode::ACCEPTED, Json(PromptResponse { run_id })))
+}
+
+/// Cancels the current run of a session.
+pub(super) async fn cancel(
+    State(state): State<AppState>,
+    auth: Auth,
+    Path(raw_id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    let session = load_managed_session(&state, &auth, &raw_id).await?;
+    state
+        .orchestrator
+        .cancel(session.id)
+        .await
+        .map_err(map_orchestrator_error)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Records an approval decision for a session.
+pub(super) async fn decide_approval(
+    State(state): State<AppState>,
+    auth: Auth,
+    Path((raw_id, raw_approval_id)): Path<(String, String)>,
+    payload: Result<Json<ApprovalRequest>, JsonRejection>,
+) -> Result<StatusCode, ApiError> {
+    let id = raw_id
+        .parse::<SessionId>()
+        .map_err(|_| ApiError::BadRequest("invalid session id".to_owned()))?;
+    let session = state.sessions.get(id).await?.ok_or(ApiError::NotFound)?;
+    if Some(session.org_id) != auth.0.org {
+        return Err(ApiError::NotFound);
+    }
+    let Principal::User(user_id) = auth.0.principal else {
+        return Err(ApiError::Forbidden);
+    };
+    if !auth
+        .0
+        .can(Permission::ApprovalsDecide, Some(session.project_id))
+        && session.created_by != auth.0.principal
+    {
+        return Err(ApiError::Forbidden);
+    }
+    let approval_id = raw_approval_id
+        .parse::<ApprovalId>()
+        .map_err(|_| ApiError::BadRequest("invalid approval id".to_owned()))?;
+    let Json(request) =
+        payload.map_err(|_| ApiError::BadRequest("invalid request body".to_owned()))?;
+    state
+        .orchestrator
+        .respond_approval(session.id, approval_id, request.allowed, user_id)
+        .await
+        .map_err(map_orchestrator_error)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 #[cfg(test)]
 mod tests {
     use axum::http::StatusCode;
     use serde_json::json;
     use sf_core::{
-        ids::SessionId,
-        session::{EventBody, NewSessionEvent},
+        authz::Principal,
+        compute::Resources,
+        ids::{ApprovalId, ComputerId, ServiceAccountId, SessionId},
+        session::{EventBody, NewSessionEvent, SessionStatus},
     };
+    use sf_db::ApiKeys;
     use time::OffsetDateTime;
 
     use crate::http::test_support::{RouteEnv, send_json, test_env};
@@ -467,5 +704,390 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    async fn create_pool(env: &RouteEnv) {
+        env.state
+            .pools
+            .create_pool(None, "default")
+            .await
+            .expect("creates pool");
+    }
+
+    #[tokio::test]
+    async fn create_session_applies_defaults_and_policy() {
+        let Some(env) = test_env().await else { return };
+        create_pool(&env).await;
+
+        let (status, created) = send_json(
+            &env.state,
+            "POST",
+            "/v1/projects/web/sessions",
+            Some(&env.owner_key),
+            Some(&json!({"model": "test/model", "prompt": "hello"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "response was {created}");
+        let id: SessionId = created["id"]
+            .as_str()
+            .expect("id is string")
+            .parse()
+            .expect("session id parses");
+        let computer_id: ComputerId = created["computer_id"]
+            .as_str()
+            .expect("computer id is string")
+            .parse()
+            .expect("computer id parses");
+        assert_eq!(created["title"], "hello");
+        assert_eq!(created["agent"], "opencode");
+        assert_eq!(created["model"], "test/model");
+        assert_eq!(created["status"], "starting");
+        assert_eq!(created["project_id"], json!(env.project.to_string()));
+        assert_eq!(
+            created["created_by"],
+            json!({"kind": "user", "id": env.owner_user.to_string()})
+        );
+
+        let session = env
+            .state
+            .sessions
+            .get(id)
+            .await
+            .expect("gets session")
+            .expect("session exists");
+        assert_eq!(
+            session.policy.min_isolation,
+            Some(sf_core::compute::IsolationLevel::MicroVm)
+        );
+        assert_eq!(
+            session.policy.min_isolation,
+            Some(env.state.default_min_isolation)
+        );
+        let computer = env
+            .state
+            .computers
+            .get(computer_id)
+            .await
+            .expect("gets computer")
+            .expect("computer exists");
+        assert_eq!(
+            computer.spec.resources,
+            Resources {
+                vcpus: 2,
+                memory_mib: 2048,
+                disk_gib: 10,
+            }
+        );
+        assert_eq!(computer.spec.min_isolation, env.state.default_min_isolation);
+
+        let (status, untitled) = send_json(
+            &env.state,
+            "POST",
+            "/v1/projects/web/sessions",
+            Some(&env.owner_key),
+            Some(&json!({"model": "test/model"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "response was {untitled}");
+        assert_eq!(untitled["title"], "Untitled session");
+
+        let long_prompt = "a".repeat(100);
+        let (status, long_title) = send_json(
+            &env.state,
+            "POST",
+            "/v1/projects/web/sessions",
+            Some(&env.owner_key),
+            Some(&json!({"model": "test/model", "prompt": long_prompt})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "response was {long_title}");
+        assert_eq!(long_title["title"], "a".repeat(80));
+
+        let (status, custom) = send_json(
+            &env.state,
+            "POST",
+            "/v1/projects/web/sessions",
+            Some(&env.owner_key),
+            Some(&json!({
+                "model": "test/model",
+                "title": "Custom",
+                "agent": "custom-agent",
+                "resources": {"vcpus": 4, "memory_mib": 1024, "disk_gib": 5},
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "response was {custom}");
+        assert_eq!(custom["title"], "Custom");
+        assert_eq!(custom["agent"], "custom-agent");
+        let custom_computer: ComputerId = custom["computer_id"]
+            .as_str()
+            .expect("computer id is string")
+            .parse()
+            .expect("computer id parses");
+        let computer = env
+            .state
+            .computers
+            .get(custom_computer)
+            .await
+            .expect("gets computer")
+            .expect("computer exists");
+        assert_eq!(
+            computer.spec.resources,
+            Resources {
+                vcpus: 4,
+                memory_mib: 1024,
+                disk_gib: 5,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn session_routes_enforce_permissions_and_org_scope() {
+        let Some(env) = test_env().await else { return };
+        create_pool(&env).await;
+
+        let (status, _) = send_json(
+            &env.state,
+            "POST",
+            "/v1/projects/web/sessions",
+            Some(&env.viewer_key),
+            Some(&json!({"model": "test/model"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _) = send_json(
+            &env.state,
+            "POST",
+            "/v1/projects/web/sessions",
+            Some(&env.other_org_key),
+            Some(&json!({"model": "test/model"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        let (status, created) = send_json(
+            &env.state,
+            "POST",
+            "/v1/projects/web/sessions",
+            Some(&env.owner_key),
+            Some(&json!({"model": "test/model"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "response was {created}");
+        let session_id: SessionId = created["id"]
+            .as_str()
+            .expect("id is string")
+            .parse()
+            .expect("session id parses");
+
+        let (status, _) = send_json(
+            &env.state,
+            "POST",
+            &format!("/v1/sessions/{session_id}/prompts"),
+            Some(&env.member_key),
+            Some(&json!({"text": "hi"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _) = send_json(
+            &env.state,
+            "POST",
+            &format!("/v1/sessions/{session_id}/cancel"),
+            Some(&env.member_key),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _) = send_json(
+            &env.state,
+            "POST",
+            &format!("/v1/sessions/{session_id}/prompts"),
+            Some(&env.other_org_key),
+            Some(&json!({"text": "hi"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _) = send_json(
+            &env.state,
+            "POST",
+            &format!("/v1/sessions/{session_id}/cancel"),
+            Some(&env.other_org_key),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        let (status, body) = send_json(
+            &env.state,
+            "POST",
+            &format!("/v1/sessions/{session_id}/prompts"),
+            Some(&env.owner_key),
+            Some(&json!({"text": "hi"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert!(
+            body["run_id"]
+                .as_str()
+                .expect("run id is string")
+                .starts_with("run_")
+        );
+        let (status, _) = send_json(
+            &env.state,
+            "POST",
+            &format!("/v1/sessions/{session_id}/cancel"),
+            Some(&env.owner_key),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+
+        let (status, member_created) = send_json(
+            &env.state,
+            "POST",
+            "/v1/projects/web/sessions",
+            Some(&env.member_key),
+            Some(&json!({"model": "test/model"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "response was {member_created}");
+        let member_session: SessionId = member_created["id"]
+            .as_str()
+            .expect("id is string")
+            .parse()
+            .expect("session id parses");
+        let (status, _) = send_json(
+            &env.state,
+            "POST",
+            &format!("/v1/sessions/{member_session}/prompts"),
+            Some(&env.member_key),
+            Some(&json!({"text": "hello"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let (status, _) = send_json(
+            &env.state,
+            "POST",
+            &format!("/v1/sessions/{member_session}/prompts"),
+            Some(&env.owner_key),
+            Some(&json!({"text": "hello"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+
+        let (status, _) = send_json(
+            &env.state,
+            "POST",
+            &format!("/v1/sessions/{session_id}/prompts"),
+            Some(&env.owner_key),
+            Some(&json!({"text": ""})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        env.state
+            .sessions
+            .set_status(session_id, SessionStatus::Completed)
+            .await
+            .expect("completes session");
+        let (status, _) = send_json(
+            &env.state,
+            "POST",
+            &format!("/v1/sessions/{session_id}/prompts"),
+            Some(&env.owner_key),
+            Some(&json!({"text": "hello"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn approval_route_rejects_service_accounts_and_unknown_approvals() {
+        let Some(env) = test_env().await else { return };
+        let session = env
+            .create_session(env.org, env.project, env.owner_user, "Approval")
+            .await;
+        let approval = env
+            .state
+            .sessions
+            .create_approval(session.id, "push to main")
+            .await
+            .expect("creates approval");
+
+        let service_account = ServiceAccountId::new();
+        sqlx::query("INSERT INTO service_accounts (id, org_id, name) VALUES ($1, $2, $3)")
+            .bind(service_account.as_uuid())
+            .bind(env.org.as_uuid())
+            .bind("bot")
+            .execute(env.db.pool())
+            .await
+            .expect("inserts service account");
+        let keys = ApiKeys::new(env.db.clone());
+        let (_, bot_key) = keys
+            .create(
+                env.org,
+                Principal::ServiceAccount(service_account),
+                "bot",
+                None,
+                None,
+            )
+            .await
+            .expect("creates bot key");
+
+        let (status, _) = send_json(
+            &env.state,
+            "POST",
+            &format!("/v1/sessions/{}/approvals/{approval}", session.id),
+            Some(&bot_key),
+            Some(&json!({"allowed": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _) = send_json(
+            &env.state,
+            "POST",
+            &format!("/v1/sessions/{}/approvals/{approval}", session.id),
+            Some(&env.member_key),
+            Some(&json!({"allowed": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _) = send_json(
+            &env.state,
+            "POST",
+            &format!("/v1/sessions/{}/approvals/{approval}", session.id),
+            Some(&env.other_org_key),
+            Some(&json!({"allowed": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        let unknown = ApprovalId::new();
+        let (status, _) = send_json(
+            &env.state,
+            "POST",
+            &format!("/v1/sessions/{}/approvals/{unknown}", session.id),
+            Some(&env.owner_key),
+            Some(&json!({"allowed": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        assert!(
+            env.state
+                .sessions
+                .decide_approval(approval, true, env.owner_user)
+                .await
+                .expect("decides approval")
+        );
+        let (status, _) = send_json(
+            &env.state,
+            "POST",
+            &format!("/v1/sessions/{}/approvals/{approval}", session.id),
+            Some(&env.owner_key),
+            Some(&json!({"allowed": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
     }
 }

@@ -2070,6 +2070,7 @@ dependencies = [
  "hex",
  "http-body-util",
  "rand 0.10.5",
+ "reqwest",
  "serde",
  "serde_json",
  "sf-compute",

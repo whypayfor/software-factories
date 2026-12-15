@@ -24,12 +24,21 @@ pub(super) fn router(state: AppState) -> Router {
         )
         .route("/v1/computers/{id}/stop", post(computers::stop))
         .route("/v1/computers/{id}/start", post(computers::start))
-        .route("/v1/projects/{project}/sessions", get(sessions::list))
+        .route(
+            "/v1/projects/{project}/sessions",
+            get(sessions::list).post(sessions::create),
+        )
         .route("/v1/sessions/{id}", get(sessions::get))
         .route("/v1/sessions/{id}/events", get(sessions::events))
         .route(
             "/v1/sessions/{id}/events/stream",
             get(sessions::events_stream),
+        )
+        .route("/v1/sessions/{id}/prompts", post(sessions::prompt))
+        .route("/v1/sessions/{id}/cancel", post(sessions::cancel))
+        .route(
+            "/v1/sessions/{id}/approvals/{approval_id}",
+            post(sessions::decide_approval),
         )
         .fallback(not_found)
         .with_state(state)
