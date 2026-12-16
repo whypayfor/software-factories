@@ -1001,6 +1001,7 @@ mod tests {
                         gateway_token: "token".to_owned(),
                         gateway_api: sf_proto::GatewayApi::default(),
                         cwd: "/workspace".to_owned(),
+                        instructions: String::new(),
                     },
                 )
                 .await;

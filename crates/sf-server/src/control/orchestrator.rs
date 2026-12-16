@@ -645,6 +645,12 @@ impl SessionOrchestrator {
                 .await;
         };
         let gateway_api = self.gateway_api_for(&session).await?;
+        let instructions = self
+            .sessions
+            .extras(session.id)
+            .await?
+            .unwrap_or_default()
+            .instructions;
         let token = self.signer.mint(
             session.id,
             OffsetDateTime::now_utc() + self.config.token_ttl,
@@ -662,6 +668,7 @@ impl SessionOrchestrator {
             gateway_token: token,
             gateway_api,
             cwd,
+            instructions,
         };
         match self.hub.send_command(node_id, command, START_TIMEOUT).await {
             Ok(CommandOutcome::Ok) => self.jobs.complete(job.id).await,
@@ -881,7 +888,10 @@ mod tests {
     use time::OffsetDateTime;
     use tokio::{net::TcpListener, sync::mpsc, task::JoinHandle};
 
-    use super::{NewSessionRequest, OrchestratorConfig, OrchestratorError, SessionOrchestrator};
+    use super::{
+        NewSessionRequest, OrchestratorConfig, OrchestratorError, SESSION_START_QUEUE,
+        SessionOrchestrator,
+    };
     use crate::{
         control::{
             Reaper,
@@ -1969,6 +1979,7 @@ mod tests {
             gateway_token: token,
             gateway_api,
             cwd,
+            instructions,
         } = start
         else {
             panic!("expected a session start request");
@@ -1976,6 +1987,7 @@ mod tests {
         assert_eq!(session_id, session.id);
         assert_eq!(agent, "opencode");
         assert_eq!(model, "test/model");
+        assert_eq!(instructions, "");
         assert_eq!(gateway_url, GATEWAY_URL);
         assert_eq!(gateway_api, GatewayApi::OpenAiChat);
         assert_eq!(cwd, std::env::temp_dir().to_string_lossy());
@@ -1984,6 +1996,61 @@ mod tests {
                 .verify(&token, OffsetDateTime::now_utc())
                 .expect("token verifies"),
             session.id
+        );
+
+        node.stop().await.expect("node stops");
+    }
+
+    #[tokio::test]
+    async fn start_session_sends_stored_instructions_on_start_and_restart() {
+        let Some(db) = test_db().await else { return };
+        let (org, project, user) = fixtures(&db).await;
+        let env = TestEnv::start(db, Some(org)).await;
+        let (backend, mut requests) = recording_backend();
+        let node = env.spawn_node(backend);
+        env.wait_node_online().await;
+
+        let marker = "restart-instructions-marker-188";
+        let mut new_session = request(org, project, user, None);
+        new_session.instructions = marker.to_owned();
+        let session = env
+            .orchestrator
+            .create(new_session)
+            .await
+            .expect("creates session");
+        let first = capture_session_start(&env, &mut requests, session.id).await;
+        let GuestRequest::SessionStart { instructions, .. } = &first else {
+            panic!("expected a session start request");
+        };
+        assert_eq!(instructions, marker);
+
+        PgJobQueue::new(env.db.clone())
+            .enqueue(
+                SESSION_START_QUEUE,
+                serde_json::json!({
+                    "session_id": session.id,
+                    "cwd": null,
+                }),
+                None,
+            )
+            .await
+            .expect("enqueues restart");
+        let restarted = capture_session_start(&env, &mut requests, session.id).await;
+        let GuestRequest::SessionStart { instructions, .. } = restarted else {
+            panic!("expected a restart session start request");
+        };
+        assert_eq!(instructions, marker);
+
+        let events = env.events(session.id).await;
+        assert!(!format!("{events:?}").contains(marker));
+        let audit_rows: Vec<String> =
+            sqlx::query_scalar("SELECT row_to_json(a)::text FROM audit_events a")
+                .fetch_all(env.db.pool())
+                .await
+                .expect("reads audit rows");
+        assert!(
+            audit_rows.iter().all(|row| !row.contains(marker)),
+            "audit row leaked instructions"
         );
 
         node.stop().await.expect("node stops");

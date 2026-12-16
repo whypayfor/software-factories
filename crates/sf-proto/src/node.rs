@@ -422,6 +422,9 @@ pub enum Command {
         gateway_api: crate::GatewayApi,
         /// Working directory for the agent.
         cwd: String,
+        /// Standing instructions for the agent; never logged.
+        #[serde(default)]
+        instructions: String,
     },
     /// Send a prompt to a session.
     Prompt {
@@ -478,5 +481,42 @@ mod tests {
         let json = serde_json::to_string(&msg).expect("serializes");
         let back: ControlMessage = serde_json::from_str(&json).expect("deserializes");
         assert_eq!(back, msg);
+    }
+
+    #[test]
+    fn start_session_round_trips_and_defaults_missing_instructions() {
+        let command = Command::StartSession {
+            computer_id: ComputerId::new(),
+            session_id: SessionId::new(),
+            agent: "opencode".to_owned(),
+            model: "test/model".to_owned(),
+            gateway_url: "http://gateway.test".to_owned(),
+            gateway_token: "token".to_owned(),
+            gateway_api: crate::GatewayApi::default(),
+            cwd: "/workspace".to_owned(),
+            instructions: "always run the checks".to_owned(),
+        };
+        let msg = ControlMessage::Command {
+            command_id: 4,
+            command: command.clone(),
+        };
+        let json = serde_json::to_value(&msg).expect("serializes");
+        let back: ControlMessage = serde_json::from_value(json.clone()).expect("deserializes");
+        assert_eq!(back, msg);
+
+        let mut legacy = json;
+        legacy["command"]
+            .as_object_mut()
+            .expect("command object")
+            .remove("instructions");
+        let back: ControlMessage = serde_json::from_value(legacy).expect("deserializes legacy");
+        let ControlMessage::Command {
+            command: Command::StartSession { instructions, .. },
+            ..
+        } = back
+        else {
+            panic!("expected start session");
+        };
+        assert_eq!(instructions, "");
     }
 }

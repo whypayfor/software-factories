@@ -88,6 +88,8 @@ Ephemeral and persistent computers differ only in `Retention`. A node advertises
 
 The control plane owns the transcript. Every event gets a gapless per-session `seq` when it is stored (`EventStore::append`). Clients read with `after_seq` and can reconnect without loss.
 
+A minion session's standing instructions travel with `StartSession` and are given to that session's agent only through a per-session file named in its OpenCode process configuration, removed when the session ends.
+
 ```text
 ACP agent ──stdio──► sf-guest ──guest link──► sf-node ──node link──► control plane
                      numbers events             relays                 append → seq

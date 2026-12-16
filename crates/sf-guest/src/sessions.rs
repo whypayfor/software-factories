@@ -2,7 +2,7 @@
 
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
@@ -18,6 +18,7 @@ use crate::{
     acp::{AcpClient, AcpConnection, AcpError, AgentIncoming},
     config::{AgentImage, COMPUTER_ENV_PATH, ImageDefaults, RunUser, load_computer_env, merge_env},
     exec::ensure_working_dir,
+    instructions::{self, SESSIONS_ROOT, SessionInstructions},
     launch::{agent_command, rewrite_gateway_url},
     server::{Outbox, WeakOutbox},
     tool::ToolCallState,
@@ -36,6 +37,7 @@ pub(crate) struct SessionStart {
     pub(crate) gateway_token: String,
     pub(crate) gateway_api: sf_proto::GatewayApi,
     pub(crate) cwd: String,
+    pub(crate) instructions: String,
 }
 
 const PROXY_ENV_VARS: [&str; 6] = [
@@ -77,6 +79,7 @@ pub struct SessionHost {
     egress_proxy: Option<String>,
     defaults: ImageDefaults,
     agent_image: AgentImage,
+    sessions_root: PathBuf,
     ca_bundle_ca: Mutex<Option<Vec<u8>>>,
 }
 
@@ -183,8 +186,16 @@ impl SessionHost {
             egress_proxy: options.egress_proxy,
             defaults: options.defaults,
             agent_image: options.agent_image,
+            sessions_root: PathBuf::from(SESSIONS_ROOT),
             ca_bundle_ca: Mutex::new(None),
         }
+    }
+
+    /// Uses an alternate root for session instruction files in tests.
+    #[cfg(test)]
+    pub(crate) fn with_sessions_root(mut self, root: impl Into<PathBuf>) -> Self {
+        self.sessions_root = root.into();
+        self
     }
 
     pub(crate) fn prepare_exec(
@@ -295,7 +306,7 @@ impl SessionHost {
                 return Err(message);
             }
         };
-        let (connection, acp_session_id, cwd) = prepared;
+        let (connection, acp_session_id, cwd, instructions) = prepared;
         let client = connection.client();
         let (tx, commands) = mpsc::channel::<Command>(COMMAND_CAPACITY);
         let (internal_tx, internal) = mpsc::channel::<Internal>(INTERNAL_CAPACITY);
@@ -312,6 +323,7 @@ impl SessionHost {
             cwd,
             agent: request.agent,
             model: request.model,
+            instructions,
             inner: Arc::clone(&self.inner),
             connection,
             client,
@@ -334,10 +346,20 @@ impl SessionHost {
     async fn launch_and_setup(
         &self,
         request: &SessionStart,
-    ) -> Result<(AcpConnection, String, String), String> {
+    ) -> Result<(AcpConnection, String, String, Option<SessionInstructions>), String> {
         let gateway_url = match &self.gateway_override {
             Some(address) => rewrite_gateway_url(&request.gateway_url, address)?,
             None => request.gateway_url.clone(),
+        };
+        let instructions = if request.instructions.is_empty() {
+            None
+        } else {
+            Some(instructions::write(
+                &self.sessions_root,
+                request.session_id,
+                &request.instructions,
+                self.defaults.user,
+            )?)
         };
         let mut command = agent_command(
             &request.agent,
@@ -345,6 +367,7 @@ impl SessionHost {
             &gateway_url,
             &request.gateway_token,
             request.gateway_api,
+            instructions.as_ref().map(SessionInstructions::file),
         )
         .map_err(|error| error.to_string())?;
         if let Some(argv) = self.agent_commands.get(&request.agent) {
@@ -420,7 +443,7 @@ impl SessionHost {
                 .await
                 .map_err(|error| error.to_string())?;
         }
-        Ok((connection, acp_session_id, cwd))
+        Ok((connection, acp_session_id, cwd, instructions))
     }
 
     /// Sends a prompt to a session's agent.
@@ -549,6 +572,7 @@ struct SessionActor {
     cwd: String,
     agent: String,
     model: String,
+    instructions: Option<SessionInstructions>,
     inner: Arc<Mutex<HostInner>>,
     connection: AcpConnection,
     client: Arc<AcpClient>,
@@ -707,6 +731,7 @@ impl SessionActor {
             let mut inner = lock(&self.inner);
             inner.sessions.remove(&self.session_id);
         }
+        self.instructions = None;
         self.approvals.clear();
         let run_id = self.current_run_id();
         self.flush_messages(run_id).await;
@@ -1257,6 +1282,7 @@ mod tests {
                 gateway_token: "secret-gateway-token".into(),
                 gateway_api: sf_proto::GatewayApi::default(),
                 cwd: "/tmp".into(),
+                instructions: String::new(),
             })
             .await
             .expect("send session start");

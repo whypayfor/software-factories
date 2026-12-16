@@ -784,6 +784,7 @@ mod tests {
                         gateway_token: "token".to_owned(),
                         gateway_api: GatewayApi::default(),
                         cwd: "/workspace".to_owned(),
+                        instructions: String::new(),
                     },
                     WAIT_TIMEOUT,
                 )

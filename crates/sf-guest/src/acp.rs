@@ -433,4 +433,93 @@ mod tests {
         .await
         .expect("opencode test timed out");
     }
+
+    #[tokio::test]
+    async fn opencode_acp_starts_a_session_with_instructions_configured() {
+        let Some(program) = find_on_path("opencode") else {
+            return;
+        };
+        let base = std::env::temp_dir().join(format!(
+            "sf-guest-opencode-instructions-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |duration| duration.as_nanos())
+        ));
+        std::fs::create_dir_all(&base).expect("create temp dir");
+        let instructions_path = base.join("instructions.md");
+        std::fs::write(
+            &instructions_path,
+            "always verify changes before finishing.",
+        )
+        .expect("write instructions");
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let mut command = crate::launch::agent_command(
+                "opencode",
+                "test-model",
+                "http://127.0.0.1:1",
+                "test-token",
+                sf_proto::GatewayApi::default(),
+                Some(&instructions_path),
+            )
+            .expect("opencode command builds");
+            command.program = program.to_string_lossy().into_owned();
+            let connection =
+                AcpConnection::spawn(&command, "/tmp", None).expect("spawn opencode acp");
+            let client = connection.client();
+            let initialized = client
+                .request(
+                    "initialize",
+                    json!({
+                        "protocolVersion": 1,
+                        "clientCapabilities": {
+                            "fs": {"readTextFile": false, "writeTextFile": false},
+                            "terminal": false,
+                        },
+                        "clientInfo": {
+                            "name": "sf-guest",
+                            "version": crate::VERSION,
+                        },
+                    }),
+                )
+                .await
+                .expect("initialize");
+            assert_eq!(initialized["protocolVersion"], 1);
+
+            let created = client
+                .request("session/new", json!({"cwd": "/tmp", "mcpServers": []}))
+                .await
+                .expect("session/new");
+            let session_id = created["sessionId"]
+                .as_str()
+                .expect("session id string")
+                .to_owned();
+            assert!(!session_id.is_empty());
+            let has_model_option = created
+                .get("configOptions")
+                .and_then(|options| options.as_array())
+                .is_some_and(|options| {
+                    options
+                        .iter()
+                        .any(|option| option.get("id").and_then(|id| id.as_str()) == Some("model"))
+                });
+            if has_model_option {
+                client
+                    .request(
+                        "session/set_config_option",
+                        json!({
+                            "sessionId": session_id,
+                            "configId": "model",
+                            "value": "sf/test-model",
+                        }),
+                    )
+                    .await
+                    .expect("session/set_config_option");
+            }
+            drop(connection);
+        })
+        .await
+        .expect("opencode test timed out");
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

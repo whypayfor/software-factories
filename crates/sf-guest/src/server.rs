@@ -434,6 +434,7 @@ async fn handle_request(
             gateway_token,
             gateway_api,
             cwd,
+            instructions,
         } => {
             let start = SessionStart {
                 session_id,
@@ -443,6 +444,7 @@ async fn handle_request(
                 gateway_token,
                 gateway_api,
                 cwd,
+                instructions,
             };
             match host.start(start, outbox).await {
                 Ok(()) => RequestOutcome::Continue,
@@ -1251,6 +1253,7 @@ mod tests {
                 gateway_token: "token".into(),
                 gateway_api: sf_proto::GatewayApi::default(),
                 cwd: "/tmp".into(),
+                instructions: String::new(),
             })
             .await
             .expect("send session start");
@@ -1311,6 +1314,7 @@ mod tests {
                 gateway_token: "token".into(),
                 gateway_api: sf_proto::GatewayApi::default(),
                 cwd: target_text.clone(),
+                instructions: String::new(),
             })
             .await
             .expect("send session start");
@@ -1426,6 +1430,7 @@ mod tests {
         false
     }
 
+    #[derive(Debug)]
     struct Collected {
         durable: Vec<(u64, NewSessionEvent)>,
         live: Vec<NewSessionEvent>,
@@ -1499,6 +1504,16 @@ mod tests {
         }
 
         async fn start_session(&mut self, session_id: SessionId, model: &str) {
+            self.start_session_with_instructions(session_id, model, "")
+                .await;
+        }
+
+        async fn start_session_with_instructions(
+            &mut self,
+            session_id: SessionId,
+            model: &str,
+            instructions: &str,
+        ) {
             self.node
                 .send(&GuestRequest::SessionStart {
                     session_id,
@@ -1508,6 +1523,7 @@ mod tests {
                     gateway_token: "secret-gateway-token".into(),
                     gateway_api: sf_proto::GatewayApi::default(),
                     cwd: "/tmp".into(),
+                    instructions: instructions.into(),
                 })
                 .await
                 .expect("send session start");
@@ -2182,6 +2198,7 @@ mod tests {
                     gateway_token: "secret-gateway-token".into(),
                     gateway_api: sf_proto::GatewayApi::default(),
                     cwd: "/tmp".into(),
+                    instructions: String::new(),
                 })
                 .await
                 .expect("send reattach");
@@ -2226,6 +2243,7 @@ mod tests {
                     gateway_token: "secret-gateway-token".into(),
                     gateway_api: sf_proto::GatewayApi::default(),
                     cwd: "/tmp".into(),
+                    instructions: String::new(),
                 })
                 .await
                 .expect("send reattach");
@@ -2244,5 +2262,274 @@ mod tests {
         })
         .await
         .expect("test timed out");
+    }
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let counter = TEST_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("sf-guest-{label}-{}-{counter}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    fn fake_host_with_dump(sessions_root: &Path, dump_dir: &Path) -> Option<Arc<SessionHost>> {
+        let command = fake_agent_command()?;
+        let argv: Vec<String> = serde_json::from_str(&command).expect("fake agent json");
+        let host = SessionHost::with_options(SessionHostOptions {
+            agent_commands: [("opencode".to_owned(), argv)].into_iter().collect(),
+            gateway_override: None,
+            egress_proxy: None,
+            defaults: crate::config::ImageDefaults {
+                env: BTreeMap::from([(
+                    "SF_FAKE_AGENT_DUMP_DIR".to_owned(),
+                    dump_dir.to_string_lossy().into_owned(),
+                )]),
+                ..Default::default()
+            },
+            agent_image: Default::default(),
+        })
+        .with_sessions_root(sessions_root.to_path_buf());
+        Some(Arc::new(host))
+    }
+
+    fn instruction_file(root: &Path, session_id: SessionId) -> PathBuf {
+        root.join(session_id.to_string()).join("instructions.md")
+    }
+
+    fn dumped_configs(dump_dir: &Path) -> Vec<serde_json::Value> {
+        let mut files: Vec<PathBuf> = std::fs::read_dir(dump_dir)
+            .expect("read dump dir")
+            .map(|entry| entry.expect("dir entry").path())
+            .filter(|path| {
+                path.extension()
+                    .is_some_and(|extension| extension == "json")
+            })
+            .collect();
+        files.sort();
+        files
+            .into_iter()
+            .map(|path| {
+                let outer: serde_json::Value =
+                    serde_json::from_str(&std::fs::read_to_string(&path).expect("read dump"))
+                        .expect("dump json");
+                let raw = outer["OPENCODE_CONFIG_CONTENT"]
+                    .as_str()
+                    .expect("config content");
+                serde_json::from_str(raw).expect("agent config json")
+            })
+            .collect()
+    }
+
+    struct SharedLog(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for SharedLog {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn capture_logs() -> Arc<std::sync::Mutex<Vec<u8>>> {
+        static LOGS: OnceLock<Arc<std::sync::Mutex<Vec<u8>>>> = OnceLock::new();
+        let logs = Arc::clone(LOGS.get_or_init(|| Arc::new(std::sync::Mutex::new(Vec::new()))));
+        let writer_logs = Arc::clone(&logs);
+        let _ = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .with_writer(move || SharedLog(Arc::clone(&writer_logs)))
+            .try_init();
+        logs
+    }
+
+    #[tokio::test]
+    async fn empty_instructions_create_no_file_and_no_config_entry() {
+        let host_root = temp_dir("empty-root");
+        let dump_dir = temp_dir("empty-dump");
+        let Some(host) = fake_host_with_dump(&host_root, &dump_dir) else {
+            return;
+        };
+        tokio::time::timeout(TEST_TIMEOUT, async {
+            let mut client = SessionClient::new(host);
+            let session_id = SessionId::new();
+            client.start_session(session_id, "test-model").await;
+            assert!(!instruction_file(&host_root, session_id).exists());
+            assert!(
+                !host_root.join(session_id.to_string()).exists(),
+                "empty instructions must not create a session directory"
+            );
+            let configs = dumped_configs(&dump_dir);
+            assert_eq!(configs.len(), 1);
+            assert!(configs[0].get("instructions").is_none());
+            client.finish().await;
+        })
+        .await
+        .expect("test timed out");
+        let _ = std::fs::remove_dir_all(&host_root);
+        let _ = std::fs::remove_dir_all(&dump_dir);
+    }
+
+    #[tokio::test]
+    async fn session_instructions_write_private_file_and_reach_the_agent_config() {
+        let host_root = temp_dir("write-root");
+        let dump_dir = temp_dir("write-dump");
+        let Some(host) = fake_host_with_dump(&host_root, &dump_dir) else {
+            return;
+        };
+        let marker = "standing instructions marker 188";
+        tokio::time::timeout(TEST_TIMEOUT, async {
+            let mut client = SessionClient::new(host);
+            let session_id = SessionId::new();
+            client
+                .start_session_with_instructions(session_id, "test-model", marker)
+                .await;
+            let path = instruction_file(&host_root, session_id);
+            assert_eq!(std::fs::read_to_string(&path).expect("reads file"), marker);
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path)
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+            let configs = dumped_configs(&dump_dir);
+            assert_eq!(configs.len(), 1);
+            let instructions = configs[0]["instructions"]
+                .as_array()
+                .expect("instructions array");
+            assert_eq!(
+                instructions,
+                &vec![serde_json::Value::String(
+                    path.to_string_lossy().into_owned()
+                )]
+            );
+            assert!(!configs[0].to_string().contains(marker));
+            let events = format!("{:?}", client.collected);
+            assert!(!events.contains(marker));
+
+            client.prompt(session_id, RunId::new(), "crash").await;
+            client
+                .wait_for_last(|body| matches!(body, EventBody::SessionEnded { .. }))
+                .await;
+            assert!(!path.exists(), "instructions file must be removed at end");
+            assert!(!host_root.join(session_id.to_string()).exists());
+            client.finish().await;
+        })
+        .await
+        .expect("test timed out");
+        let _ = std::fs::remove_dir_all(&host_root);
+        let _ = std::fs::remove_dir_all(&dump_dir);
+    }
+
+    #[tokio::test]
+    async fn two_sessions_keep_their_instructions_separate() {
+        let host_root = temp_dir("two-root");
+        let dump_dir = temp_dir("two-dump");
+        let Some(host) = fake_host_with_dump(&host_root, &dump_dir) else {
+            return;
+        };
+        tokio::time::timeout(TEST_TIMEOUT, async {
+            let mut client = SessionClient::new(host);
+            let first = SessionId::new();
+            let second = SessionId::new();
+            let first_marker = "first session instructions 188";
+            let second_marker = "second session instructions 188";
+            client
+                .start_session_with_instructions(first, "test-model", first_marker)
+                .await;
+            client
+                .start_session_with_instructions(second, "test-model", second_marker)
+                .await;
+            let first_path = instruction_file(&host_root, first);
+            let second_path = instruction_file(&host_root, second);
+            assert_eq!(
+                std::fs::read_to_string(&first_path).expect("first file"),
+                first_marker
+            );
+            assert_eq!(
+                std::fs::read_to_string(&second_path).expect("second file"),
+                second_marker
+            );
+            let configs = dumped_configs(&dump_dir);
+            assert_eq!(configs.len(), 2);
+            let mut configured: Vec<String> = configs
+                .iter()
+                .map(|config| {
+                    let entries = config["instructions"]
+                        .as_array()
+                        .expect("instructions array");
+                    assert_eq!(entries.len(), 1);
+                    entries[0].as_str().expect("path string").to_owned()
+                })
+                .collect();
+            configured.sort();
+            let mut expected = vec![
+                first_path.to_string_lossy().into_owned(),
+                second_path.to_string_lossy().into_owned(),
+            ];
+            expected.sort();
+            assert_eq!(configured, expected);
+            client.prompt(first, RunId::new(), "crash").await;
+            client
+                .wait_for_last(|body| matches!(body, EventBody::SessionEnded { .. }))
+                .await;
+            assert!(!first_path.exists());
+            client.prompt(second, RunId::new(), "crash").await;
+            client
+                .wait_for_last(|body| matches!(body, EventBody::SessionEnded { .. }))
+                .await;
+            assert!(!second_path.exists());
+            client.finish().await;
+        })
+        .await
+        .expect("test timed out");
+        let _ = std::fs::remove_dir_all(&host_root);
+        let _ = std::fs::remove_dir_all(&dump_dir);
+    }
+
+    #[tokio::test]
+    async fn instruction_marker_never_appears_in_logs_events_or_errors() {
+        let logs = capture_logs();
+        let host_root = temp_dir("logs-root");
+        let dump_dir = temp_dir("logs-dump");
+        let Some(host) = fake_host_with_dump(&host_root, &dump_dir) else {
+            return;
+        };
+        let marker = "log-secrecy-instruction-marker-188";
+        tokio::time::timeout(TEST_TIMEOUT, async {
+            let mut client = SessionClient::new(host);
+            let session_id = SessionId::new();
+            client
+                .start_session_with_instructions(session_id, "test-model", marker)
+                .await;
+            client.prompt(session_id, RunId::new(), "crash").await;
+            client
+                .wait_for_last(|body| matches!(body, EventBody::SessionEnded { .. }))
+                .await;
+            let events = format!("{:?}", client.collected);
+            assert!(!events.contains(marker));
+            client.finish().await;
+        })
+        .await
+        .expect("test timed out");
+        let captured = String::from_utf8(
+            logs.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone(),
+        )
+        .expect("logs utf-8");
+        assert!(
+            captured.contains("session instructions written"),
+            "expected instruction log line: {captured}"
+        );
+        assert!(!captured.contains(marker));
+        let _ = std::fs::remove_dir_all(&host_root);
+        let _ = std::fs::remove_dir_all(&dump_dir);
     }
 }

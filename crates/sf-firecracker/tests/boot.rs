@@ -1030,6 +1030,7 @@ async fn assert_agent_starts_session(
         gateway_token: "test-token".into(),
         gateway_api: sf_proto::GatewayApi::default(),
         cwd: cwd.into(),
+        instructions: "always verify changes before finishing.".into(),
     })
     .await
     .expect("send session start");

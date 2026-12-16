@@ -2157,6 +2157,7 @@ mod tests {
                     gateway_token: "token".to_owned(),
                     gateway_api: sf_proto::GatewayApi::default(),
                     cwd: "/workspace".to_owned(),
+                    instructions: "node-link-instructions-188".to_owned(),
                 },
             });
             loop {
@@ -2183,6 +2184,7 @@ mod tests {
                     gateway_token: "token".to_owned(),
                     gateway_api: sf_proto::GatewayApi::default(),
                     cwd: "/workspace".to_owned(),
+                    instructions: "node-link-instructions-188".to_owned(),
                 }
             );
             control.send(ControlMessage::Command {
@@ -2285,6 +2287,7 @@ mod tests {
                     gateway_token: "token".to_owned(),
                     gateway_api: sf_proto::GatewayApi::default(),
                     cwd: "/workspace".to_owned(),
+                    instructions: String::new(),
                 },
             });
             let mut saw_result = false;
