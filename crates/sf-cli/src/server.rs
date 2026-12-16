@@ -60,6 +60,9 @@ pub struct RunArgs {
     /// Weakest isolation a session's computer may have
     #[arg(long, env = "SF_MIN_ISOLATION", value_enum, default_value = "micro-vm")]
     min_isolation: Isolation,
+    /// Directory containing the built web UI to serve
+    #[arg(long, env = "SF_WEB_DIR")]
+    web_dir: Option<PathBuf>,
 }
 
 /// Isolation levels accepted on the command line.
@@ -236,6 +239,7 @@ pub async fn run(command: ServerCommand) -> anyhow::Result<()> {
                 node_loss_grace: Duration::from_secs(60),
                 default_min_isolation: args.min_isolation.into(),
                 workspace_dir: "/workspace".to_owned(),
+                web_dir: args.web_dir,
             };
             let listen = config.listen;
             let server = app::build(config).await.context("failed to start")?;

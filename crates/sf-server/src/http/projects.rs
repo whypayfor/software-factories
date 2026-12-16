@@ -1,0 +1,179 @@
+//! Project HTTP handlers.
+
+use axum::{Json, extract::State};
+use serde::Serialize;
+use sf_core::{authz::Permission, ids::ProjectId};
+
+use super::{AppState, auth::Auth, error::ApiError};
+
+#[derive(Serialize)]
+pub(super) struct ProjectResponse {
+    id: ProjectId,
+    slug: String,
+    name: String,
+}
+
+#[derive(Serialize)]
+pub(super) struct ProjectsResponse {
+    projects: Vec<ProjectResponse>,
+}
+
+/// Lists projects in the caller's org the caller may view sessions in.
+pub(super) async fn list(
+    State(state): State<AppState>,
+    auth: Auth,
+) -> Result<Json<ProjectsResponse>, ApiError> {
+    let org = auth.0.org.ok_or(ApiError::NotFound)?;
+    let projects = state.tenancy.list_projects(org).await?;
+    let projects = projects
+        .into_iter()
+        .filter(|project| {
+            auth.0.can(Permission::SessionsViewOwn, Some(project.id))
+                || auth.0.can(Permission::SessionsViewAll, Some(project.id))
+        })
+        .map(|project| ProjectResponse {
+            id: project.id,
+            slug: project.slug,
+            name: project.name,
+        })
+        .collect();
+    Ok(Json(ProjectsResponse { projects }))
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::http::StatusCode;
+    use serde_json::json;
+    use sf_core::authz::{BuiltinRole, Principal};
+    use sf_db::ApiKeys;
+
+    use crate::http::test_support::{send_json, test_env};
+
+    #[tokio::test]
+    async fn list_projects_returns_permitted_projects_ordered_by_slug() {
+        let Some(env) = test_env().await else { return };
+        let api = env
+            .state
+            .tenancy
+            .create_project(env.org, "api", "API")
+            .await
+            .expect("creates api project");
+
+        let (status, body) = send_json(
+            &env.state,
+            "GET",
+            "/v1/projects",
+            Some(&env.owner_key),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            body,
+            json!({
+                "projects": [
+                    {"id": api.id.to_string(), "slug": "api", "name": "API"},
+                    {"id": env.project.to_string(), "slug": "web", "name": "Web"},
+                ]
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn list_projects_requires_auth_and_filters_by_project_permission() {
+        let Some(env) = test_env().await else { return };
+        env.state
+            .tenancy
+            .create_project(env.org, "api", "API")
+            .await
+            .expect("creates api project");
+        let limited = env
+            .state
+            .tenancy
+            .create_user("limited@example.com", "Limited", false)
+            .await
+            .expect("creates limited user");
+        env.state
+            .tenancy
+            .bind_role(
+                env.org,
+                Some(env.project),
+                Principal::User(limited.id),
+                BuiltinRole::Member,
+            )
+            .await
+            .expect("binds project role");
+        let (_, limited_key) = ApiKeys::new(env.db.clone())
+            .create(env.org, Principal::User(limited.id), "limited", None, None)
+            .await
+            .expect("creates limited key");
+
+        let (status, _) = send_json(&env.state, "GET", "/v1/projects", None, None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        let (status, body) =
+            send_json(&env.state, "GET", "/v1/projects", Some(&limited_key), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            body,
+            json!({
+                "projects": [
+                    {"id": env.project.to_string(), "slug": "web", "name": "Web"},
+                ]
+            })
+        );
+
+        let (status, body) = send_json(
+            &env.state,
+            "GET",
+            "/v1/projects",
+            Some(&env.other_org_key),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            body,
+            json!({
+                "projects": [
+                    {"id": env.other_project.to_string(), "slug": "secret", "name": "Secret"},
+                ]
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn list_projects_excludes_projects_without_session_view_permission() {
+        let Some(env) = test_env().await else { return };
+        let no_sessions = env
+            .state
+            .tenancy
+            .create_user("nosessions@example.com", "No Sessions", false)
+            .await
+            .expect("creates user");
+        env.state
+            .tenancy
+            .bind_role(
+                env.org,
+                None,
+                Principal::User(no_sessions.id),
+                BuiltinRole::Owner,
+            )
+            .await
+            .expect("binds owner");
+        let (_, key) = ApiKeys::new(env.db.clone())
+            .create(
+                env.org,
+                Principal::User(no_sessions.id),
+                "members-only",
+                Some(vec![sf_core::authz::Permission::MembersView]),
+                None,
+            )
+            .await
+            .expect("creates scoped key");
+
+        let (status, body) = send_json(&env.state, "GET", "/v1/projects", Some(&key), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, json!({"projects": []}));
+    }
+}
