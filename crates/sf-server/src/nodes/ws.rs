@@ -232,6 +232,12 @@ async fn handle_socket(socket: WebSocket, hub: NodeHub) {
                     NodeMessage::SessionLive { session_id, event } => {
                         events.session_live(node_id, session_id, event).await;
                     }
+                    NodeMessage::SessionFailed {
+                        session_id,
+                        message,
+                    } => {
+                        events.session_failed(node_id, session_id, message).await;
+                    }
                     NodeMessage::TunnelClosed { tunnel_id, error } => {
                         hub.tunnel_closed(node_id, connection_id, tunnel_id, error);
                     }
@@ -383,6 +389,7 @@ mod tests {
     struct RecordingEvents {
         computer_states: Mutex<Vec<(NodeId, ComputerReport)>>,
         session_events: Mutex<Vec<RecordedSessionEvents>>,
+        session_failures: Mutex<Vec<(NodeId, SessionId, String)>>,
         offline: Mutex<Vec<NodeId>>,
         ack: Mutex<Option<u64>>,
     }
@@ -405,6 +412,13 @@ mod tests {
 
         fn recorded_session_events(&self) -> Vec<RecordedSessionEvents> {
             self.session_events
+                .lock()
+                .expect("lock is not poisoned")
+                .clone()
+        }
+
+        fn recorded_session_failures(&self) -> Vec<(NodeId, SessionId, String)> {
+            self.session_failures
                 .lock()
                 .expect("lock is not poisoned")
                 .clone()
@@ -435,6 +449,13 @@ mod tests {
         }
 
         async fn session_live(&self, _node: NodeId, _session: SessionId, _event: NewSessionEvent) {}
+
+        async fn session_failed(&self, node: NodeId, session: SessionId, message: String) {
+            self.session_failures
+                .lock()
+                .expect("lock is not poisoned")
+                .push((node, session, message));
+        }
 
         async fn node_offline(&self, node: NodeId) {
             self.offline
@@ -1001,6 +1022,27 @@ mod tests {
         assert_eq!(recorded[0].1, session_id);
         assert_eq!(recorded[0].2, 1);
         assert_eq!(recorded[0].3, events);
+    }
+
+    #[tokio::test]
+    async fn session_failed_reaches_handler() {
+        let env = start_env(30).await;
+        add_valid_token(&env);
+        let (mut client, node_id, _secret) = join(&env, "join-token").await;
+        let session_id = SessionId::new();
+        send_node(
+            &mut client,
+            &NodeMessage::SessionFailed {
+                session_id,
+                message: "failed to spawn agent".to_owned(),
+            },
+        )
+        .await;
+        wait_for(|| !env.events.recorded_session_failures().is_empty()).await;
+        assert_eq!(
+            env.events.recorded_session_failures(),
+            vec![(node_id, session_id, "failed to spawn agent".to_owned())]
+        );
     }
 
     #[tokio::test]

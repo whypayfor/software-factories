@@ -111,6 +111,14 @@ pub enum NodeMessage {
         /// The event.
         event: NewSessionEvent,
     },
+    /// A session-level request failed in the guest. See
+    /// `GuestResponse::SessionError`.
+    SessionFailed {
+        /// The session.
+        session_id: SessionId,
+        /// Human-readable cause.
+        message: String,
+    },
     /// A tunnel was closed by the node side.
     TunnelClosed {
         /// The tunnel.

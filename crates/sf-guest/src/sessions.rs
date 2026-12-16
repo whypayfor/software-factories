@@ -17,6 +17,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::{
     acp::{AcpClient, AcpConnection, AcpError, AgentIncoming},
     config::{AgentImage, COMPUTER_ENV_PATH, ImageDefaults, RunUser, load_computer_env, merge_env},
+    exec::ensure_working_dir,
     launch::{agent_command, rewrite_gateway_url},
     server::{Outbox, WeakOutbox},
     tool::ToolCallState,
@@ -347,6 +348,7 @@ impl SessionHost {
         } else {
             request.cwd.clone()
         };
+        ensure_working_dir(&cwd, self.defaults.user)?;
         let connection = AcpConnection::spawn(&command, &cwd, self.defaults.user)
             .map_err(|error| error.to_string())?;
         let client = connection.client();

@@ -921,6 +921,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn exec_and_terminal_create_missing_working_directory() {
+        tokio::time::timeout(TEST_TIMEOUT, async {
+            let (mut node, server) = start_guest();
+            let counter = TEST_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let base = std::env::temp_dir()
+                .join(format!("sf-guest-workdir-{}-{counter}", std::process::id()));
+            let exec_dir = base.join("exec").join("nested");
+            let exec_text = exec_dir.to_str().expect("exec path is utf-8").to_string();
+            node.send(&GuestRequest::Exec {
+                stream_id: 2,
+                argv: vec!["sh".into(), "-c".into(), "pwd".into()],
+                env: BTreeMap::new(),
+                cwd: Some(exec_text.clone()),
+                pty: None,
+            })
+            .await
+            .expect("send exec");
+            let result = wait_for_exit(&mut node, 2).await;
+            assert_eq!(result.code, 0);
+            assert_eq!(
+                String::from_utf8(result.stdout)
+                    .expect("stdout is utf-8")
+                    .trim(),
+                exec_text
+            );
+            assert!(exec_dir.is_dir());
+
+            let terminal_dir = base.join("terminal").join("nested");
+            let terminal_text = terminal_dir
+                .to_str()
+                .expect("terminal path is utf-8")
+                .to_string();
+            node.send(&GuestRequest::Exec {
+                stream_id: 4,
+                argv: vec!["sh".into(), "-c".into(), "pwd".into()],
+                env: BTreeMap::new(),
+                cwd: Some(terminal_text),
+                pty: Some(TerminalSize { cols: 80, rows: 24 }),
+            })
+            .await
+            .expect("send pty exec");
+            let result = wait_for_exit(&mut node, 4).await;
+            assert_eq!(result.code, 0);
+            assert!(terminal_dir.is_dir());
+            assert!(
+                String::from_utf8_lossy(&result.stdout).contains("nested"),
+                "unexpected terminal output: {}",
+                String::from_utf8_lossy(&result.stdout)
+            );
+
+            let _ = tokio::fs::remove_dir_all(&base).await;
+            finish_guest(node, server).await;
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[tokio::test]
     async fn exec_with_pty_reports_a_terminal_path() {
         tokio::time::timeout(TEST_TIMEOUT, async {
             let (mut node, server) = start_guest();
@@ -1189,6 +1247,53 @@ mod tests {
                 recv_message(&mut node).await,
                 GuestResponse::Hello { .. }
             ));
+            finish_guest(node, server).await;
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[tokio::test]
+    async fn session_start_with_uncreatable_working_directory_reports_the_directory() {
+        tokio::time::timeout(TEST_TIMEOUT, async {
+            let (mut node, server) = start_guest();
+            let counter = TEST_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let base = std::env::temp_dir()
+                .join(format!("sf-guest-blocked-{}-{counter}", std::process::id()));
+            tokio::fs::create_dir_all(&base).await.expect("create base");
+            let blocker = base.join("blocker");
+            tokio::fs::write(&blocker, b"not a directory")
+                .await
+                .expect("write blocker");
+            let target = blocker.join("work");
+            let target_text = target.to_str().expect("target path is utf-8").to_string();
+            let session_id = SessionId::new();
+            node.send(&GuestRequest::SessionStart {
+                session_id,
+                agent: "opencode".into(),
+                model: "test-model".into(),
+                gateway_url: "http://127.0.0.1:8080".into(),
+                gateway_token: "token".into(),
+                gateway_api: sf_proto::GatewayApi::default(),
+                cwd: target_text.clone(),
+            })
+            .await
+            .expect("send session start");
+            match recv_message(&mut node).await {
+                GuestResponse::SessionError {
+                    session_id: id,
+                    message,
+                } => {
+                    assert_eq!(id, session_id);
+                    assert!(message.contains(&target_text), "message was {message:?}");
+                    assert!(
+                        !message.contains("failed to spawn"),
+                        "message was {message:?}"
+                    );
+                }
+                other => panic!("expected session error, got {other:?}"),
+            }
+            let _ = tokio::fs::remove_dir_all(&base).await;
             finish_guest(node, server).await;
         })
         .await

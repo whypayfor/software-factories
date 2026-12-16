@@ -45,6 +45,9 @@ pub trait NodeEvents: Send + Sync + 'static {
     /// stored and needs no acknowledgement.
     async fn session_live(&self, node: NodeId, session: SessionId, event: NewSessionEvent);
 
+    /// A node relayed a session-level request failure from the guest.
+    async fn session_failed(&self, _node: NodeId, _session: SessionId, _message: String) {}
+
     /// A node's link closed.
     async fn node_offline(&self, node: NodeId);
 

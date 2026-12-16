@@ -1,6 +1,6 @@
 //! Implementations of the `sf` client commands.
 
-use std::{io::Write, path::Path};
+use std::{io::Write, path::Path, time::Duration};
 
 use futures::StreamExt;
 use serde::Serialize;
@@ -21,6 +21,9 @@ use crate::{
     exec::{self, ExecError, TunnelEnd},
     render::Renderer,
 };
+
+const STARTING_REPORT_DELAY: Duration = Duration::from_secs(60);
+const STARTING_REPORT_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Errors from running a CLI command.
 #[derive(Debug, thiserror::Error)]
@@ -131,16 +134,33 @@ pub async fn run(
     let mut renderer = Renderer::new(options.color, options.verbose);
     let stream = client.stream_events(session.id, 0);
     futures::pin_mut!(stream);
+    let mut progress = starting_progress();
+    let mut saw_event = false;
+    let mut failure = None;
     let mut cancel_sent = false;
     let mut ctrl_c = Box::pin(tokio::signal::ctrl_c());
     let exit_code = loop {
         tokio::select! {
+            _ = progress.tick() => {
+                if !saw_event {
+                    report_still_starting(client, session.id, err).await?;
+                }
+            }
             item = stream.next() => {
-                let Some(item) = item else { break 2; };
+                let Some(item) = item else {
+                    failure.get_or_insert_with(|| {
+                        "session stream ended before the run completed".to_owned()
+                    });
+                    break 2;
+                };
                 match item? {
                     StreamItem::Event(event) => {
+                        saw_event = true;
                         renderer.render(&event, out)?;
                         out.flush()?;
+                        if let Some(reason) = failure_reason(&event.body) {
+                            failure = Some(reason);
+                        }
                         if let Some(code) = run_exit_code(&event.body) {
                             break code;
                         }
@@ -167,9 +187,59 @@ pub async fn run(
             }
         }
     };
+    if exit_code != 0
+        && let Some(reason) = failure
+    {
+        writeln!(err, "{reason}")?;
+    }
     renderer.write_cost_summary(err)?;
     writeln!(err, "{}", session.id)?;
     Ok(exit_code)
+}
+
+fn failure_reason(body: &EventBody) -> Option<String> {
+    match body {
+        EventBody::RunFailed { error } => Some(error.clone()),
+        EventBody::SessionEnded { status, reason } => Some(
+            reason
+                .clone()
+                .unwrap_or_else(|| format!("session ended: {}", session_status(*status))),
+        ),
+        _ => None,
+    }
+}
+
+fn starting_progress() -> tokio::time::Interval {
+    tokio::time::interval_at(
+        tokio::time::Instant::now() + STARTING_REPORT_DELAY,
+        STARTING_REPORT_INTERVAL,
+    )
+}
+
+async fn report_still_starting(
+    client: &Client,
+    session: SessionId,
+    err: &mut impl Write,
+) -> Result<(), CommandError> {
+    let Ok(current) = client.get_session(session).await else {
+        return Ok(());
+    };
+    if current.status != SessionStatus::Starting {
+        return Ok(());
+    }
+    let computer_state = match current.computer_id {
+        Some(computer_id) => match client.get_computer(computer_id).await {
+            Ok(computer) => computer.state,
+            Err(_) => "unknown".to_owned(),
+        },
+        None => "none".to_owned(),
+    };
+    writeln!(
+        err,
+        "still starting: no agent event yet; computer state {computer_state}"
+    )?;
+    err.flush()?;
+    Ok(())
 }
 
 /// Maps a terminal run event to the `sf run` exit code, if it ends the run.
@@ -291,18 +361,43 @@ pub async fn sessions_prompt(
     let mut renderer = Renderer::new(color, verbose);
     let stream = client.stream_events(session, before.last_seq);
     futures::pin_mut!(stream);
-    let mut exit_code = 0;
-    while let Some(item) = stream.next().await {
-        match item? {
-            StreamItem::Event(event) => {
-                renderer.render(&event, out)?;
-                out.flush()?;
-                if let Some(code) = run_exit_code(&event.body) {
-                    exit_code = code;
-                    break;
+    let mut progress = starting_progress();
+    let mut saw_event = false;
+    let mut failure = None;
+    let exit_code = loop {
+        tokio::select! {
+            _ = progress.tick() => {
+                if !saw_event {
+                    report_still_starting(client, session, err).await?;
+                }
+            }
+            item = stream.next() => {
+                let Some(item) = item else {
+                    failure.get_or_insert_with(|| {
+                        "session stream ended before the run completed".to_owned()
+                    });
+                    break 2;
+                };
+                match item? {
+                    StreamItem::Event(event) => {
+                        saw_event = true;
+                        renderer.render(&event, out)?;
+                        out.flush()?;
+                        if let Some(reason) = failure_reason(&event.body) {
+                            failure = Some(reason);
+                        }
+                        if let Some(code) = run_exit_code(&event.body) {
+                            break code;
+                        }
+                    }
                 }
             }
         }
+    };
+    if exit_code != 0
+        && let Some(reason) = failure
+    {
+        writeln!(err, "{reason}")?;
     }
     renderer.write_cost_summary(err)?;
     Ok(exit_code)
@@ -1226,6 +1321,111 @@ mod tests {
         assert_eq!(
             String::from_utf8(err).expect("utf8"),
             format!("{session_id}\n")
+        );
+    }
+
+    #[tokio::test]
+    async fn run_prints_reason_and_exits_two_when_session_ends_failed() {
+        let session_id = SessionId::new();
+        let events = [event(
+            1,
+            session_id,
+            EventBody::SessionEnded {
+                status: SessionStatus::Failed,
+                reason: Some("agent failed to start".to_owned()),
+            },
+        )];
+        let sse_body: String = events.iter().map(|event| sse(event, true)).collect();
+        let (base, _) = start_mock(move |request| {
+            if request.method == "POST" && request.path == "/v1/projects/web/sessions" {
+                MockReply::json(201, session_json(session_id))
+            } else {
+                MockReply::sse(vec![sse_body.clone()])
+            }
+        })
+        .await;
+        let client = Client::new(base, "key");
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run(
+            &client,
+            RunOptions {
+                project: "web",
+                model: "m",
+                title: None,
+                detach: false,
+                keep: false,
+                max_cost_micros: None,
+                computer_id: None,
+                cwd: None,
+                prompt: "p",
+                color: false,
+                verbose: false,
+            },
+            &mut out,
+            &mut err,
+        )
+        .await
+        .expect("run");
+        assert_eq!(code, 2);
+        let stderr = String::from_utf8(err).expect("utf8");
+        assert!(
+            stderr.contains("agent failed to start"),
+            "stderr was {stderr:?}"
+        );
+        assert_eq!(
+            String::from_utf8(out).expect("utf8"),
+            "session ended: failed: agent failed to start\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn sessions_prompt_prints_reason_and_exits_two_when_session_ends_failed() {
+        let session_id = SessionId::new();
+        let events = [event(
+            1,
+            session_id,
+            EventBody::SessionEnded {
+                status: SessionStatus::Failed,
+                reason: Some("agent failed to start".to_owned()),
+            },
+        )];
+        let sse_body: String = events.iter().map(|event| sse(event, true)).collect();
+        let (base, _) = start_mock(move |request| {
+            if request.method == "GET"
+                && request.path == format!("/v1/sessions/{session_id}/events")
+            {
+                MockReply::json(200, json!({"events": [], "last_seq": 0}))
+            } else if request.method == "POST"
+                && request.path == format!("/v1/sessions/{session_id}/prompts")
+            {
+                MockReply::json(202, json!({"run_id": RunId::new().to_string()}))
+            } else if request.method == "GET"
+                && request.path == format!("/v1/sessions/{session_id}/events/stream")
+            {
+                MockReply::sse(vec![sse_body.clone()])
+            } else {
+                MockReply::empty(404)
+            }
+        })
+        .await;
+        let client = Client::new(base, "key");
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = sessions_prompt(
+            &client, session_id, "hello", false, false, &mut out, &mut err,
+        )
+        .await
+        .expect("prompt");
+        assert_eq!(code, 2);
+        let stderr = String::from_utf8(err).expect("utf8");
+        assert!(
+            stderr.contains("agent failed to start"),
+            "stderr was {stderr:?}"
+        );
+        assert_eq!(
+            String::from_utf8(out).expect("utf8"),
+            "session ended: failed: agent failed to start\n"
         );
     }
 

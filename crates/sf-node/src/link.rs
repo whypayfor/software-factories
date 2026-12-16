@@ -67,7 +67,10 @@ pub(crate) fn guest_update_to_message(update: GuestUpdate) -> Option<NodeMessage
                 error = %message,
                 "guest reported a session error"
             );
-            None
+            Some(NodeMessage::SessionFailed {
+                session_id,
+                message,
+            })
         }
     }
 }

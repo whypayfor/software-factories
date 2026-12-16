@@ -997,6 +997,22 @@ mod tests {
         .expect("test timed out");
     }
 
+    #[test]
+    fn guest_session_error_becomes_session_failed_node_message() {
+        let session_id = SessionId::new();
+        let message = guest_update_to_message(GuestUpdate::SessionError {
+            session_id,
+            message: "failed to spawn opencode".to_owned(),
+        });
+        assert_eq!(
+            message,
+            Some(NodeMessage::SessionFailed {
+                session_id,
+                message: "failed to spawn opencode".to_owned(),
+            })
+        );
+    }
+
     #[tokio::test]
     async fn stream_ids_are_not_reused_on_the_same_link() {
         tokio::time::timeout(TEST_TIMEOUT, async {
