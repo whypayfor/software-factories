@@ -1,0 +1,84 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&display=swap" rel="stylesheet">
+<style>
+  .opt { margin: 0 0 14px; }
+  .opt h3 { font: 600 13px var(--font-sans); margin: 0 0 2px; color: var(--foreground); }
+  .opt h3 b { display: inline-block; min-width: 20px; height: 20px; line-height: 20px; text-align: center; border-radius: 4px; background: #b3262b; color: #fff4f1; font-size: 12px; margin-right: 6px; }
+  .opt p { font: 12px/1.4 var(--font-sans); margin: 0 0 7px; color: var(--muted-foreground); }
+  .f { --sans: "Geist", ui-sans-serif, system-ui, sans-serif; --mono: "Geist Mono", ui-monospace, Menlo, monospace;
+       --bg:#0d0b0a; --side:#090807; --panel:#161413; --panel2:#1d1a18; --line:#2e2c2b; --fg:#f3efec; --mut:#8a8380; --ok:#6fab78; --warn:#e2a336; --acc:#b3262b; --accfg:#fff4f1;
+       height: 252px; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; background: var(--bg); color: var(--fg); font: 11px/1.45 var(--sans); display: flex; flex-direction: column; }
+  .f * { box-sizing: border-box; }
+  .lab { font: 500 9px var(--mono); letter-spacing: .09em; text-transform: uppercase; color: var(--mut); }
+  .mut { color: var(--mut); } .mono { font-family: var(--mono); font-size: 10.5px; }
+  .top { flex: none; display: flex; align-items: center; gap: 9px; padding: 7px 12px; border-bottom: 1px solid var(--line); }
+  .top .t { font: 500 13px var(--sans); letter-spacing: -.02em; }
+  .who { display: flex; } .who i { width: 14px; height: 14px; border-radius: 50%; background: var(--panel2); border: 1px solid var(--bg); margin-left: -4px; font: 500 8px/13px var(--mono); text-align: center; font-style: normal; }
+  .sp { flex: 1; }
+  .body { flex: 1; display: flex; min-height: 0; }
+  .col { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+  .col > * { flex: none; }
+  .bl { border-left: 1px solid var(--line); } .bb { border-bottom: 1px solid var(--line); }
+  .pad { padding: 9px 12px; gap: 6px; }
+  .msg { max-width: 94%; }
+  .msg b { font-weight: 500; }
+  .msg.u { align-self: flex-end; background: var(--panel2); padding: 3px 8px; border-radius: 5px; }
+  .composer { margin-top: auto !important; border: 1px solid var(--line); border-radius: 5px; padding: 5px 8px; color: var(--mut); background: var(--panel); display: flex; }
+  .composer span:last-child { margin-left: auto; color: var(--acc); }
+  .tabs { display: flex; gap: 13px; padding: 7px 12px 0; border-bottom: 1px solid var(--line); }
+  .tabs span { padding-bottom: 5px; color: var(--mut); }
+  .tabs .on { color: var(--fg); border-bottom: 2px solid var(--acc); }
+  .tabs em { font: 500 9px var(--mono); font-style: normal; background: var(--acc); color: var(--accfg); padding: 0 4px; border-radius: 2px; margin-left: 3px; }
+  .ag { display: grid; grid-template-columns: 16px 1fr auto; gap: 1px 7px; align-items: center; padding: 3px 0; }
+  .ag canvas.av { width: 16px; height: 16px; image-rendering: pixelated; border-radius: 2px; grid-row: span 2; }
+  .ag .st { font: 9.5px var(--mono); color: var(--mut); }
+  .ag .st.w { color: var(--warn); }
+  .bar { height: 4px; background: var(--panel2); overflow: hidden; grid-column: 2 / 4; }
+  .bar canvas { width: 100%; height: 100%; image-rendering: pixelated; display: block; }
+  .btn { border-radius: 3px; padding: 1px 8px; font: 500 10px var(--sans); background: var(--acc); color: var(--accfg); white-space: nowrap; }
+  .btn.g { background: transparent; color: var(--fg); border: 1px solid var(--line); }
+  .card { border: 1px solid var(--line); border-radius: 4px; background: var(--panel); padding: 5px 8px; }
+  .kan { flex: 1; display: flex; gap: 8px; padding: 9px 12px; min-width: 0; }
+  .kan > div { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 5px; }
+  .strip { flex: none; display: flex; gap: 14px; align-items: center; padding: 6px 12px; border-bottom: 1px solid var(--line); background: var(--panel); }
+  .ev { display: flex; gap: 8px; padding: 2px 0; }
+  .ev .tm { font: 9.5px var(--mono); color: var(--mut); width: 34px; flex: none; }
+  .stat { flex: 1; border: 1px solid var(--line); border-radius: 4px; padding: 6px 9px; background: var(--panel); }
+  .stat b { display: block; font: 500 17px var(--sans); letter-spacing: -.03em; }
+  .li { display: flex; gap: 8px; align-items: center; padding: 3px 6px; border-radius: 4px; }
+  .li.on { background: var(--panel2); }
+  .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--ok); flex: none; } .dot.w { background: var(--warn); } .dot.i { background: var(--mut); }
+  .it { display: flex; gap: 9px; align-items: center; padding: 5px 12px; border-bottom: 1px solid var(--line); }
+  .it.on { background: var(--panel2); }
+  .it .k { font: 500 9px var(--mono); letter-spacing: .06em; text-transform: uppercase; width: 58px; flex: none; }
+  .it .k.a { color: var(--warn); } .it .k.q { color: #6c9bd1; } .it .k.d { color: var(--ok); } .it .k.fl { color: #e5645f; } .it .k.m { color: var(--mut); }
+  .it .src { color: var(--mut); font: 10px var(--mono); white-space: nowrap; }
+  .it .tx { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .sec { padding: 6px 12px 3px; }
+  .big { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 9px; padding: 14px; text-align: center; }
+  .big .q { font: 500 16px var(--sans); letter-spacing: -.03em; }
+  .pop { position: absolute; left: 150px; top: 34px; width: 300px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); box-shadow: 0 12px 30px -10px #000; }
+  kbd { font: 9.5px var(--mono); border: 1px solid var(--line); border-radius: 3px; padding: 0 4px; color: var(--mut); }
+  .sb { width: 122px; flex: none; border-right: 1px solid var(--line); background: var(--side); padding: 8px 6px; display: flex; flex-direction: column; gap: 1px; }
+  .sb > * { flex: none; } .sb .g { flex: 1; }
+  .nv { padding: 2px 7px; border-radius: 4px; white-space: nowrap; }
+  .nv.on { background: var(--panel2); } .nv.m { color: var(--mut); }
+  .sub { width: 132px; flex: none; border-right: 1px solid var(--line); padding: 8px 6px; display: flex; flex-direction: column; gap: 1px; }
+  .sub > * { flex: none; }
+  .pg { flex: 1; min-width: 0; padding: 10px 14px; display: flex; flex-direction: column; gap: 6px; }
+  .pg > * { flex: none; }
+  .h2 { font: 500 15px var(--sans); letter-spacing: -.03em; }
+  .rw { display: flex; gap: 8px; align-items: center; padding: 4px 8px; border: 1px solid var(--line); border-radius: 4px; background: var(--panel); }
+  .rw span:last-child { margin-left: auto; color: var(--mut); font: 10px var(--mono); }
+  .cards { display: grid; grid-template-columns: repeat(3, 1fr); gap: 7px; }
+  .cd { border: 1px solid var(--line); border-radius: 5px; background: var(--panel); padding: 7px 9px; }
+  .cd b { display: block; font-weight: 500; }
+  .tb { display: flex; gap: 12px; border-bottom: 1px solid var(--line); padding-bottom: 5px; }
+  .tb span { color: var(--mut); } .tb .on { color: var(--fg); box-shadow: 0 6px 0 -4px var(--acc); }
+</style>
+</head>
+<body><div id="root"><div class="opt"><h3><b>A</b>Settings section with its own side list</h3><p>Settings opens inside the app. A second column lists the pages, grouped into You and Organisation; the app sidebar stays.</p><div class="f"><div class="body"><div class="sb"><b style="font-weight:600;padding:0 7px 4px">Factories</b><div class="nv">Inbox</div><div class="nv">Goals</div><div class="nv">Chats</div><div class="g"></div><div class="nv m">Computers</div><div class="nv m">Minions</div><div class="nv on">Settings</div></div><div class="sub"><span class="lab" style="margin:6px 7px 2px">You</span><div class="nv">Appearance</div><div class="nv">API keys</div><span class="lab" style="margin:6px 7px 2px">Organisation</span><div class="nv on">Members</div><div class="nv">Teams</div><div class="nv">Roles</div><div class="nv">Model providers</div><div class="nv">Budgets</div><div class="nv">Audit log</div></div><div class="pg"><div class="h2">Members</div><div class="rw"><span>ana@acme.dev</span><span>Owner</span></div><div class="rw"><span>luis@acme.dev</span><span>Member · team: platform</span></div><div class="rw"><span>invite pending: sam@acme.dev</span><span>Viewer</span></div></div></div></div></div><div class="opt"><h3><b>B</b>Full-page settings</h3><p>Settings replaces the app sidebar with its own navigation and a way back, like GitHub or Linear. More room for wide tables such as the audit log. My recommendation.</p><div class="f"><div class="body"><div class="sub" style="width:150px;background:var(--side)"><div class="nv m">← Back to Factories</div><span class="lab" style="margin:6px 7px 2px">You</span><div class="nv">Appearance</div><div class="nv">API keys</div><span class="lab" style="margin:6px 7px 2px">Organisation</span><div class="nv on">Members</div><div class="nv">Teams</div><div class="nv">Roles</div><div class="nv">Model providers</div><div class="nv">Budgets</div><div class="nv">Audit log</div><span class="lab" style="margin:6px 7px 2px">Instance</span><div class="nv">Nodes and pools</div></div><div class="pg"><div class="h2">Members</div><div class="rw"><span>ana@acme.dev</span><span>Owner</span></div><div class="rw"><span>luis@acme.dev</span><span>Member · team: platform</span></div><div class="rw"><span>invite pending: sam@acme.dev</span><span>Viewer</span></div></div></div></div></div><div class="opt"><h3><b>C</b>Tabs across the top</h3><p>One Settings page with a tab strip. Simple, but eight or more tabs get cramped and there is nowhere to group them.</p><div class="f"><div class="body"><div class="sb"><b style="font-weight:600;padding:0 7px 4px">Factories</b><div class="nv">Inbox</div><div class="nv">Goals</div><div class="nv">Chats</div><div class="g"></div><div class="nv m">Computers</div><div class="nv m">Minions</div><div class="nv on">Settings</div></div><div class="pg"><div class="tb"><span>Appearance</span><span>API keys</span><span class="on">Members</span><span>Teams</span><span>Roles</span><span>Providers</span><span>Budgets</span><span>Audit</span></div><div class="h2">Members</div><div class="rw"><span>ana@acme.dev</span><span>Owner</span></div><div class="rw"><span>luis@acme.dev</span><span>Member · team: platform</span></div><div class="rw"><span>invite pending: sam@acme.dev</span><span>Viewer</span></div></div></div></div></div><div class="opt"><h3><b>D</b>Two entries: Settings and Admin</h3><p>Personal preferences under Settings; everything about the organisation under a separate Admin entry that only admins see.</p><div class="f"><div class="body"><div class="sb"><b style="font-weight:600;padding:0 7px 4px">Factories</b><div class="nv">Inbox</div><div class="nv">Goals</div><div class="nv">Chats</div><div class="g"></div><div class="nv m">Computers</div><div class="nv m">Minions</div><div class="nv m">Settings</div><div class="nv on">Admin</div></div><div class="sub"><span class="lab" style="margin:6px 7px 2px">Organisation</span><div class="nv on">Members</div><div class="nv">Teams</div><div class="nv">Roles</div><div class="nv">Model providers</div><div class="nv">Budgets</div><div class="nv">Audit log</div></div><div class="pg"><div class="h2">Members</div><div class="rw"><span>ana@acme.dev</span><span>Owner</span></div><div class="rw"><span>luis@acme.dev</span><span>Member · team: platform</span></div><div class="rw"><span>invite pending: sam@acme.dev</span><span>Viewer</span></div></div></div></div></div><div class="opt"><h3><b>E</b>A landing page of cards</h3><p>Settings opens on a grid of cards, each with a one-line summary of its current state; clicking one opens that page.</p><div class="f"><div class="body"><div class="sb"><b style="font-weight:600;padding:0 7px 4px">Factories</b><div class="nv">Inbox</div><div class="nv">Goals</div><div class="nv">Chats</div><div class="g"></div><div class="nv m">Computers</div><div class="nv m">Minions</div><div class="nv on">Settings</div></div><div class="pg"><div class="h2">Settings</div><div class="cards"><div class="cd"><b>Members</b><span class="mut">3 people · 1 invite pending</span></div><div class="cd"><b>Teams</b><span class="mut">2 teams</span></div><div class="cd"><b>Roles</b><span class="mut">4 built-in</span></div><div class="cd"><b>Model providers</b><span class="mut">1 connected</span></div><div class="cd"><b>Budgets</b><span class="mut">$41 of $500 this month</span></div><div class="cd"><b>Audit log</b><span class="mut">128 events today</span></div><div class="cd"><b>Appearance</b><span class="mut">Dark · Oxblood</span></div><div class="cd"><b>API keys</b><span class="mut">2 active</span></div></div></div></div></div></div></div></body></html>
