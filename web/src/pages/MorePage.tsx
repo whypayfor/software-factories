@@ -65,13 +65,6 @@ export function MorePage() {
           Computers
         </Link>
         <Link
-          to="/p/$slug/minions"
-          params={{ slug }}
-          className="block rounded-[6px] border border-line bg-panel px-3 py-2.5 text-[13px] transition-colors hover:bg-panel2"
-        >
-          Minions
-        </Link>
-        <Link
           to="/p/$slug/settings"
           params={{ slug }}
           className="block rounded-[6px] border border-line bg-panel px-3 py-2.5 text-[13px] transition-colors hover:bg-panel2"

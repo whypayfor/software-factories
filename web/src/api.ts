@@ -1,21 +1,37 @@
 import type {
+  AcceptInviteRequest,
+  AcceptedInvite,
+  ApiKeyRecord,
+  AuditFilters,
+  AuditResponse,
   ComputerResponse,
+  CreateApiKeyRequest,
   CreateComputerRequest,
+  CreateInviteRequest,
   CreateProviderRequest,
   CreateSessionRequest,
+  CreatedInvite,
+  EffectiveAccess,
   FileListResponse,
   FileUploadResponse,
   InboxResponse,
+  Invite,
   LoginRequest,
   LoginResponse,
+  Member,
   ModelInfo,
+  OrgRole,
   Project,
   PromptResponse,
   Provider,
+  RoleBinding,
+  RoleBindingRequest,
+  ServiceAccount,
   SessionEventsResponse,
   SessionResponse,
   SetupStatus,
   StopMode,
+  Team,
   TestProviderResponse,
   UpdateProviderRequest,
   Whoami,
@@ -485,4 +501,247 @@ export function testProvider(
     `/v1/providers/${encodeURIComponent(providerId)}/test`,
     { method: 'POST' },
   )
+}
+
+export async function listMembers(apiKey: string): Promise<Member[]> {
+  const body = await request<{ members: Member[] }>(apiKey, '/v1/members')
+  return body.members
+}
+
+export function updateMemberRole(
+  apiKey: string,
+  userId: string,
+  role: OrgRole,
+): Promise<Member> {
+  return request<Member>(
+    apiKey,
+    `/v1/members/${encodeURIComponent(userId)}`,
+    { method: 'PATCH', body: JSON.stringify({ role }) },
+  )
+}
+
+export function removeMember(apiKey: string, userId: string): Promise<void> {
+  return request<void>(
+    apiKey,
+    `/v1/members/${encodeURIComponent(userId)}`,
+    { method: 'DELETE' },
+  )
+}
+
+export function getMemberAccess(
+  apiKey: string,
+  userId: string,
+): Promise<EffectiveAccess> {
+  return request<EffectiveAccess>(
+    apiKey,
+    `/v1/members/${encodeURIComponent(userId)}/access`,
+  )
+}
+
+export async function listTeams(apiKey: string): Promise<Team[]> {
+  const body = await request<{ teams: Team[] }>(apiKey, '/v1/teams')
+  return body.teams
+}
+
+export function createTeam(apiKey: string, name: string): Promise<Team> {
+  return request<Team>(apiKey, '/v1/teams', {
+    method: 'POST',
+    body: JSON.stringify({ name }),
+  })
+}
+
+export function renameTeam(
+  apiKey: string,
+  teamId: string,
+  name: string,
+): Promise<Team> {
+  return request<Team>(apiKey, `/v1/teams/${encodeURIComponent(teamId)}`, {
+    method: 'PATCH',
+    body: JSON.stringify({ name }),
+  })
+}
+
+export function deleteTeam(apiKey: string, teamId: string): Promise<void> {
+  return request<void>(apiKey, `/v1/teams/${encodeURIComponent(teamId)}`, {
+    method: 'DELETE',
+  })
+}
+
+export function addTeamMember(
+  apiKey: string,
+  teamId: string,
+  userId: string,
+): Promise<void> {
+  return request<void>(
+    apiKey,
+    `/v1/teams/${encodeURIComponent(teamId)}/members/${encodeURIComponent(userId)}`,
+    { method: 'PUT' },
+  )
+}
+
+export function removeTeamMember(
+  apiKey: string,
+  teamId: string,
+  userId: string,
+): Promise<void> {
+  return request<void>(
+    apiKey,
+    `/v1/teams/${encodeURIComponent(teamId)}/members/${encodeURIComponent(userId)}`,
+    { method: 'DELETE' },
+  )
+}
+
+export async function listRoleBindings(
+  apiKey: string,
+  project?: string,
+): Promise<RoleBinding[]> {
+  const query = project ? `?project=${encodeURIComponent(project)}` : ''
+  const body = await request<{ role_bindings: RoleBinding[] }>(
+    apiKey,
+    `/v1/role-bindings${query}`,
+  )
+  return body.role_bindings
+}
+
+export function setRoleBinding(
+  apiKey: string,
+  body: RoleBindingRequest,
+): Promise<RoleBinding> {
+  return request<RoleBinding>(apiKey, '/v1/role-bindings', {
+    method: 'PUT',
+    body: JSON.stringify(body),
+  })
+}
+
+export function removeRoleBinding(
+  apiKey: string,
+  body: RoleBindingRequest,
+): Promise<void> {
+  return request<void>(apiKey, '/v1/role-bindings', {
+    method: 'DELETE',
+    body: JSON.stringify(body),
+  })
+}
+
+export async function listInvites(apiKey: string): Promise<Invite[]> {
+  const body = await request<{ invites: Invite[] }>(apiKey, '/v1/invites')
+  return body.invites
+}
+
+export function createInvite(
+  apiKey: string,
+  body: CreateInviteRequest,
+): Promise<CreatedInvite> {
+  return request<CreatedInvite>(apiKey, '/v1/invites', {
+    method: 'POST',
+    body: JSON.stringify(body),
+  })
+}
+
+export function revokeInvite(apiKey: string, inviteId: string): Promise<void> {
+  return request<void>(apiKey, `/v1/invites/${encodeURIComponent(inviteId)}`, {
+    method: 'DELETE',
+  })
+}
+
+export function acceptInvite(
+  body: AcceptInviteRequest,
+): Promise<AcceptedInvite> {
+  return request<AcceptedInvite>(
+    null,
+    '/v1/invites/accept',
+    { method: 'POST', body: JSON.stringify(body) },
+    { notifyUnauthorized: false },
+  )
+}
+
+export async function listServiceAccounts(
+  apiKey: string,
+): Promise<ServiceAccount[]> {
+  const body = await request<{ service_accounts: ServiceAccount[] }>(
+    apiKey,
+    '/v1/service-accounts',
+  )
+  return body.service_accounts
+}
+
+export function createServiceAccount(
+  apiKey: string,
+  name: string,
+): Promise<ServiceAccount> {
+  return request<ServiceAccount>(apiKey, '/v1/service-accounts', {
+    method: 'POST',
+    body: JSON.stringify({ name }),
+  })
+}
+
+export function renameServiceAccount(
+  apiKey: string,
+  accountId: string,
+  name: string,
+): Promise<ServiceAccount> {
+  return request<ServiceAccount>(
+    apiKey,
+    `/v1/service-accounts/${encodeURIComponent(accountId)}`,
+    { method: 'PATCH', body: JSON.stringify({ name }) },
+  )
+}
+
+export function deleteServiceAccount(
+  apiKey: string,
+  accountId: string,
+): Promise<void> {
+  return request<void>(
+    apiKey,
+    `/v1/service-accounts/${encodeURIComponent(accountId)}`,
+    { method: 'DELETE' },
+  )
+}
+
+export async function listServiceAccountKeys(
+  apiKey: string,
+  accountId: string,
+): Promise<ApiKeyRecord[]> {
+  const body = await request<{ api_keys: ApiKeyRecord[] }>(
+    apiKey,
+    `/v1/service-accounts/${encodeURIComponent(accountId)}/api-keys`,
+  )
+  return body.api_keys
+}
+
+export function createServiceAccountKey(
+  apiKey: string,
+  accountId: string,
+  body: CreateApiKeyRequest,
+): Promise<ApiKeyRecord> {
+  return request<ApiKeyRecord>(
+    apiKey,
+    `/v1/service-accounts/${encodeURIComponent(accountId)}/api-keys`,
+    { method: 'POST', body: JSON.stringify(body) },
+  )
+}
+
+export function revokeServiceAccountKey(
+  apiKey: string,
+  accountId: string,
+  keyId: string,
+): Promise<void> {
+  return request<void>(
+    apiKey,
+    `/v1/service-accounts/${encodeURIComponent(accountId)}/api-keys/${encodeURIComponent(keyId)}`,
+    { method: 'DELETE' },
+  )
+}
+
+export function listAuditEvents(
+  apiKey: string,
+  filters: AuditFilters = {},
+): Promise<AuditResponse> {
+  const params = new URLSearchParams()
+  for (const [key, value] of Object.entries(filters)) {
+    if (value === undefined || value === null || value === '') continue
+    params.set(key, String(value))
+  }
+  const query = params.size > 0 ? `?${params.toString()}` : ''
+  return request<AuditResponse>(apiKey, `/v1/audit${query}`)
 }

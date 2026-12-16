@@ -330,3 +330,172 @@ export interface TestProviderResponse {
   ok: boolean
   message: string
 }
+
+export type OrgRole = 'owner' | 'admin' | 'member' | 'viewer'
+
+export interface TeamRef {
+  id: string
+  name: string
+}
+
+export interface Member {
+  user: string
+  email: string
+  display_name: string
+  org_role: OrgRole | null
+  teams: TeamRef[]
+  last_active: string | null
+  status: string
+}
+
+export type AccessSource =
+  | { kind: 'org_role' }
+  | { kind: 'project_binding' }
+  | { kind: 'team'; team_id: string; team_name: string }
+
+export interface ProjectAccess {
+  project_id: string
+  slug: string
+  name: string
+  role: OrgRole | null
+  source: AccessSource | null
+}
+
+export interface EffectiveAccess {
+  user: string
+  org_role: OrgRole | null
+  projects: ProjectAccess[]
+}
+
+export interface Team {
+  id: string
+  name: string
+  created_at: string
+  members: string[]
+}
+
+export type BindingSubject =
+  | { kind: 'user'; id: string }
+  | { kind: 'team'; id: string }
+  | { kind: 'service_account'; id: string }
+
+export type BindingScope =
+  | { kind: 'org'; id: string }
+  | { kind: 'project'; id: string }
+
+export interface RoleBinding {
+  id: string
+  subject: BindingSubject
+  scope: BindingScope
+  role: OrgRole
+}
+
+export interface RoleBindingRequest {
+  subject: BindingSubject
+  scope: BindingScope
+  role: OrgRole
+}
+
+export interface Invite {
+  id: string
+  email: string
+  role: OrgRole
+  teams: TeamRef[]
+  created_at: string
+  expires_at: string
+}
+
+export interface CreatedInvite extends Invite {
+  token: string
+  accept_url: string
+}
+
+export interface CreateInviteRequest {
+  email: string
+  role: OrgRole
+  teams: string[]
+}
+
+export interface AcceptInviteRequest {
+  token: string
+  display_name?: string
+  password?: string
+}
+
+export interface AcceptedInvite {
+  user: {
+    id: string
+    email: string
+    display_name: string
+  }
+  org: string
+  role: OrgRole
+  teams: TeamRef[]
+}
+
+export interface ServiceAccount {
+  id: string
+  name: string
+  created_at: string
+}
+
+export interface ApiKeyRecord {
+  id: string
+  name: string
+  prefix: string
+  scopes: string[] | null
+  expires_at: string | null
+  last_used_at: string | null
+  created_at: string
+  key?: string
+}
+
+export interface CreateApiKeyRequest {
+  name: string
+  scopes?: string[]
+  expires_at?: string
+}
+
+export interface AuditActor {
+  kind: string
+  id: string | null
+  display: string
+}
+
+export interface AuditCredential {
+  kind: string
+  id: string | null
+}
+
+export interface AuditEvent {
+  id: number
+  ts: string
+  actor: AuditActor
+  on_behalf_of: Principal | null
+  credential: AuditCredential | null
+  action: string
+  target: string
+  detail: unknown
+  ip: string | null
+  user_agent: string | null
+}
+
+export interface AuditResponse {
+  events: AuditEvent[]
+  next_cursor: string | null
+}
+
+export interface AuditFilters {
+  actor?: string
+  actor_kind?: string
+  on_behalf_of?: string
+  include_agents?: boolean
+  action?: string
+  target?: string
+  session?: string
+  computer?: string
+  since?: string
+  until?: string
+  limit?: number
+  cursor?: string
+}

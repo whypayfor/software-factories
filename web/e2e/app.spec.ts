@@ -345,10 +345,7 @@ test.describe('web UI end to end', () => {
       page.getByText('provider responded successfully', { exact: true }),
     ).toBeVisible()
 
-    await page
-      .getByRole('complementary', { name: 'Sidebar' })
-      .getByRole('link', { name: 'New chat' })
-      .click()
+    await page.getByRole('link', { name: '← Back to Factories' }).click()
     await expect(page).toHaveURL(/\/p\/default$/)
     await expect(page.getByText('Finish setting up')).toHaveCount(0)
     await expect(page.getByRole('button', { name: 'Model' })).toContainText(
@@ -1253,4 +1250,429 @@ test.describe('web UI end to end', () => {
       ).toBeVisible()
     }
   })
+  test('settings shell replaces the sidebar and keeps old links working', async ({
+    page,
+  }) => {
+    const cfg = stack()
+    await signInWithApiKey(page)
+    await page
+      .getByRole('complementary', { name: 'Sidebar' })
+      .getByRole('link', { name: 'Chats', exact: true })
+      .click()
+    await expect(page).toHaveURL(/\/p\/default\/chats$/)
+    await page
+      .getByRole('complementary', { name: 'Sidebar' })
+      .getByRole('link', { name: 'Settings', exact: true })
+      .click()
+    await expect(page).toHaveURL(/\/p\/default\/settings$/)
+    await expect(
+      page.getByRole('complementary', { name: 'Sidebar' }),
+    ).toHaveCount(0)
+    const nav = page.getByRole('complementary', {
+      name: 'Settings navigation',
+    })
+    for (const label of [
+      'Appearance',
+      'API keys',
+      'People',
+      'Model providers',
+      'Audit log',
+      'Minions',
+      'Secrets',
+      'Nodes',
+    ]) {
+      await expect(
+        nav.getByRole('link', { name: label, exact: true }),
+      ).toBeVisible()
+    }
+    for (const group of ['You', 'Organisation', 'Identity', 'Instance']) {
+      await expect(nav.getByText(group, { exact: true })).toBeVisible()
+    }
+
+    await page.getByRole('link', { name: '← Back to Factories' }).click()
+    await expect(page).toHaveURL(/\/p\/default\/chats$/)
+
+    await page.goto(`${cfg.baseURL}/p/default/settings/providers`)
+    await expect(
+      page.getByRole('heading', { name: 'Model providers' }),
+    ).toBeVisible()
+    await expect(
+      page.getByRole('button', { name: 'Add provider' }),
+    ).toBeVisible()
+
+    await nav.getByRole('link', { name: 'Appearance', exact: true }).click()
+    await expect(page).toHaveURL(/\/p\/default\/settings\/appearance$/)
+    await expect(page.getByRole('button', { name: 'Steel' })).toBeVisible()
+
+    await nav.getByRole('link', { name: 'API keys', exact: true }).click()
+    await expect(
+      page.getByRole('heading', { name: 'API keys' }),
+    ).toBeVisible()
+    await expect(page.getByText(/no API for listing/)).toBeVisible()
+
+    for (const name of ['Minions', 'Secrets', 'Nodes']) {
+      await nav.getByRole('link', { name, exact: true }).click()
+      await expect(
+        page.getByRole('heading', { name, exact: true }),
+      ).toBeVisible()
+      await expect(page.getByText('Not available yet.')).toBeVisible()
+    }
+
+    await page.goto(`${cfg.baseURL}/p/default/minions`)
+    await expect(page).toHaveURL(/\/p\/default\/settings\/minions$/)
+    await expect(
+      page.getByRole('heading', { name: 'Minions', exact: true }),
+    ).toBeVisible()
+  })
+
+  test('people invite, accept, role change, team membership and removal', async ({
+    page,
+    browser,
+    request,
+  }) => {
+    const cfg = stack()
+    const stamp = Date.now()
+    const teamName = `e2e-team-${stamp}`
+    const renamedTeam = `e2e-team-renamed-${stamp}`
+    const email = `e2e-invitee-${stamp}@example.com`
+    await signInWithApiKey(page)
+    await page
+      .getByRole('complementary', { name: 'Sidebar' })
+      .getByRole('link', { name: 'Settings', exact: true })
+      .click()
+    const nav = page.getByRole('complementary', {
+      name: 'Settings navigation',
+    })
+    await nav.getByRole('link', { name: 'People', exact: true }).click()
+    await expect(page).toHaveURL(/\/p\/default\/settings\/people$/)
+    await expect(page.getByRole('heading', { name: 'People' })).toBeVisible()
+
+    const inviteeContext = await browser.newContext()
+    const inviteePage = await inviteeContext.newPage()
+    try {
+      await page.getByRole('tab', { name: /^Teams/ }).click()
+      await page.getByRole('button', { name: 'New team' }).click()
+      await page.getByLabel('Team name').fill(teamName)
+      await page.getByRole('button', { name: 'Create team' }).click()
+      const teamCard = page.getByRole('group', { name: `Team ${teamName}` })
+      await expect(
+        teamCard.getByRole('heading', { name: teamName }),
+      ).toBeVisible()
+      await teamCard.getByRole('button', { name: 'Rename' }).click()
+      await page.getByLabel('Rename team').fill(renamedTeam)
+      await page.getByRole('button', { name: 'Save name' }).click()
+      const renamedCard = page.getByRole('group', {
+        name: `Team ${renamedTeam}`,
+      })
+      await expect(
+        renamedCard.getByRole('heading', { name: renamedTeam }),
+      ).toBeVisible()
+
+      await page.getByRole('tab', { name: /^Invites/ }).click()
+      await page.getByRole('button', { name: 'Invite', exact: true }).click()
+      await page.getByLabel('Email').fill(email)
+      await page.getByLabel('Role').selectOption('member')
+      await page.getByRole('button', { name: 'Create invite' }).click()
+      await expect(page.getByText(/No email is sent/)).toBeVisible()
+      const acceptLinkInput = page.getByLabel('Accept link')
+      const acceptUrl = await acceptLinkInput.inputValue()
+      expect(acceptUrl).toContain('/accept-invite?token=')
+      await expect(
+        page.getByRole('row').filter({ hasText: email }),
+      ).toBeVisible()
+
+      await inviteePage.goto(acceptUrl)
+      await expect(
+        inviteePage.getByRole('heading', { name: 'Accept invite' }),
+      ).toBeVisible()
+      await inviteePage.getByLabel('Name').fill('E2E Invitee')
+      await inviteePage.getByLabel('Password').fill('e2e-invitee-password')
+      await inviteePage
+        .getByRole('button', { name: 'Accept invite' })
+        .click()
+      await expect(inviteePage).toHaveURL(/\/p\/default$/)
+      await expect(
+        inviteePage.getByRole('heading', { name: 'What should we work on?' }),
+      ).toBeVisible()
+
+      await inviteePage.goto(`${cfg.baseURL}/p/default/settings`)
+      const inviteeNav = inviteePage.getByRole('complementary', {
+        name: 'Settings navigation',
+      })
+      await expect(
+        inviteeNav.getByRole('link', { name: 'Appearance', exact: true }),
+      ).toBeVisible()
+      await expect(
+        inviteeNav.getByRole('link', { name: 'People', exact: true }),
+      ).toHaveCount(0)
+      await expect(
+        inviteeNav.getByText('Organisation', { exact: true }),
+      ).toHaveCount(0)
+      await inviteePage.goto(`${cfg.baseURL}/p/default/settings/people`)
+      await expect(
+        inviteePage.getByRole('heading', { name: 'You do not have access' }),
+      ).toBeVisible()
+
+      await page.getByRole('tab', { name: /^Members/ }).click()
+      const memberRow = page.getByRole('row').filter({ hasText: email })
+      await expect(memberRow).toBeVisible()
+      const roleSelect = page.getByLabel(`Organisation role for ${email}`)
+      await expect(roleSelect).toHaveValue('member')
+      await roleSelect.selectOption('admin')
+      await expect(roleSelect).toHaveValue('admin')
+
+      await inviteePage.goto(`${cfg.baseURL}/p/default/settings`)
+      await expect(
+        inviteeNav.getByRole('link', { name: 'People', exact: true }),
+      ).toBeVisible()
+      await inviteePage.goto(`${cfg.baseURL}/p/default/settings/people`)
+      await expect(
+        inviteePage.getByRole('heading', { name: 'People' }),
+      ).toBeVisible()
+
+      await page.getByRole('tab', { name: /^Teams/ }).click()
+      const card = page.getByRole('group', { name: `Team ${renamedTeam}` })
+      await card
+        .getByLabel(`Add member to ${renamedTeam}`)
+        .selectOption({ label: email })
+      await card.getByRole('button', { name: 'Add member' }).click()
+      await expect(card.getByText(email, { exact: true })).toBeVisible()
+
+      await page.getByRole('tab', { name: /^Members/ }).click()
+      await page.getByRole('button', { name: email, exact: true }).click()
+      const drawer = page.getByRole('dialog', { name: 'E2E Invitee' })
+      await expect(drawer.getByText(renamedTeam)).toBeVisible()
+      await expect(drawer.getByText('inherits Admin')).toBeVisible()
+      await drawer
+        .getByRole('button', { name: 'Remove from organisation' })
+        .click()
+      const confirm = page.getByRole('dialog', {
+        name: 'Remove from organisation?',
+      })
+      await expect(confirm).toContainText(email)
+      await confirm.getByRole('button', { name: 'Remove', exact: true }).click()
+      await expect(
+        page.getByRole('row').filter({ hasText: email }),
+      ).toHaveCount(0)
+
+      await page.getByRole('tab', { name: /^Teams/ }).click()
+      const finalCard = page.getByRole('group', {
+        name: `Team ${renamedTeam}`,
+      })
+      await finalCard.getByRole('button', { name: 'Delete' }).click()
+      const deleteDialog = page.getByRole('dialog', { name: 'Delete team?' })
+      await deleteDialog
+        .getByRole('button', { name: 'Delete team' })
+        .click()
+      await expect(
+        page.getByRole('group', { name: `Team ${renamedTeam}` }),
+      ).toHaveCount(0)
+    } finally {
+      await inviteeContext.close()
+      const membersResponse = await request.get(`${cfg.baseURL}/v1/members`, {
+        headers: authHeaders(),
+      })
+      if (membersResponse.ok()) {
+        const body = (await membersResponse.json()) as {
+          members: Array<{ user: string; email: string }>
+        }
+        const found = body.members.find((member) => member.email === email)
+        if (found) {
+          await request.delete(`${cfg.baseURL}/v1/members/${found.user}`, {
+            headers: authHeaders(),
+          })
+        }
+      }
+      const teamsResponse = await request.get(`${cfg.baseURL}/v1/teams`, {
+        headers: authHeaders(),
+      })
+      if (teamsResponse.ok()) {
+        const body = (await teamsResponse.json()) as {
+          teams: Array<{ id: string; name: string }>
+        }
+        for (const team of body.teams.filter(
+          (item) => item.name === teamName || item.name === renamedTeam,
+        )) {
+          await request.delete(`${cfg.baseURL}/v1/teams/${team.id}`, {
+            headers: authHeaders(),
+          })
+        }
+      }
+    }
+  })
+
+  test('people teams project roles and invite validation and revoke', async ({
+    page,
+  }) => {
+    const cfg = stack()
+    const stamp = Date.now()
+    const teamName = `e2e-roles-${stamp}`
+    const email = `e2e-pending-${stamp}@example.com`
+    await signInWithApiKey(page)
+    await page.goto(`${cfg.baseURL}/p/default/settings/people`)
+    await page.getByRole('tab', { name: /^Teams/ }).click()
+    await page.getByRole('button', { name: 'New team' }).click()
+    await page.getByLabel('Team name').fill(teamName)
+    await page.getByRole('button', { name: 'Create team' }).click()
+    const card = page.getByRole('group', { name: `Team ${teamName}` })
+    await expect(card).toBeVisible()
+    await card.getByLabel(`Project for ${teamName}`).selectOption({ index: 1 })
+    await card.getByLabel(`Role for ${teamName}`).selectOption('viewer')
+    await card.getByRole('button', { name: 'Add project role' }).click()
+    await expect(
+      card.getByRole('button', { name: /^Remove Viewer on / }),
+    ).toBeVisible()
+    await card.getByRole('button', { name: /^Remove Viewer on / }).click()
+    await expect(
+      card.getByText('No project roles for this team.'),
+    ).toBeVisible()
+    await card.getByRole('button', { name: 'Delete' }).click()
+    await page
+      .getByRole('dialog', { name: 'Delete team?' })
+      .getByRole('button', { name: 'Delete team' })
+      .click()
+    await expect(page.getByRole('group', { name: `Team ${teamName}` })).toHaveCount(
+      0,
+    )
+
+    await page.getByRole('tab', { name: /^Invites/ }).click()
+    await page.getByRole('button', { name: 'Invite', exact: true }).click()
+    await page.getByRole('button', { name: 'Create invite' }).click()
+    await expect(page.getByText('Enter an email address.')).toBeVisible()
+    await page.getByLabel('Email').fill('not-an-email')
+    await page.getByRole('button', { name: 'Create invite' }).click()
+    await expect(page.getByText('Enter a valid email address.')).toBeVisible()
+    await page.getByLabel('Email').fill(email)
+    await page.getByRole('button', { name: 'Create invite' }).click()
+    await expect(page.getByText(/No email is sent/)).toBeVisible()
+    const row = page.getByRole('row').filter({ hasText: email })
+    await expect(row).toBeVisible()
+    await row.getByRole('button', { name: 'Revoke' }).click()
+    await expect(
+      page.getByRole('row').filter({ hasText: email }),
+    ).toHaveCount(0)
+  })
+
+  test('people service accounts and API keys', async ({ page }) => {
+    const cfg = stack()
+    const stamp = Date.now()
+    const name = `e2e-bot-${stamp}`
+    const renamed = `e2e-bot-renamed-${stamp}`
+    await signInWithApiKey(page)
+    await page.goto(`${cfg.baseURL}/p/default/settings/people`)
+    await page.getByRole('tab', { name: /^Service accounts/ }).click()
+    await page.getByRole('button', { name: 'New service account' }).click()
+    await page.getByLabel('Service account name').fill(name)
+    await page.getByRole('button', { name: 'Create account' }).click()
+    const card = page.getByRole('group', {
+      name: `Service account ${name}`,
+    })
+    await expect(card).toBeVisible()
+    await card.getByRole('button', { name: 'Rename' }).click()
+    await page.getByLabel('Rename service account').fill(renamed)
+    await page.getByRole('button', { name: 'Save name' }).click()
+    const renamedCard = page.getByRole('group', {
+      name: `Service account ${renamed}`,
+    })
+    await expect(renamedCard).toBeVisible()
+    await renamedCard.getByRole('button', { name: 'API keys' }).click()
+    const drawer = page.getByRole('dialog', { name: renamed })
+    await expect(drawer.getByText('No active keys.')).toBeVisible()
+    await drawer.getByLabel('Key name').fill('ci')
+    await drawer.getByRole('button', { name: 'Create key' }).click()
+    const keyInput = drawer.getByLabel('New API key')
+    await expect(keyInput).toBeVisible()
+    const key = await keyInput.inputValue()
+    expect(key).toMatch(/^sf_/)
+    await expect(drawer.getByText(/shown once/)).toBeVisible()
+    await expect(drawer.getByText('ci', { exact: true })).toBeVisible()
+    await drawer.getByRole('button', { name: 'Revoke' }).click()
+    await expect(drawer.getByText('No active keys.')).toBeVisible()
+    await expect(drawer.getByLabel('New API key')).toHaveCount(0)
+    await drawer.getByRole('button', { name: 'Close' }).click()
+    await renamedCard.getByRole('button', { name: 'Delete' }).click()
+    const dialog = page.getByRole('dialog', {
+      name: 'Delete service account?',
+    })
+    await dialog
+      .getByRole('button', { name: 'Delete service account' })
+      .click()
+    await expect(
+      page.getByRole('group', { name: `Service account ${renamed}` }),
+    ).toHaveCount(0)
+  })
+
+  test('settings audit log filters and expands events', async ({
+    page,
+    request,
+  }) => {
+    const cfg = stack()
+    const email = `e2e-audit-${Date.now()}@example.com`
+    const invited = await request.post(`${cfg.baseURL}/v1/invites`, {
+      headers: authHeaders(),
+      data: { email, role: 'viewer' },
+    })
+    expect(invited.status(), await invited.text()).toBe(201)
+    const invite = (await invited.json()) as { id: string }
+    try {
+      await signInWithApiKey(page)
+      await page
+        .getByRole('complementary', { name: 'Sidebar' })
+        .getByRole('link', { name: 'Settings', exact: true })
+        .click()
+      const nav = page.getByRole('complementary', {
+        name: 'Settings navigation',
+      })
+      await nav.getByRole('link', { name: 'Audit log', exact: true }).click()
+      await expect(page).toHaveURL(/\/p\/default\/settings\/audit$/)
+      await expect(
+        page.getByRole('heading', { name: 'Audit log', exact: true }),
+      ).toBeVisible()
+      const row = page
+        .getByRole('row')
+        .filter({ hasText: 'member.invited' })
+        .filter({ hasText: invite.id })
+        .first()
+      await expect(row).toBeVisible()
+      await row.click()
+      await expect(page.getByText('Event id')).toBeVisible()
+      await expect(page.locator('pre').filter({ hasText: email })).toBeVisible()
+      await page.getByLabel('Action').fill('member.invited')
+      await page.getByRole('button', { name: 'Apply filters' }).click()
+      await expect(
+        page.getByRole('row').filter({ hasText: invite.id }),
+      ).toBeVisible()
+    } finally {
+      await request.delete(`${cfg.baseURL}/v1/invites/${invite.id}`, {
+        headers: authHeaders(),
+      })
+    }
+  })
+
+  test('settings on a phone drills in from More', async ({ page }) => {
+    await page.setViewportSize({ width: 380, height: 800 })
+    await signInWithApiKey(page)
+    const phoneNav = page.getByRole('navigation', { name: 'Phone navigation' })
+    await phoneNav.getByRole('link', { name: 'More' }).click()
+    await expect(page).toHaveURL(/\/p\/default\/more$/)
+    await page.getByRole('link', { name: 'Settings', exact: true }).click()
+    await expect(page).toHaveURL(/\/p\/default\/settings$/)
+    await expect(
+      page.getByRole('heading', { name: 'Settings', exact: true }),
+    ).toBeVisible()
+    await expect(
+      page.getByRole('complementary', { name: 'Settings navigation' }),
+    ).toBeHidden()
+    await page.getByRole('link', { name: 'People', exact: true }).click()
+    await expect(page).toHaveURL(/\/p\/default\/settings\/people$/)
+    await expect(page.getByRole('link', { name: '← Settings' })).toBeVisible()
+    await expect(page.getByRole('heading', { name: 'People' })).toBeVisible()
+    await expectNoHorizontalScroll(page)
+    await page.getByRole('link', { name: '← Settings' }).click()
+    await expect(page).toHaveURL(/\/p\/default\/settings$/)
+    await expect(
+      page.getByRole('link', { name: 'Appearance', exact: true }),
+    ).toBeVisible()
+  })
+
 })

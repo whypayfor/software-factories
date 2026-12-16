@@ -1,5 +1,4 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Link, useParams } from '@tanstack/react-router'
 import { useRef, useState, type FormEvent } from 'react'
 import {
   createProvider,
@@ -45,8 +44,6 @@ function emptyRow(id: number): FormRow {
 }
 
 export function ProvidersPage() {
-  const params = useParams({ strict: false }) as { slug?: string }
-  const slug = params.slug ?? ''
   const { apiKey } = useAuth()
   const queryClient = useQueryClient()
 
@@ -172,13 +169,7 @@ export function ProvidersPage() {
   return (
     <div className="space-y-5">
       <div>
-        <Link
-          to="/p/$slug/settings"
-          params={{ slug }}
-          className="text-[11px] text-mut underline-offset-2 hover:underline"
-        >
-          Settings
-        </Link>
+        <div className="label-mono">Settings</div>
         <h1 className="mt-1 text-2xl font-medium tracking-[-0.04em]">
           Model providers
         </h1>
