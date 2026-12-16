@@ -138,6 +138,9 @@ fn enrich_title(
     {
         return command.to_string();
     }
+    if kind == ToolKind::Execute {
+        return raw_title.to_string();
+    }
 
     let shown: Vec<(&str, String)> = locations
         .iter()
@@ -708,6 +711,19 @@ mod tests {
             item["oldText"] = json!(old);
         }
         item
+    }
+
+    #[test]
+    fn execute_title_never_gains_the_working_directory() {
+        let title = enrich_title(
+            "python3 greet.py",
+            ToolKind::Execute,
+            Some("bash"),
+            &["/tmp/demo".to_owned()],
+            None,
+            "/workspace",
+        );
+        assert_eq!(title, "python3 greet.py");
     }
 
     #[test]
