@@ -1,6 +1,8 @@
 //! Process execution, terminals and signals.
 
 use std::collections::BTreeMap;
+use std::os::unix::fs::chown;
+use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 
 use bytes::Bytes;
@@ -35,6 +37,61 @@ pub(crate) struct ExecSpec {
     pub(crate) done_tx: mpsc::Sender<u32>,
 }
 
+/// Ensures `cwd` exists as a directory, creating missing components owned by
+/// `user` when provided.
+pub(crate) fn ensure_working_dir(cwd: &str, user: Option<RunUser>) -> Result<(), String> {
+    let requested = Path::new(cwd);
+    let path: PathBuf = if requested.is_absolute() {
+        requested.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|error| format!("failed to create working directory {cwd}: {error}"))?
+            .join(requested)
+    };
+    let mut missing = Vec::new();
+    let mut cursor = path.as_path();
+    loop {
+        if cursor.is_dir() {
+            break;
+        }
+        if cursor.exists() {
+            return Err(format!(
+                "failed to create working directory {}: not a directory",
+                path.display()
+            ));
+        }
+        missing.push(cursor.to_path_buf());
+        let Some(parent) = cursor.parent() else {
+            return Err(format!(
+                "failed to create working directory {}: no parent directory",
+                path.display()
+            ));
+        };
+        cursor = parent;
+    }
+    for dir in missing.into_iter().rev() {
+        match std::fs::create_dir(&dir) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && dir.is_dir() => {}
+            Err(error) => {
+                return Err(format!(
+                    "failed to create working directory {}: {error}",
+                    path.display()
+                ));
+            }
+        }
+        if let Some(user) = user
+            && let Err(error) = chown(&dir, Some(user.uid), Some(user.gid))
+        {
+            return Err(format!(
+                "failed to create working directory {}: {error}",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Spawns a process for an exec request.
 pub(crate) fn spawn_exec(spec: ExecSpec) -> Result<ExecHandle, String> {
     let ExecSpec {
@@ -52,6 +109,9 @@ pub(crate) fn spawn_exec(spec: ExecSpec) -> Result<ExecHandle, String> {
         return Err("argv must not be empty".to_string());
     };
     let args = argv[1..].to_vec();
+    if let Some(cwd) = &cwd {
+        ensure_working_dir(cwd, user)?;
+    }
 
     if let Some(size) = pty {
         let (pty, pts) =
@@ -420,4 +480,62 @@ fn exit_code(status: ExitStatus) -> i32 {
         }
     }
     1
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::MetadataExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::*;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "sf-guest-exec-{}-{name}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    #[test]
+    fn missing_working_directory_is_created_owned_by_the_run_user() {
+        let base = temp_dir("owner");
+        let base_owner = std::fs::metadata(&base).expect("base metadata");
+        let (uid, gid) = if base_owner.uid() == 0 {
+            (65_534, 65_534)
+        } else {
+            (base_owner.uid(), base_owner.gid())
+        };
+        let target = base.join("nested").join("work");
+        ensure_working_dir(
+            target.to_str().expect("target path is utf-8"),
+            Some(RunUser { uid, gid }),
+        )
+        .expect("creates working directory");
+
+        assert!(target.is_dir());
+        for dir in [base.join("nested"), target] {
+            let metadata = std::fs::metadata(&dir).expect("directory metadata");
+            assert_eq!(metadata.uid(), uid, "owner of {}", dir.display());
+            assert_eq!(metadata.gid(), gid, "group of {}", dir.display());
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn uncreatable_working_directory_error_names_the_directory() {
+        let base = temp_dir("uncreatable");
+        let blocker = base.join("blocker");
+        std::fs::write(&blocker, b"not a directory").expect("write blocker file");
+        let target = blocker.join("work");
+        let target_text = target.to_str().expect("target path is utf-8");
+        let error = ensure_working_dir(target_text, None).expect_err("cannot create under a file");
+        assert!(error.contains(target_text), "error was {error:?}");
+        assert!(!error.contains("spawn"), "error was {error:?}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

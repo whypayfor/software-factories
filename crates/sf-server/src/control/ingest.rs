@@ -8,7 +8,7 @@ use std::{
 
 use async_trait::async_trait;
 use sf_core::{
-    ids::{ComputerId, NodeId, SessionId},
+    ids::{ComputerId, NodeId, RunId, SessionId},
     session::{EventBody, NewSessionEvent, SessionEvent, SessionStatus},
     store::{BusMessage, EventBus, EventStore, StoreError},
 };
@@ -222,6 +222,46 @@ impl ControlEvents {
         }
     }
 
+    async fn end_session_failed(&self, session: SessionId, reason: &str) {
+        let event = NewSessionEvent {
+            run_id: None,
+            ts: OffsetDateTime::now_utc(),
+            body: EventBody::SessionEnded {
+                status: SessionStatus::Failed,
+                reason: Some(reason.to_owned()),
+            },
+        };
+        match self.event_store.append(session, vec![event]).await {
+            Ok(stored) => {
+                if let Some(last) = stored.last()
+                    && let Err(error) = self
+                        .event_bus
+                        .publish(session, BusMessage::Appended { last_seq: last.seq })
+                        .await
+                {
+                    warn!(session_id = %session, error = %error, "failed to publish session end");
+                }
+            }
+            Err(error) => warn!(
+                session_id = %session,
+                error = %error,
+                "failed to append session.ended event"
+            ),
+        }
+        self.forget_session(session);
+        if let Err(error) = self
+            .sessions
+            .set_status(session, SessionStatus::Failed)
+            .await
+        {
+            warn!(
+                session_id = %session,
+                error = %error,
+                "failed to mark session failed"
+            );
+        }
+    }
+
     async fn end_sessions_on_computer(&self, computer_id: ComputerId, reason: &str) {
         let sessions = match self.sessions.list_active_on_computer(computer_id).await {
             Ok(sessions) => sessions,
@@ -235,45 +275,86 @@ impl ControlEvents {
             }
         };
         for session in sessions {
-            let event = NewSessionEvent {
-                run_id: None,
-                ts: OffsetDateTime::now_utc(),
-                body: EventBody::SessionEnded {
-                    status: SessionStatus::Failed,
-                    reason: Some(reason.to_owned()),
-                },
+            self.end_session_failed(session.id, reason).await;
+        }
+    }
+
+    async fn active_run_id(&self, session: SessionId) -> Option<RunId> {
+        const PAGE: u64 = 200;
+        const PAGE_LIMIT: u32 = 200;
+        let last_seq = match self.event_store.last_seq(session).await {
+            Ok(last_seq) => last_seq,
+            Err(error) => {
+                warn!(session_id = %session, error = %error, "failed to read session last seq");
+                return None;
+            }
+        };
+        let mut end = last_seq;
+        while end > 0 {
+            let start = end.saturating_sub(PAGE);
+            let events = match self.event_store.read(session, start, PAGE_LIMIT).await {
+                Ok(events) => events,
+                Err(error) => {
+                    warn!(session_id = %session, error = %error, "failed to read session events");
+                    return None;
+                }
             };
-            match self.event_store.append(session.id, vec![event]).await {
-                Ok(stored) => {
-                    if let Some(last) = stored.last()
-                        && let Err(error) = self
-                            .event_bus
-                            .publish(session.id, BusMessage::Appended { last_seq: last.seq })
-                            .await
+            for event in events.iter().rev() {
+                match &event.body {
+                    EventBody::RunStarted => return event.run_id,
+                    EventBody::RunCompleted { .. }
+                    | EventBody::RunFailed { .. }
+                    | EventBody::SessionEnded { .. }
+                    | EventBody::SessionStarted { .. } => return None,
+                    _ => {}
+                }
+            }
+            end = start;
+        }
+        None
+    }
+
+    async fn fail_current_run(&self, session: SessionId, message: &str) {
+        let run_id = self.active_run_id(session).await;
+        let event = NewSessionEvent {
+            run_id,
+            ts: OffsetDateTime::now_utc(),
+            body: EventBody::RunFailed {
+                error: message.to_owned(),
+            },
+        };
+        match self.event_store.append(session, vec![event]).await {
+            Ok(stored) => {
+                if let Some(last) = stored.last() {
+                    self.remember_last_seq(session, last.seq);
+                    if let Err(error) = self
+                        .event_bus
+                        .publish(session, BusMessage::Appended { last_seq: last.seq })
+                        .await
                     {
-                        warn!(session_id = %session.id, error = %error, "failed to publish session end");
+                        warn!(
+                            session_id = %session,
+                            error = %error,
+                            "failed to publish failed run"
+                        );
                     }
                 }
-                Err(error) => warn!(
-                    computer_id = %computer_id,
-                    session_id = %session.id,
-                    error = %error,
-                    "failed to append session.ended event"
-                ),
             }
-            self.forget_session(session.id);
-            if let Err(error) = self
-                .sessions
-                .set_status(session.id, SessionStatus::Failed)
-                .await
-            {
+            Err(error) => {
                 warn!(
-                    computer_id = %computer_id,
-                    session_id = %session.id,
+                    session_id = %session,
                     error = %error,
-                    "failed to mark session failed"
+                    "failed to append run.failed event"
                 );
+                return;
             }
+        }
+        if let Err(error) = self.sessions.set_status(session, SessionStatus::Idle).await {
+            warn!(
+                session_id = %session,
+                error = %error,
+                "failed to mark session idle after failed run"
+            );
         }
     }
 
@@ -584,6 +665,33 @@ impl NodeEvents for ControlEvents {
         }
     }
 
+    async fn session_failed(&self, node: NodeId, session: SessionId, message: String) {
+        if self.session_on_node(node, session).await.is_none() {
+            warn!(
+                node_id = %node,
+                session_id = %session,
+                "ignoring session failure for a session not hosted on this node"
+            );
+            return;
+        }
+        let row = match self.sessions.get(session).await {
+            Ok(Some(row)) => row,
+            Ok(None) => return,
+            Err(error) => {
+                warn!(session_id = %session, error = %error, "failed to load session");
+                return;
+            }
+        };
+        if row.status.is_terminal() {
+            return;
+        }
+        if row.status == SessionStatus::Starting {
+            self.end_session_failed(session, &message).await;
+        } else {
+            self.fail_current_run(session, &message).await;
+        }
+    }
+
     async fn node_offline(&self, node: NodeId) {
         let this = self.clone();
         tokio::spawn(async move {
@@ -608,7 +716,8 @@ mod tests {
         store::{BusMessage, EventBus, EventStore},
     };
     use sf_db::{
-        Computers, Db, PgEventStore, Sessions, insert_test_node, insert_test_pool, test_db,
+        Computers, Db, InboxKind, PgEventStore, Sessions, insert_test_node, insert_test_pool,
+        test_db,
     };
     use sf_proto::node::{Command, CommandOutcome, ComputerReport};
     use time::OffsetDateTime;
@@ -721,6 +830,170 @@ mod tests {
         assert_eq!(ack, None);
         let stored = env.store.read(session.id, 0, 10).await.expect("reads");
         assert!(stored.is_empty());
+    }
+
+    #[tokio::test]
+    async fn session_failed_for_starting_session_ends_it_failed_and_lists_it_in_inbox() {
+        let Some(db) = test_db().await else { return };
+        let env = setup(db, Duration::from_millis(200)).await;
+        let (org, project, user) = fixtures(&env.db).await;
+        let session = create_session(&env.db, org, project, user).await;
+        let node = host_session(&env, org, project, user, session.id).await;
+        let mut stream = env.bus.subscribe(session.id).await.expect("subscribes");
+        let message = "failed to spawn /nix/store/abc/bin/opencode: No such file or directory";
+
+        env.events
+            .session_failed(node, session.id, message.to_owned())
+            .await;
+
+        let stored = env.store.read(session.id, 0, 10).await.expect("reads");
+        assert_eq!(stored.len(), 1);
+        match &stored[0].body {
+            EventBody::SessionEnded { status, reason } => {
+                assert_eq!(*status, SessionStatus::Failed);
+                assert_eq!(reason.as_deref(), Some(message));
+            }
+            other => panic!("expected session.ended, got {other:?}"),
+        }
+        let row = env
+            .sessions
+            .get(session.id)
+            .await
+            .expect("gets session")
+            .expect("session exists");
+        assert_eq!(row.status, SessionStatus::Failed);
+        let bus_message = tokio::time::timeout(WAIT_TIMEOUT, stream.next())
+            .await
+            .expect("message arrives")
+            .expect("stream yields a message");
+        assert_eq!(bus_message, BusMessage::Appended { last_seq: 1 });
+        let inbox = env
+            .sessions
+            .inbox(project, user)
+            .await
+            .expect("lists inbox");
+        assert_eq!(inbox.items.len(), 1);
+        assert_eq!(inbox.items[0].kind, InboxKind::Failed);
+        assert_eq!(inbox.items[0].session_id, session.id);
+        assert_eq!(inbox.items[0].summary, message);
+    }
+
+    #[tokio::test]
+    async fn session_failed_from_a_node_that_does_not_host_the_session_is_ignored() {
+        let Some(db) = test_db().await else { return };
+        let env = setup(db, Duration::from_millis(200)).await;
+        let (org, project, user) = fixtures(&env.db).await;
+        let session = create_session(&env.db, org, project, user).await;
+        let host = host_session(&env, org, project, user, session.id).await;
+        let other_pool = insert_test_pool(&env.db, None).await;
+        let intruder = insert_test_node(&env.db, other_pool).await;
+        assert_ne!(host, intruder);
+
+        env.events
+            .session_failed(intruder, session.id, "boom".to_owned())
+            .await;
+
+        assert!(
+            env.store
+                .read(session.id, 0, 10)
+                .await
+                .expect("reads")
+                .is_empty()
+        );
+        let row = env
+            .sessions
+            .get(session.id)
+            .await
+            .expect("gets session")
+            .expect("session exists");
+        assert_eq!(row.status, SessionStatus::Starting);
+    }
+
+    #[tokio::test]
+    async fn session_failed_for_idle_session_fails_run_and_leaves_session_open() {
+        let Some(db) = test_db().await else { return };
+        let env = setup(db, Duration::from_millis(200)).await;
+        let (org, project, user) = fixtures(&env.db).await;
+        let session = create_session(&env.db, org, project, user).await;
+        let node = host_session(&env, org, project, user, session.id).await;
+        assert!(
+            env.sessions
+                .set_status(session.id, SessionStatus::Idle)
+                .await
+                .expect("sets idle")
+        );
+        let mut stream = env.bus.subscribe(session.id).await.expect("subscribes");
+
+        env.events
+            .session_failed(node, session.id, "session is not running".to_owned())
+            .await;
+
+        let stored = env.store.read(session.id, 0, 10).await.expect("reads");
+        assert_eq!(stored.len(), 1);
+        match &stored[0].body {
+            EventBody::RunFailed { error } => assert_eq!(error, "session is not running"),
+            other => panic!("expected run.failed, got {other:?}"),
+        }
+        let row = env
+            .sessions
+            .get(session.id)
+            .await
+            .expect("gets session")
+            .expect("session exists");
+        assert_eq!(row.status, SessionStatus::Idle);
+        let bus_message = tokio::time::timeout(WAIT_TIMEOUT, stream.next())
+            .await
+            .expect("message arrives")
+            .expect("stream yields a message");
+        assert_eq!(bus_message, BusMessage::Appended { last_seq: 1 });
+    }
+
+    #[tokio::test]
+    async fn session_failed_for_running_session_fails_the_active_run() {
+        let Some(db) = test_db().await else { return };
+        let env = setup(db, Duration::from_millis(200)).await;
+        let (org, project, user) = fixtures(&env.db).await;
+        let session = create_session(&env.db, org, project, user).await;
+        let node = host_session(&env, org, project, user, session.id).await;
+        let run_id = sf_core::ids::RunId::new();
+        env.store
+            .append(
+                session.id,
+                vec![NewSessionEvent {
+                    run_id: Some(run_id),
+                    ts: OffsetDateTime::UNIX_EPOCH,
+                    body: EventBody::RunStarted,
+                }],
+            )
+            .await
+            .expect("appends run started");
+        assert!(
+            env.sessions
+                .set_status(session.id, SessionStatus::Running)
+                .await
+                .expect("sets running")
+        );
+
+        env.events
+            .session_failed(node, session.id, "prompt failed".to_owned())
+            .await;
+
+        let stored = env.store.read(session.id, 0, 10).await.expect("reads");
+        assert_eq!(stored.len(), 2);
+        assert_eq!(stored[1].run_id, Some(run_id));
+        assert_eq!(
+            stored[1].body,
+            EventBody::RunFailed {
+                error: "prompt failed".to_owned(),
+            }
+        );
+        let row = env
+            .sessions
+            .get(session.id)
+            .await
+            .expect("gets session")
+            .expect("session exists");
+        assert_eq!(row.status, SessionStatus::Idle);
     }
 
     #[tokio::test]

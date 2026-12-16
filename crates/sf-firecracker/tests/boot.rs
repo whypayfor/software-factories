@@ -1127,7 +1127,7 @@ async fn python_image_has_the_agent_binary_and_initializes_acp() {
             "unexpected version output: {}",
             String::from_utf8_lossy(&stdout)
         );
-        assert_agent_starts_session(&mut link, sf_core::ids::SessionId::new(), "/").await;
+        assert_agent_starts_session(&mut link, sf_core::ids::SessionId::new(), "/workspace").await;
         drop(link);
         backend.shutdown().await;
     })
