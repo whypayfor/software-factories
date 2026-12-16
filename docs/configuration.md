@@ -1,0 +1,212 @@
+# Configuration reference
+
+This reference lists the flags and environment variables of `sf`, `sf-node` and the `sf server` subcommands. It is generated from the binaries' `--help` output and the code. `sf` client settings use flags over environment over config file; `sf server` commands read the database URL and secret key from flags or environment and do not use the client config file.
+
+## `sf` client
+
+### Global flags
+
+These flags are accepted by every `sf` subcommand. `sf server` subcommands accept them but do not use them.
+
+| Flag | Environment | Config file key | Description |
+|---|---|---|---|
+| `--url <URL>` | `SF_URL` | `url` | API base URL. A trailing `/` is removed. Required by client commands. |
+| `--api-key <API_KEY>` | `SF_API_KEY` | `api_key` | API key or login token, sent as `Authorization: Bearer …`. Required by client commands. |
+| `--project <PROJECT>` | `SF_PROJECT` | `project` | Default project slug. Required by `run`, `sessions list` and `computers` commands that take a project. |
+| `--color` | — | — | Colourise output. Colour is only used when standard output is a terminal and `NO_COLOR` is unset. |
+| `--verbose` | — | — | Print one usage line per model call and show the agent's thought channel. |
+
+`-h, --help` prints help and `-V, --version` prints the version.
+
+### Config file
+
+The client config file is `$XDG_CONFIG_HOME/sf/config.json` when `XDG_CONFIG_HOME` is set and non-empty, otherwise `$HOME/.config/sf/config.json`. If neither variable is set, the client cannot determine the path.
+
+The file is JSON with three optional string keys:
+
+| Key | Description |
+|---|---|
+| `url` | API base URL. |
+| `api_key` | API key or login token. |
+| `project` | Default project slug. |
+
+Example:
+
+```json
+{
+  "url": "http://127.0.0.1:8080",
+  "api_key": "sf_...",
+  "project": "default"
+}
+```
+
+Precedence is flag, then environment variable, then config file. Empty values are treated as unset. `sf login` checks the resolved settings against `GET /v1/whoami` and, on success, writes the file atomically with mode `0600`; it does not write the file if the check fails.
+
+### Client environment variables
+
+| Variable | Description |
+|---|---|
+| `SF_URL` | API base URL. |
+| `SF_API_KEY` | API key or login token. |
+| `SF_PROJECT` | Default project slug. |
+| `SF_MODEL` | Model as `provider/model`, used by `sf run` when `--model` is not passed. |
+| `NO_COLOR` | When set to any value, disables colour even with `--color`. |
+| `XDG_CONFIG_HOME` | Base directory for the config file; the client uses `$XDG_CONFIG_HOME/sf/config.json`. |
+| `HOME` | Used to find `$HOME/.config/sf/config.json` when `XDG_CONFIG_HOME` is unset. |
+
+### `sf login`
+
+Checks the API key with `GET /v1/whoami` and saves the resolved `url`, `api_key` and `project` to the config file. Takes no command-specific flags.
+
+### `sf whoami`
+
+Prints the authenticated principal, org, instance-admin flag and permissions. Takes no command-specific flags.
+
+### `sf run <PROMPT>`
+
+Creates a session, sends `<PROMPT>` and streams the result until the run ends.
+
+| Flag | Environment | Default | Description |
+|---|---|---|---|
+| `--model <MODEL>` | `SF_MODEL` | — | Model as `provider/model`. Required unless `SF_MODEL` is set. |
+| `--title <TITLE>` | — | first 80 characters of the prompt, or `Untitled session` | Session title. |
+| `--detach` | — | off | Print the session id and exit without streaming. |
+| `--keep` | — | off | Keep the session open for more prompts after the run instead of ending it when idle. |
+| `--max-cost <USD>` | — | no cap | Stop the session once its model spend reaches this many US dollars. Accepts up to six decimal places, for example `0.25`. |
+
+Exit codes: 0 when the run completes with `end_turn`; 2 for other stop reasons (including `budget_exhausted`), run failures and ended sessions; 130 if Ctrl-C is pressed a second time.
+
+### `sf sessions`
+
+| Command | Arguments and flags | Description |
+|---|---|---|
+| `sf sessions list` | `--json` | List up to 100 sessions in the project, newest first. |
+| `sf sessions show <ID>` | `--json` | Show one session. |
+| `sf sessions logs <ID>` | `--follow` | Render stored events for a session; `--follow` keeps streaming new events after the stored ones. |
+| `sf sessions prompt <ID> <TEXT>` | — | Send a prompt to an existing session and stream until the run ends. |
+| `sf sessions cancel <ID>` | — | Cancel the session's current run. |
+| `sf sessions approve <ID> <APPROVAL_ID>` | — | Approve an approval request. |
+| `sf sessions deny <ID> <APPROVAL_ID>` | — | Deny an approval request. |
+
+### `sf computers`
+
+| Command | Arguments and flags | Description |
+|---|---|---|
+| `sf computers list` | `--json` | List up to 100 computers in the project, newest first. |
+| `sf computers show <ID>` | `--json` | Show one computer. |
+| `sf computers create` | `--vcpus <VCPUS>` (required), `--memory-mib <MEMORY_MIB>` (required), `--disk-gib <DISK_GIB>` (required), `--name <NAME>`, `--persistent` | Create a computer. Valid ranges: 1–64 vCPUs, 128–262144 MiB memory, 1–1024 GiB disk. Without `--persistent` the computer is ephemeral. |
+| `sf computers stop <ID>` | `--mode <MODE>` (default `shutdown`; values `pause`, `suspend`, `shutdown`, `kill`) | Stop a computer. |
+| `sf computers start <ID>` | — | Start a stopped or suspended computer. |
+| `sf computers rm <ID>` | — | Destroy a computer. |
+
+## `sf server`
+
+`sf server` subcommands run and set up the control plane. They do not need client configuration; the global client flags are accepted but ignored. `RUST_LOG` controls the tracing filter and defaults to `info`.
+
+`--database-url <DATABASE_URL>` (environment `SF_DATABASE_URL`) is required by every subcommand and connects to Postgres, running migrations first. `--secret-key <SECRET_KEY>` (environment `SF_SECRET_KEY`) is required by `run` and `add-provider`; it must be exactly 64 hexadecimal characters and encrypts provider credentials and signs session tokens.
+
+### `sf server run`
+
+Runs the control plane: HTTP API, node link, inference gateway and scheduler.
+
+| Flag | Environment | Default | Description |
+|---|---|---|---|
+| `--database-url <DATABASE_URL>` | `SF_DATABASE_URL` | — | Postgres connection URL. Required. |
+| `--secret-key <SECRET_KEY>` | `SF_SECRET_KEY` | — | 64 hexadecimal characters; encrypts provider credentials and signs session tokens. Required. |
+| `--listen <LISTEN>` | `SF_LISTEN` | `127.0.0.1:8080` | Address to listen on. |
+| `--public-url <PUBLIC_URL>` | `SF_PUBLIC_URL` | `http://<listen>` | URL at which nodes reach this server. |
+| `--data-dir <DATA_DIR>` | `SF_DATA_DIR` | `.sf/data` | Directory for artifacts and large tool output; blobs are stored under `<data-dir>/blobs`. |
+| `--min-isolation <MIN_ISOLATION>` | `SF_MIN_ISOLATION` | `micro-vm` | Weakest isolation a session's computer may have: `container` (shared host kernel), `userspace-kernel` (userspace kernel such as gVisor) or `micro-vm` (hardware-virtualised guest such as Firecracker). |
+| `--default-egress <DEFAULT_EGRESS>` | `SF_DEFAULT_EGRESS` | `allow` | Default outbound network policy for new computers: `allow` allows traffic unless a host is denied, `deny` denies traffic unless a host is allowed. |
+| `--web-dir <WEB_DIR>` | `SF_WEB_DIR` | — | Directory containing the built web UI to serve, for example `web/dist`. |
+
+### `sf server bootstrap`
+
+First-run setup: creates the instance-admin user, the first org and project, an API key, the default pool and a join token for it. Fails if the instance is already bootstrapped. The API key and join token are printed once; the join token expires after 24 hours.
+
+| Flag | Environment | Default | Description |
+|---|---|---|---|
+| `--database-url <DATABASE_URL>` | `SF_DATABASE_URL` | — | Postgres connection URL. Required. |
+| `--admin-email <ADMIN_EMAIL>` | — | — | Email of the instance admin. Required. |
+| `--org <ORG>` | — | `default` | Slug of the first org. |
+| `--project <PROJECT>` | — | `default` | Slug of the first project. |
+
+### `sf server create-join-token`
+
+Issues a one-time node join token. Each token registers one node once.
+
+| Flag | Environment | Default | Description |
+|---|---|---|---|
+| `--database-url <DATABASE_URL>` | `SF_DATABASE_URL` | — | Postgres connection URL. Required. |
+| `--pool <POOL>` | — | `default` | Name of the pool nodes join. |
+| `--org <ORG>` | — | — | Slug of the org that owns the pool; omit for an instance pool. |
+| `--ttl-hours <TTL_HOURS>` | — | `24` | Hours until the token expires. |
+
+### `sf server add-provider`
+
+Stores a model provider credential, encrypted with the instance secret key. The provider name is used as the prefix in model ids: `<name>/<model>`.
+
+| Flag | Environment | Default | Description |
+|---|---|---|---|
+| `--database-url <DATABASE_URL>` | `SF_DATABASE_URL` | — | Postgres connection URL. Required. |
+| `--secret-key <SECRET_KEY>` | `SF_SECRET_KEY` | — | 64 hexadecimal characters used to encrypt the credential. Required. |
+| `--name <NAME>` | — | — | Name used in model ids. Required. |
+| `--kind <KIND>` | — | — | Wire protocol: `anthropic` (Anthropic Messages API), `openai` (OpenAI Chat Completions API) or `openai-compatible` (any OpenAI-compatible endpoint). Required. |
+| `--base-url <BASE_URL>` | — | provider default | Base URL override. Required for `openai-compatible`. |
+| `--org <ORG>` | — | platform-wide | Org slug that owns the credential; omit for a platform-wide provider. |
+| `--api-key-env <API_KEY_ENV>` | — | — | Name of the environment variable holding the provider's API key. Required; the key is never taken from the command line. |
+
+### `sf server set-price`
+
+Sets the price of a model, used to turn token counts into cost. Prices are in US dollars per million tokens.
+
+| Flag | Environment | Default | Description |
+|---|---|---|---|
+| `--database-url <DATABASE_URL>` | `SF_DATABASE_URL` | — | Postgres connection URL. Required. |
+| `--kind <KIND>` | — | — | Wire protocol of the provider: `anthropic`, `openai` or `openai-compatible`. Required. |
+| `--model <MODEL>` | — | — | Model name as the provider knows it. Required. |
+| `--input <INPUT>` | — | — | Dollars per million uncached input tokens. Required, non-negative. |
+| `--cached-input <CACHED_INPUT>` | — | `0` | Dollars per million cached input tokens. Non-negative. |
+| `--output <OUTPUT>` | — | — | Dollars per million output tokens. Required, non-negative. |
+
+### `sf server grant-credit`
+
+Adds or removes prepaid credit for an org. Usage on a platform-wide provider deducts credit; an org with its own enabled provider is not blocked by a zero balance.
+
+| Flag | Environment | Default | Description |
+|---|---|---|---|
+| `--database-url <DATABASE_URL>` | `SF_DATABASE_URL` | — | Postgres connection URL. Required. |
+| `--org <ORG>` | — | — | Org slug. Required. |
+| `--dollars <DOLLARS>` | — | — | Amount in US dollars; negative values remove credit. Required. |
+
+### `sf server set-password`
+
+Sets a user's sign-in password for email/password authentication (`POST /v1/auth/login`). Passwords must be at least 10 characters long. The web UI signs in with an API key.
+
+| Flag | Environment | Default | Description |
+|---|---|---|---|
+| `--database-url <DATABASE_URL>` | `SF_DATABASE_URL` | — | Postgres connection URL. Required. |
+| `--email <EMAIL>` | — | — | Email of the user whose password to set. Required. |
+| `--password-env <PASSWORD_ENV>` | — | — | Name of the environment variable holding the password. Required; the password is never taken from the command line. |
+
+## `sf-node`
+
+Runs computers for a control plane. The node dials out to the control plane; it never accepts inbound connections.
+
+| Flag | Environment | Default | Description |
+|---|---|---|---|
+| `--url <URL>` | `SF_NODE_URL` | — | WebSocket URL of the control plane node link, for example `ws://127.0.0.1:8080/v1/node/connect`. Required. |
+| `--join-token <JOIN_TOKEN>` | `SF_NODE_JOIN_TOKEN` | — | One-time join token for first registration. After the first registration the node uses the identity saved in `--state-dir`; the token is single-use. |
+| `--state-dir <STATE_DIR>` | `SF_NODE_STATE_DIR` | — | Directory for persistent node state: `identity.json` and per-computer state under `vms/`. Required. Keep it short: Firecracker's Unix sockets are created under this directory and Unix socket paths are limited to about 108 bytes. |
+| `--label <KEY=VALUE>` | — | — | Label advertised to the scheduler, as `key=value`. Repeatable. |
+| `--backend <BACKEND>` | `SF_NODE_BACKEND` | `firecracker` | Compute backend: `firecracker` or `fake`. `fake` is the in-memory test backend and does not boot microVMs or run guests. |
+| `--firecracker-bin <FIRECRACKER_BIN>` | `SF_NODE_FIRECRACKER_BIN` | `firecracker` | Path to the `firecracker` binary; resolved on `PATH` when it has no directory. |
+| `--kernel <KERNEL>` | `SF_NODE_KERNEL` | — | Path to the guest kernel image. Required for the `firecracker` backend. |
+| `--rootfs <ROOTFS>` | `SF_NODE_ROOTFS` | — | Path to the base root filesystem image. Required for the `firecracker` backend. |
+| `--resize2fs-bin <RESIZE2FS_BIN>` | `SF_NODE_RESIZE2FS_BIN` | `PATH` lookup | Path to the `resize2fs` binary. |
+| `--e2fsck-bin <E2FSCK_BIN>` | `SF_NODE_E2FSCK_BIN` | `PATH` lookup | Path to the `e2fsck` binary. |
+| `--vcpus <VCPUS>` | `SF_NODE_VCPUS` | host CPU count | Total vCPUs advertised to the scheduler. |
+| `--memory-mib <MEMORY_MIB>` | `SF_NODE_MEMORY_MIB` | 75% of `MemTotal` | Total memory in MiB advertised to the scheduler. |
+| `--disk-gib <DISK_GIB>` | `SF_NODE_DISK_GIB` | `50` | Total disk in GiB advertised to the scheduler. |
+
+`RUST_LOG` controls the tracing filter and defaults to `info`. `sf-node` stops cleanly on Ctrl-C or `SIGTERM`.
