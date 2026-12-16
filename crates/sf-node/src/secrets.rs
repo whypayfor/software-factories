@@ -78,6 +78,7 @@ impl SecretStore {
     }
 
     /// Returns the rules for `computer` in name order.
+    #[cfg(test)]
     pub(crate) fn rules(&self, computer: ComputerId) -> Vec<SecretRule> {
         self.computers
             .lock()
@@ -113,17 +114,6 @@ impl SecretStore {
         *count = count.saturating_add(1);
     }
 
-    /// Removes the rules for `computer` but keeps uses that have not been reported.
-    pub(crate) fn clear_rules(&self, computer: ComputerId) {
-        let mut computers = self
-            .computers
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if let Some(entry) = computers.get_mut(&computer) {
-            entry.rules.clear();
-        }
-    }
-
     /// Takes every use for `computer` that is due at `now`.
     pub(crate) fn take_due_uses(&self, now: Instant) -> Vec<(ComputerId, Vec<SecretUse>)> {
         let mut computers = self
@@ -142,6 +132,15 @@ impl SecretStore {
         }
         due.sort_by_key(|(computer, _)| *computer);
         due
+    }
+
+    /// Returns whether `computer` has an entry in the store.
+    #[cfg(test)]
+    pub(crate) fn contains(&self, computer: ComputerId) -> bool {
+        self.computers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains_key(&computer)
     }
 
     /// Removes `computer` and returns all remaining uses for its final report.

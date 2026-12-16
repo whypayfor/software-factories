@@ -113,14 +113,20 @@ pub async fn run(
     backend: Arc<dyn ComputeBackend>,
     shutdown: CancellationToken,
 ) -> Result<(), LinkError> {
+    run_with_ca(config, backend, shutdown, None).await
+}
+
+/// Runs the node link with the node certificate authority certificate passed in memory.
+pub async fn run_with_ca(
+    config: LinkConfig,
+    backend: Arc<dyn ComputeBackend>,
+    shutdown: CancellationToken,
+    ca_pem: Option<String>,
+) -> Result<(), LinkError> {
     let mut identity = Identity::load(&config.identity_path)?;
     let (updates_tx, mut updates_rx) = mpsc::channel::<GuestUpdate>(OUTGOING_CHANNEL_CAPACITY);
     let guests = Arc::new(GuestConnections::new(Arc::clone(&backend), updates_tx));
-    let state_dir = config
-        .identity_path
-        .parent()
-        .unwrap_or_else(|| std::path::Path::new("."));
-    if let Some(ca_pem) = crate::ca::cert_pem_in_state_dir(state_dir) {
+    if let Some(ca_pem) = ca_pem {
         guests.set_ca(ca_pem);
     }
     let dispatcher = Arc::new(Dispatcher::with_capacity_and_inventory(
@@ -359,27 +365,26 @@ async fn run_connection(
                                     {
                                         return;
                                     }
+                                    for (computer_id, uses) in
+                                        dispatcher.take_final_secret_uses()
+                                    {
+                                        if out_tx
+                                            .send(LinkOutgoing::Message(NodeMessage::SecretsUsed {
+                                                computer_id,
+                                                uses,
+                                            }))
+                                            .await
+                                            .is_err()
+                                        {
+                                            return;
+                                        }
+                                    }
                                     if !outcome_is_success(&outcome) {
                                         return;
                                     }
                                     let Some(computer_id) = lifecycle_computer_id(&command) else {
                                         return;
                                     };
-                                    if matches!(command, Command::DestroyComputer { .. }) {
-                                        let uses = crate::secrets::default_secret_store()
-                                            .remove(computer_id);
-                                        if !uses.is_empty()
-                                            && out_tx
-                                                .send(LinkOutgoing::Message(NodeMessage::SecretsUsed {
-                                                    computer_id,
-                                                    uses,
-                                                }))
-                                                .await
-                                                .is_err()
-                                        {
-                                            return;
-                                        }
-                                    }
                                     let state = if matches!(command, Command::DestroyComputer { .. }) {
                                         Ok(ComputerState::Destroyed)
                                     } else {
@@ -422,13 +427,21 @@ async fn run_connection(
                             }
                             ControlMessage::SetComputerSecrets { computer_id, rules } => {
                                 let count = rules.len();
-                                crate::secrets::default_secret_store()
-                                    .set_rules(computer_id, rules);
-                                tracing::debug!(
-                                    computer_id = %computer_id,
-                                    secrets = count,
-                                    "updated computer secret rules"
-                                );
+                                if dispatcher.holds(computer_id) {
+                                    crate::secrets::default_secret_store()
+                                        .set_rules(computer_id, rules);
+                                    tracing::debug!(
+                                        computer_id = %computer_id,
+                                        secrets = count,
+                                        "updated computer secret rules"
+                                    );
+                                } else {
+                                    tracing::warn!(
+                                        computer_id = %computer_id,
+                                        secrets = count,
+                                        "ignoring secret rules for a computer the node does not hold"
+                                    );
+                                }
                             }
                             ControlMessage::EventsAck {
                                 session_id,
@@ -493,10 +506,8 @@ async fn run_connection(
                 }
             }
             _ = secrets_tick.tick() => {
-                let due = crate::secrets::default_secret_store()
-                    .take_due_uses(std::time::Instant::now());
                 let mut disconnected = false;
-                for (computer_id, uses) in due {
+                for (computer_id, uses) in dispatcher.take_final_secret_uses() {
                     if out_tx
                         .send(LinkOutgoing::Message(NodeMessage::SecretsUsed {
                             computer_id,
@@ -507,6 +518,23 @@ async fn run_connection(
                     {
                         disconnected = true;
                         break;
+                    }
+                }
+                if !disconnected {
+                    let due = crate::secrets::default_secret_store()
+                        .take_due_uses(std::time::Instant::now());
+                    for (computer_id, uses) in due {
+                        if out_tx
+                            .send(LinkOutgoing::Message(NodeMessage::SecretsUsed {
+                                computer_id,
+                                uses,
+                            }))
+                            .await
+                            .is_err()
+                        {
+                            disconnected = true;
+                            break;
+                        }
                     }
                 }
                 if disconnected {
@@ -1610,6 +1638,32 @@ mod tests {
         id
     }
 
+    async fn create_computer_via_control(
+        control: &mut ControlHandle,
+        command_id: u64,
+        computer_id: ComputerId,
+    ) {
+        control.send(ControlMessage::Command {
+            command_id,
+            command: Command::CreateComputer {
+                computer_id,
+                spec: test_spec(),
+            },
+        });
+        loop {
+            match control.next_message().await {
+                NodeMessage::CommandResult {
+                    command_id: id,
+                    result,
+                } if id == command_id => {
+                    assert_eq!(result, CommandOutcome::Ok);
+                    return;
+                }
+                _ => {}
+            }
+        }
+    }
+
     fn spawn_node(
         server: &TestServer,
         backend: Arc<dyn ComputeBackend>,
@@ -2306,13 +2360,14 @@ mod tests {
     async fn set_computer_secrets_replaces_rules_and_destroy_reports_final_uses() {
         tokio::time::timeout(Duration::from_secs(30), async {
             let backend = serving_backend();
-            let computer_id = create_running_computer(&backend).await;
+            let computer_id = ComputerId::new();
             let (server, mut control) = start_control_plane().await;
             let (shutdown, node) = spawn_node(&server, backend, "secrets-destroy");
             assert!(matches!(
                 control.next_message().await,
                 NodeMessage::Hello { .. }
             ));
+            create_computer_via_control(&mut control, 10, computer_id).await;
             control.send(ControlMessage::SetComputerSecrets {
                 computer_id,
                 rules: vec![test_secret_rule("first", "one.test", "value-one")],
@@ -2357,6 +2412,65 @@ mod tests {
                 crate::secrets::default_secret_store()
                     .rules(computer_id)
                     .is_empty()
+            );
+            assert!(!crate::secrets::default_secret_store().contains(computer_id));
+            shutdown.cancel();
+            wait_run_ok(node).await;
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[tokio::test]
+    async fn set_computer_secrets_after_destroy_leaves_no_entry() {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let backend = serving_backend();
+            let computer_id = ComputerId::new();
+            let (server, mut control) = start_control_plane().await;
+            let (shutdown, node) = spawn_node(&server, backend, "secrets-after-destroy");
+            assert!(matches!(
+                control.next_message().await,
+                NodeMessage::Hello { .. }
+            ));
+            create_computer_via_control(&mut control, 10, computer_id).await;
+            control.send(ControlMessage::Command {
+                command_id: 11,
+                command: Command::DestroyComputer { computer_id },
+            });
+            loop {
+                if let NodeMessage::CommandResult {
+                    command_id: 11,
+                    result,
+                } = control.next_message().await
+                {
+                    assert_eq!(result, CommandOutcome::Ok);
+                    break;
+                }
+            }
+            assert!(!crate::secrets::default_secret_store().contains(computer_id));
+            control.send(ControlMessage::SetComputerSecrets {
+                computer_id,
+                rules: vec![test_secret_rule("late", "late.test", "late-value")],
+            });
+            control.send(ControlMessage::Command {
+                command_id: 12,
+                command: Command::StartComputer { computer_id },
+            });
+            loop {
+                if let NodeMessage::CommandResult {
+                    command_id: 12,
+                    result,
+                } = control.next_message().await
+                {
+                    assert!(matches!(result, CommandOutcome::Error { .. }));
+                    break;
+                }
+            }
+            assert!(!crate::secrets::default_secret_store().contains(computer_id));
+            assert!(
+                crate::secrets::default_secret_store()
+                    .matching_rule(computer_id, "late.test")
+                    .is_none()
             );
             shutdown.cancel();
             wait_run_ok(node).await;

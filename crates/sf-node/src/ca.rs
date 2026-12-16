@@ -6,7 +6,10 @@ use std::{
     io::Write,
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, PoisonError},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use base64::Engine as _;
@@ -21,7 +24,10 @@ use tokio_rustls::rustls::{
     pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
 };
 
-use crate::{egress::normalize_host, secrets::first_matching_rule};
+use crate::{
+    egress::{host_matches, normalize_host},
+    secrets::first_matching_rule,
+};
 
 const CA_KEY_FILE: &str = "node-ca-key.pem";
 const CA_CERT_FILE: &str = "node-ca-cert.pem";
@@ -37,9 +43,33 @@ pub enum CaError {
     /// Generating a certificate failed.
     #[error("failed to generate certificate: {0}")]
     Rcgen(#[from] rcgen::Error),
-    /// A stored certificate could not be decoded.
-    #[error("node certificate authority file is not a valid certificate")]
-    InvalidCertificate,
+    /// A certificate authority path is a symbolic link.
+    #[error("refusing to follow symlink at certificate authority file {0}")]
+    Symlink(PathBuf),
+    /// Only one of the key and certificate files exists.
+    #[error("certificate authority is incomplete: {found} exists but {missing} is missing")]
+    Incomplete {
+        /// The file that exists.
+        found: PathBuf,
+        /// The file that is missing.
+        missing: PathBuf,
+    },
+    /// A stored key could not be parsed.
+    #[error("failed to parse certificate authority key {path}: {error}")]
+    InvalidKey {
+        /// The key file.
+        path: PathBuf,
+        /// The parse error.
+        error: String,
+    },
+    /// A stored certificate could not be parsed.
+    #[error("failed to parse certificate authority certificate {path}: {error}")]
+    InvalidCertificate {
+        /// The certificate file.
+        path: PathBuf,
+        /// The parse error.
+        error: String,
+    },
     /// The host has no matching secret rule, so no certificate may be minted for it.
     #[error("no secret rule matches host {0}")]
     NoRuleForHost(String),
@@ -68,38 +98,68 @@ impl CertificateAuthority {
         fs::create_dir_all(state_dir)?;
         let key_path = state_dir.join(CA_KEY_FILE);
         let cert_path = state_dir.join(CA_CERT_FILE);
-        if let (Ok(key_pem), Ok(cert_pem)) = (
-            fs::read_to_string(&key_path),
-            fs::read_to_string(&cert_path),
-        ) {
-            let key = KeyPair::from_pem(&key_pem)?;
-            let cert_der = certificate_der_from_pem(&cert_pem)?;
-            return Ok(Self {
-                key,
-                issuer_params: issuer_params(),
-                cert_pem,
-                cert_der,
-                leaves: Mutex::new(HashMap::new()),
-            });
+        let key_exists = path_exists_without_symlink(&key_path)?;
+        let cert_exists = path_exists_without_symlink(&cert_path)?;
+        match (key_exists, cert_exists) {
+            (true, true) => {
+                let key_pem =
+                    fs::read_to_string(&key_path).map_err(|error| CaError::InvalidKey {
+                        path: key_path.clone(),
+                        error: error.to_string(),
+                    })?;
+                let cert_pem = fs::read_to_string(&cert_path).map_err(|error| {
+                    CaError::InvalidCertificate {
+                        path: cert_path.clone(),
+                        error: error.to_string(),
+                    }
+                })?;
+                let key = KeyPair::from_pem(&key_pem).map_err(|error| CaError::InvalidKey {
+                    path: key_path,
+                    error: error.to_string(),
+                })?;
+                let cert_der = certificate_der_from_pem(&cert_pem).map_err(|error| {
+                    CaError::InvalidCertificate {
+                        path: cert_path,
+                        error,
+                    }
+                })?;
+                Ok(Self {
+                    key,
+                    issuer_params: issuer_params(),
+                    cert_pem,
+                    cert_der,
+                    leaves: Mutex::new(HashMap::new()),
+                })
+            }
+            (false, false) => {
+                let now = OffsetDateTime::now_utc();
+                let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?;
+                let mut params = issuer_params();
+                params.not_before = now - Duration::minutes(5);
+                params.not_after = now + Duration::days(3650);
+                let cert = params.self_signed(&key)?;
+                let cert_pem = cert.pem();
+                let key_pem = key.serialize_pem();
+                write_file(&key_path, key_pem.as_bytes(), 0o600)?;
+                write_file(&cert_path, cert_pem.as_bytes(), 0o600)?;
+                let cert_der = cert.der().clone();
+                Ok(Self {
+                    key,
+                    issuer_params: issuer_params(),
+                    cert_pem,
+                    cert_der,
+                    leaves: Mutex::new(HashMap::new()),
+                })
+            }
+            (true, false) => Err(CaError::Incomplete {
+                found: key_path,
+                missing: cert_path,
+            }),
+            (false, true) => Err(CaError::Incomplete {
+                found: cert_path,
+                missing: key_path,
+            }),
         }
-        let now = OffsetDateTime::now_utc();
-        let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?;
-        let mut params = issuer_params();
-        params.not_before = now - Duration::minutes(5);
-        params.not_after = now + Duration::days(3650);
-        let cert = params.self_signed(&key)?;
-        let cert_pem = cert.pem();
-        let key_pem = key.serialize_pem();
-        write_file(&key_path, key_pem.as_bytes(), 0o600)?;
-        write_file(&cert_path, cert_pem.as_bytes(), 0o600)?;
-        let cert_der = cert.der().clone();
-        Ok(Self {
-            key,
-            issuer_params: issuer_params(),
-            cert_pem,
-            cert_der,
-            leaves: Mutex::new(HashMap::new()),
-        })
     }
 
     /// Returns the certificate authority certificate in PEM form.
@@ -116,7 +176,17 @@ impl CertificateAuthority {
     ///
     /// Only hosts matched by a rule in `rules` can get a leaf certificate.
     pub fn leaf_for(&self, rules: &[SecretRule], host: &str) -> Result<Arc<ServerConfig>, CaError> {
-        if first_matching_rule(rules, host).is_none() {
+        let rule = first_matching_rule(rules, host)
+            .ok_or_else(|| CaError::NoRuleForHost(host.to_owned()))?;
+        self.leaf_for_rule(rule, host)
+    }
+
+    pub(crate) fn leaf_for_rule(
+        &self,
+        rule: &SecretRule,
+        host: &str,
+    ) -> Result<Arc<ServerConfig>, CaError> {
+        if !rule.hosts.iter().any(|pattern| host_matches(pattern, host)) {
             return Err(CaError::NoRuleForHost(host.to_owned()));
         }
         let normalized = normalize_host(host);
@@ -137,10 +207,7 @@ impl CertificateAuthority {
         params.not_before = now - Duration::minutes(5);
         params.not_after = now + Duration::hours(LEAF_VALIDITY_HOURS);
         params.is_ca = IsCa::ExplicitNoCa;
-        params.key_usages = vec![
-            KeyUsagePurpose::DigitalSignature,
-            KeyUsagePurpose::KeyEncipherment,
-        ];
+        params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
         params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
         params.use_authority_key_identifier_extension = true;
         let issuer = Issuer::new(self.issuer_params.clone(), &self.key);
@@ -166,10 +233,6 @@ impl CertificateAuthority {
     }
 }
 
-pub(crate) fn cert_pem_in_state_dir(state_dir: &Path) -> Option<String> {
-    fs::read_to_string(state_dir.join(CA_CERT_FILE)).ok()
-}
-
 fn issuer_params() -> CertificateParams {
     let mut params = CertificateParams::default();
     let mut name = DistinguishedName::new();
@@ -185,20 +248,63 @@ fn issuer_params() -> CertificateParams {
     params
 }
 
-fn write_file(path: &PathBuf, bytes: &[u8], mode: u32) -> Result<(), CaError> {
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(mode)
-        .open(path)?;
-    file.write_all(bytes)?;
-    file.flush()?;
-    fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
-    Ok(())
+fn path_exists_without_symlink(path: &Path) -> Result<bool, CaError> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() {
+                Err(CaError::Symlink(path.to_path_buf()))
+            } else {
+                Ok(true)
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(CaError::Io(error)),
+    }
 }
 
-fn certificate_der_from_pem(pem: &str) -> Result<CertificateDer<'static>, CaError> {
+fn write_file(path: &Path, bytes: &[u8], mode: u32) -> Result<(), CaError> {
+    let _ = path_exists_without_symlink(path)?;
+    let parent = path.parent().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "path has no parent")
+    })?;
+    let file_name = path.file_name().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "path has no file name")
+    })?;
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+    let (temp_path, mut file) = loop {
+        let counter = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(
+            ".{}.tmp-{}-{counter}",
+            file_name.to_string_lossy(),
+            std::process::id()
+        ));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(mode)
+            .open(&candidate)
+        {
+            Ok(file) => break (candidate, file),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(CaError::Io(error)),
+        }
+    };
+    let outcome = (|| -> Result<(), CaError> {
+        file.write_all(bytes)?;
+        file.flush()?;
+        file.sync_all()?;
+        fs::set_permissions(&temp_path, fs::Permissions::from_mode(mode))?;
+        let _ = path_exists_without_symlink(path)?;
+        fs::rename(&temp_path, path)?;
+        Ok(())
+    })();
+    if outcome.is_err() {
+        let _ = fs::remove_file(&temp_path);
+    }
+    outcome
+}
+
+fn certificate_der_from_pem(pem: &str) -> Result<CertificateDer<'static>, String> {
     let mut base64 = String::new();
     let mut inside = false;
     for line in pem.lines() {
@@ -209,7 +315,7 @@ fn certificate_der_from_pem(pem: &str) -> Result<CertificateDer<'static>, CaErro
         }
         if line == "-----END CERTIFICATE-----" {
             if !inside {
-                return Err(CaError::InvalidCertificate);
+                return Err("unexpected end marker".to_owned());
             }
             inside = false;
             break;
@@ -219,11 +325,11 @@ fn certificate_der_from_pem(pem: &str) -> Result<CertificateDer<'static>, CaErro
         }
     }
     if inside || base64.is_empty() {
-        return Err(CaError::InvalidCertificate);
+        return Err("missing certificate pem block".to_owned());
     }
     let der = base64::engine::general_purpose::STANDARD
         .decode(base64.as_bytes())
-        .map_err(|_| CaError::InvalidCertificate)?;
+        .map_err(|_| "invalid base64 in certificate".to_owned())?;
     Ok(CertificateDer::from(der))
 }
 
@@ -269,6 +375,101 @@ mod tests {
                 & 0o777;
             assert_eq!(mode, 0o600, "{file} mode");
         }
+        let mut names: Vec<String> = fs::read_dir(&dir)
+            .expect("read dir")
+            .map(|entry| {
+                entry
+                    .expect("entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        names.sort();
+        assert_eq!(names, vec![CA_CERT_FILE.to_owned(), CA_KEY_FILE.to_owned()]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn incomplete_ca_pair_returns_error_naming_missing_file() {
+        let dir = temp_dir("incomplete-cert");
+        let _ = CertificateAuthority::load_or_create(&dir).expect("create ca");
+        fs::remove_file(dir.join(CA_CERT_FILE)).expect("remove cert");
+        let error = CertificateAuthority::load_or_create(&dir)
+            .err()
+            .expect("incomplete pair");
+        let message = error.to_string();
+        assert!(message.contains(CA_CERT_FILE), "message was {message}");
+        assert!(!dir.join(CA_CERT_FILE).exists());
+        assert!(dir.join(CA_KEY_FILE).exists());
+        let _ = fs::remove_dir_all(&dir);
+
+        let dir = temp_dir("incomplete-key");
+        let _ = CertificateAuthority::load_or_create(&dir).expect("create ca");
+        fs::remove_file(dir.join(CA_KEY_FILE)).expect("remove key");
+        let error = CertificateAuthority::load_or_create(&dir)
+            .err()
+            .expect("incomplete pair");
+        let message = error.to_string();
+        assert!(message.contains(CA_KEY_FILE), "message was {message}");
+        assert!(!dir.join(CA_KEY_FILE).exists());
+        assert!(dir.join(CA_CERT_FILE).exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unparseable_ca_files_return_error_naming_the_file() {
+        let dir = temp_dir("bad-key");
+        let _ = CertificateAuthority::load_or_create(&dir).expect("create ca");
+        fs::write(dir.join(CA_KEY_FILE), b"not a key").expect("overwrite key");
+        let error = CertificateAuthority::load_or_create(&dir)
+            .err()
+            .expect("bad key");
+        let message = error.to_string();
+        assert!(message.contains(CA_KEY_FILE), "message was {message}");
+        let _ = fs::remove_dir_all(&dir);
+
+        let dir = temp_dir("bad-cert");
+        let _ = CertificateAuthority::load_or_create(&dir).expect("create ca");
+        fs::write(dir.join(CA_CERT_FILE), b"not a certificate").expect("overwrite cert");
+        let error = CertificateAuthority::load_or_create(&dir)
+            .err()
+            .expect("bad cert");
+        let message = error.to_string();
+        assert!(message.contains(CA_CERT_FILE), "message was {message}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ca_files_that_are_symlinks_are_refused() {
+        use std::os::unix::fs::symlink;
+
+        let dir = temp_dir("symlink-key");
+        let target = dir.join("target.pem");
+        fs::write(&target, b"outside").expect("write target");
+        symlink(&target, dir.join(CA_KEY_FILE)).expect("symlink key");
+        let error = CertificateAuthority::load_or_create(&dir)
+            .err()
+            .expect("symlink key");
+        let message = error.to_string();
+        assert!(message.contains(CA_KEY_FILE), "message was {message}");
+        assert!(
+            fs::symlink_metadata(dir.join(CA_KEY_FILE))
+                .expect("metadata")
+                .file_type()
+                .is_symlink()
+        );
+        let _ = fs::remove_dir_all(&dir);
+
+        let dir = temp_dir("symlink-cert");
+        let target = dir.join("target.pem");
+        fs::write(&target, b"outside").expect("write target");
+        symlink(&target, dir.join(CA_CERT_FILE)).expect("symlink cert");
+        let error = CertificateAuthority::load_or_create(&dir)
+            .err()
+            .expect("symlink cert");
+        let message = error.to_string();
+        assert!(message.contains(CA_CERT_FILE), "message was {message}");
         let _ = fs::remove_dir_all(&dir);
     }
 

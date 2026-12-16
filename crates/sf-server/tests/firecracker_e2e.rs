@@ -35,7 +35,7 @@ use sf_firecracker::{FirecrackerBackend, FirecrackerConfig, ImageTools};
 use sf_node::{
     ca::CertificateAuthority,
     egress::{EgressTarget, run_egress},
-    link::{LinkConfig, LinkError, run},
+    link::{LinkConfig, LinkError, run_with_ca},
 };
 use sf_proto::{
     PROTOCOL_VERSION,
@@ -311,6 +311,7 @@ fn spawn_node(
         CertificateAuthority::load_or_create(&state_dir)
             .expect("create node certificate authority"),
     );
+    let ca_pem = ca.cert_pem().to_owned();
     let config = LinkConfig {
         url,
         join_token: Some(JOIN_TOKEN.to_owned()),
@@ -322,7 +323,10 @@ fn spawn_node(
     let task_shutdown = shutdown.clone();
     let egress_shutdown = shutdown.clone();
     let backend: Arc<dyn ComputeBackend> = backend;
-    let task = tokio::spawn(async move { run(config, backend, task_shutdown).await });
+    let task =
+        tokio::spawn(
+            async move { run_with_ca(config, backend, task_shutdown, Some(ca_pem)).await },
+        );
     let egress = tokio::spawn(run_egress(dials, egress_target, ca, egress_shutdown));
     RunningNode {
         shutdown,

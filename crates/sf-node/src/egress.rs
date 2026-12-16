@@ -3,7 +3,7 @@
 use std::{
     collections::HashMap,
     future::Future,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     pin::Pin,
     sync::{Arc, LazyLock, Mutex, PoisonError},
     task::{Context, Poll},
@@ -32,13 +32,33 @@ use url::Url;
 
 use crate::{
     ca::CertificateAuthority,
-    secrets::{SecretStore, default_secret_store, first_matching_rule},
+    secrets::{SecretStore, default_secret_store},
 };
 
 const MAX_RELAYS_PER_COMPUTER: usize = 64;
 const MAX_HEAD_BYTES: usize = 16 * 1024;
+const MAX_RESPONSE_HEAD_BYTES: usize = 256 * 1024;
 const HEAD_TIMEOUT: Duration = Duration::from_secs(30);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Debug, Clone, Copy)]
+struct TunnelTimeouts {
+    tls: Duration,
+    idle: Duration,
+    response: Duration,
+    expect_continue: Duration,
+}
+
+impl Default for TunnelTimeouts {
+    fn default() -> Self {
+        Self {
+            tls: Duration::from_secs(10),
+            idle: Duration::from_secs(60),
+            response: Duration::from_secs(120),
+            expect_continue: Duration::from_secs(1),
+        }
+    }
+}
 
 static DEFAULT_EGRESS_POLICIES: LazyLock<Arc<EgressPolicies>> =
     LazyLock::new(|| Arc::new(EgressPolicies::new()));
@@ -180,6 +200,7 @@ struct EgressProxy {
     resolver: Arc<dyn AddressResolver>,
     ca: Arc<CertificateAuthority>,
     upstream_connector: TlsConnector,
+    timeouts: TunnelTimeouts,
 }
 
 /// Relays guest dials to the control plane and egress proxy until `shutdown` is cancelled.
@@ -197,6 +218,7 @@ pub async fn run_egress(
         resolver: Arc::new(PublicAddressResolver),
         ca,
         upstream_connector,
+        timeouts: TunnelTimeouts::default(),
     };
     run_egress_with(dials, target, proxy, shutdown).await;
 }
@@ -429,8 +451,7 @@ async fn proxy_connection(
         }
     };
     let normalized_host = normalize_host(&host);
-    let rules = proxy.secrets.rules(computer);
-    let matched_rule = first_matching_rule(&rules, &host).cloned();
+    let matched_rule = proxy.secrets.matching_rule(computer, &host);
     if let Some(_rule) = &matched_rule {
         match &kind {
             RequestKind::Http { .. } => {
@@ -461,14 +482,14 @@ async fn proxy_connection(
 
     match kind {
         RequestKind::Connect => {
-            if matched_rule.is_some() {
+            if let Some(rule) = &matched_rule {
                 return handle_secret_tunnel(
                     stream,
                     upstream,
                     leftover,
                     computer,
                     &normalized_host,
-                    &rules,
+                    rule,
                     proxy,
                 )
                 .await;
@@ -564,10 +585,10 @@ async fn handle_secret_tunnel(
     leftover: Vec<u8>,
     computer: ComputerId,
     host: &str,
-    rules: &[SecretRule],
+    rule: &SecretRule,
     proxy: &EgressProxy,
 ) -> Decision {
-    let config = match proxy.ca.leaf_for(rules, host) {
+    let config = match proxy.ca.leaf_for_rule(rule, host) {
         Ok(config) => config,
         Err(_) => {
             let _ = write_response(stream, "502 Bad Gateway", "host certificate failed\n").await;
@@ -581,17 +602,27 @@ async fn handle_secret_tunnel(
             return Decision::BadRequest;
         }
     };
-    let upstream_tls = match proxy
-        .upstream_connector
-        .connect(server_name, upstream_tcp)
-        .await
+    let upstream_tls = match tokio::time::timeout(
+        proxy.timeouts.tls,
+        proxy.upstream_connector.connect(server_name, upstream_tcp),
+    )
+    .await
     {
-        Ok(stream) => stream,
-        Err(_) => {
+        Ok(Ok(stream)) => stream,
+        Ok(Err(_)) => {
             let _ = write_response(
                 stream,
                 "502 Bad Gateway",
                 "upstream certificate verification failed\n",
+            )
+            .await;
+            return Decision::SecretUpstreamFailed;
+        }
+        Err(_) => {
+            let _ = write_response(
+                stream,
+                "504 Gateway Timeout",
+                "upstream tls handshake timed out\n",
             )
             .await;
             return Decision::SecretUpstreamFailed;
@@ -606,14 +637,16 @@ async fn handle_secret_tunnel(
     }
     let acceptor = TlsAcceptor::from(config);
     let prefixed = PrefixedStream::new(stream, leftover);
-    let client_tls = match acceptor.accept(prefixed).await {
-        Ok(stream) => stream,
-        Err(_) => {
+    let client_tls = match tokio::time::timeout(proxy.timeouts.tls, acceptor.accept(prefixed)).await
+    {
+        Ok(Ok(stream)) => stream,
+        Ok(Err(_)) | Err(_) => {
             tracing::debug!(
                 computer_id = %computer,
                 host = %host,
                 "client tls handshake failed for secret host"
             );
+            let _ = stream.shutdown().await;
             return Decision::Allowed;
         }
     };
@@ -623,6 +656,7 @@ async fn handle_secret_tunnel(
         client_tls,
         upstream_tls,
         proxy.secrets.as_ref(),
+        proxy.timeouts,
     )
     .await
     {
@@ -637,7 +671,6 @@ async fn handle_secret_tunnel(
 }
 
 struct HeaderLine {
-    raw: Vec<u8>,
     name: String,
     value: String,
 }
@@ -649,6 +682,7 @@ struct ParsedHead {
 
 struct TunnelRequest {
     method: String,
+    target: String,
     version: String,
     head: ParsedHead,
 }
@@ -678,6 +712,11 @@ enum ResponseOutcome {
     Upgrade,
 }
 
+enum ExpectStart {
+    Ready(Option<Vec<u8>>),
+    Final(Vec<u8>, TunnelResponse),
+}
+
 struct HttpConn<S> {
     stream: S,
     buffer: Vec<u8>,
@@ -692,30 +731,38 @@ impl<S: AsyncRead + AsyncWrite + Unpin> HttpConn<S> {
     }
 
     async fn read_head(&mut self) -> std::io::Result<Vec<u8>> {
+        self.read_head_limited(MAX_HEAD_BYTES, "request head too large")
+            .await
+    }
+
+    async fn read_response_head(&mut self) -> std::io::Result<Vec<u8>> {
+        self.read_head_limited(MAX_RESPONSE_HEAD_BYTES, "response head too large")
+            .await
+    }
+
+    async fn read_head_limited(
+        &mut self,
+        max: usize,
+        too_large: &'static str,
+    ) -> std::io::Result<Vec<u8>> {
         loop {
             if let Some(position) = find_head_end(&self.buffer) {
                 let end = position + 4;
-                if end > MAX_HEAD_BYTES {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        "request head too large",
-                    ));
+                if end > max {
+                    return Err(invalid_data(too_large));
                 }
                 return Ok(self.buffer.drain(..end).collect());
             }
-            if self.buffer.len() >= MAX_HEAD_BYTES {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "request head too large",
-                ));
+            if self.buffer.len() >= max {
+                return Err(invalid_data(too_large));
             }
             let mut chunk = [0_u8; 4096];
-            let limit = (MAX_HEAD_BYTES - self.buffer.len()).min(chunk.len());
+            let limit = (max - self.buffer.len()).min(chunk.len());
             let read = self.stream.read(&mut chunk[..limit]).await?;
             if read == 0 {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::UnexpectedEof,
-                    "connection closed before request head",
+                    "connection closed before head",
                 ));
             }
             self.buffer.extend_from_slice(&chunk[..read]);
@@ -798,31 +845,81 @@ fn invalid_data(message: &'static str) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidData, message)
 }
 
+fn is_token_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric()
+        || matches!(
+            byte,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
+fn is_field_value_byte(byte: u8) -> bool {
+    byte == b'\t' || (byte >= 0x20 && byte != 0x7f)
+}
+
+fn trim_ows(mut bytes: &[u8]) -> &[u8] {
+    while let Some((first, rest)) = bytes.split_first() {
+        if *first == b' ' || *first == b'\t' {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    while let Some((last, rest)) = bytes.split_last() {
+        if *last == b' ' || *last == b'\t' {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    bytes
+}
+
+fn parse_header_line(line: &[u8]) -> Result<HeaderLine, ()> {
+    if line.is_empty() {
+        return Err(());
+    }
+    let colon = line.iter().position(|byte| *byte == b':').ok_or(())?;
+    if colon == 0 {
+        return Err(());
+    }
+    let name_bytes = &line[..colon];
+    if !name_bytes.iter().all(|byte| is_token_byte(*byte)) {
+        return Err(());
+    }
+    let value_bytes = &line[colon + 1..];
+    if value_bytes.iter().any(|byte| !is_field_value_byte(*byte)) {
+        return Err(());
+    }
+    let value_bytes = trim_ows(value_bytes);
+    let name = String::from_utf8_lossy(name_bytes).into_owned();
+    let value = String::from_utf8_lossy(value_bytes).into_owned();
+    Ok(HeaderLine { name, value })
+}
+
 fn parse_http_head(head: &[u8]) -> Result<ParsedHead, ()> {
     let body = head.strip_suffix(b"\r\n\r\n").ok_or(())?;
     let lines = split_crlf(body);
     let (start_line, header_lines) = lines.split_first().ok_or(())?;
-    if start_line.is_empty() {
+    if start_line.is_empty() || start_line.iter().any(|byte| *byte < 0x20 || *byte == 0x7f) {
         return Err(());
     }
     let mut headers = Vec::with_capacity(header_lines.len());
     for line in header_lines {
-        if line.is_empty() {
-            return Err(());
-        }
-        let colon = line.iter().position(|byte| *byte == b':').ok_or(())?;
-        if colon == 0 || line[..colon].iter().any(u8::is_ascii_whitespace) {
-            return Err(());
-        }
-        let name = String::from_utf8_lossy(&line[..colon]).to_ascii_lowercase();
-        let value = String::from_utf8_lossy(&line[colon + 1..])
-            .trim()
-            .to_owned();
-        headers.push(HeaderLine {
-            raw: line.to_vec(),
-            name,
-            value,
-        });
+        headers.push(parse_header_line(line)?);
     }
     Ok(ParsedHead {
         start_line: start_line.to_vec(),
@@ -840,12 +937,15 @@ fn parse_tunnel_request(head: &[u8]) -> Result<TunnelRequest, ()> {
     if parts.next().is_some()
         || method.is_empty()
         || target.is_empty()
+        || !method.bytes().all(is_token_byte)
         || (version != "HTTP/1.1" && version != "HTTP/1.0")
+        || target.bytes().any(|byte| byte <= 0x20 || byte == 0x7f)
     {
         return Err(());
     }
     Ok(TunnelRequest {
         method: method.to_owned(),
+        target: target.to_owned(),
         version: version.to_owned(),
         head: parsed,
     })
@@ -854,10 +954,13 @@ fn parse_tunnel_request(head: &[u8]) -> Result<TunnelRequest, ()> {
 fn parse_tunnel_response(head: &[u8]) -> Result<TunnelResponse, ()> {
     let parsed = parse_http_head(head)?;
     let start = std::str::from_utf8(&parsed.start_line).map_err(|_| ())?;
-    let mut parts = start.split_whitespace();
+    let mut parts = start.split(' ');
     let version = parts.next().ok_or(())?;
     let status = parts.next().ok_or(())?;
-    if !version.starts_with("HTTP/1.") {
+    if !version.starts_with("HTTP/1.")
+        || status.len() != 3
+        || !status.bytes().all(|byte| byte.is_ascii_digit())
+    {
         return Err(());
     }
     let status: u16 = status.parse().map_err(|_| ())?;
@@ -899,20 +1002,144 @@ fn connection_close(headers: &[HeaderLine], version: &str) -> bool {
 }
 
 fn request_body_framing(request: &TunnelRequest) -> Result<RequestBodyFraming, ()> {
-    if header_value(&request.head.headers, "transfer-encoding").is_some() {
-        if header_has_token(&request.head.headers, "transfer-encoding", "chunked") {
-            return Ok(RequestBodyFraming::Chunked);
-        }
+    let transfer_encodings: Vec<&HeaderLine> = request
+        .head
+        .headers
+        .iter()
+        .filter(|header| header.name.eq_ignore_ascii_case("transfer-encoding"))
+        .collect();
+    let content_lengths: Vec<&HeaderLine> = request
+        .head
+        .headers
+        .iter()
+        .filter(|header| header.name.eq_ignore_ascii_case("content-length"))
+        .collect();
+    if transfer_encodings.len() > 1 || content_lengths.len() > 1 {
         return Err(());
     }
-    if let Some(length) = header_value(&request.head.headers, "content-length") {
-        let length: u64 = length.trim().parse().map_err(|_| ())?;
+    if !transfer_encodings.is_empty() && !content_lengths.is_empty() {
+        return Err(());
+    }
+    if let Some(transfer_encoding) = transfer_encodings.first() {
+        if request.version == "HTTP/1.0" {
+            return Err(());
+        }
+        if !transfer_encoding
+            .value
+            .trim()
+            .eq_ignore_ascii_case("chunked")
+        {
+            return Err(());
+        }
+        return Ok(RequestBodyFraming::Chunked);
+    }
+    if let Some(content_length) = content_lengths.first() {
+        let value = content_length.value.trim();
+        if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(());
+        }
+        let length: u64 = value.parse().map_err(|_| ())?;
         if length == 0 {
             return Ok(RequestBodyFraming::None);
         }
         return Ok(RequestBodyFraming::ContentLength(length));
     }
     Ok(RequestBodyFraming::None)
+}
+
+fn parse_port(value: &str) -> Option<u16> {
+    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    value.parse().ok()
+}
+
+fn parse_host_header(value: &str) -> Option<(String, Option<u16>)> {
+    if value.is_empty() {
+        return None;
+    }
+    if let Some(rest) = value.strip_prefix('[') {
+        let end = rest.find(']')?;
+        let host = &rest[..end];
+        if host.is_empty() {
+            return None;
+        }
+        let after = &rest[end + 1..];
+        let port = if after.is_empty() {
+            None
+        } else {
+            let port = after.strip_prefix(':')?;
+            Some(parse_port(port)?)
+        };
+        return Some((host.to_owned(), port));
+    }
+    let (host, port) = match value.rsplit_once(':') {
+        Some((host, port)) => {
+            if host.contains(':') || port.contains(':') {
+                return None;
+            }
+            (host, Some(parse_port(port)?))
+        }
+        None => (value, None),
+    };
+    if host.is_empty() {
+        return None;
+    }
+    Some((host.to_owned(), port))
+}
+
+fn request_host_matches(request: &TunnelRequest, connect_host: &str) -> bool {
+    let hosts: Vec<&HeaderLine> = request
+        .head
+        .headers
+        .iter()
+        .filter(|header| header.name.eq_ignore_ascii_case("host"))
+        .collect();
+    if hosts.len() != 1 {
+        return false;
+    }
+    let Some((host, port)) = parse_host_header(&hosts[0].value) else {
+        return false;
+    };
+    if port.is_some_and(|port| port != 443) {
+        return false;
+    }
+    normalize_host(&host) == normalize_host(connect_host)
+}
+
+fn valid_request_target(method: &str, target: &str) -> bool {
+    if target == "*" {
+        return method.eq_ignore_ascii_case("OPTIONS");
+    }
+    target.starts_with('/')
+}
+
+fn is_valid_host(host: &str) -> bool {
+    if host.is_empty() || host.contains('*') {
+        return false;
+    }
+    if host.parse::<IpAddr>().is_ok() {
+        return true;
+    }
+    let host = host.strip_suffix('.').unwrap_or(host);
+    if host.is_empty() || host.len() > 253 {
+        return false;
+    }
+    host.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && label
+                .bytes()
+                .next()
+                .is_some_and(|byte| byte.is_ascii_alphanumeric())
+            && label
+                .bytes()
+                .last()
+                .is_some_and(|byte| byte.is_ascii_alphanumeric())
+            && label
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    })
 }
 
 fn response_body_framing(
@@ -946,11 +1173,7 @@ fn build_injection(rule: &SecretRule) -> Result<(String, String), ()> {
     let (name, value) = match &rule.inject {
         SecretInjection::Header { header, prefix } => {
             let header = header.trim();
-            if header.is_empty()
-                || header
-                    .bytes()
-                    .any(|byte| byte == b':' || byte.is_ascii_whitespace())
-            {
+            if header.is_empty() || !header.bytes().all(is_token_byte) {
                 return Err(());
             }
             (
@@ -964,7 +1187,7 @@ fn build_injection(rule: &SecretRule) -> Result<(String, String), ()> {
             ("authorization".to_owned(), format!("Basic {encoded}"))
         }
     };
-    if value.bytes().any(|byte| byte == b'\r' || byte == b'\n') {
+    if value.bytes().any(|byte| !is_field_value_byte(byte)) {
         return Err(());
     }
     Ok((name, value))
@@ -972,22 +1195,24 @@ fn build_injection(rule: &SecretRule) -> Result<(String, String), ()> {
 
 fn forwarded_request_head(
     request: &TunnelRequest,
-    rule: Option<&SecretRule>,
-) -> Result<Vec<u8>, ()> {
-    let injection = match rule {
-        Some(rule) => Some(build_injection(rule)?),
-        None => None,
-    };
+    injection: Option<&(String, String)>,
+) -> Vec<u8> {
     let mut out = Vec::new();
-    out.extend_from_slice(&request.head.start_line);
+    out.extend_from_slice(request.method.as_bytes());
+    out.push(b' ');
+    out.extend_from_slice(request.target.as_bytes());
+    out.push(b' ');
+    out.extend_from_slice(request.version.as_bytes());
     out.extend_from_slice(b"\r\n");
     for header in &request.head.headers {
-        if let Some((name, _)) = &injection
+        if let Some((name, _)) = injection
             && header.name.eq_ignore_ascii_case(name)
         {
             continue;
         }
-        out.extend_from_slice(&header.raw);
+        out.extend_from_slice(header.name.as_bytes());
+        out.extend_from_slice(b": ");
+        out.extend_from_slice(header.value.as_bytes());
         out.extend_from_slice(b"\r\n");
     }
     if let Some((name, value)) = injection {
@@ -997,7 +1222,7 @@ fn forwarded_request_head(
         out.extend_from_slice(b"\r\n");
     }
     out.extend_from_slice(b"\r\n");
-    Ok(out)
+    out
 }
 
 async fn copy_exact_to<S, W>(
@@ -1047,12 +1272,30 @@ fn parse_chunk_size(line: &[u8]) -> std::io::Result<u64> {
     let line = line
         .strip_suffix(b"\r\n")
         .ok_or_else(|| invalid_data("bad chunk line"))?;
-    let line = std::str::from_utf8(line).map_err(|_| invalid_data("bad chunk line"))?;
-    let size = line.split(';').next().unwrap_or("").trim();
-    if size.is_empty() {
-        return Err(invalid_data("empty chunk size"));
+    let size = match line.iter().position(|byte| *byte == b';') {
+        Some(position) => &line[..position],
+        None => line,
+    };
+    if size.is_empty() || !size.iter().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(invalid_data("bad chunk size"));
     }
+    let size = std::str::from_utf8(size).map_err(|_| invalid_data("bad chunk size"))?;
     u64::from_str_radix(size, 16).map_err(|_| invalid_data("bad chunk size"))
+}
+
+fn parse_trailer_line(line: &[u8], injected_header: Option<&str>) -> std::io::Result<String> {
+    let line = line
+        .strip_suffix(b"\r\n")
+        .ok_or_else(|| invalid_data("bad trailer line"))?;
+    let header = parse_header_line(line).map_err(|()| invalid_data("bad trailer line"))?;
+    if header.name.eq_ignore_ascii_case("host")
+        || header.name.eq_ignore_ascii_case("content-length")
+        || header.name.eq_ignore_ascii_case("transfer-encoding")
+        || injected_header.is_some_and(|name| header.name.eq_ignore_ascii_case(name))
+    {
+        return Err(invalid_data("forbidden trailer"));
+    }
+    Ok(format!("{}: {}\r\n", header.name, header.value))
 }
 
 async fn relay_chunked<S, W>(
@@ -1085,10 +1328,85 @@ where
     }
 }
 
+async fn read_validated_chunked_body<C>(
+    source: &mut HttpConn<C>,
+    injected_header: Option<&str>,
+) -> std::io::Result<Vec<u8>>
+where
+    C: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut out = Vec::new();
+    loop {
+        let line = source.read_line(8192).await?;
+        let size = parse_chunk_size(&line)?;
+        out.extend_from_slice(format!("{size:x}\r\n").as_bytes());
+        if size == 0 {
+            loop {
+                let trailer = source.read_line(8192).await?;
+                if trailer == b"\r\n" {
+                    out.extend_from_slice(b"\r\n");
+                    return Ok(out);
+                }
+                let parsed = parse_trailer_line(&trailer, injected_header)?;
+                out.extend_from_slice(parsed.as_bytes());
+            }
+        }
+        let size = usize::try_from(size).map_err(|_| invalid_data("chunk size too large"))?;
+        let data = source.read_exact_bytes(size).await?;
+        out.extend_from_slice(&data);
+        let terminator = source.read_exact_bytes(2).await?;
+        if terminator != b"\r\n" {
+            return Err(invalid_data("bad chunk terminator"));
+        }
+        out.extend_from_slice(b"\r\n");
+    }
+}
+
+async fn relay_chunked_request<C, U>(
+    source: &mut HttpConn<C>,
+    destination: &mut HttpConn<U>,
+    injected_header: Option<&str>,
+    first_line: Option<Vec<u8>>,
+) -> std::io::Result<()>
+where
+    C: AsyncRead + AsyncWrite + Unpin,
+    U: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut pending_line = first_line;
+    loop {
+        let line = match pending_line.take() {
+            Some(line) => line,
+            None => source.read_line(8192).await?,
+        };
+        let size = parse_chunk_size(&line)?;
+        destination
+            .write_all(format!("{size:x}\r\n").as_bytes())
+            .await?;
+        if size == 0 {
+            loop {
+                let trailer = source.read_line(8192).await?;
+                if trailer == b"\r\n" {
+                    destination.write_all(b"\r\n").await?;
+                    return Ok(());
+                }
+                let parsed = parse_trailer_line(&trailer, injected_header)?;
+                destination.write_all(parsed.as_bytes()).await?;
+            }
+        }
+        copy_exact_to(source, destination, size).await?;
+        let terminator = source.read_exact_bytes(2).await?;
+        if terminator != b"\r\n" {
+            return Err(invalid_data("bad chunk terminator"));
+        }
+        destination.write_all(b"\r\n").await?;
+    }
+}
+
 async fn forward_body<C, U>(
     client: &mut HttpConn<C>,
     upstream: &mut HttpConn<U>,
     framing: &RequestBodyFraming,
+    injected_header: Option<&str>,
 ) -> std::io::Result<()>
 where
     C: AsyncRead + AsyncWrite + Unpin,
@@ -1097,7 +1415,9 @@ where
     match framing {
         RequestBodyFraming::None => Ok(()),
         RequestBodyFraming::ContentLength(length) => copy_exact_to(client, upstream, *length).await,
-        RequestBodyFraming::Chunked => relay_chunked(client, upstream).await,
+        RequestBodyFraming::Chunked => {
+            relay_chunked_request(client, upstream, injected_header, None).await
+        }
     }
 }
 
@@ -1115,6 +1435,30 @@ where
     );
     client.write_all(response.as_bytes()).await?;
     client.flush().await
+}
+
+async fn refuse_tunnel<C, U>(
+    client: &mut HttpConn<C>,
+    upstream: &mut HttpConn<U>,
+    status: &str,
+    body: &str,
+) -> std::io::Result<()>
+where
+    C: AsyncRead + AsyncWrite + Unpin,
+    U: AsyncRead + AsyncWrite + Unpin,
+{
+    write_tunnel_response(client, status, body).await?;
+    close_tunnel(client, upstream).await;
+    Ok(())
+}
+
+async fn close_tunnel<C, U>(client: &mut HttpConn<C>, upstream: &mut HttpConn<U>)
+where
+    C: AsyncRead + AsyncWrite + Unpin,
+    U: AsyncRead + AsyncWrite + Unpin,
+{
+    let _ = client.shutdown().await;
+    let _ = upstream.shutdown().await;
 }
 
 async fn handle_response<C, U>(
@@ -1181,12 +1525,88 @@ where
     Ok(())
 }
 
+async fn wait_for_expect_content_length<C, U>(
+    client: &mut HttpConn<C>,
+    upstream: &mut HttpConn<U>,
+    remaining: u64,
+    deadline: tokio::time::Instant,
+    interim_sent: &mut bool,
+) -> std::io::Result<ExpectStart>
+where
+    C: AsyncRead + AsyncWrite + Unpin,
+    U: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut buffer = [0_u8; 16 * 1024];
+    loop {
+        let want = usize::try_from(remaining.min(buffer.len() as u64)).unwrap_or(buffer.len());
+        tokio::select! {
+            _ = tokio::time::sleep_until(deadline) => return Ok(ExpectStart::Ready(None)),
+            result = client.read_some(&mut buffer[..want]) => {
+                let read = result?;
+                if read == 0 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "connection closed mid-body",
+                    ));
+                }
+                return Ok(ExpectStart::Ready(Some(buffer[..read].to_vec())));
+            }
+            result = upstream.read_response_head() => {
+                let head = result?;
+                let response = parse_tunnel_response(&head)
+                    .map_err(|()| invalid_data("bad response head"))?;
+                if (100..200).contains(&response.status) && response.status != 101 {
+                    client.write_all(&head).await?;
+                    client.flush().await?;
+                    *interim_sent = true;
+                    continue;
+                }
+                return Ok(ExpectStart::Final(head, response));
+            }
+        }
+    }
+}
+
+async fn wait_for_expect_chunked<C, U>(
+    client: &mut HttpConn<C>,
+    upstream: &mut HttpConn<U>,
+    deadline: tokio::time::Instant,
+    interim_sent: &mut bool,
+) -> std::io::Result<ExpectStart>
+where
+    C: AsyncRead + AsyncWrite + Unpin,
+    U: AsyncRead + AsyncWrite + Unpin,
+{
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep_until(deadline) => return Ok(ExpectStart::Ready(None)),
+            result = client.read_line(8192) => {
+                let line = result?;
+                return Ok(ExpectStart::Ready(Some(line)));
+            }
+            result = upstream.read_response_head() => {
+                let head = result?;
+                let response = parse_tunnel_response(&head)
+                    .map_err(|()| invalid_data("bad response head"))?;
+                if (100..200).contains(&response.status) && response.status != 101 {
+                    client.write_all(&head).await?;
+                    client.flush().await?;
+                    *interim_sent = true;
+                    continue;
+                }
+                return Ok(ExpectStart::Final(head, response));
+            }
+        }
+    }
+}
+
 async fn relay_secret_http<C, U>(
     computer: ComputerId,
     host: &str,
     client_stream: C,
     upstream_stream: U,
     secrets: &SecretStore,
+    timeouts: TunnelTimeouts,
 ) -> std::io::Result<()>
 where
     C: AsyncRead + AsyncWrite + Unpin,
@@ -1195,98 +1615,282 @@ where
     let mut client = HttpConn::new(client_stream);
     let mut upstream = HttpConn::new(upstream_stream);
     loop {
-        let head_bytes = match client.read_head().await {
-            Ok(head) => head,
-            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
-            Err(error) => return Err(error),
-        };
-        let request =
-            parse_tunnel_request(&head_bytes).map_err(|()| invalid_data("bad request head"))?;
-        let framing =
-            request_body_framing(&request).map_err(|()| invalid_data("bad request framing"))?;
-        let rule = secrets.matching_rule(computer, host);
-        let forwarded = match forwarded_request_head(&request, rule.as_ref()) {
-            Ok(head) => head,
-            Err(()) => {
-                write_tunnel_response(&mut client, "502 Bad Gateway", "secret injection failed\n")
-                    .await?;
+        let head_bytes = match tokio::time::timeout(timeouts.idle, client.read_head()).await {
+            Ok(Ok(head)) => head,
+            Ok(Err(error)) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
+            Ok(Err(error)) if error.kind() == std::io::ErrorKind::InvalidData => {
+                refuse_tunnel(
+                    &mut client,
+                    &mut upstream,
+                    "400 Bad Request",
+                    "bad request\n",
+                )
+                .await?;
+                return Ok(());
+            }
+            Ok(Err(error)) => return Err(error),
+            Err(_) => {
+                close_tunnel(&mut client, &mut upstream).await;
                 return Ok(());
             }
         };
+        let request = match parse_tunnel_request(&head_bytes) {
+            Ok(request) => request,
+            Err(()) => {
+                refuse_tunnel(
+                    &mut client,
+                    &mut upstream,
+                    "400 Bad Request",
+                    "bad request\n",
+                )
+                .await?;
+                return Ok(());
+            }
+        };
+        if request.method.eq_ignore_ascii_case("TRACE")
+            || request.method.eq_ignore_ascii_case("CONNECT")
+        {
+            refuse_tunnel(
+                &mut client,
+                &mut upstream,
+                "405 Method Not Allowed",
+                "method not allowed\n",
+            )
+            .await?;
+            return Ok(());
+        }
+        if !valid_request_target(&request.method, &request.target)
+            || !request_host_matches(&request, host)
+        {
+            refuse_tunnel(
+                &mut client,
+                &mut upstream,
+                "400 Bad Request",
+                "bad request\n",
+            )
+            .await?;
+            return Ok(());
+        }
+        let framing = match request_body_framing(&request) {
+            Ok(framing) => framing,
+            Err(()) => {
+                refuse_tunnel(
+                    &mut client,
+                    &mut upstream,
+                    "400 Bad Request",
+                    "bad request\n",
+                )
+                .await?;
+                return Ok(());
+            }
+        };
+        let rule = secrets.matching_rule(computer, host);
+        let injection = match rule.as_ref() {
+            Some(rule) => match build_injection(rule) {
+                Ok(injection) => Some(injection),
+                Err(()) => {
+                    refuse_tunnel(
+                        &mut client,
+                        &mut upstream,
+                        "502 Bad Gateway",
+                        "secret injection failed\n",
+                    )
+                    .await?;
+                    return Ok(());
+                }
+            },
+            None => None,
+        };
+        if let Some((name, _)) = &injection
+            && header_has_token(&request.head.headers, "connection", name)
+        {
+            refuse_tunnel(
+                &mut client,
+                &mut upstream,
+                "400 Bad Request",
+                "bad request\n",
+            )
+            .await?;
+            return Ok(());
+        }
+        let forwarded = forwarded_request_head(&request, injection.as_ref());
+        let injected_header = injection.as_ref().map(|(name, _)| name.as_str());
         let expect_continue = !matches!(
             framing,
             RequestBodyFraming::None | RequestBodyFraming::ContentLength(0)
         ) && header_value(&request.head.headers, "expect")
             .is_some_and(|value| value.trim().eq_ignore_ascii_case("100-continue"));
-        upstream.write_all(&forwarded).await?;
-        if let Some(rule) = &rule {
-            secrets.record_use(computer, &rule.name, host);
-        }
-        upstream.flush().await?;
-        if expect_continue {
-            loop {
-                let response_head = upstream.read_head().await?;
-                let response = parse_tunnel_response(&response_head)
-                    .map_err(|()| invalid_data("bad response head"))?;
-                if response.status == 100 {
-                    client.write_all(&response_head).await?;
-                    client.flush().await?;
-                    forward_body(&mut client, &mut upstream, &framing).await?;
-                    upstream.flush().await?;
-                    break;
+        let mut interim_sent = false;
+        if !expect_continue && matches!(framing, RequestBodyFraming::Chunked) {
+            let body = match read_validated_chunked_body(&mut client, injected_header).await {
+                Ok(body) => body,
+                Err(_) => {
+                    refuse_tunnel(
+                        &mut client,
+                        &mut upstream,
+                        "400 Bad Request",
+                        "bad request\n",
+                    )
+                    .await?;
+                    return Ok(());
                 }
-                if (100..200).contains(&response.status) && response.status != 101 {
-                    client.write_all(&response_head).await?;
-                    client.flush().await?;
-                    continue;
+            };
+            upstream.write_all(&forwarded).await?;
+            if let Some(rule) = &rule {
+                secrets.record_use(computer, &rule.name, host);
+            }
+            upstream.write_all(&body).await?;
+            upstream.flush().await?;
+        } else if expect_continue {
+            upstream.write_all(&forwarded).await?;
+            if let Some(rule) = &rule {
+                secrets.record_use(computer, &rule.name, host);
+            }
+            upstream.flush().await?;
+            let deadline = tokio::time::Instant::now() + timeouts.expect_continue;
+            let start = match &framing {
+                RequestBodyFraming::ContentLength(length) => {
+                    wait_for_expect_content_length(
+                        &mut client,
+                        &mut upstream,
+                        *length,
+                        deadline,
+                        &mut interim_sent,
+                    )
+                    .await
                 }
-                let outcome = handle_response(
-                    &mut upstream,
-                    &mut client,
-                    response_head,
-                    &response,
-                    &request,
-                    true,
-                )
-                .await?;
-                if matches!(outcome, ResponseOutcome::Upgrade) {
-                    run_upgrade(client, upstream).await?;
+                RequestBodyFraming::Chunked => {
+                    wait_for_expect_chunked(&mut client, &mut upstream, deadline, &mut interim_sent)
+                        .await
                 }
-                return Ok(());
+                _ => Ok(ExpectStart::Ready(None)),
+            };
+            let start = match start {
+                Ok(start) => start,
+                Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
+                    refuse_tunnel(
+                        &mut client,
+                        &mut upstream,
+                        "400 Bad Request",
+                        "bad request\n",
+                    )
+                    .await?;
+                    return Ok(());
+                }
+                Err(error) => return Err(error),
+            };
+            match start {
+                ExpectStart::Ready(prefetched) => match &framing {
+                    RequestBodyFraming::ContentLength(length) => {
+                        let mut remaining = *length;
+                        if let Some(bytes) = prefetched {
+                            remaining = remaining.saturating_sub(bytes.len() as u64);
+                            upstream.write_all(&bytes).await?;
+                        }
+                        copy_exact_to(&mut client, &mut upstream, remaining).await?;
+                        upstream.flush().await?;
+                    }
+                    RequestBodyFraming::Chunked => {
+                        if let Err(error) = relay_chunked_request(
+                            &mut client,
+                            &mut upstream,
+                            injected_header,
+                            prefetched,
+                        )
+                        .await
+                        {
+                            if error.kind() == std::io::ErrorKind::InvalidData {
+                                refuse_tunnel(
+                                    &mut client,
+                                    &mut upstream,
+                                    "400 Bad Request",
+                                    "bad request\n",
+                                )
+                                .await?;
+                                return Ok(());
+                            }
+                            return Err(error);
+                        }
+                        upstream.flush().await?;
+                    }
+                    _ => {}
+                },
+                ExpectStart::Final(head, response) => {
+                    let outcome = handle_response(
+                        &mut upstream,
+                        &mut client,
+                        head,
+                        &response,
+                        &request,
+                        true,
+                    )
+                    .await?;
+                    if matches!(outcome, ResponseOutcome::Upgrade) {
+                        run_upgrade(client, upstream).await?;
+                    } else {
+                        close_tunnel(&mut client, &mut upstream).await;
+                    }
+                    return Ok(());
+                }
             }
         } else {
-            forward_body(&mut client, &mut upstream, &framing).await?;
+            upstream.write_all(&forwarded).await?;
+            if let Some(rule) = &rule {
+                secrets.record_use(computer, &rule.name, host);
+            }
+            upstream.flush().await?;
+            forward_body(&mut client, &mut upstream, &framing, injected_header).await?;
             upstream.flush().await?;
         }
-        loop {
-            let response_head = upstream.read_head().await?;
-            let response = parse_tunnel_response(&response_head)
-                .map_err(|()| invalid_data("bad response head"))?;
+        let (head_bytes, response) = loop {
+            let head = match tokio::time::timeout(timeouts.response, upstream.read_response_head())
+                .await
+            {
+                Ok(Ok(head)) => head,
+                Ok(Err(error)) => return Err(error),
+                Err(_) => {
+                    if interim_sent {
+                        close_tunnel(&mut client, &mut upstream).await;
+                        return Ok(());
+                    }
+                    refuse_tunnel(
+                        &mut client,
+                        &mut upstream,
+                        "504 Gateway Timeout",
+                        "upstream response timed out\n",
+                    )
+                    .await?;
+                    return Ok(());
+                }
+            };
+            let response =
+                parse_tunnel_response(&head).map_err(|()| invalid_data("bad response head"))?;
             if (100..200).contains(&response.status) && response.status != 101 {
-                client.write_all(&response_head).await?;
+                client.write_all(&head).await?;
                 client.flush().await?;
+                interim_sent = true;
                 continue;
             }
-            let outcome = handle_response(
-                &mut upstream,
-                &mut client,
-                response_head,
-                &response,
-                &request,
-                false,
-            )
-            .await?;
-            match outcome {
-                ResponseOutcome::Continue => break,
-                ResponseOutcome::Close => {
-                    let _ = client.shutdown().await;
-                    let _ = upstream.shutdown().await;
-                    return Ok(());
-                }
-                ResponseOutcome::Upgrade => {
-                    run_upgrade(client, upstream).await?;
-                    return Ok(());
-                }
+            break (head, response);
+        };
+        let outcome = handle_response(
+            &mut upstream,
+            &mut client,
+            head_bytes,
+            &response,
+            &request,
+            false,
+        )
+        .await?;
+        match outcome {
+            ResponseOutcome::Continue => {}
+            ResponseOutcome::Close => {
+                close_tunnel(&mut client, &mut upstream).await;
+                return Ok(());
+            }
+            ResponseOutcome::Upgrade => {
+                run_upgrade(client, upstream).await?;
+                return Ok(());
             }
         }
     }
@@ -1410,6 +2014,9 @@ fn parse_request(head: &[u8], leftover: Vec<u8>) -> Result<ProxyRequest, ()> {
     }
     if method == "CONNECT" {
         let (host, port) = parse_authority(target).ok_or(())?;
+        if !is_valid_host(&host) {
+            return Err(());
+        }
         return Ok(ProxyRequest {
             host,
             port,
@@ -1589,6 +2196,7 @@ mod tests {
             resolver,
             ca: test_ca("proxy"),
             upstream_connector: tls_connector().expect("build connector"),
+            timeouts: TunnelTimeouts::default(),
         }
     }
 
@@ -1880,12 +2488,13 @@ mod tests {
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
-        let head = conn.read_head().await.expect("response head");
+        let head = conn.read_response_head().await.expect("response head");
         let response = parse_tunnel_response(&head).expect("parse response");
         let body = match response_body_framing(
             &response,
             &TunnelRequest {
                 method: "GET".to_owned(),
+                target: "/".to_owned(),
                 version: "HTTP/1.1".to_owned(),
                 head: ParsedHead {
                     start_line: b"GET / HTTP/1.1".to_vec(),
@@ -1951,6 +2560,26 @@ mod tests {
         ca: Arc<CertificateAuthority>,
         upstream_connector: TlsConnector,
     ) -> EgressProxy {
+        proxy_for_timeouts(
+            computer,
+            host,
+            port,
+            secrets,
+            ca,
+            upstream_connector,
+            TunnelTimeouts::default(),
+        )
+    }
+
+    fn proxy_for_timeouts(
+        computer: ComputerId,
+        host: &str,
+        port: u16,
+        secrets: Arc<SecretStore>,
+        ca: Arc<CertificateAuthority>,
+        upstream_connector: TlsConnector,
+        timeouts: TunnelTimeouts,
+    ) -> EgressProxy {
         let policies = Arc::new(EgressPolicies::new());
         policies.insert(computer, allow_policy(host));
         EgressProxy {
@@ -1959,6 +2588,7 @@ mod tests {
             resolver: resolver_for(host, port),
             ca,
             upstream_connector,
+            timeouts,
         }
     }
 
@@ -2467,6 +3097,7 @@ mod tests {
                 resolver,
                 ca: Arc::clone(&ca),
                 upstream_connector: pki.connector(),
+                timeouts: TunnelTimeouts::default(),
             };
             let mut guest = backend.inject_dial(computer, EGRESS_VSOCK_PORT);
             let shutdown = CancellationToken::new();
@@ -3183,6 +3814,953 @@ mod tests {
         .expect("test timed out");
     }
 
+    async fn run_refusal_case(host: &str, request: &[u8], expected_status: &str) -> String {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let pki = TestPki::new();
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind upstream");
+            let port = listener.local_addr().expect("addr").port();
+            let acceptor = TlsAcceptor::from(pki.server_config(host));
+            let (saw_tx, saw_rx) = tokio::sync::oneshot::channel();
+            let server = tokio::spawn(async move {
+                let (socket, _) = listener.accept().await.expect("accept upstream");
+                let tls = acceptor.accept(socket).await.expect("upstream tls");
+                let mut conn = HttpConn::new(tls);
+                let mut buffer = [0_u8; 1024];
+                let saw = matches!(
+                    tokio::time::timeout(Duration::from_secs(2), conn.read_some(&mut buffer))
+                        .await,
+                    Ok(Ok(read)) if read > 0
+                );
+                let _ = saw_tx.send(saw);
+            });
+            let backend = backend();
+            let computer = ComputerId::new();
+            let marker = "refusal-secret-marker";
+            let secrets = Arc::new(SecretStore::new());
+            secrets.set_rules(
+                computer,
+                vec![secret_rule(
+                    "token",
+                    host,
+                    SecretInjection::Header {
+                        header: "authorization".to_owned(),
+                        prefix: "Bearer ".to_owned(),
+                    },
+                    marker,
+                )],
+            );
+            let ca = test_ca("refusal");
+            let proxy = proxy_for(
+                computer,
+                host,
+                port,
+                Arc::clone(&secrets),
+                Arc::clone(&ca),
+                pki.connector(),
+            );
+            let mut guest = backend.inject_dial(computer, EGRESS_VSOCK_PORT);
+            let shutdown = CancellationToken::new();
+            let task = tokio::spawn(run_egress_with(
+                backend.guest_dials(),
+                EgressTarget::Tcp {
+                    host: "127.0.0.1".to_owned(),
+                    port: 1,
+                },
+                proxy,
+                shutdown.clone(),
+            ));
+            let head = connect_tunnel(&mut guest, host, 443).await;
+            assert_eq!(head, b"HTTP/1.1 200 Connection Established\r\n\r\n");
+            let connector = connector_trusting_ca(&ca);
+            let mut client = connector
+                .connect(
+                    ServerName::try_from(host.to_owned()).expect("server name"),
+                    &mut guest,
+                )
+                .await
+                .expect("client tls");
+            client.write_all(request).await.expect("write request");
+            client.flush().await.expect("flush request");
+            let mut response = Vec::new();
+            client
+                .read_to_end(&mut response)
+                .await
+                .expect("read response");
+            let saw = tokio::time::timeout(Duration::from_secs(5), saw_rx)
+                .await
+                .expect("saw timeout")
+                .expect("saw channel");
+            assert!(
+                !saw,
+                "upstream received request bytes for a rejected request"
+            );
+            let response = String::from_utf8_lossy(&response).into_owned();
+            assert!(
+                response.starts_with(&format!("HTTP/1.1 {expected_status}\r\n")),
+                "response was {response:?}"
+            );
+            assert!(
+                !response.contains(marker),
+                "response leaked secret: {response:?}"
+            );
+            shutdown.cancel();
+            task.await.expect("egress task");
+            server.await.expect("server task");
+            response
+        })
+        .await
+        .expect("test timed out")
+    }
+
+    #[tokio::test]
+    async fn secret_tunnel_rejects_mismatched_host_header_with_400() {
+        let response = run_refusal_case(
+            "mismatch.test",
+            b"GET / HTTP/1.1\r\nHost: other.test\r\nConnection: close\r\n\r\n",
+            "400 Bad Request",
+        )
+        .await;
+        assert!(
+            response.ends_with("\r\n\r\nbad request\n"),
+            "response was {response:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn secret_tunnel_rejects_absolute_form_target_with_400() {
+        let response = run_refusal_case(
+            "absolute.test",
+            b"GET http://absolute.test/ HTTP/1.1\r\nHost: absolute.test\r\nConnection: close\r\n\r\n",
+            "400 Bad Request",
+        )
+        .await;
+        assert!(
+            response.ends_with("\r\n\r\nbad request\n"),
+            "response was {response:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn secret_tunnel_rejects_duplicate_host_header_with_400() {
+        let response = run_refusal_case(
+            "duphost.test",
+            b"GET / HTTP/1.1\r\nHost: duphost.test\r\nHost: duphost.test\r\nConnection: close\r\n\r\n",
+            "400 Bad Request",
+        )
+        .await;
+        assert!(
+            response.ends_with("\r\n\r\nbad request\n"),
+            "response was {response:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn secret_tunnel_rejects_duplicate_content_length_with_400() {
+        let response = run_refusal_case(
+            "dupcl.test",
+            b"POST / HTTP/1.1\r\nHost: dupcl.test\r\nContent-Length: 5\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
+            "400 Bad Request",
+        )
+        .await;
+        assert!(
+            response.ends_with("\r\n\r\nbad request\n"),
+            "response was {response:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn secret_tunnel_rejects_transfer_encoding_with_content_length() {
+        let response = run_refusal_case(
+            "tecl.test",
+            b"POST / HTTP/1.1\r\nHost: tecl.test\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\nConnection: close\r\n\r\n0\r\n\r\n",
+            "400 Bad Request",
+        )
+        .await;
+        assert!(
+            response.ends_with("\r\n\r\nbad request\n"),
+            "response was {response:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn secret_tunnel_rejects_bare_lf_inside_header() {
+        let response = run_refusal_case(
+            "barelf.test",
+            b"GET / HTTP/1.1\r\nHost: barelf.test\r\nX-Bad: one\ntwo\r\nConnection: close\r\n\r\n",
+            "400 Bad Request",
+        )
+        .await;
+        assert!(
+            response.ends_with("\r\n\r\nbad request\n"),
+            "response was {response:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn secret_tunnel_rejects_transfer_encoding_other_than_chunked() {
+        let response = run_refusal_case(
+            "teother.test",
+            b"POST / HTTP/1.1\r\nHost: teother.test\r\nTransfer-Encoding: chunked, identity\r\nConnection: close\r\n\r\n0\r\n\r\n",
+            "400 Bad Request",
+        )
+        .await;
+        assert!(
+            response.ends_with("\r\n\r\nbad request\n"),
+            "response was {response:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn secret_tunnel_rejects_signed_content_length() {
+        let response = run_refusal_case(
+            "signedcl.test",
+            b"POST / HTTP/1.1\r\nHost: signedcl.test\r\nContent-Length: +5\r\nConnection: close\r\n\r\nhello",
+            "400 Bad Request",
+        )
+        .await;
+        assert!(
+            response.ends_with("\r\n\r\nbad request\n"),
+            "response was {response:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn secret_tunnel_rejects_signed_chunk_size_without_forwarding() {
+        let response = run_refusal_case(
+            "signedchunk.test",
+            b"POST / HTTP/1.1\r\nHost: signedchunk.test\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n+5\r\nhello\r\n0\r\n\r\n",
+            "400 Bad Request",
+        )
+        .await;
+        assert!(
+            response.ends_with("\r\n\r\nbad request\n"),
+            "response was {response:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn secret_tunnel_rejects_trace_and_connect_with_405() {
+        let trace = run_refusal_case(
+            "trace.test",
+            b"TRACE / HTTP/1.1\r\nHost: trace.test\r\nConnection: close\r\n\r\n",
+            "405 Method Not Allowed",
+        )
+        .await;
+        assert!(
+            trace.ends_with("\r\n\r\nmethod not allowed\n"),
+            "response was {trace:?}"
+        );
+        let connect = run_refusal_case(
+            "connect.test",
+            b"CONNECT other.test:443 HTTP/1.1\r\nHost: other.test:443\r\n\r\n",
+            "405 Method Not Allowed",
+        )
+        .await;
+        assert!(
+            connect.ends_with("\r\n\r\nmethod not allowed\n"),
+            "response was {connect:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn secret_tunnel_rejects_connection_listing_injected_header() {
+        let response = run_refusal_case(
+            "connection.test",
+            b"GET / HTTP/1.1\r\nHost: connection.test\r\nConnection: close, Authorization\r\n\r\n",
+            "400 Bad Request",
+        )
+        .await;
+        assert!(
+            response.ends_with("\r\n\r\nbad request\n"),
+            "response was {response:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn secret_tunnel_rejects_forbidden_trailer_without_forwarding() {
+        let response = run_refusal_case(
+            "trailer.test",
+            b"POST / HTTP/1.1\r\nHost: trailer.test\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\nAuthorization: stolen\r\n\r\n",
+            "400 Bad Request",
+        )
+        .await;
+        assert!(
+            response.ends_with("\r\n\r\nbad request\n"),
+            "response was {response:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn secret_tunnel_canonicalizes_chunk_sizes_and_drops_extensions() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let pki = TestPki::new();
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind upstream");
+            let port = listener.local_addr().expect("addr").port();
+            let acceptor = TlsAcceptor::from(pki.server_config("chunks.test"));
+            let (body_tx, body_rx) = tokio::sync::oneshot::channel();
+            let server = tokio::spawn(async move {
+                let (socket, _) = listener.accept().await.expect("accept upstream");
+                let tls = acceptor.accept(socket).await.expect("upstream tls");
+                let mut conn = HttpConn::new(tls);
+                let head = conn.read_head().await.expect("request head");
+                let request = parse_tunnel_request(&head).expect("parse request");
+                let framing = request_body_framing(&request).expect("framing");
+                let body = read_raw_request_body(&mut conn, &framing).await;
+                let _ = body_tx.send(body);
+                conn.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                )
+                .await
+                .expect("write response");
+                let _ = conn.flush().await;
+                let _ = conn.shutdown().await;
+            });
+            let backend = backend();
+            let computer = ComputerId::new();
+            let secrets = Arc::new(SecretStore::new());
+            secrets.set_rules(
+                computer,
+                vec![secret_rule(
+                    "token",
+                    "chunks.test",
+                    SecretInjection::Header {
+                        header: "authorization".to_owned(),
+                        prefix: "Bearer ".to_owned(),
+                    },
+                    "chunks-secret-marker",
+                )],
+            );
+            let ca = test_ca("chunks");
+            let proxy = proxy_for(
+                computer,
+                "chunks.test",
+                port,
+                Arc::clone(&secrets),
+                Arc::clone(&ca),
+                pki.connector(),
+            );
+            let mut guest = backend.inject_dial(computer, EGRESS_VSOCK_PORT);
+            let shutdown = CancellationToken::new();
+            let task = tokio::spawn(run_egress_with(
+                backend.guest_dials(),
+                EgressTarget::Tcp {
+                    host: "127.0.0.1".to_owned(),
+                    port: 1,
+                },
+                proxy,
+                shutdown.clone(),
+            ));
+            let head = connect_tunnel(&mut guest, "chunks.test", 443).await;
+            assert_eq!(head, b"HTTP/1.1 200 Connection Established\r\n\r\n");
+            let connector = connector_trusting_ca(&ca);
+            let tls = connector
+                .connect(
+                    ServerName::try_from("chunks.test".to_owned()).expect("server name"),
+                    &mut guest,
+                )
+                .await
+                .expect("client tls");
+            let mut client = HttpConn::new(tls);
+            client
+                .write_all(b"POST /upload HTTP/1.1\r\nHost: chunks.test\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\nA;ext=1\r\n0123456789\r\n0\r\n\r\n")
+                .await
+                .expect("write request");
+            client.flush().await.expect("flush request");
+            let (response, body) = read_test_response(&mut client).await;
+            assert_eq!(response.status, 200);
+            assert_eq!(body, b"ok");
+            let received = tokio::time::timeout(Duration::from_secs(5), body_rx)
+                .await
+                .expect("body timeout")
+                .expect("body channel");
+            assert_eq!(received, b"a\r\n0123456789\r\n0\r\n\r\n");
+            shutdown.cancel();
+            task.await.expect("egress task");
+            server.await.expect("server task");
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[tokio::test]
+    async fn secret_tunnel_forwards_body_when_upstream_ignores_expect_continue() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let pki = TestPki::new();
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind upstream");
+            let port = listener.local_addr().expect("addr").port();
+            let acceptor = TlsAcceptor::from(pki.server_config("expect.test"));
+            let (body_tx, body_rx) = tokio::sync::oneshot::channel();
+            let server = tokio::spawn(async move {
+                let (socket, _) = listener.accept().await.expect("accept upstream");
+                let tls = acceptor.accept(socket).await.expect("upstream tls");
+                let mut conn = HttpConn::new(tls);
+                let head = conn.read_head().await.expect("request head");
+                let request = parse_tunnel_request(&head).expect("parse request");
+                let framing = request_body_framing(&request).expect("framing");
+                let body = read_raw_request_body(&mut conn, &framing).await;
+                let _ = body_tx.send(body);
+                conn.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                )
+                .await
+                .expect("write response");
+                let _ = conn.flush().await;
+                let _ = conn.shutdown().await;
+            });
+            let backend = backend();
+            let computer = ComputerId::new();
+            let secrets = Arc::new(SecretStore::new());
+            secrets.set_rules(
+                computer,
+                vec![secret_rule(
+                    "token",
+                    "expect.test",
+                    SecretInjection::Header {
+                        header: "authorization".to_owned(),
+                        prefix: "Bearer ".to_owned(),
+                    },
+                    "expect-secret-marker",
+                )],
+            );
+            let ca = test_ca("expect");
+            let proxy = proxy_for(
+                computer,
+                "expect.test",
+                port,
+                Arc::clone(&secrets),
+                Arc::clone(&ca),
+                pki.connector(),
+            );
+            let mut guest = backend.inject_dial(computer, EGRESS_VSOCK_PORT);
+            let shutdown = CancellationToken::new();
+            let task = tokio::spawn(run_egress_with(
+                backend.guest_dials(),
+                EgressTarget::Tcp {
+                    host: "127.0.0.1".to_owned(),
+                    port: 1,
+                },
+                proxy,
+                shutdown.clone(),
+            ));
+            let head = connect_tunnel(&mut guest, "expect.test", 443).await;
+            assert_eq!(head, b"HTTP/1.1 200 Connection Established\r\n\r\n");
+            let connector = connector_trusting_ca(&ca);
+            let tls = connector
+                .connect(
+                    ServerName::try_from("expect.test".to_owned()).expect("server name"),
+                    &mut guest,
+                )
+                .await
+                .expect("client tls");
+            let mut client = HttpConn::new(tls);
+            client
+                .write_all(b"POST /upload HTTP/1.1\r\nHost: expect.test\r\nContent-Length: 5\r\nExpect: 100-continue\r\nConnection: close\r\n\r\nhello")
+                .await
+                .expect("write request");
+            client.flush().await.expect("flush request");
+            let (response, body) = read_test_response(&mut client).await;
+            assert_eq!(response.status, 200);
+            assert_eq!(body, b"ok");
+            let received = tokio::time::timeout(Duration::from_secs(5), body_rx)
+                .await
+                .expect("body timeout")
+                .expect("body channel");
+            assert_eq!(received, b"hello");
+            shutdown.cancel();
+            task.await.expect("egress task");
+            server.await.expect("server task");
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[tokio::test]
+    async fn secret_tunnel_accepts_64_kib_response_head() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let pki = TestPki::new();
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind upstream");
+            let port = listener.local_addr().expect("addr").port();
+            let acceptor = TlsAcceptor::from(pki.server_config("bigresp.test"));
+            let big = "a".repeat(64 * 1024);
+            let server = tokio::spawn(async move {
+                let (socket, _) = listener.accept().await.expect("accept upstream");
+                let tls = acceptor.accept(socket).await.expect("upstream tls");
+                let mut conn = HttpConn::new(tls);
+                let _head = conn.read_head().await.expect("request head");
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nX-Big: {big}\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                );
+                conn.write_all(response.as_bytes())
+                    .await
+                    .expect("write response");
+                let _ = conn.flush().await;
+                let _ = conn.shutdown().await;
+            });
+            let backend = backend();
+            let computer = ComputerId::new();
+            let secrets = Arc::new(SecretStore::new());
+            secrets.set_rules(
+                computer,
+                vec![secret_rule(
+                    "token",
+                    "bigresp.test",
+                    SecretInjection::Header {
+                        header: "authorization".to_owned(),
+                        prefix: "Bearer ".to_owned(),
+                    },
+                    "bigresp-secret-marker",
+                )],
+            );
+            let ca = test_ca("bigresp");
+            let proxy = proxy_for(
+                computer,
+                "bigresp.test",
+                port,
+                Arc::clone(&secrets),
+                Arc::clone(&ca),
+                pki.connector(),
+            );
+            let mut guest = backend.inject_dial(computer, EGRESS_VSOCK_PORT);
+            let shutdown = CancellationToken::new();
+            let task = tokio::spawn(run_egress_with(
+                backend.guest_dials(),
+                EgressTarget::Tcp {
+                    host: "127.0.0.1".to_owned(),
+                    port: 1,
+                },
+                proxy,
+                shutdown.clone(),
+            ));
+            let head = connect_tunnel(&mut guest, "bigresp.test", 443).await;
+            assert_eq!(head, b"HTTP/1.1 200 Connection Established\r\n\r\n");
+            let connector = connector_trusting_ca(&ca);
+            let tls = connector
+                .connect(
+                    ServerName::try_from("bigresp.test".to_owned()).expect("server name"),
+                    &mut guest,
+                )
+                .await
+                .expect("client tls");
+            let mut client = HttpConn::new(tls);
+            client
+                .write_all(b"GET / HTTP/1.1\r\nHost: bigresp.test\r\nConnection: close\r\n\r\n")
+                .await
+                .expect("write request");
+            client.flush().await.expect("flush request");
+            let (response, body) = read_test_response(&mut client).await;
+            assert_eq!(response.status, 200);
+            assert_eq!(
+                header_value(&response.head.headers, "x-big").map(str::len),
+                Some(64 * 1024)
+            );
+            assert_eq!(body, b"ok");
+            shutdown.cancel();
+            task.await.expect("egress task");
+            server.await.expect("server task");
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[tokio::test]
+    async fn secret_tunnel_times_out_waiting_for_upstream_tls_with_504() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind upstream");
+            let port = listener.local_addr().expect("addr").port();
+            let server = tokio::spawn(async move {
+                let (socket, _) = listener.accept().await.expect("accept upstream");
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                drop(socket);
+            });
+            let backend = backend();
+            let computer = ComputerId::new();
+            let secrets = Arc::new(SecretStore::new());
+            secrets.set_rules(
+                computer,
+                vec![secret_rule(
+                    "token",
+                    "slowtls.test",
+                    SecretInjection::Header {
+                        header: "authorization".to_owned(),
+                        prefix: "Bearer ".to_owned(),
+                    },
+                    "slowtls-secret-marker",
+                )],
+            );
+            let ca = test_ca("slowtls");
+            let proxy = proxy_for_timeouts(
+                computer,
+                "slowtls.test",
+                port,
+                Arc::clone(&secrets),
+                ca,
+                tls_connector().expect("connector"),
+                TunnelTimeouts {
+                    tls: Duration::from_millis(50),
+                    ..TunnelTimeouts::default()
+                },
+            );
+            let mut guest = backend.inject_dial(computer, EGRESS_VSOCK_PORT);
+            let shutdown = CancellationToken::new();
+            let task = tokio::spawn(run_egress_with(
+                backend.guest_dials(),
+                EgressTarget::Tcp {
+                    host: "127.0.0.1".to_owned(),
+                    port: 1,
+                },
+                proxy,
+                shutdown.clone(),
+            ));
+            guest
+                .write_all(b"CONNECT slowtls.test:443 HTTP/1.1\r\nHost: slowtls.test:443\r\n\r\n")
+                .await
+                .expect("write connect");
+            let response = read_response(&mut guest).await;
+            assert!(
+                response.starts_with("HTTP/1.1 504 Gateway Timeout\r\n"),
+                "response was {response:?}"
+            );
+            assert!(
+                response.ends_with("\r\n\r\nupstream tls handshake timed out\n"),
+                "response was {response:?}"
+            );
+            shutdown.cancel();
+            task.await.expect("egress task");
+            server.await.expect("server task");
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[tokio::test]
+    async fn secret_tunnel_times_out_waiting_for_response_head_with_504() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let pki = TestPki::new();
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind upstream");
+            let port = listener.local_addr().expect("addr").port();
+            let acceptor = TlsAcceptor::from(pki.server_config("slowresp.test"));
+            let server = tokio::spawn(async move {
+                let (socket, _) = listener.accept().await.expect("accept upstream");
+                let tls = acceptor.accept(socket).await.expect("upstream tls");
+                let mut conn = HttpConn::new(tls);
+                let _head = conn.read_head().await.expect("request head");
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                drop(conn);
+            });
+            let backend = backend();
+            let computer = ComputerId::new();
+            let secrets = Arc::new(SecretStore::new());
+            secrets.set_rules(
+                computer,
+                vec![secret_rule(
+                    "token",
+                    "slowresp.test",
+                    SecretInjection::Header {
+                        header: "authorization".to_owned(),
+                        prefix: "Bearer ".to_owned(),
+                    },
+                    "slowresp-secret-marker",
+                )],
+            );
+            let ca = test_ca("slowresp");
+            let proxy = proxy_for_timeouts(
+                computer,
+                "slowresp.test",
+                port,
+                Arc::clone(&secrets),
+                Arc::clone(&ca),
+                pki.connector(),
+                TunnelTimeouts {
+                    response: Duration::from_millis(50),
+                    ..TunnelTimeouts::default()
+                },
+            );
+            let mut guest = backend.inject_dial(computer, EGRESS_VSOCK_PORT);
+            let shutdown = CancellationToken::new();
+            let task = tokio::spawn(run_egress_with(
+                backend.guest_dials(),
+                EgressTarget::Tcp {
+                    host: "127.0.0.1".to_owned(),
+                    port: 1,
+                },
+                proxy,
+                shutdown.clone(),
+            ));
+            let head = connect_tunnel(&mut guest, "slowresp.test", 443).await;
+            assert_eq!(head, b"HTTP/1.1 200 Connection Established\r\n\r\n");
+            let connector = connector_trusting_ca(&ca);
+            let tls = connector
+                .connect(
+                    ServerName::try_from("slowresp.test".to_owned()).expect("server name"),
+                    &mut guest,
+                )
+                .await
+                .expect("client tls");
+            let mut client = HttpConn::new(tls);
+            client
+                .write_all(b"GET / HTTP/1.1\r\nHost: slowresp.test\r\nConnection: close\r\n\r\n")
+                .await
+                .expect("write request");
+            client.flush().await.expect("flush request");
+            let (response, body) = read_test_response(&mut client).await;
+            assert_eq!(response.status, 504);
+            assert_eq!(body, b"upstream response timed out\n");
+            shutdown.cancel();
+            task.await.expect("egress task");
+            server.await.expect("server task");
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[tokio::test]
+    async fn secret_tunnel_closes_idle_keep_alive_connection() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let pki = TestPki::new();
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind upstream");
+            let port = listener.local_addr().expect("addr").port();
+            let acceptor = TlsAcceptor::from(pki.server_config("idle.test"));
+            let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
+            let server = tokio::spawn(async move {
+                let (socket, _) = listener.accept().await.expect("accept upstream");
+                let tls = acceptor.accept(socket).await.expect("upstream tls");
+                let mut conn = HttpConn::new(tls);
+                let _head = conn.read_head().await.expect("first request head");
+                conn.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok",
+                )
+                .await
+                .expect("write response");
+                conn.flush().await.expect("flush response");
+                let closed = conn.read_head().await.is_err();
+                let _ = closed_tx.send(closed);
+            });
+            let backend = backend();
+            let computer = ComputerId::new();
+            let secrets = Arc::new(SecretStore::new());
+            secrets.set_rules(
+                computer,
+                vec![secret_rule(
+                    "token",
+                    "idle.test",
+                    SecretInjection::Header {
+                        header: "authorization".to_owned(),
+                        prefix: "Bearer ".to_owned(),
+                    },
+                    "idle-secret-marker",
+                )],
+            );
+            let ca = test_ca("idle");
+            let proxy = proxy_for_timeouts(
+                computer,
+                "idle.test",
+                port,
+                Arc::clone(&secrets),
+                Arc::clone(&ca),
+                pki.connector(),
+                TunnelTimeouts {
+                    idle: Duration::from_millis(50),
+                    ..TunnelTimeouts::default()
+                },
+            );
+            let mut guest = backend.inject_dial(computer, EGRESS_VSOCK_PORT);
+            let shutdown = CancellationToken::new();
+            let task = tokio::spawn(run_egress_with(
+                backend.guest_dials(),
+                EgressTarget::Tcp {
+                    host: "127.0.0.1".to_owned(),
+                    port: 1,
+                },
+                proxy,
+                shutdown.clone(),
+            ));
+            let head = connect_tunnel(&mut guest, "idle.test", 443).await;
+            assert_eq!(head, b"HTTP/1.1 200 Connection Established\r\n\r\n");
+            let connector = connector_trusting_ca(&ca);
+            let tls = connector
+                .connect(
+                    ServerName::try_from("idle.test".to_owned()).expect("server name"),
+                    &mut guest,
+                )
+                .await
+                .expect("client tls");
+            let mut client = HttpConn::new(tls);
+            client
+                .write_all(b"GET / HTTP/1.1\r\nHost: idle.test\r\n\r\n")
+                .await
+                .expect("write request");
+            client.flush().await.expect("flush request");
+            let (response, body) = read_test_response(&mut client).await;
+            assert_eq!(response.status, 200);
+            assert_eq!(body, b"ok");
+            let mut buffer = [0_u8; 16];
+            let read = tokio::time::timeout(Duration::from_secs(2), client.read_some(&mut buffer))
+                .await
+                .expect("idle close timeout")
+                .expect("idle close read");
+            assert_eq!(read, 0);
+            let closed = tokio::time::timeout(Duration::from_secs(2), closed_rx)
+                .await
+                .expect("upstream close timeout")
+                .expect("upstream close channel");
+            assert!(closed);
+            shutdown.cancel();
+            task.await.expect("egress task");
+            server.await.expect("server task");
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[tokio::test]
+    async fn secret_tunnel_closes_when_client_tls_handshake_times_out() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let pki = TestPki::new();
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind upstream");
+            let port = listener.local_addr().expect("addr").port();
+            let acceptor = TlsAcceptor::from(pki.server_config("slowclient.test"));
+            let server = tokio::spawn(async move {
+                let (socket, _) = listener.accept().await.expect("accept upstream");
+                let tls = acceptor.accept(socket).await.expect("upstream tls");
+                let mut conn = HttpConn::new(tls);
+                let mut buffer = [0_u8; 16];
+                let _ = conn.read_some(&mut buffer).await;
+            });
+            let backend = backend();
+            let computer = ComputerId::new();
+            let secrets = Arc::new(SecretStore::new());
+            secrets.set_rules(
+                computer,
+                vec![secret_rule(
+                    "token",
+                    "slowclient.test",
+                    SecretInjection::Header {
+                        header: "authorization".to_owned(),
+                        prefix: "Bearer ".to_owned(),
+                    },
+                    "slowclient-secret-marker",
+                )],
+            );
+            let ca = test_ca("slowclient");
+            let proxy = proxy_for_timeouts(
+                computer,
+                "slowclient.test",
+                port,
+                Arc::clone(&secrets),
+                ca,
+                pki.connector(),
+                TunnelTimeouts {
+                    tls: Duration::from_millis(50),
+                    ..TunnelTimeouts::default()
+                },
+            );
+            let mut guest = backend.inject_dial(computer, EGRESS_VSOCK_PORT);
+            let shutdown = CancellationToken::new();
+            let task = tokio::spawn(run_egress_with(
+                backend.guest_dials(),
+                EgressTarget::Tcp {
+                    host: "127.0.0.1".to_owned(),
+                    port: 1,
+                },
+                proxy,
+                shutdown.clone(),
+            ));
+            let head = connect_tunnel(&mut guest, "slowclient.test", 443).await;
+            assert_eq!(head, b"HTTP/1.1 200 Connection Established\r\n\r\n");
+            let mut trailing = Vec::new();
+            tokio::time::timeout(Duration::from_secs(2), guest.read_to_end(&mut trailing))
+                .await
+                .expect("client close timeout")
+                .expect("client close read");
+            assert!(trailing.is_empty());
+            shutdown.cancel();
+            task.await.expect("egress task");
+            server.await.expect("server task");
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[tokio::test]
+    async fn connect_host_with_wildcard_is_rejected_before_rule_matching() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let backend = backend();
+            let computer = ComputerId::new();
+            let secrets = Arc::new(SecretStore::new());
+            secrets.set_rules(
+                computer,
+                vec![secret_rule(
+                    "wild",
+                    "*.example.com",
+                    SecretInjection::Header {
+                        header: "authorization".to_owned(),
+                        prefix: "Bearer ".to_owned(),
+                    },
+                    "wild-secret-marker",
+                )],
+            );
+            let policies = Arc::new(EgressPolicies::new());
+            policies.insert(
+                computer,
+                EgressPolicy {
+                    default: EgressDefault::Allow,
+                    allow_hosts: vec!["*.example.com".to_owned()],
+                    deny_hosts: Vec::new(),
+                },
+            );
+            let proxy = EgressProxy {
+                policies,
+                secrets,
+                resolver: Arc::new(TestResolver {
+                    addresses: HashMap::new(),
+                }),
+                ca: test_ca("wild"),
+                upstream_connector: tls_connector().expect("connector"),
+                timeouts: TunnelTimeouts::default(),
+            };
+            let mut guest = backend.inject_dial(computer, EGRESS_VSOCK_PORT);
+            let shutdown = CancellationToken::new();
+            let task = tokio::spawn(run_egress_with(
+                backend.guest_dials(),
+                EgressTarget::Tcp {
+                    host: "127.0.0.1".to_owned(),
+                    port: 1,
+                },
+                proxy,
+                shutdown.clone(),
+            ));
+            guest
+                .write_all(b"CONNECT *.example.com:443 HTTP/1.1\r\nHost: *.example.com:443\r\n\r\n")
+                .await
+                .expect("write connect");
+            let response = read_response(&mut guest).await;
+            assert!(
+                response.starts_with("HTTP/1.1 400 Bad Request\r\n"),
+                "response was {response:?}"
+            );
+            shutdown.cancel();
+            task.await.expect("egress task");
+        })
+        .await
+        .expect("test timed out");
+    }
+
     struct SharedLog(Arc<Mutex<Vec<u8>>>);
 
     impl std::io::Write for SharedLog {
@@ -3213,17 +4791,18 @@ mod tests {
 
     #[tokio::test]
     async fn secret_value_never_appears_in_logs_or_proxy_error_bodies() {
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(20), async {
             let logs = capture_logs();
             let pki = TestPki::new();
-            let listener = TcpListener::bind("127.0.0.1:0")
+            let bad_pki = TestPki::new();
+            let logs_listener = TcpListener::bind("127.0.0.1:0")
                 .await
-                .expect("bind upstream");
-            let port = listener.local_addr().expect("addr").port();
-            let acceptor = TlsAcceptor::from(pki.server_config("logs.test"));
-            let server = tokio::spawn(async move {
-                let (socket, _) = listener.accept().await.expect("accept upstream");
-                let tls = acceptor.accept(socket).await.expect("upstream tls");
+                .expect("bind logs upstream");
+            let logs_port = logs_listener.local_addr().expect("addr").port();
+            let logs_acceptor = TlsAcceptor::from(pki.server_config("logs.test"));
+            let logs_server = tokio::spawn(async move {
+                let (socket, _) = logs_listener.accept().await.expect("accept upstream");
+                let tls = logs_acceptor.accept(socket).await.expect("upstream tls");
                 let mut conn = HttpConn::new(tls);
                 let _head = conn.read_head().await.expect("request head");
                 conn.write_all(
@@ -3234,31 +4813,84 @@ mod tests {
                 let _ = conn.flush().await;
                 let _ = conn.shutdown().await;
             });
+            let bad_listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind bad upstream");
+            let bad_port = bad_listener.local_addr().expect("addr").port();
+            let bad_acceptor = TlsAcceptor::from(bad_pki.server_config("badlog.test"));
+            let bad_server = tokio::spawn(async move {
+                let (socket, _) = bad_listener.accept().await.expect("accept bad upstream");
+                let _ = bad_acceptor.accept(socket).await;
+            });
+            let error_listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind error upstream");
+            let error_port = error_listener.local_addr().expect("addr").port();
+            let error_acceptor = TlsAcceptor::from(pki.server_config("errtunnel.test"));
+            let error_server = tokio::spawn(async move {
+                let (socket, _) = error_listener
+                    .accept()
+                    .await
+                    .expect("accept error upstream");
+                let tls = error_acceptor.accept(socket).await.expect("upstream tls");
+                let mut conn = HttpConn::new(tls);
+                let _head = conn.read_head().await.expect("request head");
+                drop(conn);
+            });
             let backend = backend();
             let computer = ComputerId::new();
             let marker = "log-secrecy-marker-789";
             let secrets = Arc::new(SecretStore::new());
+            let injection = SecretInjection::Header {
+                header: "authorization".to_owned(),
+                prefix: "Bearer ".to_owned(),
+            };
             secrets.set_rules(
                 computer,
-                vec![secret_rule(
-                    "token",
-                    "logs.test",
-                    SecretInjection::Header {
-                        header: "authorization".to_owned(),
-                        prefix: "Bearer ".to_owned(),
-                    },
-                    marker,
-                )],
+                vec![
+                    secret_rule("token", "logs.test", injection.clone(), marker),
+                    secret_rule("bad", "badlog.test", injection.clone(), marker),
+                    secret_rule("error", "errtunnel.test", injection, marker),
+                ],
             );
             let ca = test_ca("logs");
-            let proxy = proxy_for(
+            let policies = Arc::new(EgressPolicies::new());
+            policies.insert(
                 computer,
-                "logs.test",
-                port,
-                Arc::clone(&secrets),
-                Arc::clone(&ca),
-                pki.connector(),
+                EgressPolicy {
+                    default: EgressDefault::Deny,
+                    allow_hosts: vec![
+                        "logs.test".to_owned(),
+                        "badlog.test".to_owned(),
+                        "errtunnel.test".to_owned(),
+                    ],
+                    deny_hosts: Vec::new(),
+                },
             );
+            let resolver = Arc::new(TestResolver {
+                addresses: HashMap::from([
+                    (
+                        "logs.test".to_owned(),
+                        vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), logs_port)],
+                    ),
+                    (
+                        "badlog.test".to_owned(),
+                        vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), bad_port)],
+                    ),
+                    (
+                        "errtunnel.test".to_owned(),
+                        vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), error_port)],
+                    ),
+                ]),
+            });
+            let proxy = EgressProxy {
+                policies,
+                secrets: Arc::clone(&secrets),
+                resolver,
+                ca: Arc::clone(&ca),
+                upstream_connector: pki.connector(),
+                timeouts: TunnelTimeouts::default(),
+            };
             let mut guest = backend.inject_dial(computer, EGRESS_VSOCK_PORT);
             let shutdown = CancellationToken::new();
             let task = tokio::spawn(run_egress_with(
@@ -3290,6 +4922,14 @@ mod tests {
                 .await
                 .expect("read response");
             assert!(!String::from_utf8_lossy(&response).contains(marker));
+            let captured =
+                String::from_utf8_lossy(&logs.lock().unwrap_or_else(PoisonError::into_inner))
+                    .into_owned();
+            assert!(!captured.is_empty(), "expected captured logs");
+            assert!(
+                captured.contains("egress proxy connection"),
+                "expected log line was missing: {captured}"
+            );
             let mut plain = backend.inject_dial(computer, EGRESS_VSOCK_PORT);
             plain
                 .write_all(b"GET http://logs.test/ HTTP/1.1\r\nHost: logs.test\r\n\r\n")
@@ -3298,12 +4938,46 @@ mod tests {
             let response = read_response(&mut plain).await;
             assert!(response.starts_with("HTTP/1.1 403 Forbidden\r\n"));
             assert!(!response.contains(marker));
+            let mut bad_guest = backend.inject_dial(computer, EGRESS_VSOCK_PORT);
+            bad_guest
+                .write_all(b"CONNECT badlog.test:443 HTTP/1.1\r\nHost: badlog.test:443\r\n\r\n")
+                .await
+                .expect("write bad connect");
+            let response = read_response(&mut bad_guest).await;
+            assert!(
+                response.starts_with("HTTP/1.1 502 Bad Gateway\r\n"),
+                "response was {response:?}"
+            );
+            assert!(!response.contains(marker));
+            bad_server.await.expect("bad server task");
+            let mut error_guest = backend.inject_dial(computer, EGRESS_VSOCK_PORT);
+            let error_head = connect_tunnel(&mut error_guest, "errtunnel.test", 443).await;
+            assert_eq!(error_head, b"HTTP/1.1 200 Connection Established\r\n\r\n");
+            let mut error_client = connector
+                .connect(
+                    ServerName::try_from("errtunnel.test".to_owned()).expect("server name"),
+                    &mut error_guest,
+                )
+                .await
+                .expect("error client tls");
+            error_client
+                .write_all(b"GET / HTTP/1.1\r\nHost: errtunnel.test\r\nConnection: close\r\n\r\n")
+                .await
+                .expect("write error request");
+            let mut error_response = Vec::new();
+            let _ = error_client.read_to_end(&mut error_response).await;
+            assert!(!String::from_utf8_lossy(&error_response).contains(marker));
+            error_server.await.expect("error server task");
             shutdown.cancel();
             task.await.expect("egress task");
-            server.await.expect("server task");
+            logs_server.await.expect("logs server task");
             let captured =
                 String::from_utf8_lossy(&logs.lock().unwrap_or_else(PoisonError::into_inner))
                     .into_owned();
+            assert!(
+                captured.contains("secret tunnel ended with error"),
+                "expected tunnel error log line was missing: {captured}"
+            );
             assert!(
                 !captured.contains(marker),
                 "logs contained the secret: {captured}"

@@ -13,7 +13,7 @@ use sf_firecracker::{FirecrackerBackend, FirecrackerConfig, ImageTools};
 use sf_node::{
     ca::CertificateAuthority,
     egress::{EgressTarget, run_egress},
-    link::{LinkConfig, run},
+    link::{LinkConfig, run_with_ca},
 };
 use sf_proto::node::Capacity;
 use tokio_util::sync::CancellationToken;
@@ -206,6 +206,7 @@ async fn main() -> anyhow::Result<()> {
         signal_shutdown.cancel();
     });
 
+    let ca_pem = ca.cert_pem().to_owned();
     let egress_target = EgressTarget::parse(&config.url)
         .context("failed to derive egress target from the control plane url")?;
     let egress_task = tokio::spawn(run_egress(
@@ -215,7 +216,7 @@ async fn main() -> anyhow::Result<()> {
         shutdown.clone(),
     ));
     let link_shutdown = shutdown.clone();
-    let link_result = run(config, backend, link_shutdown).await;
+    let link_result = run_with_ca(config, backend, link_shutdown, Some(ca_pem)).await;
     shutdown.cancel();
     let egress_result = egress_task.await;
     if let Some(backend) = firecracker_backend {

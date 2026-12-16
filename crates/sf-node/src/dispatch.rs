@@ -14,7 +14,7 @@ use sf_core::{
 };
 use sf_proto::{
     guest::GuestRequest,
-    node::{Capacity, Command, CommandOutcome, ComputerReport, ErrorCode},
+    node::{Capacity, Command, CommandOutcome, ComputerReport, ErrorCode, SecretUse},
 };
 
 use crate::{
@@ -35,6 +35,7 @@ pub struct Dispatcher {
     capacity: CapacityTracker,
     inventory_path: Option<PathBuf>,
     egress_policies: Arc<EgressPolicies>,
+    final_secret_uses: Mutex<Vec<(ComputerId, Vec<SecretUse>)>>,
 }
 
 struct CommandCache {
@@ -198,6 +199,36 @@ impl Dispatcher {
             capacity,
             inventory_path,
             egress_policies: default_egress_policies(),
+            final_secret_uses: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Returns whether the node currently holds `computer_id`.
+    pub(crate) fn holds(&self, computer_id: ComputerId) -> bool {
+        self.capacity
+            .held
+            .lock()
+            .expect("capacity mutex poisoned")
+            .contains_key(&computer_id)
+    }
+
+    /// Takes the final secret uses recorded for computers that went away.
+    pub(crate) fn take_final_secret_uses(&self) -> Vec<(ComputerId, Vec<SecretUse>)> {
+        let mut pending = self
+            .final_secret_uses
+            .lock()
+            .expect("final secret uses mutex poisoned");
+        std::mem::take(&mut *pending)
+    }
+
+    fn remove_computer_state(&self, computer_id: ComputerId) {
+        self.egress_policies.remove(computer_id);
+        let uses = default_secret_store().remove(computer_id);
+        if !uses.is_empty() {
+            self.final_secret_uses
+                .lock()
+                .expect("final secret uses mutex poisoned")
+                .push((computer_id, uses));
         }
     }
 
@@ -230,6 +261,7 @@ impl Dispatcher {
             for computer_id in stale {
                 self.capacity.release(computer_id);
                 self.guests.remove_environment(computer_id);
+                self.remove_computer_state(computer_id);
             }
             self.persist_inventory();
         }
@@ -376,6 +408,7 @@ impl Dispatcher {
                     if reserved {
                         self.capacity.release(computer_id);
                         self.guests.remove_environment(computer_id);
+                        self.remove_computer_state(computer_id);
                         self.persist_inventory();
                     }
                     return error_outcome(error);
@@ -403,6 +436,7 @@ impl Dispatcher {
                                     self.guests.remove_environment(computer_id);
                                     self.persist_inventory();
                                 }
+                                self.remove_computer_state(computer_id);
                             }
                             Err(cleanup_error) => {
                                 tracing::warn!(
@@ -442,8 +476,7 @@ impl Dispatcher {
                     self.capacity.release(computer_id);
                     self.guests.remove_environment(computer_id);
                     self.persist_inventory();
-                    self.egress_policies.remove(computer_id);
-                    default_secret_store().clear_rules(computer_id);
+                    self.remove_computer_state(computer_id);
                     self.guests.close(computer_id).await;
                 }
                 outcome
@@ -607,7 +640,7 @@ mod tests {
         PROTOCOL_VERSION,
         codec::{GuestSide, Incoming},
         guest::{GuestRequest, GuestResponse},
-        node::CommandOutcome,
+        node::{CommandOutcome, SecretInjection, SecretRule, SecretUse},
     };
     use tokio::sync::mpsc;
 
@@ -1083,6 +1116,99 @@ mod tests {
             CommandOutcome::Ok
         );
         assert_eq!(default_egress_policies().get(id), None);
+    }
+
+    fn secret_rule(name: &str, host: &str) -> SecretRule {
+        SecretRule {
+            name: name.to_owned(),
+            hosts: vec![host.to_owned()],
+            inject: SecretInjection::Header {
+                header: "authorization".to_owned(),
+                prefix: "Bearer ".to_owned(),
+            },
+            value: "rollback-secret-marker".to_owned(),
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_create_rollback_drops_secrets_and_reports_uses() {
+        let backend = backend();
+        let dispatcher = new_dispatcher(Arc::clone(&backend));
+        let id = ComputerId::new();
+        backend.create(id, spec()).await.expect("seed computer");
+        default_secret_store().set_rules(id, vec![secret_rule("token", "rollback.test")]);
+        default_secret_store().record_use(id, "token", "rollback.test");
+
+        let outcome = dispatcher
+            .handle(
+                1,
+                Command::CreateComputer {
+                    computer_id: id,
+                    spec: spec_with_resources(Resources {
+                        vcpus: 3,
+                        memory_mib: 4096,
+                        disk_gib: 10,
+                    }),
+                },
+            )
+            .await;
+
+        assert_error_code(outcome, ErrorCode::InvalidState);
+        assert!(!default_secret_store().contains(id));
+        assert_eq!(default_egress_policies().get(id), None);
+        assert_eq!(
+            dispatcher.take_final_secret_uses(),
+            vec![(
+                id,
+                vec![SecretUse {
+                    name: "token".to_owned(),
+                    host: "rollback.test".to_owned(),
+                    count: 1,
+                }]
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn reconcile_drops_stale_computer_egress_and_secrets() {
+        let backend = backend();
+        let dispatcher = new_dispatcher(Arc::clone(&backend));
+        let id = ComputerId::new();
+        assert_eq!(
+            dispatcher
+                .handle(
+                    1,
+                    Command::CreateComputer {
+                        computer_id: id,
+                        spec: spec(),
+                    },
+                )
+                .await,
+            CommandOutcome::Ok
+        );
+        default_secret_store().set_rules(id, vec![secret_rule("token", "stale.test")]);
+        default_secret_store().record_use(id, "token", "stale.test");
+        backend
+            .destroy(id)
+            .await
+            .expect("destroy behind dispatcher");
+
+        let reports = dispatcher.computer_reports().await;
+
+        assert!(reports.is_empty());
+        assert_eq!(default_egress_policies().get(id), None);
+        assert!(!default_secret_store().contains(id));
+        assert_eq!(
+            dispatcher.take_final_secret_uses(),
+            vec![(
+                id,
+                vec![SecretUse {
+                    name: "token".to_owned(),
+                    host: "stale.test".to_owned(),
+                    count: 1,
+                }]
+            )]
+        );
     }
 
     #[tokio::test]
