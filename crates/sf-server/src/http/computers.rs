@@ -299,7 +299,7 @@ async fn send_lifecycle_command(
     }
 }
 
-/// Destroys a computer, marking it destroyed even if its node is unreachable.
+/// Destroys a computer through its node, refusing when the node is offline.
 pub(super) async fn delete(
     State(state): State<AppState>,
     auth: Auth,
@@ -310,9 +310,10 @@ pub(super) async fn delete(
     if row.state == ComputerState::Destroyed {
         return Ok(StatusCode::NO_CONTENT);
     }
-    if let Some(node) = row.node_id
-        && state.hub.is_connected(node)
-    {
+    if let Some(node) = row.node_id {
+        if !state.hub.is_connected(node) {
+            return Err(ApiError::Conflict("node_offline".to_owned()));
+        }
         match state
             .hub
             .send_command(
@@ -340,6 +341,7 @@ pub(super) async fn delete(
                     error = %error,
                     "failed to send destroy command to node"
                 );
+                return Err(ApiError::Conflict("node_offline".to_owned()));
             }
         }
     }
@@ -1219,5 +1221,39 @@ mod tests {
         assert_eq!(response.status(), StatusCode::NO_CONTENT);
 
         node_env.node.stop().await.expect("node stops");
+    }
+
+    #[tokio::test]
+    async fn delete_returns_conflict_when_node_is_offline() {
+        let Some(env) = test_env().await else { return };
+        let pool = create_pool(&env).await;
+        let id = create_computer(&env, &create_body(Some("dev"), None)).await;
+        let node = insert_test_node(&env.db, pool).await;
+        assert!(
+            env.state
+                .computers
+                .assign_node(id, node)
+                .await
+                .expect("assigns node")
+        );
+
+        let (status, body) = send_json(
+            &env.state,
+            "DELETE",
+            &format!("/v1/computers/{id}"),
+            Some(&env.owner_key),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["error"]["message"], "node_offline");
+        let stored = env
+            .state
+            .computers
+            .get(id)
+            .await
+            .expect("gets computer")
+            .expect("computer exists");
+        assert_eq!(stored.state, ComputerState::Creating);
     }
 }

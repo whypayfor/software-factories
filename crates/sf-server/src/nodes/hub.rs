@@ -47,6 +47,9 @@ pub trait NodeEvents: Send + Sync + 'static {
 
     /// A node's link closed.
     async fn node_offline(&self, node: NodeId);
+
+    /// A node connected and reported the computers it currently holds.
+    async fn reconcile_node(&self, _node: NodeId, _computers: Vec<ComputerReport>) {}
 }
 
 /// Why a command could not be completed.
@@ -362,6 +365,18 @@ impl NodeHub {
             fail_tunnels(tunnels, "node disconnected");
         }
         is_current
+    }
+
+    /// Closes the active connection for `node`, if any.
+    #[cfg(test)]
+    pub(crate) fn disconnect_node(&self, node: NodeId) -> bool {
+        let mut connections = lock(&self.connections);
+        if let Some(connection) = connections.remove(&node) {
+            connection.cancel.cancel();
+            true
+        } else {
+            false
+        }
     }
 
     pub(crate) fn complete_command(

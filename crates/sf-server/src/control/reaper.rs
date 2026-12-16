@@ -66,13 +66,20 @@ impl Reaper {
             if !ttl_expired && !all_terminal {
                 continue;
             }
+            let node = match computer.node_id {
+                Some(node) => {
+                    if !self.hub.is_connected(node) {
+                        continue;
+                    }
+                    Some(node)
+                }
+                None => None,
+            };
             if ttl_expired {
                 self.end_active_sessions(computer.id, "computer ttl expired")
                     .await?;
             }
-            if let Some(node) = computer.node_id
-                && self.hub.is_connected(node)
-            {
+            if let Some(node) = node {
                 match self
                     .hub
                     .send_command(
@@ -92,6 +99,7 @@ impl Reaper {
                             message = %message,
                             "node failed to destroy reaped computer"
                         );
+                        continue;
                     }
                     Err(error) => {
                         warn!(
@@ -100,6 +108,7 @@ impl Reaper {
                             error = %error,
                             "failed to send destroy command to node"
                         );
+                        continue;
                     }
                 }
             }
@@ -168,5 +177,230 @@ impl Reaper {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{sync::Arc, time::Duration};
+
+    use sf_compute::{ComputeBackend, fake::FakeBackend};
+    use sf_core::{
+        compute::{ComputerState, Retention},
+        memory::MemoryEventBus,
+        store::{EventBus, EventStore},
+    };
+    use sf_db::{Computers, Db, PgEventStore, Sessions, test_db};
+    use sf_proto::node::{Command, CommandOutcome};
+    use tokio::task::JoinHandle;
+
+    use super::Reaper;
+    use crate::{
+        control::{
+            ingest::ControlEvents,
+            test_support::{
+                IdentityFile, RunningNode, WAIT_TIMEOUT, create_computer, fixtures, spawn_node,
+                test_backend, test_spec, wait_until,
+            },
+        },
+        nodes::{HubConfig, NodeHub, NodeRegistry, router},
+        pg::PgNodeRegistry,
+    };
+
+    struct Server {
+        task: JoinHandle<()>,
+    }
+
+    impl Drop for Server {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    struct ReaperEnv {
+        db: Db,
+        computers: Computers,
+        event_store: Arc<dyn EventStore>,
+        event_bus: Arc<dyn EventBus>,
+        hub: NodeHub,
+        registry: Arc<dyn NodeRegistry>,
+        pool: sf_core::ids::PoolId,
+        join_token: String,
+        url: String,
+        identity: IdentityFile,
+        _server: Server,
+    }
+
+    impl ReaperEnv {
+        async fn start(db: Db) -> Self {
+            let pg_registry = PgNodeRegistry::new(db.clone());
+            let pool = pg_registry
+                .create_pool(None, "default")
+                .await
+                .expect("creates pool");
+            let join_token = pg_registry
+                .create_join_token(pool, time::Duration::minutes(5))
+                .await
+                .expect("creates join token");
+            let registry: Arc<dyn NodeRegistry> = Arc::new(pg_registry);
+            let computers = Computers::new(db.clone());
+            let event_store: Arc<dyn EventStore> = Arc::new(PgEventStore::new(db.clone()));
+            let event_bus: Arc<dyn EventBus> = Arc::new(MemoryEventBus::default());
+            let events = Arc::new(ControlEvents::new(
+                Computers::new(db.clone()),
+                Sessions::new(db.clone()),
+                event_store.clone(),
+                event_bus.clone(),
+                Duration::from_secs(30),
+            ));
+            let hub = NodeHub::new(
+                registry.clone(),
+                events.clone(),
+                HubConfig {
+                    heartbeat_secs: 1,
+                    lease_secs: 5,
+                },
+            );
+            events.set_hub(hub.clone());
+            let app = router(hub.clone());
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("binds listener");
+            let addr = listener.local_addr().expect("listener address");
+            let task = tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            Self {
+                db,
+                computers,
+                event_store,
+                event_bus,
+                hub,
+                registry,
+                pool,
+                join_token,
+                url: format!("ws://{addr}/v1/node/connect"),
+                identity: IdentityFile::new("reaper"),
+                _server: Server { task },
+            }
+        }
+
+        fn reaper(&self) -> Reaper {
+            Reaper::new(
+                Computers::new(self.db.clone()),
+                Sessions::new(self.db.clone()),
+                self.event_store.clone(),
+                self.event_bus.clone(),
+                self.hub.clone(),
+            )
+        }
+
+        fn spawn_node(&self, backend: Arc<FakeBackend>) -> RunningNode {
+            spawn_node(
+                self.url.clone(),
+                &self.identity,
+                Some(self.join_token.clone()),
+                backend,
+            )
+        }
+
+        async fn wait_node_online(&self) -> sf_core::ids::NodeId {
+            wait_until(
+                || async {
+                    self.registry
+                        .list()
+                        .await
+                        .expect("lists nodes")
+                        .iter()
+                        .any(|node| node.online && self.hub.is_connected(node.node_id))
+                },
+                WAIT_TIMEOUT,
+            )
+            .await;
+            self.registry
+                .list()
+                .await
+                .expect("lists nodes")
+                .into_iter()
+                .find(|node| node.online && self.hub.is_connected(node.node_id))
+                .expect("online node")
+                .node_id
+        }
+    }
+
+    #[tokio::test]
+    async fn reaper_skips_offline_node_and_destroys_after_reconnect() {
+        let Some(db) = test_db().await else { return };
+        let env = ReaperEnv::start(db).await;
+        let (org, project, user) = fixtures(&env.db).await;
+        let backend = test_backend();
+        let node = env.spawn_node(Arc::clone(&backend));
+        let node_id = env.wait_node_online().await;
+
+        let mut spec = test_spec();
+        spec.retention = Retention::Ephemeral { ttl_secs: 0 };
+        let computer = create_computer(&env.db, env.pool, org, project, user, spec.clone()).await;
+        assert!(
+            env.computers
+                .assign_node(computer.id, node_id)
+                .await
+                .expect("assigns node")
+        );
+        let outcome = env
+            .hub
+            .send_command(
+                node_id,
+                Command::CreateComputer {
+                    computer_id: computer.id,
+                    spec,
+                },
+                WAIT_TIMEOUT,
+            )
+            .await
+            .expect("create command completes");
+        assert_eq!(outcome, CommandOutcome::Ok);
+        wait_until(
+            || async {
+                env.computers
+                    .get(computer.id)
+                    .await
+                    .expect("gets computer")
+                    .is_some_and(|row| row.state == ComputerState::Running)
+            },
+            WAIT_TIMEOUT,
+        )
+        .await;
+
+        assert!(env.hub.disconnect_node(node_id));
+        wait_until(|| async { !env.hub.is_connected(node_id) }, WAIT_TIMEOUT).await;
+
+        let reaped = env.reaper().run_once().await.expect("reaps");
+        assert_eq!(reaped, 0);
+        let row = env
+            .computers
+            .get(computer.id)
+            .await
+            .expect("gets computer")
+            .expect("computer exists");
+        assert_eq!(row.state, ComputerState::Running);
+        assert_eq!(
+            backend.state(computer.id).await.expect("backend state"),
+            ComputerState::Running
+        );
+
+        wait_until(|| async { env.hub.is_connected(node_id) }, WAIT_TIMEOUT).await;
+
+        let reaped = env.reaper().run_once().await.expect("reaps");
+        assert_eq!(reaped, 1);
+        let row = env
+            .computers
+            .get(computer.id)
+            .await
+            .expect("gets computer")
+            .expect("computer exists");
+        assert_eq!(row.state, ComputerState::Destroyed);
+        assert!(backend.state(computer.id).await.is_err());
+
+        node.stop().await.expect("node stops");
     }
 }

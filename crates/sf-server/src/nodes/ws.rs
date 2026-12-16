@@ -65,7 +65,7 @@ async fn handle_socket(socket: WebSocket, hub: NodeHub) {
         }
     };
 
-    let (protocol_version, agent_version, auth, capabilities, capacity, labels) =
+    let (protocol_version, agent_version, auth, capabilities, capacity, labels, computers) =
         match first_message {
             NodeMessage::Hello {
                 protocol_version,
@@ -74,7 +74,7 @@ async fn handle_socket(socket: WebSocket, hub: NodeHub) {
                 capabilities,
                 capacity,
                 labels,
-                computers: _,
+                computers,
             } => (
                 protocol_version,
                 agent_version,
@@ -82,6 +82,7 @@ async fn handle_socket(socket: WebSocket, hub: NodeHub) {
                 capabilities,
                 capacity,
                 labels,
+                computers,
             ),
             _ => {
                 reject(&mut sender, "expected hello").await;
@@ -165,6 +166,10 @@ async fn handle_socket(socket: WebSocket, hub: NodeHub) {
     info!(node_id = %node_id, "node connected");
 
     let mut writer = tokio::spawn(run_writer(sender, control_rx, cancel.clone()));
+    let reconcile_events = events.clone();
+    tokio::spawn(async move {
+        reconcile_events.reconcile_node(node_id, computers).await;
+    });
     let lease = Duration::from_secs(u64::from(config.lease_secs));
 
     loop {
