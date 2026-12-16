@@ -212,6 +212,8 @@ start_stack() {
     --disk-gib 2000 \
     --kernel "$kernel" \
     --rootfs "$rootfs" \
+    --agent-image "$(dirname "$rootfs")/agent.ext4" \
+    --guest-bin "$(dirname "$rootfs")/sf-guest" \
     >"$log_dir/node.log" 2>&1 </dev/null &
   node_pid=$!
   if ! wait_for_log "$log_dir/node.log" "node link connected" "$node_pid" node; then
