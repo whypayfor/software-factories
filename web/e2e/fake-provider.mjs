@@ -1,0 +1,297 @@
+// Fake OpenAI Chat Completions provider for end-to-end tests.
+//
+// It speaks the streaming chat completions format the gateway forwards to,
+// never calls a real model and never uses a real API key. Behaviour is chosen
+// from the latest user prompt:
+//   - a prompt containing "run-shell" makes it request a shell tool call on
+//     the first model call, then answer once a tool result is present;
+//   - any other prompt gets a plain text answer.
+//
+// Requests are appended as JSON lines to FAKE_PROVIDER_LOG when it is set.
+
+import http from 'node:http'
+import { appendFileSync } from 'node:fs'
+
+const port = Number(process.env.FAKE_PROVIDER_PORT ?? '0')
+const logPath = process.env.FAKE_PROVIDER_LOG
+
+function log(entry) {
+  if (!logPath) return
+  try {
+    appendFileSync(logPath, `${JSON.stringify(entry)}\n`)
+  } catch {
+    // Logging is diagnostic only.
+  }
+}
+
+function textOfContent(content) {
+  if (typeof content === 'string') return content
+  if (!Array.isArray(content)) return ''
+  return content
+    .map((part) => {
+      if (typeof part === 'string') return part
+      if (part && typeof part === 'object' && typeof part.text === 'string') {
+        return part.text
+      }
+      return ''
+    })
+    .join('')
+}
+
+function lastUserText(messages) {
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const message = messages[i]
+    if (message && message.role === 'user') {
+      return textOfContent(message.content)
+    }
+  }
+  return ''
+}
+
+function hasToolResult(messages) {
+  return messages.some(
+    (message) =>
+      message &&
+      (message.role === 'tool' ||
+        (Array.isArray(message.content) &&
+          message.content.some(
+            (part) => part && part.type === 'tool_result',
+          ))),
+  )
+}
+
+function isTitleRequest(messages) {
+  return messages.some(
+    (message) =>
+      message &&
+      message.role === 'system' &&
+      textOfContent(message.content).includes('You name conversations'),
+  )
+}
+
+function pickShellTool(body) {
+  const tools = Array.isArray(body.tools) ? body.tools : []
+  for (const tool of tools) {
+    const fn = tool?.function ?? tool
+    const name = typeof fn?.name === 'string' ? fn.name : ''
+    if (name === 'bash' || name === 'shell' || name.includes('shell')) {
+      return name
+    }
+  }
+  return 'bash'
+}
+
+function shellCommandFor(prompt) {
+  const match = /run-shell:\s*([^\n]+)/.exec(prompt)
+  if (match && match[1]) return match[1].trim()
+  return 'echo e2e-shell-42'
+}
+
+function sseChunk(res, payload) {
+  res.write(`data: ${JSON.stringify(payload)}\n\n`)
+}
+
+function usageChunk() {
+  return {
+    id: 'chatcmpl-e2e',
+    object: 'chat.completion.chunk',
+    created: Math.floor(Date.now() / 1000),
+    model: 'fake-model',
+    choices: [],
+    usage: {
+      prompt_tokens: 100,
+      completion_tokens: 50,
+      total_tokens: 150,
+      prompt_tokens_details: { cached_tokens: 0 },
+    },
+  }
+}
+
+function streamText(res, text) {
+  const id = 'chatcmpl-e2e'
+  const created = Math.floor(Date.now() / 1000)
+  const pieces = text.match(/.{1,12}/gs) ?? [text]
+  pieces.forEach((piece, index) => {
+    sseChunk(res, {
+      id,
+      object: 'chat.completion.chunk',
+      created,
+      model: 'fake-model',
+      choices: [
+        {
+          index: 0,
+          delta: index === 0 ? { role: 'assistant', content: piece } : { content: piece },
+          finish_reason: null,
+        },
+      ],
+    })
+  })
+  sseChunk(res, {
+    id,
+    object: 'chat.completion.chunk',
+    created,
+    model: 'fake-model',
+    choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
+  })
+  sseChunk(res, usageChunk())
+  res.write('data: [DONE]\n\n')
+  res.end()
+}
+
+function streamToolCall(res, name, args) {
+  const id = 'chatcmpl-e2e'
+  const created = Math.floor(Date.now() / 1000)
+  sseChunk(res, {
+    id,
+    object: 'chat.completion.chunk',
+    created,
+    model: 'fake-model',
+    choices: [
+      {
+        index: 0,
+        delta: {
+          role: 'assistant',
+          tool_calls: [
+            {
+              index: 0,
+              id: 'call_e2e_shell',
+              type: 'function',
+              function: { name, arguments: JSON.stringify(args) },
+            },
+          ],
+        },
+        finish_reason: null,
+      },
+    ],
+  })
+  sseChunk(res, {
+    id,
+    object: 'chat.completion.chunk',
+    created,
+    model: 'fake-model',
+    choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }],
+  })
+  sseChunk(res, usageChunk())
+  res.write('data: [DONE]\n\n')
+  res.end()
+}
+
+const server = http.createServer((req, res) => {
+  if (req.method === 'GET' && req.url === '/healthz') {
+    res.writeHead(200, { 'content-type': 'text/plain' })
+    res.end('ok')
+    return
+  }
+  if (req.method === 'GET' && req.url?.endsWith('/models')) {
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end(
+      JSON.stringify({
+        object: 'list',
+        data: [{ id: 'fake-model', object: 'model', owned_by: 'fake' }],
+      }),
+    )
+    return
+  }
+  if (req.method !== 'POST') {
+    res.writeHead(404, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({ error: { message: 'not found' } }))
+    return
+  }
+  let raw = ''
+  req.setEncoding('utf8')
+  req.on('data', (chunk) => {
+    raw += chunk
+  })
+  req.on('end', () => {
+    let body = {}
+    try {
+      body = JSON.parse(raw)
+    } catch {
+      res.writeHead(400, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ error: { message: 'invalid json' } }))
+      return
+    }
+    log({ path: req.url, headers: req.headers, body })
+    const messages = Array.isArray(body.messages) ? body.messages : []
+    const prompt = lastUserText(messages)
+    const titleRequest = isTitleRequest(messages)
+    const wantsShell = !titleRequest && prompt.includes('run-shell')
+    const stream = body.stream !== false
+    let replyText = titleRequest
+      ? 'E2E test session'
+      : 'Hello from the fake provider.'
+    let toolCall = null
+    if (wantsShell && !hasToolResult(messages)) {
+      toolCall = {
+        name: pickShellTool(body),
+        args: {
+          command: shellCommandFor(prompt),
+          description: 'Run an end-to-end shell command',
+        },
+      }
+    } else if (wantsShell) {
+      replyText = 'The shell command finished.'
+    }
+
+    if (!stream) {
+      const message = toolCall
+        ? {
+            role: 'assistant',
+            content: null,
+            tool_calls: [
+              {
+                id: 'call_e2e_shell',
+                type: 'function',
+                function: {
+                  name: toolCall.name,
+                  arguments: JSON.stringify(toolCall.args),
+                },
+              },
+            ],
+          }
+        : { role: 'assistant', content: replyText }
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(
+        JSON.stringify({
+          id: 'chatcmpl-e2e',
+          object: 'chat.completion',
+          created: Math.floor(Date.now() / 1000),
+          model: 'fake-model',
+          choices: [
+            {
+              index: 0,
+              message,
+              finish_reason: toolCall ? 'tool_calls' : 'stop',
+            },
+          ],
+          usage: usageChunk().usage,
+        }),
+      )
+      return
+    }
+
+    res.writeHead(200, {
+      'content-type': 'text/event-stream',
+      'cache-control': 'no-cache',
+      connection: 'keep-alive',
+    })
+    if (toolCall) {
+      streamToolCall(res, toolCall.name, toolCall.args)
+    } else {
+      streamText(res, replyText)
+    }
+  })
+})
+
+server.listen(port, '127.0.0.1', () => {
+  const address = server.address()
+  const actualPort = typeof address === 'object' && address ? address.port : port
+  console.log(`fake provider listening on http://127.0.0.1:${actualPort}`)
+})
+
+function shutdown() {
+  server.close(() => process.exit(0))
+  setTimeout(() => process.exit(0), 1000).unref()
+}
+process.on('SIGTERM', shutdown)
+process.on('SIGINT', shutdown)
