@@ -6,10 +6,13 @@ use std::{
 };
 
 use sf_compute::{BackendError, ComputeBackend};
-use sf_core::ids::{ComputerId, SessionId};
+use sf_core::{
+    compute::Resources,
+    ids::{ComputerId, SessionId},
+};
 use sf_proto::{
     guest::GuestRequest,
-    node::{Command, CommandOutcome, ErrorCode},
+    node::{Capacity, Command, CommandOutcome, ErrorCode},
 };
 
 use crate::guest::{GuestConnections, GuestError};
@@ -23,6 +26,7 @@ pub struct Dispatcher {
     cache: Mutex<CommandCache>,
     computer_locks: Mutex<HashMap<ComputerId, Arc<tokio::sync::Mutex<()>>>>,
     sessions: Mutex<HashMap<SessionId, ComputerId>>,
+    capacity: CapacityTracker,
 }
 
 struct CommandCache {
@@ -30,9 +34,83 @@ struct CommandCache {
     outcomes: HashMap<u64, CommandOutcome>,
 }
 
+struct CapacityTracker {
+    vcpus_total: u32,
+    memory_mib_total: u64,
+    disk_gib_total: u64,
+    held: Mutex<HashMap<ComputerId, Resources>>,
+}
+
+impl CapacityTracker {
+    fn new(capacity: Capacity) -> Self {
+        Self {
+            vcpus_total: capacity.vcpus_total,
+            memory_mib_total: capacity.memory_mib_total,
+            disk_gib_total: capacity.disk_gib_total,
+            held: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn reserve(&self, id: ComputerId, resources: Resources) -> bool {
+        let mut held = self.held.lock().expect("capacity mutex poisoned");
+        if held.contains_key(&id) {
+            return false;
+        }
+        held.insert(id, resources);
+        true
+    }
+
+    fn release(&self, id: ComputerId) {
+        self.held
+            .lock()
+            .expect("capacity mutex poisoned")
+            .remove(&id);
+    }
+
+    fn snapshot(&self) -> Capacity {
+        let held = self.held.lock().expect("capacity mutex poisoned");
+        let mut vcpus_used = 0_u32;
+        let mut memory_mib_used = 0_u64;
+        let mut disk_gib_used = 0_u64;
+        for resources in held.values() {
+            vcpus_used = vcpus_used.saturating_add(u32::from(resources.vcpus));
+            memory_mib_used = memory_mib_used.saturating_add(u64::from(resources.memory_mib));
+            disk_gib_used = disk_gib_used.saturating_add(u64::from(resources.disk_gib));
+        }
+        Capacity {
+            vcpus_total: self.vcpus_total,
+            vcpus_free: self.vcpus_total.saturating_sub(vcpus_used),
+            memory_mib_total: self.memory_mib_total,
+            memory_mib_free: self.memory_mib_total.saturating_sub(memory_mib_used),
+            disk_gib_total: self.disk_gib_total,
+            disk_gib_free: self.disk_gib_total.saturating_sub(disk_gib_used),
+        }
+    }
+}
+
 impl Dispatcher {
     /// Creates a dispatcher backed by `backend` and `guests`.
     pub fn new(backend: Arc<dyn ComputeBackend>, guests: Arc<GuestConnections>) -> Self {
+        Self::with_capacity(
+            backend,
+            guests,
+            Capacity {
+                vcpus_total: 0,
+                vcpus_free: 0,
+                memory_mib_total: 0,
+                memory_mib_free: 0,
+                disk_gib_total: 0,
+                disk_gib_free: 0,
+            },
+        )
+    }
+
+    /// Creates a dispatcher that advertises `capacity` to the control plane.
+    pub fn with_capacity(
+        backend: Arc<dyn ComputeBackend>,
+        guests: Arc<GuestConnections>,
+        capacity: Capacity,
+    ) -> Self {
         Self {
             backend,
             guests,
@@ -42,7 +120,13 @@ impl Dispatcher {
             }),
             computer_locks: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
+            capacity: CapacityTracker::new(capacity),
         }
+    }
+
+    /// Returns the current capacity with free values reduced by held computers.
+    pub fn capacity(&self) -> Capacity {
+        self.capacity.snapshot()
     }
 
     /// Sends an events acknowledgement to the session's computer.
@@ -142,18 +226,29 @@ impl Dispatcher {
     async fn execute(&self, command: Command) -> CommandOutcome {
         match command {
             Command::CreateComputer { computer_id, spec } => {
+                let reserved = self.capacity.reserve(computer_id, spec.resources);
                 if let Err(error) = self.backend.create(computer_id, spec).await {
+                    if reserved {
+                        self.capacity.release(computer_id);
+                    }
                     return error_outcome(error);
                 }
                 match self.backend.start(computer_id).await {
                     Ok(()) => CommandOutcome::Ok,
                     Err(error) => {
-                        if let Err(cleanup_error) = self.backend.destroy(computer_id).await {
-                            tracing::warn!(
-                                computer_id = %computer_id,
-                                error = %cleanup_error,
-                                "failed to destroy computer after start failure"
-                            );
+                        match self.backend.destroy(computer_id).await {
+                            Ok(()) => {
+                                if reserved {
+                                    self.capacity.release(computer_id);
+                                }
+                            }
+                            Err(cleanup_error) => {
+                                tracing::warn!(
+                                    computer_id = %computer_id,
+                                    error = %cleanup_error,
+                                    "failed to destroy computer after start failure"
+                                );
+                            }
                         }
                         error_outcome(error)
                     }
@@ -172,6 +267,7 @@ impl Dispatcher {
             Command::DestroyComputer { computer_id } => {
                 let outcome = unit_outcome(self.backend.destroy(computer_id).await);
                 if matches!(outcome, CommandOutcome::Ok) {
+                    self.capacity.release(computer_id);
                     self.guests.close(computer_id).await;
                 }
                 outcome
@@ -367,11 +463,28 @@ mod tests {
         ))
     }
 
+    fn test_capacity() -> Capacity {
+        Capacity {
+            vcpus_total: 4,
+            vcpus_free: 4,
+            memory_mib_total: 8192,
+            memory_mib_free: 8192,
+            disk_gib_total: 100,
+            disk_gib_free: 100,
+        }
+    }
+
+    fn spec_with_resources(resources: Resources) -> ComputerSpec {
+        let mut spec = spec();
+        spec.resources = resources;
+        spec
+    }
+
     fn new_dispatcher(backend: Arc<FakeBackend>) -> Dispatcher {
         let (updates_tx, mut updates_rx) = mpsc::channel(16);
         tokio::spawn(async move { while updates_rx.recv().await.is_some() {} });
         let guests = Arc::new(GuestConnections::new(backend.clone(), updates_tx));
-        Dispatcher::new(backend, guests)
+        Dispatcher::with_capacity(backend, guests, test_capacity())
     }
 
     fn assert_error_code(outcome: CommandOutcome, expected: ErrorCode) -> String {
@@ -481,6 +594,173 @@ mod tests {
             backend.state(id).await,
             Err(BackendError::NotFound)
         ));
+    }
+
+    #[tokio::test]
+    async fn free_capacity_tracks_create_stop_and_destroy() {
+        let backend = backend();
+        let dispatcher = new_dispatcher(Arc::clone(&backend));
+        let id = ComputerId::new();
+        let reduced = Capacity {
+            vcpus_total: 4,
+            vcpus_free: 3,
+            memory_mib_total: 8192,
+            memory_mib_free: 7680,
+            disk_gib_total: 100,
+            disk_gib_free: 99,
+        };
+
+        assert_eq!(dispatcher.capacity(), test_capacity());
+        assert_eq!(
+            dispatcher
+                .handle(
+                    1,
+                    Command::CreateComputer {
+                        computer_id: id,
+                        spec: spec(),
+                    },
+                )
+                .await,
+            CommandOutcome::Ok
+        );
+        assert_eq!(dispatcher.capacity(), reduced);
+        assert_eq!(
+            dispatcher
+                .handle(
+                    2,
+                    Command::StopComputer {
+                        computer_id: id,
+                        mode: StopMode::Pause,
+                    },
+                )
+                .await,
+            CommandOutcome::Ok
+        );
+        assert_eq!(dispatcher.capacity(), reduced);
+        assert_eq!(
+            dispatcher
+                .handle(3, Command::StartComputer { computer_id: id })
+                .await,
+            CommandOutcome::Ok
+        );
+        assert_eq!(
+            dispatcher
+                .handle(
+                    4,
+                    Command::StopComputer {
+                        computer_id: id,
+                        mode: StopMode::Shutdown,
+                    },
+                )
+                .await,
+            CommandOutcome::Ok
+        );
+        assert_eq!(dispatcher.capacity(), reduced);
+        assert_eq!(
+            dispatcher
+                .handle(5, Command::DestroyComputer { computer_id: id })
+                .await,
+            CommandOutcome::Ok
+        );
+        assert_eq!(dispatcher.capacity(), test_capacity());
+    }
+
+    #[tokio::test]
+    async fn failed_create_returns_reserved_capacity() {
+        let backend = backend();
+        let dispatcher = new_dispatcher(Arc::clone(&backend));
+        let id = ComputerId::new();
+        backend.create(id, spec()).await.expect("seed computer");
+
+        let outcome = dispatcher
+            .handle(
+                1,
+                Command::CreateComputer {
+                    computer_id: id,
+                    spec: spec_with_resources(Resources {
+                        vcpus: 3,
+                        memory_mib: 4096,
+                        disk_gib: 10,
+                    }),
+                },
+            )
+            .await;
+
+        assert_error_code(outcome, ErrorCode::InvalidState);
+        assert_eq!(dispatcher.capacity(), test_capacity());
+    }
+
+    #[tokio::test]
+    async fn failed_duplicate_create_keeps_existing_capacity() {
+        let backend = backend();
+        let dispatcher = new_dispatcher(Arc::clone(&backend));
+        let id = ComputerId::new();
+        assert_eq!(
+            dispatcher
+                .handle(
+                    1,
+                    Command::CreateComputer {
+                        computer_id: id,
+                        spec: spec(),
+                    },
+                )
+                .await,
+            CommandOutcome::Ok
+        );
+        let reduced = dispatcher.capacity();
+
+        let outcome = dispatcher
+            .handle(
+                2,
+                Command::CreateComputer {
+                    computer_id: id,
+                    spec: spec_with_resources(Resources {
+                        vcpus: 2,
+                        memory_mib: 1024,
+                        disk_gib: 2,
+                    }),
+                },
+            )
+            .await;
+
+        assert_error_code(outcome, ErrorCode::InvalidState);
+        assert_eq!(dispatcher.capacity(), reduced);
+    }
+
+    #[tokio::test]
+    async fn free_capacity_saturates_at_zero() {
+        let backend = backend();
+        let dispatcher = new_dispatcher(Arc::clone(&backend));
+        let id = ComputerId::new();
+
+        assert_eq!(
+            dispatcher
+                .handle(
+                    1,
+                    Command::CreateComputer {
+                        computer_id: id,
+                        spec: spec_with_resources(Resources {
+                            vcpus: 8,
+                            memory_mib: 16384,
+                            disk_gib: 200,
+                        }),
+                    },
+                )
+                .await,
+            CommandOutcome::Ok
+        );
+
+        assert_eq!(
+            dispatcher.capacity(),
+            Capacity {
+                vcpus_total: 4,
+                vcpus_free: 0,
+                memory_mib_total: 8192,
+                memory_mib_free: 0,
+                disk_gib_total: 100,
+                disk_gib_free: 0,
+            }
+        );
     }
 
     #[tokio::test]
