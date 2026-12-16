@@ -113,10 +113,11 @@ pub async fn run(
     let mut identity = Identity::load(&config.identity_path)?;
     let (updates_tx, mut updates_rx) = mpsc::channel::<GuestUpdate>(OUTGOING_CHANNEL_CAPACITY);
     let guests = Arc::new(GuestConnections::new(Arc::clone(&backend), updates_tx));
-    let dispatcher = Arc::new(Dispatcher::with_capacity(
+    let dispatcher = Arc::new(Dispatcher::with_capacity_and_inventory(
         Arc::clone(&backend),
         Arc::clone(&guests),
         config.capacity,
+        Some(config.identity_path.with_file_name("computers.json")),
     ));
     let mut backend_events = backend.events();
     let mut events_open = true;
@@ -146,7 +147,7 @@ pub async fn run(
             capabilities: backend.capabilities().clone(),
             capacity: dispatcher.capacity(),
             labels: config.labels.clone(),
-            computers: Vec::new(),
+            computers: dispatcher.computer_reports().await,
         };
 
         let connect = tokio::select! {
@@ -1077,7 +1078,14 @@ mod tests {
             .expect("first hello timeout")
             .expect("hello channel");
         match first {
-            NodeMessage::Hello { capacity, .. } => assert_eq!(capacity, test_capacity()),
+            NodeMessage::Hello {
+                capacity,
+                computers,
+                ..
+            } => {
+                assert_eq!(capacity, test_capacity());
+                assert!(computers.is_empty());
+            }
             other => panic!("expected hello, got {other:?}"),
         }
         let second = tokio::time::timeout(Duration::from_secs(6), hello_rx.recv())
@@ -1085,20 +1093,141 @@ mod tests {
             .expect("second hello timeout")
             .expect("hello channel");
         match second {
-            NodeMessage::Hello { capacity, .. } => assert_eq!(
+            NodeMessage::Hello {
                 capacity,
-                Capacity {
-                    vcpus_total: 4,
-                    vcpus_free: 3,
-                    memory_mib_total: 8192,
-                    memory_mib_free: 7680,
-                    disk_gib_total: 100,
-                    disk_gib_free: 99,
-                }
-            ),
+                computers,
+                ..
+            } => {
+                assert_eq!(
+                    capacity,
+                    Capacity {
+                        vcpus_total: 4,
+                        vcpus_free: 3,
+                        memory_mib_total: 8192,
+                        memory_mib_free: 7680,
+                        disk_gib_total: 100,
+                        disk_gib_free: 99,
+                    }
+                );
+                assert_eq!(
+                    computers,
+                    vec![ComputerReport {
+                        computer_id,
+                        state: ComputerState::Running,
+                    }]
+                );
+            }
             other => panic!("expected hello, got {other:?}"),
         }
 
+        shutdown.cancel();
+        wait_run_ok(handle).await;
+    }
+
+    #[tokio::test]
+    async fn hello_after_node_restart_lists_backend_computers() {
+        let computer_id = ComputerId::new();
+        let node_id = NodeId::new();
+        let (hello_tx, mut hello_rx) = mpsc::unbounded_channel::<NodeMessage>();
+        let (created_tx, mut created_rx) = mpsc::unbounded_channel::<()>();
+        let app = test_app(move |mut socket, index| {
+            let hello_tx = hello_tx.clone();
+            let created_tx = created_tx.clone();
+            async move {
+                let hello = recv_node(&mut socket).await;
+                let _ = hello_tx.send(hello);
+                send_control(
+                    &mut socket,
+                    ControlMessage::Welcome {
+                        node_id,
+                        secret: (index == 0).then(|| "node-secret".to_owned()),
+                        heartbeat_secs: 60,
+                        lease_secs: 120,
+                    },
+                )
+                .await;
+                if index == 0 {
+                    send_control(
+                        &mut socket,
+                        ControlMessage::Command {
+                            command_id: 1,
+                            command: Command::CreateComputer {
+                                computer_id,
+                                spec: test_spec(),
+                            },
+                        },
+                    )
+                    .await;
+                    loop {
+                        match socket.recv().await {
+                            Some(Ok(WsMessage::Text(text))) => {
+                                if let Ok(NodeMessage::CommandResult {
+                                    command_id: 1,
+                                    result,
+                                }) = serde_json::from_str::<NodeMessage>(text.as_str())
+                                {
+                                    assert_eq!(result, CommandOutcome::Ok);
+                                    let _ = created_tx.send(());
+                                    break;
+                                }
+                            }
+                            Some(Ok(_)) => {}
+                            Some(Err(_)) | None => return,
+                        }
+                    }
+                }
+                keep_alive(&mut socket).await;
+            }
+        });
+        let server = serve(app).await;
+        let identity_path = temp_identity_path("node-restart");
+        let backend = test_backend();
+
+        let shutdown = CancellationToken::new();
+        let handle = tokio::spawn(run(
+            test_config(
+                server.url.clone(),
+                identity_path.clone(),
+                Some("join".to_owned()),
+            ),
+            Arc::clone(&backend),
+            shutdown.clone(),
+        ));
+        let first = tokio::time::timeout(Duration::from_secs(5), hello_rx.recv())
+            .await
+            .expect("first hello timeout")
+            .expect("hello channel");
+        match first {
+            NodeMessage::Hello { computers, .. } => assert!(computers.is_empty()),
+            other => panic!("expected hello, got {other:?}"),
+        }
+        tokio::time::timeout(Duration::from_secs(5), created_rx.recv())
+            .await
+            .expect("create timeout")
+            .expect("created channel");
+        shutdown.cancel();
+        wait_run_ok(handle).await;
+
+        let shutdown = CancellationToken::new();
+        let handle = tokio::spawn(run(
+            test_config(server.url.clone(), identity_path.clone(), None),
+            Arc::clone(&backend),
+            shutdown.clone(),
+        ));
+        let second = tokio::time::timeout(Duration::from_secs(5), hello_rx.recv())
+            .await
+            .expect("second hello timeout")
+            .expect("hello channel");
+        match second {
+            NodeMessage::Hello { computers, .. } => assert_eq!(
+                computers,
+                vec![ComputerReport {
+                    computer_id,
+                    state: ComputerState::Running,
+                }]
+            ),
+            other => panic!("expected hello, got {other:?}"),
+        }
         shutdown.cancel();
         wait_run_ok(handle).await;
     }

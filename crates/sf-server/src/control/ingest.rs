@@ -13,11 +13,14 @@ use sf_core::{
     store::{BusMessage, EventBus, EventStore, StoreError},
 };
 use sf_db::{Computers, Sessions};
-use sf_proto::node::ComputerReport;
+use sf_proto::node::{Command, CommandOutcome, ComputerReport};
 use time::OffsetDateTime;
 use tracing::warn;
 
 use crate::nodes::{NodeEvents, NodeHub};
+
+const LOST_ON_RECONNECT_REASON: &str = "lost: not present on node after reconnect";
+const DESTROY_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Handles node reports and node loss for the control plane.
 #[derive(Clone)]
@@ -274,6 +277,136 @@ impl ControlEvents {
         }
     }
 
+    async fn apply_computer_state(&self, node: NodeId, report: ComputerReport) {
+        let computer_id = report.computer_id;
+        if !self.computer_on_node(node, computer_id).await {
+            warn!(
+                node_id = %node,
+                computer_id = %computer_id,
+                "ignoring state report for a computer not assigned to this node"
+            );
+            return;
+        }
+        if let Err(error) = self.computers.set_state(computer_id, &report.state).await {
+            warn!(
+                node_id = %node,
+                computer_id = %computer_id,
+                error = %error,
+                "failed to apply computer state"
+            );
+            return;
+        }
+        if let Some(reason) = end_reason(&report.state) {
+            self.end_sessions_on_computer(computer_id, &reason).await;
+        }
+    }
+
+    async fn destroy_on_node(&self, node: NodeId, computer_id: ComputerId, hub: &Option<NodeHub>) {
+        let Some(hub) = hub else {
+            warn!(
+                node_id = %node,
+                computer_id = %computer_id,
+                "cannot destroy stale computer without a node hub"
+            );
+            return;
+        };
+        match hub
+            .send_command(
+                node,
+                Command::DestroyComputer { computer_id },
+                DESTROY_TIMEOUT,
+            )
+            .await
+        {
+            Ok(CommandOutcome::Ok | CommandOutcome::Snapshot(_)) => {}
+            Ok(CommandOutcome::Error { message, .. }) => warn!(
+                node_id = %node,
+                computer_id = %computer_id,
+                message = %message,
+                "node failed to destroy stale computer"
+            ),
+            Err(error) => warn!(
+                node_id = %node,
+                computer_id = %computer_id,
+                error = %error,
+                "failed to send destroy command for stale computer"
+            ),
+        }
+    }
+
+    /// Reconciles stored computers with the inventory reported in a node's hello.
+    pub async fn reconcile_node(&self, node: NodeId, inventory: Vec<ComputerReport>) {
+        let inventory: HashMap<ComputerId, sf_core::compute::ComputerState> = inventory
+            .into_iter()
+            .map(|report| (report.computer_id, report.state))
+            .collect();
+        let live = match self.computers.list_live_on_node(node).await {
+            Ok(live) => live,
+            Err(error) => {
+                warn!(
+                    node_id = %node,
+                    error = %error,
+                    "failed to list computers for reconciliation"
+                );
+                return;
+            }
+        };
+        for row in live {
+            if inventory.contains_key(&row.id) {
+                continue;
+            }
+            if let Err(error) = self
+                .computers
+                .set_state(
+                    row.id,
+                    &sf_core::compute::ComputerState::Failed {
+                        reason: LOST_ON_RECONNECT_REASON.to_owned(),
+                    },
+                )
+                .await
+            {
+                warn!(
+                    node_id = %node,
+                    computer_id = %row.id,
+                    error = %error,
+                    "failed to mark missing computer failed"
+                );
+                continue;
+            }
+            self.end_sessions_on_computer(row.id, LOST_ON_RECONNECT_REASON)
+                .await;
+        }
+
+        let hub = { lock(&self.hub).clone() };
+        for (computer_id, state) in inventory {
+            let row = match self.computers.get(computer_id).await {
+                Ok(row) => row,
+                Err(error) => {
+                    warn!(
+                        node_id = %node,
+                        computer_id = %computer_id,
+                        error = %error,
+                        "failed to load computer for reconciliation"
+                    );
+                    continue;
+                }
+            };
+            let stale = match &row {
+                None => true,
+                Some(row) => {
+                    row.node_id != Some(node)
+                        || row.state == sf_core::compute::ComputerState::Destroyed
+                }
+            };
+            if stale {
+                self.destroy_on_node(node, computer_id, &hub).await;
+                continue;
+            }
+            self.apply_computer_state(node, ComputerReport { computer_id, state })
+                .await;
+        }
+    }
+
     async fn handle_node_offline(&self, node: NodeId) {
         let hub = {
             let guard = lock(&self.hub);
@@ -307,27 +440,11 @@ impl ControlEvents {
 #[async_trait]
 impl NodeEvents for ControlEvents {
     async fn computer_state(&self, node: NodeId, report: ComputerReport) {
-        let computer_id = report.computer_id;
-        if !self.computer_on_node(node, computer_id).await {
-            warn!(
-                node_id = %node,
-                computer_id = %computer_id,
-                "ignoring state report for a computer not assigned to this node"
-            );
-            return;
-        }
-        if let Err(error) = self.computers.set_state(computer_id, &report.state).await {
-            warn!(
-                node_id = %node,
-                computer_id = %computer_id,
-                error = %error,
-                "failed to apply computer state"
-            );
-            return;
-        }
-        if let Some(reason) = end_reason(&report.state) {
-            self.end_sessions_on_computer(computer_id, &reason).await;
-        }
+        self.apply_computer_state(node, report).await;
+    }
+
+    async fn reconcile_node(&self, node: NodeId, computers: Vec<ComputerReport>) {
+        ControlEvents::reconcile_node(self, node, computers).await;
     }
 
     async fn session_events(
@@ -481,6 +598,7 @@ mod tests {
     use std::{sync::Arc, time::Duration};
 
     use futures::StreamExt;
+    use sf_compute::{ComputeBackend, fake::FakeBackend};
     use sf_core::{
         authz::Principal,
         compute::ComputerState,
@@ -492,15 +610,18 @@ mod tests {
     use sf_db::{
         Computers, Db, PgEventStore, Sessions, insert_test_node, insert_test_pool, test_db,
     };
-    use sf_proto::node::ComputerReport;
+    use sf_proto::node::{Command, CommandOutcome, ComputerReport};
     use time::OffsetDateTime;
+    use tokio::task::JoinHandle;
 
     use super::ControlEvents;
     use crate::{
         control::test_support::{
-            WAIT_TIMEOUT, create_computer, create_session, fixtures, test_spec, wait_until,
+            IdentityFile, RunningNode, WAIT_TIMEOUT, create_computer, create_session, fixtures,
+            spawn_node, test_backend, test_spec, wait_until,
         },
-        nodes::{HubConfig, MemoryNodeRegistry, NodeEvents, NodeHub},
+        nodes::{HubConfig, MemoryNodeRegistry, NodeEvents, NodeHub, NodeRegistry, router},
+        pg::PgNodeRegistry,
     };
 
     struct IngestEnv {
@@ -1241,5 +1362,347 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+    }
+
+    struct Server {
+        task: JoinHandle<()>,
+    }
+
+    impl Drop for Server {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    struct ReconcileEnv {
+        db: Db,
+        computers: Computers,
+        sessions: Sessions,
+        store: Arc<PgEventStore>,
+        hub: NodeHub,
+        registry: Arc<dyn NodeRegistry>,
+        pool: sf_core::ids::PoolId,
+        join_token: String,
+        url: String,
+        identity: IdentityFile,
+        _server: Server,
+    }
+
+    impl ReconcileEnv {
+        async fn start(db: Db) -> Self {
+            let pg_registry = PgNodeRegistry::new(db.clone());
+            let pool = pg_registry
+                .create_pool(None, "default")
+                .await
+                .expect("creates pool");
+            let join_token = pg_registry
+                .create_join_token(pool, time::Duration::minutes(5))
+                .await
+                .expect("creates join token");
+            let registry: Arc<dyn NodeRegistry> = Arc::new(pg_registry);
+            let computers = Computers::new(db.clone());
+            let sessions = Sessions::new(db.clone());
+            let store = Arc::new(PgEventStore::new(db.clone()));
+            let events = Arc::new(ControlEvents::new(
+                Computers::new(db.clone()),
+                Sessions::new(db.clone()),
+                store.clone(),
+                Arc::new(MemoryEventBus::default()),
+                Duration::from_secs(30),
+            ));
+            let hub = NodeHub::new(
+                registry.clone(),
+                events.clone(),
+                HubConfig {
+                    heartbeat_secs: 1,
+                    lease_secs: 5,
+                },
+            );
+            events.set_hub(hub.clone());
+            let app = router(hub.clone());
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("binds listener");
+            let addr = listener.local_addr().expect("listener address");
+            let task = tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            Self {
+                db,
+                computers,
+                sessions,
+                store,
+                hub,
+                registry,
+                pool,
+                join_token,
+                url: format!("ws://{addr}/v1/node/connect"),
+                identity: IdentityFile::new("reconcile"),
+                _server: Server { task },
+            }
+        }
+
+        fn spawn_node(&self, backend: Arc<FakeBackend>) -> RunningNode {
+            spawn_node(
+                self.url.clone(),
+                &self.identity,
+                Some(self.join_token.clone()),
+                backend,
+            )
+        }
+
+        async fn wait_node_online(&self) -> NodeId {
+            wait_until(
+                || async {
+                    self.registry
+                        .list()
+                        .await
+                        .expect("lists nodes")
+                        .iter()
+                        .any(|node| node.online && self.hub.is_connected(node.node_id))
+                },
+                WAIT_TIMEOUT,
+            )
+            .await;
+            self.registry
+                .list()
+                .await
+                .expect("lists nodes")
+                .into_iter()
+                .find(|node| node.online && self.hub.is_connected(node.node_id))
+                .expect("online node")
+                .node_id
+        }
+
+        async fn reconnect(&self, node_id: NodeId) {
+            assert!(self.hub.disconnect_node(node_id));
+            wait_until(|| async { !self.hub.is_connected(node_id) }, WAIT_TIMEOUT).await;
+            wait_until(|| async { self.hub.is_connected(node_id) }, WAIT_TIMEOUT).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn reconcile_fails_missing_computer_and_ends_its_session() {
+        let Some(db) = test_db().await else { return };
+        let env = ReconcileEnv::start(db).await;
+        let (org, project, user) = fixtures(&env.db).await;
+        let backend = test_backend();
+        let node = env.spawn_node(backend);
+        let node_id = env.wait_node_online().await;
+
+        let computer = create_computer(&env.db, env.pool, org, project, user, test_spec()).await;
+        assert!(
+            env.computers
+                .assign_node(computer.id, node_id)
+                .await
+                .expect("assigns node")
+        );
+        assert!(
+            env.computers
+                .set_state(computer.id, &ComputerState::Running)
+                .await
+                .expect("sets running")
+        );
+        let session = create_session(&env.db, org, project, user).await;
+        assert!(
+            env.sessions
+                .attach_computer(session.id, computer.id)
+                .await
+                .expect("attaches session")
+        );
+        env.sessions
+            .set_status(session.id, SessionStatus::Running)
+            .await
+            .expect("sets session running");
+
+        env.reconnect(node_id).await;
+
+        let lost_reason = "lost: not present on node after reconnect".to_owned();
+        wait_until(
+            || async {
+                let computer_failed = env
+                    .computers
+                    .get(computer.id)
+                    .await
+                    .expect("gets computer")
+                    .is_some_and(|row| {
+                        row.state
+                            == ComputerState::Failed {
+                                reason: lost_reason.clone(),
+                            }
+                    });
+                let session_failed = env
+                    .sessions
+                    .get(session.id)
+                    .await
+                    .expect("gets session")
+                    .is_some_and(|row| row.status == SessionStatus::Failed);
+                computer_failed && session_failed
+            },
+            WAIT_TIMEOUT,
+        )
+        .await;
+
+        let stored = env.store.read(session.id, 0, 10).await.expect("reads");
+        assert_eq!(stored.len(), 1);
+        match &stored[0].body {
+            EventBody::SessionEnded { status, reason } => {
+                assert_eq!(*status, SessionStatus::Failed);
+                assert_eq!(reason.as_deref(), Some(lost_reason.as_str()));
+            }
+            other => panic!("expected session.ended, got {other:?}"),
+        }
+
+        node.stop().await.expect("node stops");
+    }
+
+    #[tokio::test]
+    async fn reconcile_destroys_unknown_foreign_and_destroyed_computers() {
+        let Some(db) = test_db().await else { return };
+        let env = ReconcileEnv::start(db).await;
+        let (org, project, user) = fixtures(&env.db).await;
+        let backend = test_backend();
+        let node = env.spawn_node(Arc::clone(&backend));
+        let node_id = env.wait_node_online().await;
+
+        let unknown = sf_core::ids::ComputerId::new();
+        let foreign = create_computer(&env.db, env.pool, org, project, user, test_spec()).await;
+        let other_node = insert_test_node(&env.db, env.pool).await;
+        assert!(
+            env.computers
+                .assign_node(foreign.id, other_node)
+                .await
+                .expect("assigns other node")
+        );
+        let destroyed = create_computer(&env.db, env.pool, org, project, user, test_spec()).await;
+        assert!(
+            env.computers
+                .assign_node(destroyed.id, node_id)
+                .await
+                .expect("assigns node")
+        );
+        assert!(
+            env.computers
+                .set_state(destroyed.id, &ComputerState::Destroyed)
+                .await
+                .expect("destroys")
+        );
+
+        for computer_id in [unknown, foreign.id, destroyed.id] {
+            let outcome = env
+                .hub
+                .send_command(
+                    node_id,
+                    Command::CreateComputer {
+                        computer_id,
+                        spec: test_spec(),
+                    },
+                    WAIT_TIMEOUT,
+                )
+                .await
+                .expect("create command completes");
+            assert_eq!(outcome, CommandOutcome::Ok);
+            assert_eq!(
+                backend.state(computer_id).await.expect("backend state"),
+                ComputerState::Running
+            );
+        }
+
+        env.reconnect(node_id).await;
+
+        wait_until(
+            || async {
+                let mut all_gone = true;
+                for computer_id in [unknown, foreign.id, destroyed.id] {
+                    if backend.state(computer_id).await.is_ok() {
+                        all_gone = false;
+                    }
+                }
+                all_gone
+            },
+            WAIT_TIMEOUT,
+        )
+        .await;
+
+        let foreign_row = env
+            .computers
+            .get(foreign.id)
+            .await
+            .expect("gets foreign")
+            .expect("foreign exists");
+        assert_eq!(foreign_row.node_id, Some(other_node));
+        let destroyed_row = env
+            .computers
+            .get(destroyed.id)
+            .await
+            .expect("gets destroyed")
+            .expect("destroyed exists");
+        assert_eq!(destroyed_row.state, ComputerState::Destroyed);
+
+        node.stop().await.expect("node stops");
+    }
+
+    #[tokio::test]
+    async fn reconcile_updates_present_computer_state_from_inventory() {
+        let Some(db) = test_db().await else { return };
+        let env = ReconcileEnv::start(db).await;
+        let (org, project, user) = fixtures(&env.db).await;
+        let backend = test_backend();
+        let node = env.spawn_node(Arc::clone(&backend));
+        let node_id = env.wait_node_online().await;
+
+        let computer = create_computer(&env.db, env.pool, org, project, user, test_spec()).await;
+        assert!(
+            env.computers
+                .assign_node(computer.id, node_id)
+                .await
+                .expect("assigns node")
+        );
+        let outcome = env
+            .hub
+            .send_command(
+                node_id,
+                Command::CreateComputer {
+                    computer_id: computer.id,
+                    spec: test_spec(),
+                },
+                WAIT_TIMEOUT,
+            )
+            .await
+            .expect("create command completes");
+        assert_eq!(outcome, CommandOutcome::Ok);
+        wait_until(
+            || async {
+                env.computers
+                    .get(computer.id)
+                    .await
+                    .expect("gets computer")
+                    .is_some_and(|row| row.state == ComputerState::Running)
+            },
+            WAIT_TIMEOUT,
+        )
+        .await;
+        assert!(
+            env.computers
+                .set_state(computer.id, &ComputerState::Stopped)
+                .await
+                .expect("sets stopped")
+        );
+
+        env.reconnect(node_id).await;
+
+        wait_until(
+            || async {
+                env.computers
+                    .get(computer.id)
+                    .await
+                    .expect("gets computer")
+                    .is_some_and(|row| row.state == ComputerState::Running)
+            },
+            WAIT_TIMEOUT,
+        )
+        .await;
+
+        node.stop().await.expect("node stops");
     }
 }

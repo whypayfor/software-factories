@@ -2,6 +2,7 @@
 
 use std::{
     collections::{HashMap, VecDeque},
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 
@@ -12,7 +13,7 @@ use sf_core::{
 };
 use sf_proto::{
     guest::GuestRequest,
-    node::{Capacity, Command, CommandOutcome, ErrorCode},
+    node::{Capacity, Command, CommandOutcome, ComputerReport, ErrorCode},
 };
 
 use crate::{
@@ -30,6 +31,7 @@ pub struct Dispatcher {
     computer_locks: Mutex<HashMap<ComputerId, Arc<tokio::sync::Mutex<()>>>>,
     sessions: Mutex<HashMap<SessionId, ComputerId>>,
     capacity: CapacityTracker,
+    inventory_path: Option<PathBuf>,
     egress_policies: Arc<EgressPolicies>,
 }
 
@@ -92,6 +94,36 @@ impl CapacityTracker {
     }
 }
 
+fn load_inventory(capacity: &CapacityTracker, path: &Path) {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+        Err(error) => {
+            tracing::warn!(
+                path = %path.display(),
+                error = %error,
+                "failed to read saved computer inventory"
+            );
+            return;
+        }
+    };
+    let entries: Vec<(ComputerId, Resources)> = match serde_json::from_slice(&bytes) {
+        Ok(entries) => entries,
+        Err(error) => {
+            tracing::warn!(
+                path = %path.display(),
+                error = %error,
+                "failed to parse saved computer inventory"
+            );
+            return;
+        }
+    };
+    let mut held = capacity.held.lock().expect("capacity mutex poisoned");
+    for (id, resources) in entries {
+        held.insert(id, resources);
+    }
+}
+
 impl Dispatcher {
     /// Creates a dispatcher backed by `backend` and `guests`.
     pub fn new(backend: Arc<dyn ComputeBackend>, guests: Arc<GuestConnections>) -> Self {
@@ -115,6 +147,20 @@ impl Dispatcher {
         guests: Arc<GuestConnections>,
         capacity: Capacity,
     ) -> Self {
+        Self::with_capacity_and_inventory(backend, guests, capacity, None)
+    }
+
+    /// Creates a dispatcher that also remembers held computers in `inventory_path`.
+    pub(crate) fn with_capacity_and_inventory(
+        backend: Arc<dyn ComputeBackend>,
+        guests: Arc<GuestConnections>,
+        capacity: Capacity,
+        inventory_path: Option<PathBuf>,
+    ) -> Self {
+        let capacity = CapacityTracker::new(capacity);
+        if let Some(path) = &inventory_path {
+            load_inventory(&capacity, path);
+        }
         Self {
             backend,
             guests,
@@ -124,7 +170,8 @@ impl Dispatcher {
             }),
             computer_locks: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
-            capacity: CapacityTracker::new(capacity),
+            capacity,
+            inventory_path,
             egress_policies: default_egress_policies(),
         }
     }
@@ -132,6 +179,61 @@ impl Dispatcher {
     /// Returns the current capacity with free values reduced by held computers.
     pub fn capacity(&self) -> Capacity {
         self.capacity.snapshot()
+    }
+
+    /// Returns every computer this node still holds, with its current backend state.
+    pub async fn computer_reports(&self) -> Vec<ComputerReport> {
+        let mut ids: Vec<ComputerId> = {
+            let held = self.capacity.held.lock().expect("capacity mutex poisoned");
+            held.keys().copied().collect()
+        };
+        ids.sort();
+        let mut reports = Vec::with_capacity(ids.len());
+        let mut stale = Vec::new();
+        for computer_id in ids {
+            match self.backend.state(computer_id).await {
+                Ok(state) => reports.push(ComputerReport { computer_id, state }),
+                Err(BackendError::NotFound) => stale.push(computer_id),
+                Err(error) => tracing::warn!(
+                    computer_id = %computer_id,
+                    error = %error,
+                    "failed to read computer state for inventory"
+                ),
+            }
+        }
+        if !stale.is_empty() {
+            for computer_id in stale {
+                self.capacity.release(computer_id);
+            }
+            self.persist_inventory();
+        }
+        reports
+    }
+
+    fn persist_inventory(&self) {
+        let Some(path) = &self.inventory_path else {
+            return;
+        };
+        let held = self.capacity.held.lock().expect("capacity mutex poisoned");
+        let mut entries: Vec<(ComputerId, Resources)> = held
+            .iter()
+            .map(|(id, resources)| (*id, *resources))
+            .collect();
+        entries.sort_by_key(|(id, _)| *id);
+        let bytes = match serde_json::to_vec(&entries) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                tracing::warn!(error = %error, "failed to encode computer inventory");
+                return;
+            }
+        };
+        if let Err(error) = std::fs::write(path, bytes) {
+            tracing::warn!(
+                path = %path.display(),
+                error = %error,
+                "failed to save computer inventory"
+            );
+        }
     }
 
     /// Sends an events acknowledgement to the session's computer.
@@ -232,10 +334,14 @@ impl Dispatcher {
         match command {
             Command::CreateComputer { computer_id, spec } => {
                 let reserved = self.capacity.reserve(computer_id, spec.resources);
+                if reserved {
+                    self.persist_inventory();
+                }
                 let egress = spec.egress.clone();
                 if let Err(error) = self.backend.create(computer_id, spec).await {
                     if reserved {
                         self.capacity.release(computer_id);
+                        self.persist_inventory();
                     }
                     return error_outcome(error);
                 }
@@ -249,6 +355,7 @@ impl Dispatcher {
                             Ok(()) => {
                                 if reserved {
                                     self.capacity.release(computer_id);
+                                    self.persist_inventory();
                                 }
                             }
                             Err(cleanup_error) => {
@@ -277,6 +384,7 @@ impl Dispatcher {
                 let outcome = unit_outcome(self.backend.destroy(computer_id).await);
                 if matches!(outcome, CommandOutcome::Ok) {
                     self.capacity.release(computer_id);
+                    self.persist_inventory();
                     self.egress_policies.remove(computer_id);
                     self.guests.close(computer_id).await;
                 }
