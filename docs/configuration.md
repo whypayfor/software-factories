@@ -99,6 +99,15 @@ Exit codes: 0 when the run completes with `end_turn`; 2 for other stop reasons (
 | `sf computers start <ID>` | — | Start a stopped or suspended computer. |
 | `sf computers rm <ID>` | — | Destroy a computer. |
 
+### `sf audit`
+
+| Command | Arguments and flags | Description |
+|---|---|---|
+| `sf audit list` | `--actor <ACTOR>`, `--action <ACTION>`, `--target <TARGET>`, `--session <SESSION>`, `--computer <COMPUTER>`, `--since <RFC3339>`, `--until <RFC3339>`, `--limit <LIMIT>`, `--cursor <CURSOR>`, `--json` | List audit events for the caller's org, newest first. `--action` accepts an exact action or an `area.*` wildcard. `--json` prints the raw page including `next_cursor`. |
+| `sf audit export` | Same filters except `--json` | Stream audit events for the caller's org as JSON Lines. |
+
+See [audit.md](audit.md) for the event shape and every recorded action.
+
 ## `sf server`
 
 `sf server` subcommands run and set up the control plane. They do not need client configuration; the global client flags are accepted but ignored. `RUST_LOG` controls the tracing filter and defaults to `info`.

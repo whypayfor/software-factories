@@ -13,8 +13,11 @@ use sqlx::Row;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use crate::pool::{Db, store_error};
-use crate::tenancy::role_from_str;
+use crate::{
+    audit::{AuditAction, AuditActor, AuditContext, AuditLog},
+    pool::{Db, store_error},
+    tenancy::role_from_str,
+};
 
 const KEY_PREFIX: &str = "sf_";
 const PREFIX_CHARS: usize = 12;
@@ -62,6 +65,30 @@ impl ApiKeys {
         scopes: Option<Vec<Permission>>,
         expires_at: Option<OffsetDateTime>,
     ) -> StoreResult<(ApiKeyId, String)> {
+        self.create_audited(
+            org,
+            owner,
+            name,
+            scopes,
+            expires_at,
+            AuditActor::from_principal(owner),
+            &AuditContext::default(),
+        )
+        .await
+    }
+
+    /// Issues a new API key and records who created it.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_audited(
+        &self,
+        org: OrgId,
+        owner: Principal,
+        name: &str,
+        scopes: Option<Vec<Permission>>,
+        expires_at: Option<OffsetDateTime>,
+        actor: AuditActor,
+        context: &AuditContext,
+    ) -> StoreResult<(ApiKeyId, String)> {
         let prefix = generate_hex(6)?;
         let secret = generate_hex(20)?;
         let hash = secret_hash(&secret);
@@ -76,7 +103,23 @@ impl ApiKeys {
                 .map(|permission| permission.as_str().to_owned())
                 .collect::<Vec<_>>()
         });
+        let owner_kind = match owner {
+            Principal::User(_) => "user",
+            Principal::ServiceAccount(_) => "service_account",
+        };
+        let owner_id = match owner {
+            Principal::User(id) => id.to_string(),
+            Principal::ServiceAccount(id) => id.to_string(),
+        };
+        let detail = serde_json::json!({
+            "name": name,
+            "owner_kind": owner_kind,
+            "owner_id": owner_id,
+            "scopes": scope_strings.clone(),
+            "expires_at": expires_at.map(|at| at.unix_timestamp()),
+        });
 
+        let mut tx = self.db.pool().begin().await.store()?;
         sqlx::query(
             "INSERT INTO api_keys
              (id, org_id, user_id, service_account_id, name, prefix, secret_sha256, scopes, expires_at)
@@ -89,26 +132,104 @@ impl ApiKeys {
         .bind(name)
         .bind(&prefix)
         .bind(hash)
-        .bind(scope_strings)
+        .bind(&scope_strings)
         .bind(expires_at)
-        .execute(self.db.pool())
+        .execute(&mut *tx)
         .await
         .store()?;
+        AuditLog::new(self.db.clone())
+            .record(
+                &mut tx,
+                Some(org),
+                actor,
+                AuditAction::ApiKeyCreated,
+                &id.to_string(),
+                detail,
+                context,
+            )
+            .await?;
+        tx.commit().await.store()?;
 
         Ok((id, format!("{KEY_PREFIX}{prefix}_{secret}")))
     }
 
     /// Revokes the API key with `id`.
     pub async fn revoke(&self, id: ApiKeyId) -> StoreResult<()> {
-        let result = sqlx::query("UPDATE api_keys SET revoked_at = now() WHERE id = $1")
+        let Some((_, owner)) = self.key_owner(id).await? else {
+            return Err(StoreError::NotFound);
+        };
+        self.revoke_audited(
+            id,
+            AuditActor::from_principal(owner),
+            &AuditContext::default(),
+        )
+        .await
+    }
+
+    /// Revokes the API key with `id` and records who revoked it.
+    pub async fn revoke_audited(
+        &self,
+        id: ApiKeyId,
+        actor: AuditActor,
+        context: &AuditContext,
+    ) -> StoreResult<()> {
+        let mut tx = self.db.pool().begin().await.store()?;
+        let row = sqlx::query(
+            "SELECT org_id, name, user_id, service_account_id
+             FROM api_keys
+             WHERE id = $1 AND revoked_at IS NULL
+             FOR UPDATE",
+        )
+        .bind(id.as_uuid())
+        .fetch_optional(&mut *tx)
+        .await
+        .store()?;
+        let Some(row) = row else {
+            return Err(StoreError::NotFound);
+        };
+        let org = OrgId::from_uuid(row.try_get::<Uuid, _>("org_id").store()?);
+        let name: String = row.try_get("name").store()?;
+        sqlx::query("UPDATE api_keys SET revoked_at = now() WHERE id = $1")
             .bind(id.as_uuid())
-            .execute(self.db.pool())
+            .execute(&mut *tx)
             .await
             .store()?;
-        if result.rows_affected() == 0 {
-            return Err(StoreError::NotFound);
-        }
+        AuditLog::new(self.db.clone())
+            .record(
+                &mut tx,
+                Some(org),
+                actor,
+                AuditAction::ApiKeyRevoked,
+                &id.to_string(),
+                serde_json::json!({"name": name}),
+                context,
+            )
+            .await?;
+        tx.commit().await.store()?;
         Ok(())
+    }
+
+    async fn key_owner(&self, id: ApiKeyId) -> StoreResult<Option<(OrgId, Principal)>> {
+        let row =
+            sqlx::query("SELECT org_id, user_id, service_account_id FROM api_keys WHERE id = $1")
+                .bind(id.as_uuid())
+                .fetch_optional(self.db.pool())
+                .await
+                .store()?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let org = OrgId::from_uuid(row.try_get::<Uuid, _>("org_id").store()?);
+        let user_id = row.try_get::<Option<Uuid>, _>("user_id").store()?;
+        let service_account_id = row
+            .try_get::<Option<Uuid>, _>("service_account_id")
+            .store()?;
+        let principal = match (user_id, service_account_id) {
+            (Some(id), None) => Principal::User(UserId::from_uuid(id)),
+            (None, Some(id)) => Principal::ServiceAccount(ServiceAccountId::from_uuid(id)),
+            _ => return Err(StoreError::Backend(Box::new(InvalidOwner))),
+        };
+        Ok(Some((org, principal)))
     }
 
     /// Resolves a presented API key to an [`AuthContext`].
@@ -116,6 +237,14 @@ impl ApiKeys {
     /// Returns `None` for malformed keys, unknown prefixes, a wrong secret,
     /// revoked keys and expired keys.
     pub async fn resolve(&self, key: &str) -> StoreResult<Option<AuthContext>> {
+        Ok(self.resolve_with_id(key).await?.map(|(context, _)| context))
+    }
+
+    /// Resolves a presented API key to an [`AuthContext`] and the key's id.
+    ///
+    /// Returns `None` for malformed keys, unknown prefixes, a wrong secret,
+    /// revoked keys and expired keys.
+    pub async fn resolve_with_id(&self, key: &str) -> StoreResult<Option<(AuthContext, ApiKeyId)>> {
         let Some((prefix, secret)) = parse_key(key) else {
             return Ok(None);
         };
@@ -169,9 +298,10 @@ impl ApiKeys {
             _ => return Err(StoreError::Backend(Box::new(InvalidOwner))),
         };
 
-        Ok(Some(
+        Ok(Some((
             resolve_context(&self.db, org_id, principal, scopes).await?,
-        ))
+            key_id,
+        )))
     }
 }
 

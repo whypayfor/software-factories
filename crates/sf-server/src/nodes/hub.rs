@@ -11,7 +11,7 @@ use std::{
 
 use async_trait::async_trait;
 use sf_core::{
-    ids::{ComputerId, NodeId, SessionId},
+    ids::{ComputerId, NodeId, PoolId, SessionId},
     session::NewSessionEvent,
 };
 use sf_proto::{
@@ -58,6 +58,15 @@ pub trait NodeEvents: Send + Sync + 'static {
 
     /// A node connected and reported the computers it currently holds.
     async fn reconcile_node(&self, _node: NodeId, _computers: Vec<ComputerReport>) {}
+
+    /// A node registered for the first time by redeeming a join token.
+    async fn node_registered(&self, _node: NodeId, _pool: PoolId, _agent_version: &str) {}
+
+    /// A node connection became active.
+    async fn node_connected(&self, _node: NodeId) {}
+
+    /// A node connection ended.
+    async fn node_disconnected(&self, _node: NodeId) {}
 }
 
 /// Why a command could not be completed.

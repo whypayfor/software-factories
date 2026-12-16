@@ -19,6 +19,8 @@ use sf_core::{
 };
 use time::OffsetDateTime;
 
+use sf_db::{AuditAction, AuditActor};
+
 use super::{AppState, auth::Auth, error::ApiError, sse};
 use crate::control::{NewSessionRequest, OrchestratorError};
 
@@ -304,6 +306,7 @@ async fn load_managed_session(
     state: &AppState,
     auth: &Auth,
     raw_id: &str,
+    audited_action: Option<AuditAction>,
 ) -> Result<Session, ApiError> {
     let id = raw_id
         .parse::<SessionId>()
@@ -312,12 +315,41 @@ async fn load_managed_session(
     if Some(session.org_id) != auth.0.org {
         return Err(ApiError::NotFound);
     }
-    auth.require(Permission::SessionsCreate, Some(session.project_id))?;
+    if !auth
+        .0
+        .can(Permission::SessionsCreate, Some(session.project_id))
+    {
+        if let Some(action) = audited_action {
+            crate::audit::record_denied(
+                &state.audit,
+                Some(session.org_id),
+                AuditActor::from_principal(auth.0.principal),
+                action,
+                &session.id.to_string(),
+                &auth.audit_context(Some(session.id), session.computer_id),
+                "sessions.create",
+            )
+            .await?;
+        }
+        return Err(ApiError::Forbidden);
+    }
     if session.created_by != auth.0.principal
         && !auth
             .0
             .can(Permission::SessionsManageAll, Some(session.project_id))
     {
+        if let Some(action) = audited_action {
+            crate::audit::record_denied(
+                &state.audit,
+                Some(session.org_id),
+                AuditActor::from_principal(auth.0.principal),
+                action,
+                &session.id.to_string(),
+                &auth.audit_context(Some(session.id), session.computer_id),
+                "sessions.manage_all",
+            )
+            .await?;
+        }
         return Err(ApiError::Forbidden);
     }
     Ok(session)
@@ -331,7 +363,19 @@ pub(super) async fn create(
     payload: Result<Json<CreateSessionRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<SessionResponse>), ApiError> {
     let project = resolve_project(&state, &auth, &project_slug).await?;
-    auth.require(Permission::SessionsCreate, Some(project.id))?;
+    if !auth.0.can(Permission::SessionsCreate, Some(project.id)) {
+        crate::audit::record_denied(
+            &state.audit,
+            auth.0.org,
+            AuditActor::from_principal(auth.0.principal),
+            AuditAction::SessionCreated,
+            &project.id.to_string(),
+            &auth.audit_context(None, None),
+            "sessions.create",
+        )
+        .await?;
+        return Err(ApiError::Forbidden);
+    }
     let Json(request) =
         payload.map_err(|_| ApiError::BadRequest("invalid request body".to_owned()))?;
     if request.model.trim().is_empty() {
@@ -352,31 +396,62 @@ pub(super) async fn create(
         if computer.org_id != org || computer.project_id != project.id {
             return Err(ApiError::NotFound);
         }
-        auth.require(Permission::ComputersAttach, Some(project.id))?;
+        if !auth.0.can(Permission::ComputersAttach, Some(project.id)) {
+            crate::audit::record_denied(
+                &state.audit,
+                auth.0.org,
+                AuditActor::from_principal(auth.0.principal),
+                AuditAction::SessionCreated,
+                &project.id.to_string(),
+                &auth.audit_context(None, Some(computer_id)),
+                "computers.attach",
+            )
+            .await?;
+            return Err(ApiError::Forbidden);
+        }
     }
     let policy = Policy {
         min_isolation: Some(state.default_min_isolation),
         max_session_cost_micros: request.max_cost_micros,
         ..Policy::default()
     };
-    let session = state
+    let session = match state
         .orchestrator
-        .create(NewSessionRequest {
-            org_id: org,
-            project_id: project.id,
-            created_by: auth.0.principal,
-            agent,
-            model: request.model,
-            title,
-            policy,
-            resources,
-            prompt: request.prompt,
-            end_when_idle: request.end_when_idle,
-            computer_id: request.computer_id,
-            cwd: request.cwd,
-        })
+        .create_audited(
+            NewSessionRequest {
+                org_id: org,
+                project_id: project.id,
+                created_by: auth.0.principal,
+                agent,
+                model: request.model,
+                title,
+                policy,
+                resources,
+                prompt: request.prompt,
+                end_when_idle: request.end_when_idle,
+                computer_id: request.computer_id,
+                cwd: request.cwd,
+            },
+            &auth.audit_context(None, None),
+        )
         .await
-        .map_err(map_orchestrator_error)?;
+    {
+        Ok(session) => session,
+        Err(OrchestratorError::ModelNotAllowed) => {
+            crate::audit::record_denied(
+                &state.audit,
+                Some(org),
+                AuditActor::from_principal(auth.0.principal),
+                AuditAction::SessionCreated,
+                &project.id.to_string(),
+                &auth.audit_context(None, None),
+                "model_not_allowed",
+            )
+            .await?;
+            return Err(ApiError::Forbidden);
+        }
+        Err(error) => return Err(map_orchestrator_error(error)),
+    };
     Ok((
         StatusCode::CREATED,
         Json(SessionResponse::from_session(session)),
@@ -390,7 +465,7 @@ pub(super) async fn prompt(
     Path(raw_id): Path<String>,
     payload: Result<Json<PromptRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<PromptResponse>), ApiError> {
-    let session = load_managed_session(&state, &auth, &raw_id).await?;
+    let session = load_managed_session(&state, &auth, &raw_id, None).await?;
     let Json(request) =
         payload.map_err(|_| ApiError::BadRequest("invalid request body".to_owned()))?;
     if request.text.is_empty() {
@@ -410,10 +485,15 @@ pub(super) async fn cancel(
     auth: Auth,
     Path(raw_id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
-    let session = load_managed_session(&state, &auth, &raw_id).await?;
+    let session =
+        load_managed_session(&state, &auth, &raw_id, Some(AuditAction::SessionCancelled)).await?;
     state
         .orchestrator
-        .cancel(session.id)
+        .cancel_audited(
+            session.id,
+            AuditActor::from_principal(auth.0.principal),
+            &auth.audit_context(Some(session.id), session.computer_id),
+        )
         .await
         .map_err(map_orchestrator_error)?;
     Ok(StatusCode::NO_CONTENT)
@@ -450,7 +530,18 @@ pub(super) async fn decide_approval(
     if Some(session.org_id) != auth.0.org {
         return Err(ApiError::NotFound);
     }
+    let approval_target = raw_approval_id.clone();
     let Principal::User(user_id) = auth.0.principal else {
+        crate::audit::record_denied(
+            &state.audit,
+            Some(session.org_id),
+            AuditActor::from_principal(auth.0.principal),
+            AuditAction::ApprovalDecided,
+            &approval_target,
+            &auth.audit_context(Some(session.id), session.computer_id),
+            "approvals.decide",
+        )
+        .await?;
         return Err(ApiError::Forbidden);
     };
     if !auth
@@ -458,6 +549,16 @@ pub(super) async fn decide_approval(
         .can(Permission::ApprovalsDecide, Some(session.project_id))
         && session.created_by != auth.0.principal
     {
+        crate::audit::record_denied(
+            &state.audit,
+            Some(session.org_id),
+            AuditActor::User(user_id),
+            AuditAction::ApprovalDecided,
+            &approval_target,
+            &auth.audit_context(Some(session.id), session.computer_id),
+            "approvals.decide",
+        )
+        .await?;
         return Err(ApiError::Forbidden);
     }
     let approval_id = raw_approval_id
@@ -467,7 +568,13 @@ pub(super) async fn decide_approval(
         payload.map_err(|_| ApiError::BadRequest("invalid request body".to_owned()))?;
     state
         .orchestrator
-        .respond_approval(session.id, approval_id, request.allowed, user_id)
+        .respond_approval_audited(
+            session.id,
+            approval_id,
+            request.allowed,
+            user_id,
+            &auth.audit_context(Some(session.id), session.computer_id),
+        )
         .await
         .map_err(map_orchestrator_error)?;
     Ok(StatusCode::NO_CONTENT)

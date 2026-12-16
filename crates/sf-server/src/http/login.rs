@@ -12,13 +12,13 @@ use axum::{
     http::{HeaderMap, StatusCode},
 };
 use serde::{Deserialize, Serialize};
-use sf_core::ids::OrgId;
-use sf_db::LoginOutcome;
+use sf_core::{authz::Principal, ids::OrgId};
+use sf_db::{AuditAction, AuditActor, AuditContext, AuditCredential, LoginOutcome};
 use time::OffsetDateTime;
 
 use super::{
     AppState,
-    auth::{Auth, bearer_token},
+    auth::{Auth, RequestMeta, bearer_token},
     error::ApiError,
 };
 
@@ -96,21 +96,33 @@ fn prune(attempts: &mut VecDeque<Instant>) {
 /// Signs a user in with email and password and returns a login token.
 pub(super) async fn login(
     State(state): State<AppState>,
+    meta: RequestMeta,
     payload: Result<Json<LoginRequest>, JsonRejection>,
 ) -> Result<Json<LoginResponse>, ApiError> {
     let Json(request) =
         payload.map_err(|_| ApiError::BadRequest("invalid request body".to_owned()))?;
     let email_key = request.email.to_lowercase();
+    let context = meta.audit_context();
     if state.login_limiter.is_locked(&email_key) {
+        record_login_failed(
+            &state,
+            None,
+            None,
+            &email_key,
+            &context,
+            "too_many_attempts",
+        )
+        .await?;
         return Err(ApiError::TooManyAttempts);
     }
     match state
         .login_tokens
-        .login(
+        .login_audited(
             &request.email,
             &request.password,
             request.org.as_deref(),
             LOGIN_TOKEN_TTL,
+            &context,
         )
         .await?
     {
@@ -123,23 +135,88 @@ pub(super) async fn login(
                 name: session.org.name,
             },
         })),
-        LoginOutcome::InvalidCredentials => {
+        LoginOutcome::InvalidCredentials { user_id, org_id } => {
             state.login_limiter.record_failure(&email_key);
+            record_login_failed(
+                &state,
+                org_id,
+                user_id,
+                &email_key,
+                &context,
+                "invalid_credentials",
+            )
+            .await?;
             Err(ApiError::InvalidCredentials)
         }
-        LoginOutcome::OrgRequired => Err(ApiError::OrgRequired),
+        LoginOutcome::OrgRequired { user_id } => {
+            record_login_failed(
+                &state,
+                None,
+                Some(user_id),
+                &email_key,
+                &context,
+                "org_required",
+            )
+            .await?;
+            Err(ApiError::OrgRequired)
+        }
     }
+}
+
+async fn record_login_failed(
+    state: &AppState,
+    org: Option<OrgId>,
+    user_id: Option<sf_core::ids::UserId>,
+    email: &str,
+    context: &AuditContext,
+    reason: &str,
+) -> Result<(), ApiError> {
+    let actor = user_id.map_or(AuditActor::System, AuditActor::User);
+    let target = user_id.map_or_else(|| email.to_owned(), |id| id.to_string());
+    crate::audit::record_now(
+        &state.audit,
+        org,
+        actor,
+        AuditAction::AuthLoginFailed,
+        &target,
+        serde_json::json!({"outcome": "failed", "reason": reason}),
+        context,
+    )
+    .await?;
+    Ok(())
 }
 
 /// Revokes the login token presented in the authorization header.
 pub(super) async fn logout(
     State(state): State<AppState>,
-    _auth: Auth,
+    auth: Auth,
     headers: HeaderMap,
 ) -> Result<StatusCode, ApiError> {
     let token = bearer_token(&headers)?;
+    let (target, actor) = match auth.0.principal {
+        Principal::User(id) => (id.to_string(), AuditActor::User(id)),
+        Principal::ServiceAccount(id) => (id.to_string(), AuditActor::ServiceAccount(id)),
+    };
+    let mut context = auth.audit_context(None, None);
+    if context.credential.is_none() {
+        context.credential = Some(AuditCredential::LoginToken);
+    }
     if token.starts_with("sfl_") {
-        state.login_tokens.revoke(token).await?;
+        state
+            .login_tokens
+            .revoke_audited(token, actor, &context)
+            .await?;
+    } else {
+        crate::audit::record_now(
+            &state.audit,
+            auth.0.org,
+            actor,
+            AuditAction::AuthLogout,
+            &target,
+            serde_json::json!({}),
+            &context,
+        )
+        .await?;
     }
     Ok(StatusCode::NO_CONTENT)
 }

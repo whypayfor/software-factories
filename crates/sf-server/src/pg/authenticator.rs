@@ -1,10 +1,12 @@
 //! Postgres-backed bearer-token authentication.
 
 use async_trait::async_trait;
-use sf_core::authz::AuthContext;
-use sf_db::{ApiKeys, Db, LoginTokens};
+use sf_db::{ApiKeys, AuditCredential, Db, LoginTokens};
 
-use crate::http::{auth::Authenticator, error::ApiError};
+use crate::http::{
+    auth::{Authenticated, Authenticator},
+    error::ApiError,
+};
 
 const LOGIN_TOKEN_PREFIX: &str = "sfl_";
 
@@ -27,17 +29,27 @@ impl PgAuthenticator {
 
 #[async_trait]
 impl Authenticator for PgAuthenticator {
-    async fn authenticate(&self, bearer_token: &str) -> Result<Option<AuthContext>, ApiError> {
+    async fn authenticate(&self, bearer_token: &str) -> Result<Option<Authenticated>, ApiError> {
         if bearer_token.starts_with(LOGIN_TOKEN_PREFIX) {
-            self.login_tokens
+            Ok(self
+                .login_tokens
                 .resolve(bearer_token)
                 .await
-                .map_err(ApiError::from)
+                .map_err(ApiError::from)?
+                .map(|context| Authenticated {
+                    context,
+                    credential: Some(AuditCredential::LoginToken),
+                }))
         } else {
-            self.keys
-                .resolve(bearer_token)
+            Ok(self
+                .keys
+                .resolve_with_id(bearer_token)
                 .await
-                .map_err(ApiError::from)
+                .map_err(ApiError::from)?
+                .map(|(context, key_id)| Authenticated {
+                    context,
+                    credential: Some(AuditCredential::ApiKey { id: key_id }),
+                }))
         }
     }
 }

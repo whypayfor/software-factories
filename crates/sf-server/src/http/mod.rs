@@ -1,5 +1,6 @@
 //! HTTP API state, router and extractors.
 
+mod audit;
 pub mod auth;
 mod computers;
 pub mod error;
@@ -23,7 +24,7 @@ use sf_core::{
     compute::{EgressDefault, IsolationLevel},
     store::{EventBus, EventStore},
 };
-use sf_db::{Computers, Db, LoginTokens, Providers, Sessions, Tenancy};
+use sf_db::{AuditLog, Computers, Db, LoginTokens, Providers, Sessions, Tenancy};
 
 use self::{auth::Authenticator, login::LoginLimiter};
 use crate::{control::SessionOrchestrator, nodes::NodeHub, pg::PgNodeRegistry};
@@ -35,6 +36,8 @@ pub struct AppState {
     pub authenticator: Arc<dyn Authenticator>,
     /// Database pool for setup status queries.
     pub db: Db,
+    /// Append-only audit log.
+    pub audit: AuditLog,
     /// Tenancy repository for orgs, users and projects.
     pub tenancy: Arc<Tenancy>,
     /// Provider repository for provider management routes.
@@ -92,7 +95,7 @@ mod tests {
 
     use super::{
         AppState,
-        auth::{Auth, Authenticator},
+        auth::{Auth, Authenticated, Authenticator},
         error::ApiError,
         router,
     };
@@ -105,9 +108,15 @@ mod tests {
 
     #[async_trait]
     impl Authenticator for FixedAuthenticator {
-        async fn authenticate(&self, bearer_token: &str) -> Result<Option<AuthContext>, ApiError> {
+        async fn authenticate(
+            &self,
+            bearer_token: &str,
+        ) -> Result<Option<Authenticated>, ApiError> {
             if bearer_token == VALID_TOKEN {
-                Ok(Some(self.context.clone()))
+                Ok(Some(Authenticated {
+                    context: self.context.clone(),
+                    credential: Some(sf_db::AuditCredential::LoginToken),
+                }))
             } else {
                 Ok(None)
             }
@@ -261,7 +270,7 @@ mod tests {
 
     #[tokio::test]
     async fn require_returns_forbidden_for_missing_permission() {
-        let auth = Auth(context());
+        let auth = Auth(context(), sf_db::AuditContext::default());
         let error = auth
             .require(Permission::InstanceManage, Some(ProjectId::new()))
             .expect_err("permission is not granted");
@@ -323,7 +332,6 @@ mod tests {
 pub(crate) mod test_support {
     use std::sync::Arc;
 
-    use async_trait::async_trait;
     use axum::{
         Router,
         body::Body,
@@ -335,48 +343,28 @@ pub(crate) mod test_support {
     use sf_core::{
         authz::{BuiltinRole, Principal},
         compute::{EgressDefault, IsolationLevel},
-        ids::{NodeId, OrgId, ProjectId, SessionId, UserId},
+        ids::{OrgId, ProjectId, UserId},
         policy::Policy,
-        session::{NewSessionEvent, Session},
+        session::Session,
         store::{EventBus, EventStore, JobQueue},
     };
     use sf_db::{
-        ApiKeys, Computers, Db, NewSession, PgEventStore, PgJobQueue, Sessions, Tenancy, test_db,
+        ApiKeys, AuditLog, Computers, Db, NewSession, PgEventStore, PgJobQueue, Sessions, Tenancy,
+        test_db,
     };
     use sf_gateway::token::TokenSigner;
-    use sf_proto::node::ComputerReport;
     use tower::ServiceExt;
 
     use super::{AppState, auth::Authenticator, login::LoginLimiter, router};
     use crate::{
-        control::{OrchestratorConfig, SessionOrchestrator},
-        nodes::{HubConfig, NodeEvents, NodeHub, NodeRegistry},
+        control::{OrchestratorConfig, SessionOrchestrator, ingest::ControlEvents},
+        nodes::{HubConfig, NodeHub, NodeRegistry},
         pg::{PgAuthenticator, PgNodeRegistry},
     };
 
-    pub(crate) struct NoopEvents;
-
-    #[async_trait]
-    impl NodeEvents for NoopEvents {
-        async fn computer_state(&self, _node: NodeId, _report: ComputerReport) {}
-
-        async fn session_events(
-            &self,
-            _node: NodeId,
-            _session: SessionId,
-            _first_local_seq: u64,
-            _events: Vec<NewSessionEvent>,
-        ) -> Option<u64> {
-            None
-        }
-
-        async fn session_live(&self, _node: NodeId, _session: SessionId, _event: NewSessionEvent) {}
-
-        async fn node_offline(&self, _node: NodeId) {}
-    }
-
     pub(crate) fn state_with(db: Db, authenticator: Arc<dyn Authenticator>) -> AppState {
         let tenancy = Arc::new(Tenancy::new(db.clone()));
+        let audit = AuditLog::new(db.clone());
         let computers = Arc::new(Computers::new(db.clone()));
         let sessions = Arc::new(Sessions::new(db.clone()));
         let login_tokens = Arc::new(sf_db::LoginTokens::new(db.clone()));
@@ -385,14 +373,22 @@ pub(crate) mod test_support {
         let events: Arc<dyn EventStore> = Arc::new(PgEventStore::new(db.clone()));
         let bus: Arc<dyn EventBus> = Arc::new(sf_core::memory::MemoryEventBus::default());
         let jobs: Arc<dyn JobQueue> = Arc::new(PgJobQueue::new(db.clone()));
+        let control_events = Arc::new(ControlEvents::new(
+            Computers::new(db.clone()),
+            Sessions::new(db.clone()),
+            Arc::clone(&events),
+            Arc::clone(&bus),
+            std::time::Duration::from_millis(200),
+        ));
         let hub = NodeHub::new(
             registry,
-            Arc::new(NoopEvents),
+            control_events.clone(),
             HubConfig {
                 heartbeat_secs: 1,
                 lease_secs: 5,
             },
         );
+        control_events.set_hub(hub.clone());
         let signer = Arc::new(
             TokenSigner::new(b"0123456789abcdef0123456789abcdef")
                 .expect("test secret is long enough"),
@@ -424,6 +420,7 @@ pub(crate) mod test_support {
         AppState {
             authenticator,
             db,
+            audit,
             tenancy,
             providers: Arc::new(providers),
             allow_private_providers: false,
@@ -621,7 +618,13 @@ pub(crate) mod test_support {
             }
             None => Body::empty(),
         };
-        let request = builder.body(request_body).expect("request builds");
+        let mut request = builder.body(request_body).expect("request builds");
+        request
+            .extensions_mut()
+            .insert(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+                [127, 0, 0, 1],
+                12345,
+            ))));
         app(state).oneshot(request).await.expect("request succeeds")
     }
 

@@ -13,6 +13,7 @@ use uuid::Uuid;
 
 use crate::{
     api_keys::resolve_context,
+    audit::{AuditAction, AuditActor, AuditContext, AuditCredential, AuditLog},
     passwords::{self, DUMMY_PASSWORD_HASH},
     pool::{Db, store_error},
     tenancy::Org,
@@ -38,6 +39,8 @@ pub struct LoginSession {
     pub token: String,
     /// When the token expires.
     pub expires_at: OffsetDateTime,
+    /// The user who signed in.
+    pub user_id: UserId,
     /// The org the token is scoped to.
     pub org: Org,
 }
@@ -48,9 +51,17 @@ pub enum LoginOutcome {
     /// The credentials were valid and a login token was issued.
     Success(LoginSession),
     /// The email, password or org membership was invalid.
-    InvalidCredentials,
+    InvalidCredentials {
+        /// The matching user, when the email exists.
+        user_id: Option<UserId>,
+        /// The user's single org, when one can be determined.
+        org_id: Option<OrgId>,
+    },
     /// The user belongs to more than one org and must pass `org`.
-    OrgRequired,
+    OrgRequired {
+        /// The user who signed in.
+        user_id: UserId,
+    },
 }
 
 /// A Postgres-backed repository for login tokens.
@@ -76,6 +87,19 @@ impl LoginTokens {
         org_slug: Option<&str>,
         ttl: time::Duration,
     ) -> StoreResult<LoginOutcome> {
+        self.login_audited(email, password, org_slug, ttl, &AuditContext::default())
+            .await
+    }
+
+    /// Checks credentials, issues a login token and records a successful login.
+    pub async fn login_audited(
+        &self,
+        email: &str,
+        password: &str,
+        org_slug: Option<&str>,
+        ttl: time::Duration,
+        context: &AuditContext,
+    ) -> StoreResult<LoginOutcome> {
         let user_row = sqlx::query(
             "SELECT id, password_hash
              FROM users
@@ -87,16 +111,25 @@ impl LoginTokens {
         .store()?;
         let Some(user_row) = user_row else {
             let _ = verify_password(password, DUMMY_PASSWORD_HASH).await?;
-            return Ok(LoginOutcome::InvalidCredentials);
+            return Ok(LoginOutcome::InvalidCredentials {
+                user_id: None,
+                org_id: None,
+            });
         };
         let user_id = UserId::from_uuid(user_row.try_get::<Uuid, _>("id").store()?);
         let password_hash: Option<String> = user_row.try_get("password_hash").store()?;
         let Some(password_hash) = password_hash else {
             let _ = verify_password(password, DUMMY_PASSWORD_HASH).await?;
-            return Ok(LoginOutcome::InvalidCredentials);
+            return Ok(LoginOutcome::InvalidCredentials {
+                user_id: Some(user_id),
+                org_id: self.single_org_for_user(user_id).await?,
+            });
         };
         if !verify_password(password, &password_hash).await? {
-            return Ok(LoginOutcome::InvalidCredentials);
+            return Ok(LoginOutcome::InvalidCredentials {
+                user_id: Some(user_id),
+                org_id: self.single_org_for_user(user_id).await?,
+            });
         }
 
         let org = match org_slug {
@@ -123,7 +156,10 @@ impl LoginTokens {
                 .await
                 .store()?;
                 let Some(row) = row else {
-                    return Ok(LoginOutcome::InvalidCredentials);
+                    return Ok(LoginOutcome::InvalidCredentials {
+                        user_id: Some(user_id),
+                        org_id: self.single_org_for_user(user_id).await?,
+                    });
                 };
                 org_from_row(&row)?
             }
@@ -141,7 +177,7 @@ impl LoginTokens {
                 .await
                 .store()?;
                 if rows.len() != 1 {
-                    return Ok(LoginOutcome::OrgRequired);
+                    return Ok(LoginOutcome::OrgRequired { user_id });
                 }
                 org_from_row(&rows[0])?
             }
@@ -150,6 +186,7 @@ impl LoginTokens {
         let token = generate_token()?;
         let token_hash = token_hash(&token);
         let expires_at = OffsetDateTime::now_utc() + ttl;
+        let mut tx = self.db.pool().begin().await.store()?;
         sqlx::query(
             "INSERT INTO login_tokens
              (id, user_id, org_id, token_sha256, expires_at)
@@ -160,15 +197,52 @@ impl LoginTokens {
         .bind(org.id.as_uuid())
         .bind(token_hash)
         .bind(expires_at)
-        .execute(self.db.pool())
+        .execute(&mut *tx)
         .await
         .store()?;
+        let mut audit_context = context.clone();
+        if audit_context.credential.is_none() {
+            audit_context.credential = Some(AuditCredential::LoginToken);
+        }
+        AuditLog::new(self.db.clone())
+            .record(
+                &mut tx,
+                Some(org.id),
+                AuditActor::User(user_id),
+                AuditAction::AuthLogin,
+                &user_id.to_string(),
+                serde_json::json!({"org": org.slug}),
+                &audit_context,
+            )
+            .await?;
+        tx.commit().await.store()?;
 
         Ok(LoginOutcome::Success(LoginSession {
             token,
             expires_at,
+            user_id,
             org,
         }))
+    }
+
+    async fn single_org_for_user(&self, user_id: UserId) -> StoreResult<Option<OrgId>> {
+        let rows = sqlx::query(
+            "SELECT DISTINCT org_id
+             FROM role_bindings
+             WHERE user_id = $1
+                OR team_id IN (SELECT team_id FROM team_members WHERE user_id = $1)",
+        )
+        .bind(user_id.as_uuid())
+        .fetch_all(self.db.pool())
+        .await
+        .store()?;
+        if rows.len() == 1 {
+            Ok(Some(OrgId::from_uuid(
+                rows[0].try_get::<Uuid, _>("org_id").store()?,
+            )))
+        } else {
+            Ok(None)
+        }
     }
 
     /// Resolves a presented login token to an [`AuthContext`].
@@ -221,19 +295,55 @@ impl LoginTokens {
 
     /// Revokes the login token string `token`.
     pub async fn revoke(&self, token: &str) -> StoreResult<()> {
+        self.revoke_audited(token, AuditActor::System, &AuditContext::default())
+            .await
+    }
+
+    /// Revokes a login token and records the sign-out in one transaction.
+    pub async fn revoke_audited(
+        &self,
+        token: &str,
+        actor: AuditActor,
+        context: &AuditContext,
+    ) -> StoreResult<()> {
         let hash = token_hash(token);
-        let result = sqlx::query(
+        let mut tx = self.db.pool().begin().await.store()?;
+        let row = sqlx::query(
+            "SELECT user_id, org_id
+             FROM login_tokens
+             WHERE token_sha256 = $1 AND revoked_at IS NULL
+             FOR UPDATE",
+        )
+        .bind(&hash)
+        .fetch_optional(&mut *tx)
+        .await
+        .store()?;
+        let Some(row) = row else {
+            return Err(StoreError::NotFound);
+        };
+        let user_id = UserId::from_uuid(row.try_get::<Uuid, _>("user_id").store()?);
+        let org_id = OrgId::from_uuid(row.try_get::<Uuid, _>("org_id").store()?);
+        sqlx::query(
             "UPDATE login_tokens
              SET revoked_at = now()
              WHERE token_sha256 = $1 AND revoked_at IS NULL",
         )
-        .bind(hash)
-        .execute(self.db.pool())
+        .bind(&hash)
+        .execute(&mut *tx)
         .await
         .store()?;
-        if result.rows_affected() == 0 {
-            return Err(StoreError::NotFound);
-        }
+        AuditLog::new(self.db.clone())
+            .record(
+                &mut tx,
+                Some(org_id),
+                actor,
+                AuditAction::AuthLogout,
+                &user_id.to_string(),
+                serde_json::json!({}),
+                context,
+            )
+            .await?;
+        tx.commit().await.store()?;
         Ok(())
     }
 }

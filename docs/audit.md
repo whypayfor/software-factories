@@ -1,0 +1,97 @@
+# Audit log
+
+The control plane records security-relevant actions in an append-only `audit_events` table. Every event is attributable to a user, service account, the control plane itself (`system`) or an `sf server` command (`cli`), and carries the credential used (`api_key`, `login_token` or `cli`), the client IP and user agent for HTTP requests, and non-secret detail.
+
+Events are written in the same database transaction as the change when the change is a database write. Failed and refused actions that matter for security are recorded with `"outcome": "failed"` or `"outcome": "denied"` in `detail`.
+
+Audit detail never contains secrets, tokens, API keys, password hashes, prompt text, file contents or command output. It carries identifiers, names, sizes, counts and non-secret settings only.
+
+## Reading
+
+`GET /v1/audit` returns the caller's org's events newest first. It requires the `audit.view` permission (`sf_core::authz::Permission::AuditView`). Filters are query parameters:
+
+| Filter | Meaning |
+|---|---|
+| `actor` | A user or service account id, or an actor kind (`user`, `service_account`, `system`, `cli`). |
+| `action` | An exact action such as `provider.created`, or an area wildcard such as `provider.*`. |
+| `target` | An exact target string. |
+| `session` | A session id; matches events linked to that session. |
+| `computer` | A computer id; matches events linked to that computer. |
+| `since` | Earliest timestamp, inclusive, RFC 3339. |
+| `until` | Latest timestamp, inclusive, RFC 3339. |
+| `limit` | Page size, default 100, maximum 500. |
+| `cursor` | `next_cursor` from the previous page. |
+
+Each page is `{"events": [...], "next_cursor": "..."}`; `next_cursor` is `null` on the last page. Each event is:
+
+```json
+{
+  "id": 42,
+  "ts": "2026-01-01T00:00:00Z",
+  "actor": {"kind": "user", "id": "usr_...", "display": "Owner"},
+  "credential": {"kind": "api_key", "id": "key_..."},
+  "action": "provider.created",
+  "target": "prov_...",
+  "detail": {"name": "openrouter", "kind": "openai_compatible", "base_url": null, "enabled": true, "models": ["m1"], "api_key": "set"},
+  "ip": "127.0.0.1",
+  "user_agent": "sf/0.0.0"
+}
+```
+
+`GET /v1/audit/export?format=jsonl` accepts the same filters and streams one JSON object per line with the same shape.
+
+Reading and exporting are themselves recorded as `audit.read` and `audit.exported`, once per request.
+
+The CLI exposes the same filters:
+
+```sh
+sf audit list [--actor ACTOR] [--action ACTION] [--target TARGET]
+              [--session SESSION] [--computer COMPUTER]
+              [--since RFC3339] [--until RFC3339] [--limit N] [--cursor CURSOR]
+              [--json]
+sf audit export [same filters]
+```
+
+`sf audit list` prints a table, or the raw JSON response with `--json`. `sf audit export` writes JSON Lines to standard output.
+
+## Actions
+
+| Action | Target | Detail fields |
+|---|---|---|
+| `auth.login` | user id | `org` (slug). |
+| `auth.login_failed` | user id, or the email when no user matches | `outcome` (`failed`), `reason` (`invalid_credentials`, `org_required` or `too_many_attempts`). |
+| `auth.logout` | user or service account id | none. |
+| `auth.password_set` | user id | `email`. |
+| `api_key.created` | API key id | `name`, `owner_kind`, `owner_id`, `scopes`, `expires_at`. Never the key string. |
+| `api_key.revoked` | API key id | `name`. |
+| `provider.created` | provider id | `name`, `kind`, `base_url`, `enabled`, `models`, `api_key` (`set`). Never the credential. |
+| `provider.updated` | provider id | Only the changed fields: `enabled`, `api_key` (`changed`), `models`. |
+| `provider.deleted` | provider id | `name`, `kind`. |
+| `provider.tested` | provider id | `ok`; on failure also `outcome` (`failed`). |
+| `price.set` | model name | `kind`, `model`, `input_micros_per_mtok`, `cached_input_micros_per_mtok`, `output_micros_per_mtok`. |
+| `credit.granted` | org id | `delta_micros`, `before_micros`, `after_micros`. |
+| `session.created` | session id | `model`, `computer_id`, `spend_cap_micros`, `existing_computer`. |
+| `session.cancelled` | session id | none. |
+| `session.ended` | session id | `status`, `reason` (string or null). |
+| `approval.decided` | approval id | `allowed`, `decision` (`allowed` or `denied`). |
+| `computer.created` | computer id | `image`, `resources` (`vcpus`, `memory_mib`, `disk_gib`), `lifetime`, `egress_default`, `allow_hosts_count`, `deny_hosts_count`, `env_names` (names only, never values). |
+| `computer.started` | computer id | none. |
+| `computer.stopped` | computer id | `mode` (`pause`, `suspend`, `shutdown` or `kill`). |
+| `computer.deleted` | computer id | none, or `reason` (`ttl_expired` or `session_ended`) when reaped. |
+| `computer.failed` | computer id | `reason`. |
+| `computer.exec_opened` | computer id | `argv`: each argument truncated to 200 characters and the whole argv to 2 KiB. Standard input is never recorded. |
+| `computer.terminal_opened` | computer id | `argv` for the terminal command, truncated like exec. Nothing typed into the terminal is recorded. |
+| `computer.file_read` | computer id | `path`, `size`. Never file contents. |
+| `computer.file_written` | computer id | `path`, `size`. Never file contents. |
+| `computer.file_deleted` | computer id | `path`. |
+| `computer.files_listed` | computer id | `path`. |
+| `node.join_token_created` | pool id | `pool_id`, `org_id`, `ttl_seconds`. Never the token. |
+| `node.registered` | node id | `pool_id`, `agent_version`. |
+| `node.connected` | node id | none. |
+| `node.disconnected` | node id | none. |
+| `node.computers_reconciled` | node id | `reported`, `failed`, `destroyed`, `updated` counts. |
+| `instance.bootstrapped` | org id | `admin_email`, `org`, `project`. Never the API key or join token. |
+| `audit.read` | org id | `filters`, `count`. |
+| `audit.exported` | org id | `filters`, `format` (`jsonl`). |
+
+Permission refusals on audited routes record the same action with `detail.outcome = "denied"` and `detail.reason`. `provider.tested` failures and failed sign-ins record `outcome = "failed"`. `sf server` commands that change state (`bootstrap`, `create-join-token`, `add-provider`, `set-price`, `grant-credit`, `set-password`) record with actor `cli` and credential `cli`.

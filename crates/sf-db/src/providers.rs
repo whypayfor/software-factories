@@ -15,7 +15,10 @@ use sqlx::Row;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use crate::pool::{Db, store_error};
+use crate::{
+    audit::{AuditAction, AuditActor, AuditContext, AuditLog},
+    pool::{Db, store_error},
+};
 
 const NONCE_BYTES: usize = 24;
 const SECRET_KEY_HEX_CHARS: usize = 64;
@@ -191,8 +194,36 @@ impl Providers {
         base_url: Option<&str>,
         credential: &str,
     ) -> StoreResult<ProviderId> {
+        self.create_audited(
+            org,
+            name,
+            kind,
+            base_url,
+            credential,
+            &[],
+            AuditActor::System,
+            &AuditContext::default(),
+        )
+        .await
+    }
+
+    /// Creates a provider with its model prices and records the change.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_audited(
+        &self,
+        org: Option<OrgId>,
+        name: &str,
+        kind: ProviderKind,
+        base_url: Option<&str>,
+        credential: &str,
+        prices: &[(String, ModelPriceRow)],
+        actor: AuditActor,
+        context: &AuditContext,
+    ) -> StoreResult<ProviderId> {
         let id = ProviderId::new();
         let (ciphertext, nonce) = self.encrypt(id, credential)?;
+        let model_names: Vec<&str> = prices.iter().map(|(model, _)| model.as_str()).collect();
+        let mut tx = self.db.pool().begin().await.store()?;
         sqlx::query(
             "INSERT INTO providers
              (id, org_id, name, kind, base_url, credential_ciphertext, credential_nonce)
@@ -205,9 +236,29 @@ impl Providers {
         .bind(base_url)
         .bind(ciphertext)
         .bind(nonce.to_vec())
-        .execute(self.db.pool())
+        .execute(&mut *tx)
         .await
         .store()?;
+        insert_prices(&mut tx, Some(id), kind, prices).await?;
+        AuditLog::new(self.db.clone())
+            .record(
+                &mut tx,
+                org,
+                actor,
+                AuditAction::ProviderCreated,
+                &id.to_string(),
+                serde_json::json!({
+                    "name": name,
+                    "kind": kind.as_str(),
+                    "base_url": base_url,
+                    "enabled": true,
+                    "models": model_names,
+                    "api_key": "set",
+                }),
+                context,
+            )
+            .await?;
+        tx.commit().await.store()?;
         Ok(id)
     }
 
@@ -370,22 +421,53 @@ impl Providers {
 
     /// Enables or disables a provider.
     pub async fn set_enabled(&self, id: ProviderId, enabled: bool) -> StoreResult<()> {
-        let result = sqlx::query("UPDATE providers SET enabled = $2 WHERE id = $1")
+        let mut tx = self.db.pool().begin().await.store()?;
+        let row = sqlx::query("SELECT org_id FROM providers WHERE id = $1 FOR UPDATE")
+            .bind(id.as_uuid())
+            .fetch_optional(&mut *tx)
+            .await
+            .store()?
+            .ok_or(StoreError::NotFound)?;
+        let org = row
+            .try_get::<Option<Uuid>, _>("org_id")
+            .store()?
+            .map(OrgId::from_uuid);
+        sqlx::query("UPDATE providers SET enabled = $2 WHERE id = $1")
             .bind(id.as_uuid())
             .bind(enabled)
-            .execute(self.db.pool())
+            .execute(&mut *tx)
             .await
             .store()?;
-        if result.rows_affected() == 0 {
-            return Err(StoreError::NotFound);
-        }
+        AuditLog::new(self.db.clone())
+            .record(
+                &mut tx,
+                org,
+                AuditActor::System,
+                AuditAction::ProviderUpdated,
+                &id.to_string(),
+                serde_json::json!({"enabled": enabled}),
+                &AuditContext::default(),
+            )
+            .await?;
+        tx.commit().await.store()?;
         Ok(())
     }
 
     /// Replaces a provider's encrypted credential.
     pub async fn set_credential(&self, id: ProviderId, credential: &str) -> StoreResult<()> {
         let (ciphertext, nonce) = self.encrypt(id, credential)?;
-        let result = sqlx::query(
+        let mut tx = self.db.pool().begin().await.store()?;
+        let row = sqlx::query("SELECT org_id FROM providers WHERE id = $1 FOR UPDATE")
+            .bind(id.as_uuid())
+            .fetch_optional(&mut *tx)
+            .await
+            .store()?
+            .ok_or(StoreError::NotFound)?;
+        let org = row
+            .try_get::<Option<Uuid>, _>("org_id")
+            .store()?
+            .map(OrgId::from_uuid);
+        sqlx::query(
             "UPDATE providers
              SET credential_ciphertext = $2, credential_nonce = $3
              WHERE id = $1",
@@ -393,25 +475,159 @@ impl Providers {
         .bind(id.as_uuid())
         .bind(ciphertext)
         .bind(nonce.to_vec())
-        .execute(self.db.pool())
+        .execute(&mut *tx)
         .await
         .store()?;
-        if result.rows_affected() == 0 {
-            return Err(StoreError::NotFound);
+        AuditLog::new(self.db.clone())
+            .record(
+                &mut tx,
+                org,
+                AuditActor::System,
+                AuditAction::ProviderUpdated,
+                &id.to_string(),
+                serde_json::json!({"api_key": "changed"}),
+                &AuditContext::default(),
+            )
+            .await?;
+        tx.commit().await.store()?;
+        Ok(())
+    }
+
+    /// Applies an update to one org-owned provider and records it.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_audited(
+        &self,
+        org: OrgId,
+        id: ProviderId,
+        enabled: Option<bool>,
+        credential: Option<&str>,
+        prices: Option<&[(String, ModelPriceRow)]>,
+        actor: AuditActor,
+        context: &AuditContext,
+    ) -> StoreResult<()> {
+        let encrypted = match credential {
+            Some(credential) => Some(self.encrypt(id, credential)?),
+            None => None,
+        };
+        let mut tx = self.db.pool().begin().await.store()?;
+        let row =
+            sqlx::query("SELECT kind FROM providers WHERE id = $1 AND org_id = $2 FOR UPDATE")
+                .bind(id.as_uuid())
+                .bind(org.as_uuid())
+                .fetch_optional(&mut *tx)
+                .await
+                .store()?
+                .ok_or(StoreError::NotFound)?;
+        let kind_name: String = row.try_get("kind").store()?;
+        let kind = ProviderKind::from_str(&kind_name)?;
+        let mut detail = serde_json::Map::new();
+        if let Some(enabled) = enabled {
+            sqlx::query("UPDATE providers SET enabled = $2 WHERE id = $1")
+                .bind(id.as_uuid())
+                .bind(enabled)
+                .execute(&mut *tx)
+                .await
+                .store()?;
+            detail.insert("enabled".to_owned(), serde_json::json!(enabled));
         }
+        if let Some((ciphertext, nonce)) = encrypted {
+            sqlx::query(
+                "UPDATE providers
+                 SET credential_ciphertext = $2, credential_nonce = $3
+                 WHERE id = $1",
+            )
+            .bind(id.as_uuid())
+            .bind(ciphertext)
+            .bind(nonce.to_vec())
+            .execute(&mut *tx)
+            .await
+            .store()?;
+            detail.insert("api_key".to_owned(), serde_json::json!("changed"));
+        }
+        if let Some(prices) = prices {
+            sqlx::query("DELETE FROM model_prices WHERE provider_id = $1")
+                .bind(id.as_uuid())
+                .execute(&mut *tx)
+                .await
+                .store()?;
+            insert_prices(&mut tx, Some(id), kind, prices).await?;
+            let models: Vec<&str> = prices.iter().map(|(model, _)| model.as_str()).collect();
+            detail.insert("models".to_owned(), serde_json::json!(models));
+        }
+        AuditLog::new(self.db.clone())
+            .record(
+                &mut tx,
+                Some(org),
+                actor,
+                AuditAction::ProviderUpdated,
+                &id.to_string(),
+                serde_json::Value::Object(detail),
+                context,
+            )
+            .await?;
+        tx.commit().await.store()?;
         Ok(())
     }
 
     /// Deletes a provider.
     pub async fn delete(&self, id: ProviderId) -> StoreResult<()> {
-        let result = sqlx::query("DELETE FROM providers WHERE id = $1")
+        self.delete_audited(None, id, AuditActor::System, &AuditContext::default())
+            .await
+    }
+
+    /// Deletes a provider, optionally scoped to `org`, and records it.
+    pub async fn delete_audited(
+        &self,
+        org: Option<OrgId>,
+        id: ProviderId,
+        actor: AuditActor,
+        context: &AuditContext,
+    ) -> StoreResult<()> {
+        let mut tx = self.db.pool().begin().await.store()?;
+        let row = match org {
+            Some(org) => sqlx::query(
+                "SELECT org_id, name, kind FROM providers
+                 WHERE id = $1 AND org_id = $2 FOR UPDATE",
+            )
             .bind(id.as_uuid())
-            .execute(self.db.pool())
+            .bind(org.as_uuid())
+            .fetch_optional(&mut *tx)
+            .await
+            .store()?,
+            None => {
+                sqlx::query("SELECT org_id, name, kind FROM providers WHERE id = $1 FOR UPDATE")
+                    .bind(id.as_uuid())
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .store()?
+            }
+        };
+        let Some(row) = row else {
+            return Err(StoreError::NotFound);
+        };
+        let row_org = row
+            .try_get::<Option<Uuid>, _>("org_id")
+            .store()?
+            .map(OrgId::from_uuid);
+        let name: String = row.try_get("name").store()?;
+        let kind: String = row.try_get("kind").store()?;
+        sqlx::query("DELETE FROM providers WHERE id = $1")
+            .bind(id.as_uuid())
+            .execute(&mut *tx)
             .await
             .store()?;
-        if result.rows_affected() == 0 {
-            return Err(StoreError::NotFound);
-        }
+        AuditLog::new(self.db.clone())
+            .record(
+                &mut tx,
+                row_org,
+                actor,
+                AuditAction::ProviderDeleted,
+                &id.to_string(),
+                serde_json::json!({"name": name, "kind": kind}),
+                context,
+            )
+            .await?;
+        tx.commit().await.store()?;
         Ok(())
     }
 
@@ -422,6 +638,26 @@ impl Providers {
         model: &str,
         price: ModelPriceRow,
     ) -> StoreResult<()> {
+        self.set_price_audited(
+            kind,
+            model,
+            price,
+            AuditActor::System,
+            &AuditContext::default(),
+        )
+        .await
+    }
+
+    /// Inserts or replaces a default price and records who set it.
+    pub async fn set_price_audited(
+        &self,
+        kind: ProviderKind,
+        model: &str,
+        price: ModelPriceRow,
+        actor: AuditActor,
+        context: &AuditContext,
+    ) -> StoreResult<()> {
+        let mut tx = self.db.pool().begin().await.store()?;
         sqlx::query(
             "INSERT INTO model_prices
              (provider_kind, model, input_micros_per_mtok,
@@ -437,9 +673,27 @@ impl Providers {
         .bind(to_i64(price.input_micros_per_mtok)?)
         .bind(to_i64(price.cached_input_micros_per_mtok)?)
         .bind(to_i64(price.output_micros_per_mtok)?)
-        .execute(self.db.pool())
+        .execute(&mut *tx)
         .await
         .store()?;
+        AuditLog::new(self.db.clone())
+            .record(
+                &mut tx,
+                None,
+                actor,
+                AuditAction::PriceSet,
+                model,
+                serde_json::json!({
+                    "kind": kind.as_str(),
+                    "model": model,
+                    "input_micros_per_mtok": price.input_micros_per_mtok,
+                    "cached_input_micros_per_mtok": price.cached_input_micros_per_mtok,
+                    "output_micros_per_mtok": price.output_micros_per_mtok,
+                }),
+                context,
+            )
+            .await?;
+        tx.commit().await.store()?;
         Ok(())
     }
 
@@ -646,6 +900,53 @@ impl Providers {
         String::from_utf8(plaintext)
             .map_err(|_| StoreError::Backend(Box::new(CredentialDecryptionFailed)))
     }
+}
+
+async fn insert_prices(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    provider_id: Option<ProviderId>,
+    kind: ProviderKind,
+    prices: &[(String, ModelPriceRow)],
+) -> StoreResult<()> {
+    for (model, price) in prices {
+        if let Some(provider_id) = provider_id {
+            sqlx::query(
+                "INSERT INTO model_prices
+                 (provider_id, provider_kind, model, input_micros_per_mtok,
+                  cached_input_micros_per_mtok, output_micros_per_mtok)
+                 VALUES ($1, $2, $3, $4, $5, $6)",
+            )
+            .bind(provider_id.as_uuid())
+            .bind(kind.as_str())
+            .bind(model)
+            .bind(to_i64(price.input_micros_per_mtok)?)
+            .bind(to_i64(price.cached_input_micros_per_mtok)?)
+            .bind(to_i64(price.output_micros_per_mtok)?)
+            .execute(&mut **tx)
+            .await
+            .store()?;
+        } else {
+            sqlx::query(
+                "INSERT INTO model_prices
+                 (provider_kind, model, input_micros_per_mtok,
+                  cached_input_micros_per_mtok, output_micros_per_mtok)
+                 VALUES ($1, $2, $3, $4, $5)
+                 ON CONFLICT (provider_kind, model) WHERE provider_id IS NULL DO UPDATE SET
+                     input_micros_per_mtok = EXCLUDED.input_micros_per_mtok,
+                     cached_input_micros_per_mtok = EXCLUDED.cached_input_micros_per_mtok,
+                     output_micros_per_mtok = EXCLUDED.output_micros_per_mtok",
+            )
+            .bind(kind.as_str())
+            .bind(model)
+            .bind(to_i64(price.input_micros_per_mtok)?)
+            .bind(to_i64(price.cached_input_micros_per_mtok)?)
+            .bind(to_i64(price.output_micros_per_mtok)?)
+            .execute(&mut **tx)
+            .await
+            .store()?;
+        }
+    }
+    Ok(())
 }
 
 fn provider_row_from_row(row: &sqlx::postgres::PgRow) -> StoreResult<ProviderRow> {

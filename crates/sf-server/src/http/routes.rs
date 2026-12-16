@@ -8,8 +8,8 @@ use serde::Serialize;
 use sf_core::{authz::Principal, ids::OrgId};
 
 use super::{
-    AppState, auth::Auth, computers, error::ApiError, exec, files, inbox, login, models, projects,
-    providers, sessions, setup,
+    AppState, audit, auth::Auth, computers, error::ApiError, exec, files, inbox, login, models,
+    projects, providers, sessions, setup,
 };
 
 /// Builds the API router.
@@ -19,6 +19,8 @@ pub(super) fn router(state: AppState) -> Router {
         .route("/v1/auth/login", post(login::login))
         .route("/v1/auth/logout", post(login::logout))
         .route("/v1/whoami", get(whoami))
+        .route("/v1/audit", get(audit::list))
+        .route("/v1/audit/export", get(audit::export))
         .route("/v1/setup", get(setup::get))
         .route("/v1/models", get(models::list))
         .route(

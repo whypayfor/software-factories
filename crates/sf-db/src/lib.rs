@@ -2,6 +2,8 @@
 
 /// Postgres API key repository and resolution.
 pub mod api_keys;
+/// Append-only audit log repository.
+pub mod audit;
 /// Filesystem implementation of the blob store.
 pub mod blob_store;
 /// Postgres computer repository.
@@ -34,6 +36,10 @@ pub mod testing;
 pub mod usage_ledger;
 
 pub use api_keys::ApiKeys;
+pub use audit::{
+    AuditAction, AuditActor, AuditContext, AuditCredential, AuditCursor, AuditEventRow,
+    AuditFilter, AuditLog, AuditPage, UnknownAuditAction,
+};
 pub use blob_store::FsBlobStore;
 pub use computers::{ComputerRow, Computers, NewComputer};
 pub use event_bus::PgEventBus;

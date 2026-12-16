@@ -11,8 +11,13 @@ use axum::{
     http::{StatusCode, header},
 };
 use serde::{Deserialize, Serialize};
-use sf_core::{authz::Permission, ids::ProviderId, net::is_public_address, store::StoreError};
-use sf_db::{ModelPriceRow, ProviderKind, ProviderRow, ResolvedProvider};
+use sf_core::{
+    authz::Permission,
+    ids::{OrgId, ProviderId},
+    net::is_public_address,
+    store::StoreError,
+};
+use sf_db::{AuditAction, AuditActor, ModelPriceRow, ProviderKind, ProviderRow, ResolvedProvider};
 use time::OffsetDateTime;
 
 use super::{AppState, auth::Auth, error::ApiError};
@@ -244,6 +249,29 @@ async fn load_owned(state: &AppState, auth: &Auth, raw_id: &str) -> Result<Provi
         .ok_or(ApiError::NotFound)
 }
 
+async fn require_manage(
+    state: &AppState,
+    auth: &Auth,
+    action: AuditAction,
+    target: &str,
+) -> Result<OrgId, ApiError> {
+    let org = auth.0.org.ok_or(ApiError::NotFound)?;
+    if !auth.0.can(Permission::ProvidersManage, None) {
+        crate::audit::record_denied(
+            &state.audit,
+            Some(org),
+            AuditActor::from_principal(auth.0.principal),
+            action,
+            target,
+            &auth.audit_context(None, None),
+            "providers.manage",
+        )
+        .await?;
+        return Err(ApiError::Forbidden);
+    }
+    Ok(org)
+}
+
 /// Lists the caller org's providers and their model prices.
 pub(super) async fn list(
     State(state): State<AppState>,
@@ -265,8 +293,9 @@ pub(super) async fn create(
     auth: Auth,
     payload: Result<Json<CreateProviderRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<ProviderResponse>), ApiError> {
-    auth.require(Permission::ProvidersManage, None)?;
     let org = auth.0.org.ok_or(ApiError::NotFound)?;
+    let org_for_denied = org.to_string();
+    let org = require_manage(&state, &auth, AuditAction::ProviderCreated, &org_for_denied).await?;
     let Json(request) =
         payload.map_err(|_| ApiError::BadRequest("invalid request body".to_owned()))?;
     validate_name(&request.name)?;
@@ -278,17 +307,16 @@ pub(super) async fn create(
     let prices = parse_prices(&request.models)?;
     let id = state
         .providers
-        .create(
+        .create_audited(
             Some(org),
             &request.name,
             kind,
             base_url.as_deref(),
             &request.api_key,
+            &prices,
+            AuditActor::from_principal(auth.0.principal),
+            &auth.audit_context(None, None),
         )
-        .await?;
-    state
-        .providers
-        .replace_provider_prices(id, kind, &prices)
         .await?;
     let row = state
         .providers
@@ -308,9 +336,9 @@ pub(super) async fn update(
     Path(raw_id): Path<String>,
     payload: Result<Json<UpdateProviderRequest>, JsonRejection>,
 ) -> Result<Json<ProviderResponse>, ApiError> {
-    auth.require(Permission::ProvidersManage, None)?;
-    let row = load_owned(&state, &auth, &raw_id).await?;
     let org = auth.0.org.ok_or(ApiError::NotFound)?;
+    require_manage(&state, &auth, AuditAction::ProviderUpdated, &raw_id).await?;
+    let row = load_owned(&state, &auth, &raw_id).await?;
     let Json(request) =
         payload.map_err(|_| ApiError::BadRequest("invalid request body".to_owned()))?;
     if let Some(api_key) = &request.api_key
@@ -322,18 +350,18 @@ pub(super) async fn update(
         Some(models) => Some(parse_prices(models)?),
         None => None,
     };
-    if let Some(enabled) = request.enabled {
-        state.providers.set_enabled(row.id, enabled).await?;
-    }
-    if let Some(api_key) = &request.api_key {
-        state.providers.set_credential(row.id, api_key).await?;
-    }
-    if let Some(prices) = prices {
-        state
-            .providers
-            .replace_provider_prices(row.id, row.kind, &prices)
-            .await?;
-    }
+    state
+        .providers
+        .update_audited(
+            org,
+            row.id,
+            request.enabled,
+            request.api_key.as_deref(),
+            prices.as_deref(),
+            AuditActor::from_principal(auth.0.principal),
+            &auth.audit_context(None, None),
+        )
+        .await?;
     let row = state
         .providers
         .get_for_org(org, row.id)
@@ -348,9 +376,18 @@ pub(super) async fn delete(
     auth: Auth,
     Path(raw_id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
-    auth.require(Permission::ProvidersManage, None)?;
+    let org = auth.0.org.ok_or(ApiError::NotFound)?;
+    require_manage(&state, &auth, AuditAction::ProviderDeleted, &raw_id).await?;
     let row = load_owned(&state, &auth, &raw_id).await?;
-    state.providers.delete(row.id).await?;
+    state
+        .providers
+        .delete_audited(
+            Some(org),
+            row.id,
+            AuditActor::from_principal(auth.0.principal),
+            &auth.audit_context(None, None),
+        )
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -360,8 +397,8 @@ pub(super) async fn test(
     auth: Auth,
     Path(raw_id): Path<String>,
 ) -> Result<Json<TestProviderResponse>, ApiError> {
-    auth.require(Permission::ProvidersManage, None)?;
     let org = auth.0.org.ok_or(ApiError::NotFound)?;
+    require_manage(&state, &auth, AuditAction::ProviderTested, &raw_id).await?;
     let id = raw_id
         .parse::<ProviderId>()
         .map_err(|_| ApiError::BadRequest("invalid provider id".to_owned()))?;
@@ -371,6 +408,21 @@ pub(super) async fn test(
         .await?
         .ok_or(ApiError::NotFound)?;
     let result = test_provider(&state, &provider).await;
+    let ok = result.is_ok();
+    let mut detail = serde_json::json!({"ok": ok});
+    if !ok && let Some(object) = detail.as_object_mut() {
+        object.insert("outcome".to_owned(), serde_json::json!("failed"));
+    }
+    crate::audit::record_now(
+        &state.audit,
+        Some(org),
+        AuditActor::from_principal(auth.0.principal),
+        AuditAction::ProviderTested,
+        &provider.id.to_string(),
+        detail,
+        &auth.audit_context(None, None),
+    )
+    .await?;
     Ok(Json(match result {
         Ok(()) => TestProviderResponse {
             ok: true,

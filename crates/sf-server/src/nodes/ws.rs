@@ -101,6 +101,7 @@ async fn handle_socket(socket: WebSocket, hub: NodeHub) {
         labels,
     };
     let registry = hub.registry();
+    let events = hub.events();
     let (record, secret) = match auth {
         NodeAuth::JoinToken { token } => {
             let secret = generate_secret();
@@ -109,7 +110,12 @@ async fn handle_socket(socket: WebSocket, hub: NodeHub) {
                 .redeem_join_token(&token, secret_sha256, &hello)
                 .await
             {
-                Ok(Some(record)) => (record, Some(secret)),
+                Ok(Some(record)) => {
+                    events
+                        .node_registered(record.node_id, record.pool_id, &record.agent_version)
+                        .await;
+                    (record, Some(secret))
+                }
                 Ok(None) => {
                     reject(&mut sender, "invalid credentials").await;
                     return;
@@ -141,7 +147,6 @@ async fn handle_socket(socket: WebSocket, hub: NodeHub) {
     let node_id = record.node_id;
     let config = hub.config();
     let (connection_id, control_rx, cancel) = hub.connect(node_id);
-    let events = hub.events();
     let welcome = ControlMessage::Welcome {
         node_id,
         secret,
@@ -163,6 +168,7 @@ async fn handle_socket(socket: WebSocket, hub: NodeHub) {
     if let Err(error) = registry.set_online(node_id, true).await {
         warn!(node_id = %node_id, error = %error, "failed to mark node online");
     }
+    events.node_connected(node_id).await;
     info!(node_id = %node_id, "node connected");
 
     let mut writer = tokio::spawn(run_writer(sender, control_rx, cancel.clone()));
@@ -264,6 +270,7 @@ async fn handle_socket(socket: WebSocket, hub: NodeHub) {
         if let Err(error) = registry.set_online(node_id, false).await {
             warn!(node_id = %node_id, error = %error, "failed to mark node offline");
         }
+        events.node_disconnected(node_id).await;
         events.node_offline(node_id).await;
         info!(node_id = %node_id, "node disconnected");
     }

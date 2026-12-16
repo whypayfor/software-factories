@@ -2,7 +2,7 @@
 
 use sf_core::{
     authz::Principal,
-    compute::{ComputerSpec, ComputerState, Retention},
+    compute::{BootSource, ComputerSpec, ComputerState, EgressDefault, Retention},
     ids::{ComputerId, NodeId, OrgId, PoolId, ProjectId, ServiceAccountId, UserId},
     store::{StoreError, StoreResult},
 };
@@ -10,7 +10,10 @@ use sqlx::{Row, postgres::PgRow};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use crate::pool::{Db, store_error};
+use crate::{
+    audit::{AuditAction, AuditActor, AuditContext, AuditLog},
+    pool::{Db, store_error},
+};
 
 trait StoreExt<T> {
     fn store(self) -> StoreResult<T>;
@@ -90,29 +93,57 @@ impl Computers {
         Self { db }
     }
 
+    /// Returns an audit log backed by the same database.
+    #[must_use]
+    pub fn audit_log(&self) -> AuditLog {
+        AuditLog::new(self.db.clone())
+    }
+
     /// Creates a computer in the `pending` state.
     pub async fn create(&self, new: NewComputer) -> StoreResult<ComputerRow> {
-        self.create_inner(new, false).await
+        self.create_inner(new, false, &AuditContext::default())
+            .await
+    }
+
+    /// Creates a computer and records the request context.
+    pub async fn create_audited(
+        &self,
+        new: NewComputer,
+        context: &AuditContext,
+    ) -> StoreResult<ComputerRow> {
+        self.create_inner(new, false, context).await
     }
 
     /// Creates a computer owned by the session that requested it.
     pub async fn create_for_session(&self, new: NewComputer) -> StoreResult<ComputerRow> {
-        self.create_inner(new, true).await
+        self.create_inner(new, true, &AuditContext::default()).await
+    }
+
+    /// Creates a session-owned computer and records the request context.
+    pub async fn create_for_session_audited(
+        &self,
+        new: NewComputer,
+        context: &AuditContext,
+    ) -> StoreResult<ComputerRow> {
+        self.create_inner(new, true, context).await
     }
 
     async fn create_inner(
         &self,
         new: NewComputer,
         session_owned: bool,
+        context: &AuditContext,
     ) -> StoreResult<ComputerRow> {
         let id = ComputerId::new();
         let persistent = matches!(new.spec.retention, Retention::Persistent { .. });
+        let detail = computer_created_detail(&new.spec);
         let mut spec =
             serde_json::to_value(&new.spec).map_err(|err| StoreError::Backend(Box::new(err)))?;
         if session_owned && let Some(object) = spec.as_object_mut() {
             object.insert("session_owned".to_owned(), serde_json::Value::Bool(true));
         }
         let (user_id, service_account_id) = principal_columns(new.created_by);
+        let mut tx = self.db.pool().begin().await.store()?;
         let row = sqlx::query(
             "INSERT INTO computers
              (id, org_id, project_id, pool_id, name, spec, persistent, state,
@@ -131,9 +162,23 @@ impl Computers {
         .bind(persistent)
         .bind(user_id)
         .bind(service_account_id)
-        .fetch_one(self.db.pool())
+        .fetch_one(&mut *tx)
         .await
         .store()?;
+        let mut audit_context = context.clone();
+        audit_context.computer_id = Some(id);
+        AuditLog::new(self.db.clone())
+            .record(
+                &mut tx,
+                Some(new.org_id),
+                AuditActor::from_principal(new.created_by),
+                AuditAction::ComputerCreated,
+                &id.to_string(),
+                detail,
+                &audit_context,
+            )
+            .await?;
+        tx.commit().await.store()?;
         computer_from_row(&row)
     }
 
@@ -231,6 +276,20 @@ impl Computers {
     pub async fn set_state(&self, id: ComputerId, state: &ComputerState) -> StoreResult<bool> {
         let state_name = state_as_str(state);
         let reason = state_reason(state);
+        let mut tx = self.db.pool().begin().await.store()?;
+        let existing = sqlx::query(
+            "SELECT org_id, state FROM computers
+             WHERE id = $1 AND state <> 'destroyed' FOR UPDATE",
+        )
+        .bind(id.as_uuid())
+        .fetch_optional(&mut *tx)
+        .await
+        .store()?;
+        let Some(existing) = existing else {
+            return Ok(false);
+        };
+        let org = OrgId::from_uuid(existing.try_get::<Uuid, _>("org_id").store()?);
+        let previous_state: String = existing.try_get("state").store()?;
         let result = sqlx::query(
             "UPDATE computers
              SET state = $2,
@@ -248,10 +307,29 @@ impl Computers {
         .bind(id.as_uuid())
         .bind(state_name)
         .bind(reason)
-        .execute(self.db.pool())
+        .execute(&mut *tx)
         .await
         .store()?;
-        Ok(result.rows_affected() > 0)
+        let updated = result.rows_affected() > 0;
+        if updated && state_name == "failed" && previous_state != "failed" {
+            let context = AuditContext {
+                computer_id: Some(id),
+                ..AuditContext::default()
+            };
+            AuditLog::new(self.db.clone())
+                .record(
+                    &mut tx,
+                    Some(org),
+                    AuditActor::System,
+                    AuditAction::ComputerFailed,
+                    &id.to_string(),
+                    serde_json::json!({"reason": reason.unwrap_or("")}),
+                    &context,
+                )
+                .await?;
+        }
+        tx.commit().await.store()?;
+        Ok(updated)
     }
 
     /// Lists ephemeral computers that are neither destroyed nor failed, oldest
@@ -288,23 +366,156 @@ impl Computers {
         rows.iter().map(computer_from_row).collect()
     }
 
+    /// Marks a computer destroyed and records the deletion in one transaction.
+    pub async fn delete_audited(
+        &self,
+        id: ComputerId,
+        detail: serde_json::Value,
+        actor: AuditActor,
+        context: &AuditContext,
+    ) -> StoreResult<bool> {
+        let mut tx = self.db.pool().begin().await.store()?;
+        let row = sqlx::query(
+            "SELECT org_id FROM computers
+             WHERE id = $1 AND state <> 'destroyed' FOR UPDATE",
+        )
+        .bind(id.as_uuid())
+        .fetch_optional(&mut *tx)
+        .await
+        .store()?;
+        let Some(row) = row else {
+            return Ok(false);
+        };
+        let org = OrgId::from_uuid(row.try_get::<Uuid, _>("org_id").store()?);
+        sqlx::query(
+            "UPDATE computers
+             SET state = 'destroyed', state_reason = NULL, destroyed_at = now()
+             WHERE id = $1",
+        )
+        .bind(id.as_uuid())
+        .execute(&mut *tx)
+        .await
+        .store()?;
+        let mut audit_context = context.clone();
+        audit_context.computer_id = Some(id);
+        AuditLog::new(self.db.clone())
+            .record(
+                &mut tx,
+                Some(org),
+                actor,
+                AuditAction::ComputerDeleted,
+                &id.to_string(),
+                detail,
+                &audit_context,
+            )
+            .await?;
+        tx.commit().await.store()?;
+        Ok(true)
+    }
+
     /// Marks every live computer on `node` as failed because the node was
     /// lost, returning their ids.
     pub async fn mark_node_lost(&self, node: NodeId) -> StoreResult<Vec<ComputerId>> {
+        let mut tx = self.db.pool().begin().await.store()?;
         let rows = sqlx::query(
             "UPDATE computers
              SET state = 'failed', state_reason = 'node lost'
              WHERE node_id = $1 AND state NOT IN ('destroyed', 'failed')
-             RETURNING id",
+             RETURNING id, org_id",
         )
         .bind(node.as_uuid())
-        .fetch_all(self.db.pool())
+        .fetch_all(&mut *tx)
         .await
         .store()?;
-        rows.iter()
-            .map(|row| Ok(ComputerId::from_uuid(row.try_get::<Uuid, _>("id").store()?)))
-            .collect()
+        let mut ids = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let id = ComputerId::from_uuid(row.try_get::<Uuid, _>("id").store()?);
+            let org = OrgId::from_uuid(row.try_get::<Uuid, _>("org_id").store()?);
+            let context = AuditContext {
+                computer_id: Some(id),
+                ..AuditContext::default()
+            };
+            AuditLog::new(self.db.clone())
+                .record(
+                    &mut tx,
+                    Some(org),
+                    AuditActor::System,
+                    AuditAction::ComputerFailed,
+                    &id.to_string(),
+                    serde_json::json!({"reason": "node lost"}),
+                    &context,
+                )
+                .await?;
+            ids.push(id);
+        }
+        tx.commit().await.store()?;
+        Ok(ids)
     }
+
+    /// Returns the org that owns `pool`, when the pool is org-owned.
+    pub async fn org_for_pool(&self, pool_id: PoolId) -> StoreResult<Option<OrgId>> {
+        let org: Option<Option<Uuid>> =
+            sqlx::query_scalar("SELECT org_id FROM pools WHERE id = $1")
+                .bind(pool_id.as_uuid())
+                .fetch_optional(self.db.pool())
+                .await
+                .store()?;
+        Ok(org.flatten().map(OrgId::from_uuid))
+    }
+
+    /// Returns the org that owns the pool a node belongs to, when any.
+    pub async fn org_for_node(&self, node_id: NodeId) -> StoreResult<Option<OrgId>> {
+        let org: Option<Option<Uuid>> = sqlx::query_scalar(
+            "SELECT p.org_id
+             FROM nodes n
+             JOIN pools p ON p.id = n.pool_id
+             WHERE n.id = $1",
+        )
+        .bind(node_id.as_uuid())
+        .fetch_optional(self.db.pool())
+        .await
+        .store()?;
+        Ok(org.flatten().map(OrgId::from_uuid))
+    }
+}
+
+fn computer_created_detail(spec: &ComputerSpec) -> serde_json::Value {
+    let image = match &spec.boot {
+        BootSource::Oci { reference, digest } => {
+            if digest.is_empty() {
+                reference.clone()
+            } else {
+                format!("{reference}@{digest}")
+            }
+        }
+        BootSource::Snapshot { id } => id.to_string(),
+    };
+    let lifetime = match spec.retention {
+        Retention::Ephemeral { ttl_secs } => {
+            serde_json::json!({"persistent": false, "ttl_secs": ttl_secs})
+        }
+        Retention::Persistent { idle_suspend_secs } => {
+            serde_json::json!({"persistent": true, "idle_suspend_secs": idle_suspend_secs})
+        }
+    };
+    let egress_default = match spec.egress.default {
+        EgressDefault::Allow => "allow",
+        EgressDefault::Deny => "deny",
+    };
+    let env_names: Vec<&str> = spec.env.keys().map(String::as_str).collect();
+    serde_json::json!({
+        "image": image,
+        "resources": {
+            "vcpus": spec.resources.vcpus,
+            "memory_mib": spec.resources.memory_mib,
+            "disk_gib": spec.resources.disk_gib,
+        },
+        "lifetime": lifetime,
+        "egress_default": egress_default,
+        "allow_hosts_count": spec.egress.allow_hosts.len(),
+        "deny_hosts_count": spec.egress.deny_hosts.len(),
+        "env_names": env_names,
+    })
 }
 
 fn principal_columns(principal: Principal) -> (Option<Uuid>, Option<Uuid>) {

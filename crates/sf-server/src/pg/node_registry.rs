@@ -7,7 +7,7 @@ use sf_core::{
     ids::{NodeId, OrgId, PoolId},
     store::{StoreError, StoreResult},
 };
-use sf_db::{Db, pool::store_error};
+use sf_db::{AuditAction, AuditActor, AuditContext, AuditLog, Db, pool::store_error};
 use sf_proto::node::Capacity;
 use sqlx::{Row, postgres::PgRow};
 use time::{Duration, OffsetDateTime};
@@ -116,11 +116,31 @@ impl PgNodeRegistry {
     ///
     /// Returns the token string; only its SHA-256 is stored.
     pub async fn create_join_token(&self, pool: PoolId, ttl: Duration) -> StoreResult<String> {
+        self.create_join_token_audited(pool, ttl, AuditActor::System, &AuditContext::default())
+            .await
+    }
+
+    /// Issues a one-time join token and records who created it.
+    pub async fn create_join_token_audited(
+        &self,
+        pool: PoolId,
+        ttl: Duration,
+        actor: AuditActor,
+        context: &AuditContext,
+    ) -> StoreResult<String> {
         let mut bytes = [0_u8; 32];
         rand::fill(&mut bytes);
         let token = hex::encode(bytes);
         let token_sha256 = sha256_bytes(&token).to_vec();
         let expires_at = OffsetDateTime::now_utc() + ttl;
+        let mut tx = self.db.pool().begin().await.store()?;
+        let org: Option<Option<Uuid>> =
+            sqlx::query_scalar("SELECT org_id FROM pools WHERE id = $1")
+                .bind(pool.as_uuid())
+                .fetch_optional(&mut *tx)
+                .await
+                .store()?;
+        let org = org.flatten().map(OrgId::from_uuid);
         sqlx::query(
             "INSERT INTO node_join_tokens (id, pool_id, token_sha256, expires_at)
              VALUES ($1, $2, $3, $4)",
@@ -129,9 +149,25 @@ impl PgNodeRegistry {
         .bind(pool.as_uuid())
         .bind(token_sha256)
         .bind(expires_at)
-        .execute(self.db.pool())
+        .execute(&mut *tx)
         .await
         .store()?;
+        AuditLog::new(self.db.clone())
+            .record(
+                &mut tx,
+                org,
+                actor,
+                AuditAction::NodeJoinTokenCreated,
+                &pool.to_string(),
+                serde_json::json!({
+                    "pool_id": pool.to_string(),
+                    "org_id": org.map(|id| id.to_string()),
+                    "ttl_seconds": ttl.whole_seconds(),
+                }),
+                context,
+            )
+            .await?;
+        tx.commit().await.store()?;
         Ok(token)
     }
 }
