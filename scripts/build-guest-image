@@ -2,7 +2,8 @@
 # Builds a development guest image for the Firecracker backend:
 #   .sf/guest/vmlinux      guest kernel (Firecracker's CI kernel, x86_64)
 #   .sf/guest/rootfs.ext4  root filesystem: static busybox, sf-guest as init,
-#                          and the OpenCode agent with its Nix closure
+#                          the development toolchain, and the OpenCode agent
+#                          with their Nix closures
 #
 # This is a development image, not the product's default environment: it has
 # no package manager and no network interface. Agents reach the inference
@@ -11,13 +12,14 @@
 #
 # OpenCode is taken from `opencode` on PATH when it lives in the Nix store,
 # otherwise from nixpkgs. Set SF_GUEST_OPENCODE=none to leave it out.
+# Set SF_GUEST_TOOLS=none to leave out the development toolchain.
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
 out="$root/.sf/guest"
 kernel_url="https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/v1.15/x86_64/vmlinux-6.1.155"
 kernel_sha256="e20e46d0c36c55c0d1014eb20576171b3f3d922260d9f792017aeff53af3d4f2"
-size="${SF_GUEST_ROOTFS_SIZE:-1536M}"
+free_mib=512
 
 if [ "$(uname -m)" != "x86_64" ]; then
   echo "build-guest-image: only x86_64 is supported so far" >&2
@@ -37,26 +39,94 @@ echo "building sf-guest"
 cargo build --quiet --release -p sf-guest --manifest-path "$root/Cargo.toml"
 guest_bin="$root/target/release/sf-guest"
 
-busybox="$(nix build nixpkgs#pkgsStatic.busybox --no-link --print-out-paths)"
+nixpkgs_rev="$(
+  nix eval --impure --raw --expr \
+    "(builtins.fromJSON (builtins.readFile \"$root/flake.lock\")).nodes.nixpkgs.locked.rev"
+)"
+flake_ref="github:NixOS/nixpkgs/$nixpkgs_rev"
+pkgs_expr="import (builtins.getFlake \"$flake_ref\") { }"
+
+busybox="$(
+  nix build --quiet --no-link --print-out-paths --impure \
+    --expr "($pkgs_expr).pkgsStatic.busybox"
+)"
 
 stage="$(mktemp -d "$out/stage.XXXXXX")"
 trap 'chmod -R u+w "$stage" 2>/dev/null; rm -rf "$stage"' EXIT
 
 mkdir -p "$stage"/{bin,dev,proc,sys,tmp,run,etc,root,usr/bin,workspace}
+chmod 1777 "$stage/tmp"
 install -m 0755 "$busybox/bin/busybox" "$stage/bin/busybox"
 for applet in $("$busybox/bin/busybox" --list); do
   [ -e "$stage/bin/$applet" ] || ln -s busybox "$stage/bin/$applet"
 done
 install -m 0755 "$guest_bin" "$stage/usr/bin/sf-guest"
 
-# sf-guest is dynamically linked against libraries in the Nix store; copy each
-# one to the same path inside the image.
-ldd "$guest_bin" | grep -o '/nix/store/[^ ]*' | sort -u | while read -r lib; do
-  real="$(readlink -f "$lib")"
-  mkdir -p "$stage$(dirname "$real")" "$stage$(dirname "$lib")"
-  [ -e "$stage$real" ] || install -m 0755 "$real" "$stage$real"
-  [ "$lib" = "$real" ] || [ -e "$stage$lib" ] || ln -s "$real" "$stage$lib"
-done
+copy_closure() {
+  local path="$1"
+  mkdir -p "$stage/nix/store"
+  while read -r store_path; do
+    if [ ! -e "$stage$store_path" ] && [ ! -L "$stage$store_path" ]; then
+      cp -a "$store_path" "$stage/nix/store/"
+    fi
+  done < <(nix-store -qR "$path")
+}
+
+declare -A tool_path=()
+tool_order=()
+cacert_bundle="/etc/ssl/certs/ca-certificates.crt"
+if [ "${SF_GUEST_TOOLS:-auto}" != "none" ]; then
+  tool_specs=(
+    'bash|pkgs.bash'
+    'coreutils|pkgs.coreutils'
+    'findutils|pkgs.findutils'
+    'gnugrep|pkgs.gnugrep'
+    'gnused|pkgs.gnused'
+    'gawk|pkgs.gawk'
+    'gnutar|pkgs.gnutar'
+    'gzip|pkgs.gzip'
+    'xz|pkgs.xz'
+    'unzip|pkgs.unzip'
+    'which|pkgs.which'
+    'less|pkgs.less'
+    'diffutils|pkgs.diffutils'
+    'patch|pkgs.patch'
+    'git|pkgs.git'
+    'openssh|pkgs.openssh'
+    'curl|pkgs.curl'
+    'cacert|pkgs.cacert'
+    'python3|pkgs.python3.withPackages (ps: [ ps.pip ])'
+    'nodejs|pkgs.nodejs'
+    'ripgrep|pkgs.ripgrep'
+    'jq|pkgs.jq'
+    'gcc|pkgs.gcc'
+    'gnumake|pkgs.gnumake'
+  )
+  build_expr="let pkgs = $pkgs_expr; in ["
+  eval_expr="let pkgs = $pkgs_expr; in builtins.concatStringsSep \"\n\" (map (entry: entry.name + \"=\" + entry.path) ["
+  for spec in "${tool_specs[@]}"; do
+    name="${spec%%|*}"
+    package="${spec#*|}"
+    build_expr+=" ($package)"
+    eval_expr+=" { name = \"$name\"; path = ($package).outPath; }"
+  done
+  build_expr+=" ]"
+  eval_expr+=" ])"
+
+  tool_map="$(nix eval --impure --raw --expr "$eval_expr")"
+  nix build --quiet --no-link --impure --expr "$build_expr"
+
+  while IFS='=' read -r name path; do
+    [ -n "$name" ] || continue
+    tool_path["$name"]="$path"
+    tool_order+=("$name")
+  done <<< "$tool_map"
+
+  for name in "${tool_order[@]}"; do
+    copy_closure "${tool_path[$name]}"
+  done
+  cacert_bundle="${tool_path[cacert]}/etc/ssl/certs/ca-bundle.crt"
+fi
 
 # The agent. Copy its whole Nix closure to the same store paths.
 opencode_bin=""
@@ -75,39 +145,92 @@ case "${SF_GUEST_OPENCODE:-auto}" in
 esac
 if [ -n "$opencode_bin" ]; then
   echo "adding $("$opencode_bin" --version 2>/dev/null || echo opencode) from ${opencode_bin%/bin/opencode}"
-  mkdir -p "$stage/nix/store"
-  nix-store -qR "${opencode_bin%/bin/opencode}" | while read -r path; do
-    [ -e "$stage$path" ] || cp -a "$path" "$stage/nix/store/"
-  done
+  copy_closure "${opencode_bin%/bin/opencode}"
   ln -s "$opencode_bin" "$stage/usr/bin/opencode"
+fi
+
+# sf-guest is dynamically linked against libraries in the Nix store; copy each
+# one to the same path inside the image.
+ldd "$guest_bin" | grep -o '/nix/store/[^ ]*' | sort -u | while read -r lib; do
+  real="$(readlink -f "$lib")"
+  mkdir -p "$stage$(dirname "$real")" "$stage$(dirname "$lib")"
+  [ -e "$stage$real" ] || install -m 0755 "$real" "$stage$real"
+  [ "$lib" = "$real" ] || [ -e "$stage$lib" ] || ln -s "$real" "$stage$lib"
+done
+
+if [ -n "${tool_path[coreutils]:-}" ]; then
+  ln -s "${tool_path[coreutils]}/bin/env" "$stage/usr/bin/env"
+else
+  ln -s /bin/busybox "$stage/usr/bin/env"
 fi
 
 cat > "$stage/etc/passwd" <<'PASSWD'
 root:x:0:0:root:/root:/bin/sh
 PASSWD
 
-cat > "$stage/init" <<'INIT'
+cat > "$stage/etc/group" <<'GROUP'
+root:x:0:
+GROUP
+
+cat > "$stage/etc/hosts" <<'HOSTS'
+127.0.0.1 localhost
+::1 localhost
+HOSTS
+
+guest_path=""
+for name in "${tool_order[@]}"; do
+  if [ "$name" = "cacert" ]; then
+    continue
+  fi
+  guest_path="${guest_path:+$guest_path:}${tool_path[$name]}/bin"
+done
+guest_path="${guest_path:+$guest_path:}/bin:/usr/bin"
+
+cat > "$stage/init" <<INIT
 #!/bin/sh
-export PATH=/bin:/usr/bin
+export PATH=$guest_path
+export HOME=/root
+export SSL_CERT_FILE=$cacert_bundle
+export NIX_SSL_CERT_FILE=$cacert_bundle
+export GIT_SSL_CAINFO=$cacert_bundle
+export LANG=C.UTF-8
+export TERM=xterm-256color
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev 2>/dev/null
 mkdir -p /dev/pts /dev/shm
 mount -t devpts devpts /dev/pts
 mount -t tmpfs tmpfs /tmp
+chmod 1777 /tmp
 mount -t tmpfs tmpfs /run
 hostname computer
 ip link set lo up
-export HOME=/root
 cd /workspace
 echo "sf: starting guest agent"
 exec /usr/bin/sf-guest --listen vsock:52 --gateway-proxy 127.0.0.1:7080 --egress-proxy 127.0.0.1:3128
 INIT
 chmod 0755 "$stage/init"
 
+mib=$((1024 * 1024))
+content_bytes="$(du -s --block-size=1 "$stage" | cut -f1)"
+free_bytes=$((free_mib * mib))
+size_mib=$(((content_bytes + free_bytes + mib - 1) / mib))
+
 rm -f "$out/rootfs.ext4.tmp"
-mkfs.ext4 -q -d "$stage" -L sfroot "$out/rootfs.ext4.tmp" "$size"
+while :; do
+  mkfs.ext4 -q -d "$stage" -L sfroot "$out/rootfs.ext4.tmp" "${size_mib}M"
+  block_size="$(dumpe2fs -h "$out/rootfs.ext4.tmp" 2>/dev/null | awk '/^Block size:/ {print $3}')"
+  free_blocks="$(dumpe2fs -h "$out/rootfs.ext4.tmp" 2>/dev/null | awk '/^Free blocks:/ {print $3}')"
+  actual_free_bytes=$((free_blocks * block_size))
+  if [ "$actual_free_bytes" -ge "$free_bytes" ]; then
+    break
+  fi
+  missing_bytes=$((free_bytes - actual_free_bytes))
+  size_mib=$((size_mib + (missing_bytes + mib - 1) / mib))
+  rm -f "$out/rootfs.ext4.tmp"
+done
 mv "$out/rootfs.ext4.tmp" "$out/rootfs.ext4"
 
 echo "kernel: $out/vmlinux"
 echo "rootfs: $out/rootfs.ext4"
+echo "size: ${size_mib} MiB"

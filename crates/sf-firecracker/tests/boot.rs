@@ -261,6 +261,46 @@ async fn boots_and_runs_a_command_in_the_guest() {
 }
 
 #[tokio::test]
+async fn guest_has_a_usable_toolchain() {
+    if std::env::var("SF_TEST_FC_TOOLS").as_deref() != Ok("1") {
+        return;
+    }
+    let Some(harness) = harness() else { return };
+    let config = harness.config.clone();
+    let _state = harness.state;
+    tokio::time::timeout(TEST_TIMEOUT, async move {
+        let backend = FirecrackerBackend::new(config).expect("create backend");
+        let id = ComputerId::new();
+        backend.create(id, spec()).await.expect("create");
+        backend.start(id).await.expect("start");
+
+        let mut link = connect(&backend, id).await;
+        let checks: [(&[&str], Option<&[u8]>); 4] = [
+            (&["git", "--version"], None),
+            (&["python3", "--version"], None),
+            (&["node", "--version"], None),
+            (&["bash", "-c", "echo ok"], Some(b"ok\n")),
+        ];
+        for (index, (argv, expected_stdout)) in checks.into_iter().enumerate() {
+            let stream_id = u32::try_from(index).expect("test index fits in u32") * 2 + 2;
+            let (stdout, stderr, code) = exec(&mut link, stream_id, argv).await;
+            assert_eq!(
+                code,
+                0,
+                "{argv:?} failed: {}",
+                String::from_utf8_lossy(&stderr)
+            );
+            match expected_stdout {
+                Some(expected) => assert_eq!(stdout, expected, "{argv:?} stdout"),
+                None => assert!(!stdout.is_empty(), "{argv:?} printed nothing"),
+            }
+        }
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test]
 async fn grows_root_filesystem_to_requested_disk_size() {
     let Some(harness) = harness() else { return };
     let config = harness.config.clone();
