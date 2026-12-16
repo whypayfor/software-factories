@@ -197,6 +197,10 @@ impl SessionHost {
         (env, cwd, self.defaults.user)
     }
 
+    pub(crate) fn default_user(&self) -> Option<RunUser> {
+        self.defaults.user
+    }
+
     fn computer_env(&self) -> BTreeMap<String, String> {
         match load_computer_env(Path::new(COMPUTER_ENV_PATH)) {
             Ok(env) => env,

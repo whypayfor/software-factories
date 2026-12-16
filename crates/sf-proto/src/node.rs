@@ -282,6 +282,8 @@ pub enum TunnelTarget {
         /// The port.
         port: u16,
     },
+    /// A guest file session carrying [`crate::files`] messages.
+    Files,
 }
 
 /// Work for a node.

@@ -76,6 +76,18 @@ pub enum GuestRequest {
         /// Absolute path in the guest.
         path: String,
     },
+    /// Opens a file session stream. Length-prefixed JSON frames in
+    /// [`crate::files`] travel as data frames on `stream_id`.
+    FileSession {
+        /// Stream id chosen by the caller.
+        stream_id: u32,
+    },
+    /// Stops a stream that has no process, such as a file session, aborting
+    /// any temporary file it is writing.
+    CloseStream {
+        /// Stream id to stop.
+        stream_id: u32,
+    },
     /// Opens a TCP connection to `127.0.0.1:port` inside the guest and
     /// relays bytes on `stream_id`. Used for port forwards and previews.
     TcpConnect {

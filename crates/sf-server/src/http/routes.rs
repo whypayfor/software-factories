@@ -8,7 +8,7 @@ use serde::Serialize;
 use sf_core::{authz::Principal, ids::OrgId};
 
 use super::{
-    AppState, auth::Auth, computers, error::ApiError, exec, inbox, login, models, projects,
+    AppState, auth::Auth, computers, error::ApiError, exec, files, inbox, login, models, projects,
     providers, sessions, setup,
 };
 
@@ -42,6 +42,14 @@ pub(super) fn router(state: AppState) -> Router {
         .route("/v1/computers/{id}/stop", post(computers::stop))
         .route("/v1/computers/{id}/start", post(computers::start))
         .route("/v1/computers/{id}/exec", get(exec::exec))
+        .route(
+            "/v1/computers/{id}/files",
+            get(files::list).delete(files::delete),
+        )
+        .route(
+            "/v1/computers/{id}/files/content",
+            get(files::content).put(files::upload),
+        )
         .route("/v1/projects/{project}/inbox", get(inbox::list))
         .route(
             "/v1/projects/{project}/sessions",

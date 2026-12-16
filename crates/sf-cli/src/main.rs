@@ -204,6 +204,18 @@ enum ComputersCommand {
         #[arg(last = true)]
         argv: Vec<String>,
     },
+    /// List a directory in a computer
+    Ls {
+        /// Target as <computer id>:/abs/path
+        target: String,
+    },
+    /// Copy a single file between the local machine and a computer
+    Cp {
+        /// Source path or <computer id>:/abs/path
+        src: String,
+        /// Destination path or <computer id>:/abs/path
+        dst: String,
+    },
 }
 
 #[derive(Args)]
@@ -466,6 +478,14 @@ async fn run() -> Result<i32, CommandError> {
                 };
                 commands::computers_shell(&client, id, &argv, &mut stdout, &mut stderr).await
             }
+            ComputersCommand::Ls { target } => {
+                commands::computers_ls(&client, &target, &mut stdout).await?;
+                Ok(0)
+            }
+            ComputersCommand::Cp { src, dst } => {
+                commands::computers_cp(&client, &src, &dst).await?;
+                Ok(0)
+            }
         },
     }
 }
@@ -695,6 +715,30 @@ mod cli_tests {
                 assert_eq!(args.cwd.as_deref(), Some("/app"));
             }
             _ => panic!("expected run"),
+        }
+    }
+
+    #[test]
+    fn computers_ls_and_cp_parse_targets() {
+        let computer = ComputerId::new();
+        let target = format!("{computer}:/workspace");
+        let cli = Cli::try_parse_from(["sf", "computers", "ls", &target]).expect("parses ls");
+        match cli.command {
+            Command::Computers {
+                command: ComputersCommand::Ls { target: parsed },
+            } => assert_eq!(parsed, target),
+            _ => panic!("expected computers ls"),
+        }
+        let cli = Cli::try_parse_from(["sf", "computers", "cp", "./local.txt", &target])
+            .expect("parses cp");
+        match cli.command {
+            Command::Computers {
+                command: ComputersCommand::Cp { src, dst },
+            } => {
+                assert_eq!(src, "./local.txt");
+                assert_eq!(dst, target);
+            }
+            _ => panic!("expected computers cp"),
         }
     }
 }

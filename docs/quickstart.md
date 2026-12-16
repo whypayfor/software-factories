@@ -156,6 +156,9 @@ sf computers create --vcpus 2 --memory-mib 1024 --disk-gib 10 --name dev --persi
 sf computers stop cmp_... --mode pause
 sf computers start cmp_...
 sf computers rm cmp_...
+sf computers ls cmp_...:/workspace
+sf computers cp ./local.txt cmp_...:/workspace/local.txt
+sf computers cp cmp_...:/workspace/local.txt ./downloaded.txt
 ```
 
 `sf computers stop` defaults to `--mode shutdown`; the other modes are `pause`, `suspend` and `kill`. Without `--persistent`, a computer is ephemeral.

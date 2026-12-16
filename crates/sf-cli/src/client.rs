@@ -2,6 +2,7 @@
 
 use std::{
     collections::{BTreeMap, VecDeque},
+    path::Path,
     pin::Pin,
     time::Duration,
 };
@@ -17,6 +18,7 @@ use sf_core::{
     session::{EventBody, SessionEvent, SessionStatus},
 };
 use time::OffsetDateTime;
+use tokio::io::AsyncWriteExt;
 
 /// Response from `GET /v1/whoami`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -175,6 +177,44 @@ pub struct CreateComputerResources {
     pub disk_gib: Option<u32>,
 }
 
+/// One entry returned by a computer directory listing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileEntryResponse {
+    /// Entry name inside the directory.
+    pub name: String,
+    /// Entry kind: `file`, `dir`, `symlink` or `other`.
+    pub kind: String,
+    /// Size in bytes.
+    pub size: u64,
+    /// Unix permission bits.
+    pub mode: u32,
+    /// Modification time as an RFC 3339 timestamp.
+    pub modified: String,
+    /// Symlink target, when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+}
+
+/// Response from `GET /v1/computers/{id}/files`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileListResponse {
+    /// Normalised directory path.
+    pub path: String,
+    /// Entries sorted directories first, then by name.
+    pub entries: Vec<FileEntryResponse>,
+    /// Whether more entries existed than were returned.
+    pub truncated: bool,
+}
+
+/// Response from `PUT /v1/computers/{id}/files/content`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UploadResponse {
+    /// Number of bytes written.
+    pub size: u64,
+    /// SHA-256 digest of the uploaded bytes, in lowercase hex.
+    pub sha256: String,
+}
+
 /// One item yielded by [`Client::stream_events`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum StreamItem {
@@ -201,6 +241,9 @@ pub enum ClientError {
     /// The response body was not the expected JSON.
     #[error("invalid response: {0}")]
     Decode(String),
+    /// Reading or writing a local file failed.
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
     /// The event stream failed repeatedly before the session ended.
     #[error("event stream failed: {0}")]
     Stream(String),
@@ -238,6 +281,18 @@ impl Client {
 
     fn url(&self, path: &str) -> String {
         format!("{}{}", self.base_url, path)
+    }
+
+    fn encoded_query_value(value: &str) -> String {
+        let mut encoded = String::new();
+        for byte in value.bytes() {
+            if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+                encoded.push(char::from(byte));
+            } else {
+                encoded.push_str(&format!("%{byte:02X}"));
+            }
+        }
+        encoded
     }
 
     fn get(&self, path: &str) -> reqwest::RequestBuilder {
@@ -433,6 +488,75 @@ impl Client {
             .send()
             .await?;
         check_status(response).await?;
+        Ok(())
+    }
+
+    /// Lists one directory in a computer.
+    pub async fn list_files(
+        &self,
+        computer: ComputerId,
+        path: &str,
+    ) -> Result<FileListResponse, ClientError> {
+        let encoded = Self::encoded_query_value(path);
+        let response = self
+            .get(&format!("/v1/computers/{computer}/files?path={encoded}"))
+            .send()
+            .await?;
+        Self::decode(response).await
+    }
+
+    /// Uploads a file stream to a computer.
+    pub async fn put_file<S>(
+        &self,
+        computer: ComputerId,
+        path: &str,
+        mode: u32,
+        stream: S,
+        content_length: Option<u64>,
+    ) -> Result<UploadResponse, ClientError>
+    where
+        S: Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static,
+    {
+        let mode_text = format!("{mode:04o}");
+        let encoded_path = Self::encoded_query_value(path);
+        let mut request = self
+            .http
+            .put(self.url(&format!(
+                "/v1/computers/{computer}/files/content?path={encoded_path}&mode={mode_text}"
+            )))
+            .bearer_auth(&self.api_key);
+        if let Some(length) = content_length {
+            request = request.header(reqwest::header::CONTENT_LENGTH, length);
+        }
+        let response = request
+            .body(reqwest::Body::wrap_stream(stream))
+            .send()
+            .await?;
+        Self::decode(response).await
+    }
+
+    /// Downloads a computer file to a local path.
+    pub async fn download_file_to(
+        &self,
+        computer: ComputerId,
+        path: &str,
+        destination: &Path,
+    ) -> Result<(), ClientError> {
+        let encoded = Self::encoded_query_value(path);
+        let response = self
+            .get(&format!(
+                "/v1/computers/{computer}/files/content?path={encoded}"
+            ))
+            .send()
+            .await?;
+        let response = check_status(response).await?;
+        let mut file = tokio::fs::File::create(destination).await?;
+        let mut stream = response.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk?;
+            file.write_all(&chunk).await?;
+        }
+        file.flush().await?;
         Ok(())
     }
 

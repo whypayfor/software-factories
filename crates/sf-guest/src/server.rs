@@ -138,12 +138,16 @@ impl Streams {
     }
 
     fn remove(&mut self, stream_id: u32) {
-        if let Some(entry) = self.entries.remove(&stream_id) {
-            self.used.remove(&stream_id);
-            if let Some(id) = entry.secondary {
-                self.used.remove(&id);
-            }
+        let _ = self.remove_entry(stream_id);
+    }
+
+    fn remove_entry(&mut self, stream_id: u32) -> Option<StreamEntry> {
+        let entry = self.entries.remove(&stream_id)?;
+        self.used.remove(&stream_id);
+        if let Some(id) = entry.secondary {
+            self.used.remove(&id);
         }
+        Some(entry)
     }
 
     fn prune_finished(&mut self) {
@@ -370,6 +374,37 @@ async fn handle_request(
                     task,
                 },
             );
+            RequestOutcome::Continue
+        }
+        GuestRequest::FileSession { stream_id } => {
+            if let Err(message) = streams.reserve(stream_id, None) {
+                return send_stream_error(outbox, stream_id, message).await;
+            }
+            let (input_tx, input_rx) = mpsc::channel(STREAM_INPUT_CAPACITY);
+            let task = files::spawn_file_session(
+                stream_id,
+                host.default_user(),
+                input_rx,
+                outbox.clone(),
+                done_tx.clone(),
+            );
+            streams.insert(
+                stream_id,
+                StreamEntry {
+                    secondary: None,
+                    input: Some(input_tx),
+                    pid: None,
+                    is_pty: false,
+                    task,
+                },
+            );
+            RequestOutcome::Continue
+        }
+        GuestRequest::CloseStream { stream_id } => {
+            if let Some(entry) = streams.remove_entry(stream_id) {
+                drop(entry.input);
+                entry.task.abort();
+            }
             RequestOutcome::Continue
         }
         GuestRequest::TcpConnect { stream_id, port } => {
