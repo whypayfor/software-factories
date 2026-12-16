@@ -12,6 +12,8 @@ use axum::{
     http::{Method, StatusCode, header},
     response::{IntoResponse, Response},
 };
+#[cfg(feature = "embed-web")]
+use rust_embed::RustEmbed;
 
 use super::error::ApiError;
 
@@ -19,16 +21,110 @@ const INDEX_FILE: &str = "index.html";
 const INDEX_CACHE_CONTROL: &str = "no-cache";
 const ASSETS_CACHE_CONTROL: &str = "public, max-age=31536000, immutable";
 
-/// Adds a static-file fallback serving the web UI from `web_dir`.
-pub(crate) fn attach(router: Router, web_dir: PathBuf) -> Router {
-    let web_dir = Arc::new(web_dir);
+#[cfg(feature = "embed-web")]
+#[derive(RustEmbed)]
+#[folder = "../../web/dist/"]
+struct EmbeddedAssets;
+
+/// Where the web UI files come from.
+pub(crate) enum WebSource {
+    /// Files read from a directory on disk.
+    Directory(PathBuf),
+    /// Files compiled into the binary from `web/dist`.
+    #[cfg(feature = "embed-web")]
+    Embedded,
+    /// Files held in memory, used by tests.
+    #[cfg(test)]
+    Memory(std::collections::BTreeMap<String, Vec<u8>>),
+}
+
+impl WebSource {
+    /// Chooses the UI source: an explicit directory, then embedded files, then none.
+    pub(crate) fn select(web_dir: Option<PathBuf>) -> Option<Self> {
+        if let Some(web_dir) = web_dir {
+            return Some(Self::Directory(web_dir));
+        }
+        #[cfg(feature = "embed-web")]
+        {
+            Some(Self::Embedded)
+        }
+        #[cfg(not(feature = "embed-web"))]
+        {
+            None
+        }
+    }
+
+    /// Describes the source for startup logs.
+    pub(crate) fn description(&self) -> String {
+        match self {
+            Self::Directory(path) => path.display().to_string(),
+            #[cfg(feature = "embed-web")]
+            Self::Embedded => "embedded".to_owned(),
+            #[cfg(test)]
+            Self::Memory(_) => "memory".to_owned(),
+        }
+    }
+
+    async fn read(&self, relative: &Path) -> Result<Option<Vec<u8>>, ServeError> {
+        match self {
+            Self::Directory(web_dir) => read_directory(web_dir, relative).await,
+            #[cfg(feature = "embed-web")]
+            Self::Embedded => {
+                Ok(EmbeddedAssets::get(&path_key(relative)).map(|file| file.data.into_owned()))
+            }
+            #[cfg(test)]
+            Self::Memory(files) => Ok(files.get(&path_key(relative)).cloned()),
+        }
+    }
+}
+
+async fn read_directory(web_dir: &Path, relative: &Path) -> Result<Option<Vec<u8>>, ServeError> {
+    let root = tokio::fs::canonicalize(web_dir).await.map_err(map_io)?;
+    let candidate = root.join(relative);
+    let resolved = match tokio::fs::canonicalize(&candidate).await {
+        Ok(resolved) => resolved,
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(error) => return Err(ServeError::Internal(error)),
+    };
+    if !resolved.starts_with(&root) {
+        return Err(ServeError::NotFound);
+    }
+    match tokio::fs::metadata(&resolved).await {
+        Ok(metadata) if metadata.is_file() => {
+            tokio::fs::read(&resolved).await.map(Some).map_err(map_io)
+        }
+        Ok(_) => Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(ServeError::Internal(error)),
+    }
+}
+
+#[cfg(any(feature = "embed-web", test))]
+fn path_key(relative: &Path) -> String {
+    relative
+        .components()
+        .map(|component| component.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// Adds a static-file fallback serving the web UI from `source`.
+pub(crate) fn attach(router: Router, source: WebSource) -> Router {
+    let source = Arc::new(source);
     router.fallback(move |request: Request| {
-        let web_dir = Arc::clone(&web_dir);
-        async move { serve(&web_dir, request).await }
+        let source = Arc::clone(&source);
+        async move { serve(&source, request).await }
     })
 }
 
-async fn serve(web_dir: &Path, request: Request) -> Response {
+async fn serve(source: &WebSource, request: Request) -> Response {
     let method = request.method().clone();
     if method != Method::GET && method != Method::HEAD {
         return ApiError::NotFound.into_response();
@@ -37,7 +133,7 @@ async fn serve(web_dir: &Path, request: Request) -> Response {
     if is_reserved_path(path) {
         return ApiError::NotFound.into_response();
     }
-    match resolve(web_dir, path, method == Method::HEAD).await {
+    match resolve(source, path, method == Method::HEAD).await {
         Ok(response) => response,
         Err(ServeError::NotFound) => ApiError::NotFound.into_response(),
         Err(ServeError::Internal(error)) => {
@@ -60,54 +156,21 @@ enum ServeError {
     Internal(std::io::Error),
 }
 
-async fn resolve(web_dir: &Path, raw_path: &str, head: bool) -> Result<Response, ServeError> {
+async fn resolve(source: &WebSource, raw_path: &str, head: bool) -> Result<Response, ServeError> {
     let decoded = decode_path(raw_path).ok_or(ServeError::NotFound)?;
     let relative = relative_path(&decoded).ok_or(ServeError::NotFound)?;
-    let root = tokio::fs::canonicalize(web_dir).await.map_err(map_io)?;
-    if !relative.as_os_str().is_empty() {
-        let candidate = root.join(&relative);
-        match tokio::fs::canonicalize(&candidate).await {
-            Ok(resolved) => {
-                if !resolved.starts_with(&root) {
-                    return Err(ServeError::NotFound);
-                }
-                match tokio::fs::metadata(&resolved).await {
-                    Ok(metadata) if metadata.is_file() => {
-                        let bytes = tokio::fs::read(&resolved).await.map_err(map_io)?;
-                        return Ok(file_response(
-                            bytes,
-                            content_type_for(&resolved),
-                            cache_control_for(&relative),
-                            head,
-                        ));
-                    }
-                    Ok(_) => {}
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => return Err(ServeError::Internal(error)),
-                }
-            }
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                ) => {}
-            Err(error) => return Err(ServeError::Internal(error)),
-        }
+    if !relative.as_os_str().is_empty()
+        && let Some(bytes) = source.read(&relative).await?
+    {
+        return Ok(file_response(
+            bytes,
+            content_type_for(&relative),
+            cache_control_for(&relative),
+            head,
+        ));
     }
-    serve_index(&root, head).await
-}
-
-async fn serve_index(root: &Path, head: bool) -> Result<Response, ServeError> {
-    let index = root.join(INDEX_FILE);
-    let resolved = tokio::fs::canonicalize(&index).await.map_err(map_io)?;
-    if !resolved.starts_with(root) {
-        return Err(ServeError::NotFound);
-    }
-    let metadata = tokio::fs::metadata(&resolved).await.map_err(map_io)?;
-    if !metadata.is_file() {
-        return Err(ServeError::NotFound);
-    }
-    let bytes = tokio::fs::read(&resolved).await.map_err(map_io)?;
+    let index = Path::new(INDEX_FILE);
+    let bytes = source.read(index).await?.ok_or(ServeError::NotFound)?;
     Ok(file_response(
         bytes,
         "text/html; charset=utf-8",
@@ -246,7 +309,10 @@ fn file_response(
 
 #[cfg(test)]
 mod tests {
-    use std::path::{Path, PathBuf};
+    use std::{
+        collections::BTreeMap,
+        path::{Path, PathBuf},
+    };
 
     use axum::{
         Router,
@@ -258,7 +324,7 @@ mod tests {
     use serde_json::{Value, json};
     use tower::ServiceExt;
 
-    use super::attach;
+    use super::{WebSource, attach};
 
     struct TempDir {
         path: PathBuf,
@@ -281,13 +347,17 @@ mod tests {
         }
     }
 
-    fn app(web_dir: &Path) -> Router {
+    fn app_with_source(source: WebSource) -> Router {
         attach(
             Router::new()
                 .route("/healthz", get(|| async { "ok" }))
                 .route("/v1/known", get(|| async { "known" })),
-            web_dir.to_path_buf(),
+            source,
         )
+    }
+
+    fn app(web_dir: &Path) -> Router {
+        app_with_source(WebSource::Directory(web_dir.to_path_buf()))
     }
 
     async fn send(app: &Router, method: Method, uri: &str) -> (StatusCode, HeaderMap, Vec<u8>) {
@@ -320,6 +390,66 @@ mod tests {
         std::fs::write(dir.path.join("assets/app.js"), "console.log(1);").expect("writes js");
         std::fs::write(dir.path.join("assets/site.css"), "body{}").expect("writes css");
         dir
+    }
+
+    #[tokio::test]
+    async fn in_memory_source_serves_files_fallback_cache_headers_and_head() {
+        let files = BTreeMap::from([
+            ("index.html".to_owned(), b"<html>app</html>".to_vec()),
+            ("assets/app.js".to_owned(), b"console.log(1);".to_vec()),
+        ]);
+        let app = app_with_source(WebSource::Memory(files));
+
+        let (status, headers, body) = send(&app, Method::GET, "/assets/app.js").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            headers
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("text/javascript; charset=utf-8")
+        );
+        assert_eq!(
+            headers
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("public, max-age=31536000, immutable")
+        );
+        assert_eq!(body, b"console.log(1);");
+
+        let (status, headers, body) = send(&app, Method::GET, "/sessions/abc").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            headers
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("text/html; charset=utf-8")
+        );
+        assert_eq!(
+            headers
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-cache")
+        );
+        assert_eq!(body, b"<html>app</html>");
+
+        let (status, headers, body) = send(&app, Method::HEAD, "/assets/app.js").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            headers
+                .get(header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok()),
+            Some("15")
+        );
+        assert!(body.is_empty());
+
+        let (status, headers, _) = send(&app, Method::GET, "/v1/unknown").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(
+            headers
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/json")
+        );
     }
 
     #[tokio::test]

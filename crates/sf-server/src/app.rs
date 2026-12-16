@@ -25,7 +25,13 @@ use crate::{
         OrchestratorConfig, Reaper, SessionOrchestrator, ingest::ControlEvents,
         scheduler::Scheduler,
     },
-    http::{AppState, auth::Authenticator, login::LoginLimiter, router as api_router},
+    http::{
+        AppState,
+        auth::Authenticator,
+        login::LoginLimiter,
+        router as api_router,
+        web::{self, WebSource},
+    },
     nodes::{HubConfig, NodeHub, router as node_router},
     pg::{PgAuthenticator, PgGatewayBackend, PgNodeRegistry},
 };
@@ -250,8 +256,13 @@ pub async fn build(config: ServerConfig) -> Result<Server, AppError> {
     let router = api_router(state)
         .merge(node_router(hub))
         .nest("/gateway", gateway_router(gateway_state));
-    let router = match config.web_dir {
-        Some(web_dir) => crate::http::web::attach(router, web_dir),
+    let web_source = WebSource::select(config.web_dir);
+    let web_description = web_source
+        .as_ref()
+        .map_or_else(|| "disabled".to_owned(), WebSource::description);
+    tracing::info!(web_ui = %web_description, "web ui source");
+    let router = match web_source {
+        Some(source) => web::attach(router, source),
         None => router,
     };
     let blob_store: Arc<dyn BlobStore> = Arc::new(FsBlobStore::new(config.blob_dir));
