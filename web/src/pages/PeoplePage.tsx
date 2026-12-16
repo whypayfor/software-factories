@@ -76,13 +76,25 @@ export function PeoplePage() {
       value: 'members',
       label: 'Members',
       count: membersQuery.data?.length,
+      quietCount: true,
     },
-    { value: 'teams', label: 'Teams', count: teamsQuery.data?.length },
-    { value: 'invites', label: 'Invites', count: invitesQuery.data?.length },
+    {
+      value: 'teams',
+      label: 'Teams',
+      count: teamsQuery.data?.length,
+      quietCount: true,
+    },
+    {
+      value: 'invites',
+      label: 'Invites',
+      count: invitesQuery.data?.length,
+      quietCount: true,
+    },
     {
       value: 'service-accounts',
       label: 'Service accounts',
       count: serviceAccountsQuery.data?.length,
+      quietCount: true,
     },
   ]
 

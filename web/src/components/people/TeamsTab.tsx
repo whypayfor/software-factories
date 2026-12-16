@@ -476,7 +476,7 @@ export function TeamsTab({
               ) : null}
 
               <div className="grid gap-4 md:grid-cols-2">
-                <div className="space-y-2">
+                <div className="min-w-0 space-y-2">
                   <div className="label-mono">Members</div>
                   {teamMembers.length === 0 ? (
                     <p className="text-[11px] text-mut">No people in this team.</p>
@@ -563,7 +563,7 @@ export function TeamsTab({
                   ) : null}
                 </div>
 
-                <div className="space-y-2">
+                <div className="min-w-0 space-y-2">
                   <div className="label-mono">Project roles</div>
                   {bindingsQuery.isPending ? (
                     <p className="text-[11px] text-mut">Loading project roles...</p>

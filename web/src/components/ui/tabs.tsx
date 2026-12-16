@@ -5,6 +5,7 @@ export interface TabItem<T extends string> {
   value: T
   label: ReactNode
   count?: number
+  quietCount?: boolean
 }
 
 interface TabsProps<T extends string> {
@@ -44,7 +45,12 @@ export function Tabs<T extends string>({
           >
             {item.label}
             {item.count !== undefined ? (
-              <span className="rounded-[2px] bg-acc px-1 font-mono text-[9px] font-medium text-acc-fg">
+              <span
+                className={cn(
+                  'rounded-[2px] px-1 font-mono text-[9px] font-medium',
+                  item.quietCount ? 'bg-panel2 text-mut' : 'bg-acc text-acc-fg',
+                )}
+              >
                 {item.count}
               </span>
             ) : null}
