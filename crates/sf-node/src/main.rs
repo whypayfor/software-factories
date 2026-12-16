@@ -56,6 +56,12 @@ struct Args {
     /// Path to the base root filesystem, required for the firecracker backend.
     #[arg(long, env = "SF_NODE_ROOTFS")]
     rootfs: Option<PathBuf>,
+    /// Path to the resize2fs binary, defaulting to a PATH lookup.
+    #[arg(long, env = "SF_NODE_RESIZE2FS_BIN")]
+    resize2fs_bin: Option<PathBuf>,
+    /// Path to the e2fsck binary, defaulting to a PATH lookup.
+    #[arg(long, env = "SF_NODE_E2FSCK_BIN")]
+    e2fsck_bin: Option<PathBuf>,
     /// Total vCPUs advertised to the scheduler, defaulting to the host CPU count.
     #[arg(long, env = "SF_NODE_VCPUS")]
     vcpus: Option<u32>,
@@ -116,6 +122,8 @@ async fn main() -> anyhow::Result<()> {
                 kernel_path: kernel.to_path_buf(),
                 rootfs_path: rootfs.to_path_buf(),
                 state_dir: args.state_dir.join("vms"),
+                resize2fs_bin: args.resize2fs_bin.clone(),
+                e2fsck_bin: args.e2fsck_bin.clone(),
             };
             let backend = Arc::new(
                 FirecrackerBackend::new(config)

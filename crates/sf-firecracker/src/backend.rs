@@ -41,6 +41,7 @@ use tokio::{
 
 use crate::{
     api::{BootSource as ApiBootSource, Drive, FirecrackerApi, MachineConfig, Vsock},
+    disk::{self, DiskResize},
     vm::{VmProcess, connect_guest_stream},
 };
 
@@ -66,6 +67,10 @@ pub struct FirecrackerConfig {
     pub rootfs_path: PathBuf,
     /// Directory holding per-computer state.
     pub state_dir: PathBuf,
+    /// Path to `resize2fs`, looked up on `PATH` when `None`.
+    pub resize2fs_bin: Option<PathBuf>,
+    /// Path to `e2fsck`, looked up on `PATH` when `None`.
+    pub e2fsck_bin: Option<PathBuf>,
 }
 
 /// A `ComputeBackend` that runs each computer as a Firecracker microVM.
@@ -582,6 +587,16 @@ impl ComputeBackend for FirecrackerBackend {
                     dir.display()
                 ))
             })?;
+            let base_bytes = tokio::fs::metadata(&self.inner.config.rootfs_path)
+                .await
+                .map_err(|error| {
+                    other(format!(
+                        "failed to read base rootfs metadata {}: {error}",
+                        self.inner.config.rootfs_path.display()
+                    ))
+                })?
+                .len();
+            let plan = disk::plan_resize(base_bytes, spec.resources.disk_gib).map_err(other)?;
             let disk = dir.join("disk.ext4");
             let status = tokio::process::Command::new("cp")
                 .arg("--reflink=auto")
@@ -592,6 +607,16 @@ impl ComputeBackend for FirecrackerBackend {
                 .map_err(|error| other(format!("failed to run cp: {error}")))?;
             if !status.success() {
                 return Err(other(format!("cp failed with status {status}")));
+            }
+            if let DiskResize::GrowTo(target_bytes) = plan {
+                disk::grow_disk(
+                    &disk,
+                    target_bytes,
+                    self.inner.config.resize2fs_bin.as_deref(),
+                    self.inner.config.e2fsck_bin.as_deref(),
+                )
+                .await
+                .map_err(other)?;
             }
             Ok(())
         }

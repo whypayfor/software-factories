@@ -69,7 +69,7 @@ fn spec() -> ComputerSpec {
         resources: Resources {
             vcpus: 1,
             memory_mib: 256,
-            disk_gib: 1,
+            disk_gib: 2,
         },
         retention: Retention::Ephemeral { ttl_secs: 60 },
         egress: EgressPolicy::default(),
