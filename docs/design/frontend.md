@@ -31,6 +31,9 @@ Roles are Owner, Admin, Member and Viewer (read-only), set per organisation and 
 - **People** ([q17](mockups/q17-members.html), option C): one page with tabs for Members, Teams, Invites and Service accounts.
 - **Minions** ([q18](mockups/q18-minions.html), option E): a page under Settings → Identity, with sections General, Access, Computers, Git credentials and Secrets, plus editors and a lock.
 
+- **Starting a goal** ([q19](mockups/q19-goal-setup.html), option A): three questions, one at a time, opened from the + next to Goals: the goal's name, private or shared, then where it runs (private) or which minion it runs as (shared). The flow remembers the last answers. No templates in the first version.
+- **Audit log** ([q20](mockups/q20-audit.html), options A + E): one filterable table under Settings, where a row expands to every recorded field and its detail reads as a plain sentence; agent activity is hidden until ticked. The same events appear, pre-filtered, as an Activity section on each person, minion, computer, chat and goal. The full page is for Owners; Admins see the Activity sections of what they manage. Events from agents (tool calls and runs) are recorded as well as those from people and admins.
+
 How Factory does each of these is recorded in [research/06](../research/06-factory-workstreams-and-settings.md).
 
 ## Visual style
@@ -54,7 +57,7 @@ Each step is usable on its own.
 
 ## Not decided yet
 
-- The minion editor, the goal setup sequence, a goal's own settings tab and the audit log page (layouts).
+- A goal's own settings tab, and budgets and usage pages (layouts). Both follow Factory's structure unless decided otherwise.
 - How goals work in the backend (step 3).
 - The computers page beyond its current list.
 - A command palette, and typed shortcuts in the composer (`@` for a repo or minion, `/` for a mode).
