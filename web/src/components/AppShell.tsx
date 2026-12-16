@@ -58,7 +58,7 @@ export function AppShell({ slug, children }: AppShellProps) {
       >
         <div className="px-3 pt-3 pb-2">
           <Link
-            to="/p/$slug/sessions"
+            to="/p/$slug"
             params={{ slug }}
             className="inline-flex outline-none focus-visible:ring-1 focus-visible:ring-acc"
           >
@@ -74,7 +74,7 @@ export function AppShell({ slug, children }: AppShellProps) {
             onChange={(event) => {
               const nextSlug = event.target.value
               void navigate({
-                to: '/p/$slug/sessions',
+                to: '/p/$slug',
                 params: { slug: nextSlug },
               })
             }}
@@ -90,7 +90,7 @@ export function AppShell({ slug, children }: AppShellProps) {
             ))}
           </select>
           <Link
-            to="/p/$slug/sessions"
+            to="/p/$slug"
             params={{ slug }}
             className="flex items-center justify-between rounded-[4px] border border-line bg-panel px-2 py-1.5 text-[12px] text-fg transition-colors hover:bg-panel2"
           >
@@ -123,7 +123,14 @@ export function AppShell({ slug, children }: AppShellProps) {
             <span className="min-w-0 flex-1 truncate">Goals</span>
           </Link>
 
-          <div className="label-mono px-2 pt-3 pb-1">Chats</div>
+          <Link
+            to="/p/$slug/chats"
+            params={{ slug }}
+            className={rowClass}
+          >
+            <span className="min-w-0 flex-1 truncate">Chats</span>
+          </Link>
+          <div className="label-mono px-2 pt-3 pb-1">Recent</div>
           {recentSessions.length === 0 ? (
             <p className="px-2 py-1 text-[11px] text-mut">No chats yet</p>
           ) : (
@@ -214,7 +221,7 @@ export function AppShell({ slug, children }: AppShellProps) {
         className="fixed inset-x-0 bottom-0 z-30 flex border-t border-line bg-side md:hidden"
       >
         <Link
-          to="/p/$slug/sessions"
+          to="/p/$slug/chats"
           params={{ slug }}
           className={tabClass}
         >

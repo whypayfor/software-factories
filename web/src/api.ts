@@ -1,12 +1,17 @@
 import type {
   ComputerResponse,
+  CreateProviderRequest,
   CreateSessionRequest,
   LoginRequest,
   LoginResponse,
   Project,
   PromptResponse,
+  Provider,
   SessionResponse,
+  SetupStatus,
   StopMode,
+  TestProviderResponse,
+  UpdateProviderRequest,
   Whoami,
 } from './types'
 
@@ -220,5 +225,59 @@ export function deleteComputer(
     apiKey,
     `/v1/computers/${encodeURIComponent(computerId)}`,
     { method: 'DELETE' },
+  )
+}
+
+export function getSetup(apiKey: string): Promise<SetupStatus> {
+  return request<SetupStatus>(apiKey, '/v1/setup')
+}
+
+export async function listProviders(apiKey: string): Promise<Provider[]> {
+  const body = await request<{ providers: Provider[] }>(apiKey, '/v1/providers')
+  return body.providers
+}
+
+export function createProvider(
+  apiKey: string,
+  body: CreateProviderRequest,
+): Promise<Provider> {
+  return request<Provider>(
+    apiKey,
+    '/v1/providers',
+    { method: 'POST', body: JSON.stringify(body) },
+  )
+}
+
+export function updateProvider(
+  apiKey: string,
+  providerId: string,
+  body: UpdateProviderRequest,
+): Promise<Provider> {
+  return request<Provider>(
+    apiKey,
+    `/v1/providers/${encodeURIComponent(providerId)}`,
+    { method: 'PATCH', body: JSON.stringify(body) },
+  )
+}
+
+export function deleteProvider(
+  apiKey: string,
+  providerId: string,
+): Promise<void> {
+  return request<void>(
+    apiKey,
+    `/v1/providers/${encodeURIComponent(providerId)}`,
+    { method: 'DELETE' },
+  )
+}
+
+export function testProvider(
+  apiKey: string,
+  providerId: string,
+): Promise<TestProviderResponse> {
+  return request<TestProviderResponse>(
+    apiKey,
+    `/v1/providers/${encodeURIComponent(providerId)}/test`,
+    { method: 'POST' },
   )
 }

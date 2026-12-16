@@ -19,7 +19,7 @@ export function HomeRedirect() {
   useEffect(() => {
     if (!firstSlug) return
     void navigate({
-      to: '/p/$slug/sessions',
+      to: '/p/$slug',
       params: { slug: firstSlug },
       replace: true,
     })

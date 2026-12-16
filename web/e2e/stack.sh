@@ -2,7 +2,7 @@
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/../.." && pwd)"
-e2e_dir="/tmp/sfn-e2e"
+e2e_dir="${SF_E2E_DIR:-/tmp/sfn-e2e}"
 env_file="$e2e_dir/stack.env"
 pid_file="$e2e_dir/pids"
 skip_file="$e2e_dir/skip"
@@ -46,7 +46,7 @@ stop_stack() {
       dropdb -h /tmp/sf-pg --if-exists --force "$SF_E2E_DB" >/dev/null 2>&1 || true
     fi
     case "${SF_E2E_RUN_DIR:-}" in
-      /tmp/sfn-e2e/run-*) rm -rf "$SF_E2E_RUN_DIR" ;;
+      "$e2e_dir"/run-*) rm -rf "$SF_E2E_RUN_DIR" ;;
     esac
     rm -f "$env_file"
   fi
@@ -145,7 +145,6 @@ start_stack() {
   secret="$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
   local email="admin@example.com"
   local password="e2e-password-115"
-  local provider_key="fake-key-not-real"
 
   createdb -h /tmp/sf-pg "$db"
 
@@ -188,10 +187,6 @@ start_stack() {
 
   SF_E2E_PASSWORD="$password" "$sf_bin" server set-password \
     --email "$email" --password-env SF_E2E_PASSWORD >/dev/null 2>>"$log_dir/setup.err"
-  SF_E2E_PROVIDER_KEY="$provider_key" "$sf_bin" server add-provider \
-    --name fake --kind openai-compatible \
-    --base-url "http://127.0.0.1:$fake_port/v1" \
-    --org default --api-key-env SF_E2E_PROVIDER_KEY >/dev/null 2>>"$log_dir/setup.err"
   "$sf_bin" server set-price \
     --kind openai-compatible --model fake-model \
     --input 1000 --cached-input 0 --output 1000 >/dev/null 2>>"$log_dir/setup.err"
@@ -200,6 +195,7 @@ start_stack() {
     --listen "127.0.0.1:$server_port" \
     --data-dir "$run_dir/data" \
     --web-dir "$web_dist" \
+    --allow-private-providers \
     >"$log_dir/server.log" 2>&1 </dev/null &
   server_pid=$!
   if ! wait_for_http "http://127.0.0.1:$server_port/healthz" "$server_pid" server; then
