@@ -4,6 +4,7 @@ pub mod auth;
 mod computers;
 pub mod error;
 mod exec;
+mod inbox;
 pub(crate) mod login;
 mod projects;
 mod routes;

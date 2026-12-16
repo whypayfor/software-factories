@@ -10,6 +10,8 @@ pub mod computers;
 pub mod event_bus;
 /// Postgres implementation of the session event log.
 pub mod event_store;
+/// Inbox queries and dismissal storage.
+pub mod inbox;
 /// Postgres implementation of the job queue.
 pub mod job_queue;
 /// Postgres-backed login tokens and email/password sign-in.
@@ -36,6 +38,7 @@ pub use blob_store::FsBlobStore;
 pub use computers::{ComputerRow, Computers, NewComputer};
 pub use event_bus::PgEventBus;
 pub use event_store::PgEventStore;
+pub use inbox::{InboxItem, InboxKind, InboxListing};
 pub use job_queue::PgJobQueue;
 pub use login_tokens::{LoginOutcome, LoginSession, LoginTokens};
 pub use passwords::{MIN_PASSWORD_LEN, PasswordError, hash_password, verify_password};
