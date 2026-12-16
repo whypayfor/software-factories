@@ -924,6 +924,9 @@ async fn gateway_relay_reaches_control_plane_from_microvm() {
             computer_id,
             &[
                 "wget",
+                // busybox wget ignores NO_PROXY; the gateway listener is local.
+                "-Y",
+                "off",
                 "-q",
                 "-O",
                 "-",
@@ -940,6 +943,9 @@ async fn gateway_relay_reaches_control_plane_from_microvm() {
             computer_id,
             &[
                 "wget",
+                // busybox wget ignores NO_PROXY; the gateway listener is local.
+                "-Y",
+                "off",
                 "-q",
                 "-O",
                 "-",
@@ -960,7 +966,7 @@ async fn gateway_relay_reaches_control_plane_from_microvm() {
             &[
                 "sh",
                 "-c",
-                "wget -q -O /tmp/large http://127.0.0.1:7080/large && wc -c < /tmp/large && sha256sum /tmp/large",
+                "wget -Y off -q -O /tmp/large http://127.0.0.1:7080/large && wc -c < /tmp/large && sha256sum /tmp/large",
             ],
         )
         .await;
