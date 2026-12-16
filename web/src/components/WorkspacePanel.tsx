@@ -2,26 +2,39 @@ import { useQuery } from '@tanstack/react-query'
 import { useState, type CSSProperties } from 'react'
 import { getComputer } from '../api'
 import { useAuth } from '../auth'
+import type { ChangedFile } from '../lib/changes'
 import { cn } from '../lib/utils'
+import { ChangesTab } from './ChangesTab'
 import { TerminalView } from './TerminalView'
 import { Button } from './ui/button'
 import { Tabs } from './ui/tabs'
 
-type WorkspaceTab = 'changes' | 'terminal' | 'files'
+export type WorkspaceTab = 'changes' | 'terminal' | 'files'
 
 interface WorkspacePanelProps {
   width: number
   computerId: string | null
+  activeTab: WorkspaceTab
+  onTabChange: (tab: WorkspaceTab) => void
+  changes: ChangedFile[]
+  selectedPath: string | null
+  onSelectPath: (path: string) => void
+  onShowInChat: (toolCallId: string) => void
   onClose: () => void
 }
 
 export function WorkspacePanel({
   width,
   computerId,
+  activeTab,
+  onTabChange,
+  changes,
+  selectedPath,
+  onSelectPath,
+  onShowInChat,
   onClose,
 }: WorkspacePanelProps) {
   const { apiKey } = useAuth()
-  const [activeTab, setActiveTab] = useState<WorkspaceTab>('changes')
   const [terminalMounted, setTerminalMounted] = useState(false)
   const [unavailable, setUnavailable] = useState<{
     computerId: string | null
@@ -43,7 +56,7 @@ export function WorkspacePanel({
   })
 
   function handleTabChange(tab: WorkspaceTab) {
-    setActiveTab(tab)
+    onTabChange(tab)
     if (tab === 'terminal') setTerminalMounted(true)
   }
 
@@ -126,7 +139,11 @@ export function WorkspacePanel({
           value={activeTab}
           onChange={handleTabChange}
           items={[
-            { value: 'changes', label: 'Changes' },
+            {
+              value: 'changes',
+              label: 'Changes',
+              count: changes.length,
+            },
             { value: 'terminal', label: 'Terminal' },
             { value: 'files', label: 'Files' },
           ]}
@@ -134,11 +151,12 @@ export function WorkspacePanel({
       </div>
       <div className="min-h-0 flex-1 overflow-hidden">
         {activeTab === 'changes' ? (
-          <div className="h-full overflow-y-auto p-4">
-            <p className="text-[12px] text-mut">
-              Changes are coming with the files API.
-            </p>
-          </div>
+          <ChangesTab
+            files={changes}
+            selectedPath={selectedPath}
+            onSelectPath={onSelectPath}
+            onShowInChat={onShowInChat}
+          />
         ) : null}
         {activeTab === 'files' ? (
           <div className="h-full overflow-y-auto p-4">

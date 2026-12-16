@@ -338,6 +338,7 @@ export interface ChatViewState {
 export type ChatAction =
   | { type: 'event'; event: SessionEvent }
   | { type: 'toggle-group'; id: string }
+  | { type: 'expand-group'; id: string }
   | { type: 'toggle-call'; id: string }
   | { type: 'set-thinking'; show: boolean }
 
@@ -370,6 +371,13 @@ export function chatReducer(
       return {
         ...state,
         expandedGroups: { ...state.expandedGroups, [action.id]: expanded },
+      }
+    }
+    case 'expand-group': {
+      if (state.expandedGroups[action.id] === true) return state
+      return {
+        ...state,
+        expandedGroups: { ...state.expandedGroups, [action.id]: true },
       }
     }
     case 'toggle-call': {

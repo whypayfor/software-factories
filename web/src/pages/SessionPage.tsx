@@ -3,6 +3,7 @@ import { Link, useParams } from '@tanstack/react-router'
 import {
   useCallback,
   useEffect,
+  useMemo,
   useReducer,
   useRef,
   useState,
@@ -19,10 +20,14 @@ import {
 import { useAuth } from '../auth'
 import { ChatTranscript } from '../components/ChatTranscript'
 import { Dither } from '../components/Dither'
-import { WorkspacePanel } from '../components/WorkspacePanel'
+import {
+  WorkspacePanel,
+  type WorkspaceTab,
+} from '../components/WorkspacePanel'
 import { Button } from '../components/ui/button'
 import { Textarea } from '../components/ui/textarea'
 import { useSessionStream } from '../hooks/useSessionStream'
+import { buildChangeList } from '../lib/changes'
 import { chatReducer, initialChatState } from '../lib/chatTranscript'
 import { sessionStatusLabel } from '../lib/format'
 import { followReducer, initialFollowState, type FollowEvent } from '../lib/follow'
@@ -105,6 +110,14 @@ function SessionView({ slug, sessionId }: { slug: string; sessionId: string }) {
   >({})
   const [panelOpen, setPanelOpen] = useState(readPanelOpen)
   const [panelWidth, setPanelWidth] = useState(DEFAULT_PANEL_WIDTH)
+  const [panelTab, setPanelTab] = useState<WorkspaceTab>('changes')
+  const [selectedChangePath, setSelectedChangePath] = useState<string | null>(
+    null,
+  )
+  const [revealRequest, setRevealRequest] = useState<{
+    toolCallId: string
+    token: number
+  } | null>(null)
   const scrollRef = useRef<HTMLDivElement | null>(null)
   const layoutRef = useRef<HTMLDivElement | null>(null)
   const followRef = useRef(initialFollowState())
@@ -175,6 +188,10 @@ function SessionView({ slug, sessionId }: { slug: string; sessionId: string }) {
     },
   })
 
+  const changes = useMemo(
+    () => buildChangeList(chat.transcript.items),
+    [chat.transcript.items],
+  )
   const session = sessionQuery.data
   const status = chat.transcript.status ?? session?.status
   const active = isActiveStatus(status)
@@ -267,6 +284,51 @@ function SessionView({ slug, sessionId }: { slug: string; sessionId: string }) {
     writeStoredBoolean(PANEL_STORAGE_KEY, open)
   }
 
+  function openFile(path: string) {
+    setSelectedChangePath(path)
+    setPanelTab('changes')
+    if (!panelOpen) setPanelOpenState(true)
+  }
+
+  function showInChat(toolCallId: string) {
+    const group = chat.entries.find(
+      (entry) =>
+        entry.kind === 'tool_group' &&
+        entry.calls.some((call) => call.toolCallId === toolCallId),
+    )
+    if (group) {
+      markExpansion()
+      dispatch({ type: 'expand-group', id: group.id })
+    }
+    setRevealRequest({ toolCallId, token: Date.now() })
+    if (window.innerWidth < 1024) setPanelOpenState(false)
+  }
+
+  useEffect(() => {
+    if (!revealRequest) return
+    const frame = window.requestAnimationFrame(() => {
+      const container = scrollRef.current
+      if (container) {
+        const target = Array.from(
+          container.querySelectorAll<HTMLElement>('[data-tool-call-id]'),
+        ).find((element) => element.dataset.toolCallId === revealRequest.toolCallId)
+        if (target) {
+          const containerRect = container.getBoundingClientRect()
+          const targetRect = target.getBoundingClientRect()
+          const offset =
+            targetRect.top -
+            containerRect.top +
+            container.scrollTop -
+            container.clientHeight / 2 +
+            targetRect.height / 2
+          container.scrollTop = Math.max(0, offset)
+        }
+      }
+      setRevealRequest(null)
+    })
+    return () => window.cancelAnimationFrame(frame)
+  }, [revealRequest, chat.expandedGroups])
+
   function submitPrompt() {
     const text = promptText.trim()
     if (!text || !canPrompt) return
@@ -352,7 +414,7 @@ function SessionView({ slug, sessionId }: { slug: string; sessionId: string }) {
   return (
     <div className="flex h-[calc(100dvh-4rem)] min-h-0 w-full flex-col overflow-hidden bg-bg text-fg md:h-dvh">
       <header className="flex flex-none flex-wrap items-center gap-x-3 gap-y-2 border-b border-line px-4 py-2.5 sm:px-5">
-        <div className="min-w-0 flex-1 basis-full sm:basis-0">
+        <div className="min-w-0 flex-1 basis-full overflow-hidden sm:basis-0">
           <div className="flex min-w-0 items-center gap-2">
             <Link
               to="/p/$slug/chats"
@@ -363,7 +425,7 @@ function SessionView({ slug, sessionId }: { slug: string; sessionId: string }) {
             </Link>
             <h1
               title={session?.title || 'Chat'}
-              className="min-w-0 flex-1 line-clamp-2 break-words text-[15px] font-medium tracking-[-0.03em] sm:line-clamp-none sm:block sm:truncate"
+              className="min-w-0 flex-1 text-[15px] font-medium tracking-[-0.03em] line-clamp-2 break-words sm:line-clamp-1 sm:break-normal"
             >
               {session?.title || 'Chat'}
             </h1>
@@ -392,7 +454,7 @@ function SessionView({ slug, sessionId }: { slug: string; sessionId: string }) {
             ) : null}
           </div>
         </div>
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex shrink-0 flex-wrap items-center gap-2">
           <Button
             size="sm"
             variant="outline"
@@ -463,6 +525,7 @@ function SessionView({ slug, sessionId }: { slug: string; sessionId: string }) {
                     markExpansion()
                     dispatch({ type: 'toggle-call', id })
                   }}
+                  onOpenFile={openFile}
                   onDecide={(approvalId, allowed) => {
                     void handleDecide(approvalId, allowed)
                   }}
@@ -552,6 +615,12 @@ function SessionView({ slug, sessionId }: { slug: string; sessionId: string }) {
             <WorkspacePanel
               width={panelWidth}
               computerId={session?.computer_id ?? null}
+              activeTab={panelTab}
+              onTabChange={setPanelTab}
+              changes={changes}
+              selectedPath={selectedChangePath}
+              onSelectPath={setSelectedChangePath}
+              onShowInChat={showInChat}
               onClose={() => setPanelOpenState(false)}
             />
           </>
