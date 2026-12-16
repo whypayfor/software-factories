@@ -220,7 +220,7 @@ async fn provider_response(
     state: &AppState,
     row: ProviderRow,
 ) -> Result<ProviderResponse, ApiError> {
-    let prices = state.providers.prices_for_kind(row.kind).await?;
+    let prices = state.providers.prices_for_provider(row.id).await?;
     Ok(ProviderResponse {
         id: row.id,
         name: row.name,
@@ -286,7 +286,10 @@ pub(super) async fn create(
             &request.api_key,
         )
         .await?;
-    state.providers.replace_prices(kind, &prices).await?;
+    state
+        .providers
+        .replace_provider_prices(id, kind, &prices)
+        .await?;
     let row = state
         .providers
         .get_for_org(org, id)
@@ -326,7 +329,10 @@ pub(super) async fn update(
         state.providers.set_credential(row.id, api_key).await?;
     }
     if let Some(prices) = prices {
-        state.providers.replace_prices(row.kind, &prices).await?;
+        state
+            .providers
+            .replace_provider_prices(row.id, row.kind, &prices)
+            .await?;
     }
     let row = state
         .providers
@@ -445,7 +451,7 @@ async fn test_provider(state: &AppState, provider: &ResolvedProvider) -> Result<
         ProviderKind::Anthropic => {
             let prices = state
                 .providers
-                .prices_for_kind(provider.kind)
+                .prices_for_provider(provider.id)
                 .await
                 .map_err(|error| format!("failed to read models: {error}"))?;
             let Some((model, _)) = prices.first() else {
@@ -644,13 +650,11 @@ mod tests {
             updated["models"],
             json!([{"model": "m2", "input": 2.0, "cached_input": 0.0, "output": 4.0}])
         );
+        let provider_id = id.parse::<ProviderId>().expect("provider id parses");
         let resolved = env
             .state
             .providers
-            .resolve_by_id(
-                env.org,
-                id.parse::<ProviderId>().expect("provider id parses"),
-            )
+            .resolve_by_id(env.org, provider_id)
             .await
             .expect("resolves provider")
             .expect("provider exists");
@@ -658,10 +662,17 @@ mod tests {
         assert_eq!(
             env.state
                 .providers
-                .price(ProviderKind::OpenAiCompatible, "m1")
+                .prices_for_provider(provider_id)
                 .await
-                .expect("reads old price"),
-            None
+                .expect("reads provider prices"),
+            vec![(
+                "m2".to_owned(),
+                ModelPriceRow {
+                    input_micros_per_mtok: 2_000_000,
+                    cached_input_micros_per_mtok: 0,
+                    output_micros_per_mtok: 4_000_000,
+                },
+            )]
         );
 
         let response = request(
@@ -981,24 +992,236 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn provider_models_round_trip_through_db_price_rows() {
+    async fn provider_prices_are_isolated_per_org_and_from_defaults() {
         let Some(env) = test_env().await else { return };
-        let row = ModelPriceRow {
-            input_micros_per_mtok: 1_500_000,
-            cached_input_micros_per_mtok: 250_000,
-            output_micros_per_mtok: 3_000_000,
+        let default_price = ModelPriceRow {
+            input_micros_per_mtok: 9_000_000,
+            cached_input_micros_per_mtok: 900_000,
+            output_micros_per_mtok: 90_000_000,
         };
         env.state
             .providers
-            .replace_prices(ProviderKind::Anthropic, &[("claude".to_owned(), row)])
+            .set_price(ProviderKind::OpenAi, "m1", default_price)
             .await
-            .expect("stores prices");
-        let prices = env
+            .expect("sets default price");
+
+        let owner_body = create_body(
+            "shared",
+            "openai",
+            None,
+            SECRET,
+            json!([{"model": "m1", "input": 1.0, "output": 2.0}]),
+        );
+        let (status, created_owner) = send_json(
+            &env.state,
+            "POST",
+            "/v1/providers",
+            Some(&env.owner_key),
+            Some(&owner_body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "response was {created_owner}");
+        let owner_id = created_owner["id"]
+            .as_str()
+            .expect("id is string")
+            .parse::<ProviderId>()
+            .expect("provider id parses");
+
+        let other_body = create_body(
+            "shared",
+            "openai",
+            None,
+            "sk-other-secret",
+            json!([{"model": "m1", "input": 5.0, "output": 6.0}]),
+        );
+        let (status, created_other) = send_json(
+            &env.state,
+            "POST",
+            "/v1/providers",
+            Some(&env.other_org_key),
+            Some(&other_body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "response was {created_other}");
+        let other_id = created_other["id"]
+            .as_str()
+            .expect("id is string")
+            .parse::<ProviderId>()
+            .expect("provider id parses");
+
+        let (status, owner_list) = send_json(
+            &env.state,
+            "GET",
+            "/v1/providers",
+            Some(&env.owner_key),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            owner_list["providers"][0]["models"],
+            json!([{"model": "m1", "input": 1.0, "cached_input": 0.0, "output": 2.0}])
+        );
+        let (status, other_list) = send_json(
+            &env.state,
+            "GET",
+            "/v1/providers",
+            Some(&env.other_org_key),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            other_list["providers"][0]["models"],
+            json!([{"model": "m1", "input": 5.0, "cached_input": 0.0, "output": 6.0}])
+        );
+
+        let owner_price = ModelPriceRow {
+            input_micros_per_mtok: 1_000_000,
+            cached_input_micros_per_mtok: 0,
+            output_micros_per_mtok: 2_000_000,
+        };
+        let other_price = ModelPriceRow {
+            input_micros_per_mtok: 5_000_000,
+            cached_input_micros_per_mtok: 0,
+            output_micros_per_mtok: 6_000_000,
+        };
+        assert_eq!(
+            env.state
+                .providers
+                .price_for_provider(owner_id, ProviderKind::OpenAi, "m1")
+                .await
+                .expect("resolves owner price"),
+            Some(owner_price)
+        );
+        assert_eq!(
+            env.state
+                .providers
+                .price_for_provider(other_id, ProviderKind::OpenAi, "m1")
+                .await
+                .expect("resolves other price"),
+            Some(other_price)
+        );
+        assert_eq!(
+            env.state
+                .providers
+                .price(ProviderKind::OpenAi, "m1")
+                .await
+                .expect("reads default price"),
+            Some(default_price)
+        );
+
+        let bare_id = env
             .state
             .providers
-            .prices_for_kind(ProviderKind::Anthropic)
+            .create(Some(env.org), "bare", ProviderKind::OpenAi, None, "sk-bare")
             .await
-            .expect("reads prices");
-        assert_eq!(prices, vec![("claude".to_owned(), row)]);
+            .expect("creates bare provider");
+        assert_eq!(
+            env.state
+                .providers
+                .price_for_provider(bare_id, ProviderKind::OpenAi, "m1")
+                .await
+                .expect("resolves fallback price"),
+            Some(default_price)
+        );
+        let (status, owner_list) = send_json(
+            &env.state,
+            "GET",
+            "/v1/providers",
+            Some(&env.owner_key),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let bare_id_text = bare_id.to_string();
+        let bare = owner_list["providers"]
+            .as_array()
+            .expect("providers array")
+            .iter()
+            .find(|provider| provider["id"].as_str() == Some(bare_id_text.as_str()))
+            .expect("bare provider is listed");
+        assert_eq!(bare["models"], json!([]));
+
+        let (status, updated) = send_json(
+            &env.state,
+            "PATCH",
+            &format!("/v1/providers/{owner_id}"),
+            Some(&env.owner_key),
+            Some(&json!({"models": [{"model": "m2", "input": 2.0, "output": 3.0}]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "response was {updated}");
+        assert_eq!(
+            env.state
+                .providers
+                .price_for_provider(owner_id, ProviderKind::OpenAi, "m1")
+                .await
+                .expect("resolves owner fallback"),
+            Some(default_price)
+        );
+        assert_eq!(
+            env.state
+                .providers
+                .price_for_provider(owner_id, ProviderKind::OpenAi, "m2")
+                .await
+                .expect("resolves owner new price"),
+            Some(ModelPriceRow {
+                input_micros_per_mtok: 2_000_000,
+                cached_input_micros_per_mtok: 0,
+                output_micros_per_mtok: 3_000_000,
+            })
+        );
+        assert_eq!(
+            env.state
+                .providers
+                .price_for_provider(other_id, ProviderKind::OpenAi, "m1")
+                .await
+                .expect("resolves other price after update"),
+            Some(other_price)
+        );
+        assert_eq!(
+            env.state
+                .providers
+                .price(ProviderKind::OpenAi, "m1")
+                .await
+                .expect("reads default price after update"),
+            Some(default_price)
+        );
+
+        let response = request(
+            &env.state,
+            "DELETE",
+            &format!("/v1/providers/{owner_id}"),
+            Some(&env.owner_key),
+            None,
+            &[],
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        assert!(
+            env.state
+                .providers
+                .prices_for_provider(owner_id)
+                .await
+                .expect("reads deleted provider prices")
+                .is_empty()
+        );
+        assert_eq!(
+            env.state
+                .providers
+                .price_for_provider(other_id, ProviderKind::OpenAi, "m1")
+                .await
+                .expect("resolves other price after delete"),
+            Some(other_price)
+        );
+        assert_eq!(
+            env.state
+                .providers
+                .price(ProviderKind::OpenAi, "m1")
+                .await
+                .expect("reads default price after delete"),
+            Some(default_price)
+        );
     }
 }
