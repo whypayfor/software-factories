@@ -10,6 +10,7 @@ mod files;
 pub mod gateway_proxy;
 /// PID-1 setup shared by the development image and foreign OCI images.
 pub mod init;
+mod instructions;
 pub mod launch;
 mod server;
 pub mod sessions;

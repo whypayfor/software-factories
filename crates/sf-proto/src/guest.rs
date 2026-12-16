@@ -114,6 +114,9 @@ pub enum GuestRequest {
         gateway_api: crate::GatewayApi,
         /// Working directory for the agent.
         cwd: String,
+        /// Standing instructions for the agent; never logged.
+        #[serde(default)]
+        instructions: String,
     },
     /// Sends a prompt to a session's agent.
     SessionPrompt {
@@ -227,5 +230,33 @@ mod tests {
         );
         let back: GuestRequest = serde_json::from_value(json).expect("deserializes");
         assert_eq!(back, req);
+    }
+
+    #[test]
+    fn session_start_round_trips_and_defaults_missing_instructions() {
+        let req = GuestRequest::SessionStart {
+            session_id: SessionId::new(),
+            agent: "opencode".to_owned(),
+            model: "test/model".to_owned(),
+            gateway_url: "http://gateway.test".to_owned(),
+            gateway_token: "token".to_owned(),
+            gateway_api: crate::GatewayApi::default(),
+            cwd: "/workspace".to_owned(),
+            instructions: "always run the checks".to_owned(),
+        };
+        let json = serde_json::to_value(&req).expect("serializes");
+        let back: GuestRequest = serde_json::from_value(json.clone()).expect("deserializes");
+        assert_eq!(back, req);
+
+        let mut legacy = json;
+        legacy
+            .as_object_mut()
+            .expect("request object")
+            .remove("instructions");
+        let back: GuestRequest = serde_json::from_value(legacy).expect("deserializes legacy");
+        let GuestRequest::SessionStart { instructions, .. } = back else {
+            panic!("expected session start");
+        };
+        assert_eq!(instructions, "");
     }
 }

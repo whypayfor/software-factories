@@ -2,6 +2,7 @@
 """Fake ACP agent used by the guest tests. Standard library only."""
 
 import json
+import os
 import sys
 
 SESSION_ID = "ses_fake"
@@ -199,8 +200,20 @@ def handle_prompt(prompt_id, text):
         respond(prompt_id, {"stopReason": "end_turn"})
 
 
+def dump_environment():
+    directory = os.environ.get("SF_FAKE_AGENT_DUMP_DIR")
+    if not directory:
+        return
+    path = os.path.join(directory, f"{os.getpid()}.json")
+    with open(path, "w") as handle:
+        json.dump({
+            "OPENCODE_CONFIG_CONTENT": os.environ.get("OPENCODE_CONFIG_CONTENT", ""),
+        }, handle)
+
+
 def main():
     global current_model
+    dump_environment()
     for line in sys.stdin:
         line = line.strip()
         if not line:

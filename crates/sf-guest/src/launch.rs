@@ -1,6 +1,6 @@
 //! Launching an ACP agent process.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, path::Path};
 
 use sf_proto::GatewayApi;
 use url::Url;
@@ -52,12 +52,17 @@ pub fn rewrite_gateway_url(gateway_url: &str, gateway_override: &str) -> Result<
 /// The provider config follows OpenCode's custom provider shape
 /// (https://opencode.ai/docs/providers and https://opencode.ai/docs/config).
 /// The Anthropic package appends `/messages` to `baseURL`, which already ends in `/v1`.
+/// A standing instructions file is named in the `instructions` config array
+/// (https://opencode.ai/docs/rules#configuration), passed per agent process
+/// through `OPENCODE_CONFIG_CONTENT`
+/// (https://opencode.ai/docs/en/config#precedence-order).
 pub fn agent_command(
     agent: &str,
     model: &str,
     gateway_url: &str,
     gateway_token: &str,
     gateway_api: GatewayApi,
+    instructions: Option<&Path>,
 ) -> Result<AgentCommand, LaunchError> {
     if agent != "opencode" {
         return Err(LaunchError::UnknownAgent(agent.to_string()));
@@ -73,7 +78,7 @@ pub fn agent_command(
             format!("{}/anthropic/v1", gateway_url.trim_end_matches('/')),
         ),
     };
-    let config = serde_json::json!({
+    let mut config = serde_json::json!({
         "$schema": "https://opencode.ai/config.json",
         "providers": {
             "sf": {
@@ -89,6 +94,9 @@ pub fn agent_command(
             },
         },
     });
+    if let Some(path) = instructions {
+        config["instructions"] = serde_json::json!([path.to_string_lossy()]);
+    }
     let mut env = BTreeMap::new();
     env.insert(
         "OPENCODE_CONFIG_CONTENT".to_string(),
@@ -130,6 +138,7 @@ mod tests {
             "http://127.0.0.1:8080",
             "secret-token",
             GatewayApi::OpenAiChat,
+            None,
         )
         .expect("opencode command builds");
         assert_eq!(command.program, "opencode");
@@ -169,6 +178,7 @@ mod tests {
             "http://127.0.0.1:8080/gateway/",
             "secret-token",
             GatewayApi::AnthropicMessages,
+            None,
         )
         .expect("opencode command builds");
         assert_eq!(command.program, "opencode");
@@ -197,6 +207,28 @@ mod tests {
                     },
                 },
             })
+        );
+    }
+
+    #[test]
+    fn opencode_command_names_the_instructions_file_in_its_config() {
+        let command = agent_command(
+            "opencode",
+            "anthropic/claude-sonnet",
+            "http://127.0.0.1:8080",
+            "secret-token",
+            GatewayApi::OpenAiChat,
+            Some(Path::new("/.sf/sessions/ses_test/instructions.md")),
+        )
+        .expect("opencode command builds");
+        let raw = command
+            .env
+            .get("OPENCODE_CONFIG_CONTENT")
+            .expect("config is set");
+        let config: serde_json::Value = serde_json::from_str(raw).expect("config is json");
+        assert_eq!(
+            config["instructions"],
+            serde_json::json!(["/.sf/sessions/ses_test/instructions.md"])
         );
     }
 
@@ -231,6 +263,7 @@ mod tests {
             "http://gw",
             "tok",
             GatewayApi::OpenAiChat,
+            None,
         )
         .expect_err("unknown agent must fail");
         assert!(matches!(error, LaunchError::UnknownAgent(name) if name == "not-an-agent"));
