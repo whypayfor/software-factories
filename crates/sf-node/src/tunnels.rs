@@ -2,7 +2,11 @@
 
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::Duration,
 };
 
 use bytes::{BufMut, Bytes, BytesMut};
@@ -11,7 +15,7 @@ use sf_proto::{
     guest::{GuestRequest, TerminalSize},
     node::{NodeMessage, TunnelTarget},
 };
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -20,11 +24,15 @@ use crate::{
 };
 
 const TUNNEL_ID_LEN: usize = 8;
+pub(crate) const TUNNEL_WINDOW_BYTES: u64 = 1024 * 1024;
+const ACK_FALLBACK_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub(crate) struct Tunnels {
     guests: Arc<GuestConnections>,
     outgoing: mpsc::Sender<LinkOutgoing>,
     state: Arc<Mutex<TunnelState>>,
+    acks_supported: Arc<AtomicBool>,
+    legacy_control_plane: Arc<AtomicBool>,
 }
 
 impl Tunnels {
@@ -35,6 +43,23 @@ impl Tunnels {
             state: Arc::new(Mutex::new(TunnelState {
                 tunnels: HashMap::new(),
             })),
+            acks_supported: Arc::new(AtomicBool::new(false)),
+            legacy_control_plane: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub(crate) fn ack(&self, tunnel_id: u64, acked_bytes: u64) {
+        self.acks_supported.store(true, Ordering::Release);
+        self.legacy_control_plane.store(false, Ordering::Release);
+        let gate = {
+            let state = self.state.lock().expect("tunnel state mutex poisoned");
+            state
+                .tunnels
+                .get(&tunnel_id)
+                .map(|entry| Arc::clone(&entry.gate))
+        };
+        if let Some(gate) = gate {
+            gate.ack(acked_bytes);
         }
     }
 
@@ -142,10 +167,15 @@ impl Tunnels {
     fn spawn(&self, tunnel_id: u64, kind: TunnelKind, stream: GuestStream) {
         let handle = stream.handle();
         let cancel = CancellationToken::new();
+        let gate = Arc::new(FlowGate::new(
+            Arc::clone(&self.acks_supported),
+            Arc::clone(&self.legacy_control_plane),
+        ));
         let entry = TunnelEntry {
             kind,
             handle,
             cancel: cancel.clone(),
+            gate: Arc::clone(&gate),
         };
         let replaced = {
             let mut state = self.state.lock().expect("tunnel state mutex poisoned");
@@ -157,7 +187,7 @@ impl Tunnels {
         let state = Arc::clone(&self.state);
         let outgoing = self.outgoing.clone();
         tokio::spawn(async move {
-            pump_tunnel(tunnel_id, kind, stream, cancel, state, outgoing).await;
+            pump_tunnel(tunnel_id, kind, stream, cancel, state, outgoing, gate).await;
         });
     }
 
@@ -180,6 +210,57 @@ struct TunnelEntry {
     kind: TunnelKind,
     handle: GuestStreamHandle,
     cancel: CancellationToken,
+    gate: Arc<FlowGate>,
+}
+
+struct FlowGate {
+    acked: AtomicU64,
+    notify: Notify,
+    acks_supported: Arc<AtomicBool>,
+    legacy_control_plane: Arc<AtomicBool>,
+}
+
+impl FlowGate {
+    fn new(acks_supported: Arc<AtomicBool>, legacy_control_plane: Arc<AtomicBool>) -> Self {
+        Self {
+            acked: AtomicU64::new(0),
+            notify: Notify::new(),
+            acks_supported,
+            legacy_control_plane,
+        }
+    }
+
+    fn ack(&self, acked_bytes: u64) {
+        self.acked.fetch_max(acked_bytes, Ordering::AcqRel);
+        self.notify.notify_one();
+    }
+
+    async fn wait_for_window(&self, sent: u64, cancel: &CancellationToken) -> bool {
+        loop {
+            if sent.saturating_sub(self.acked.load(Ordering::Acquire)) < TUNNEL_WINDOW_BYTES {
+                return true;
+            }
+            if self.acks_supported.load(Ordering::Acquire) {
+                tokio::select! {
+                    _ = cancel.cancelled() => return false,
+                    _ = self.notify.notified() => {}
+                }
+            } else if self.legacy_control_plane.load(Ordering::Acquire) {
+                return true;
+            } else {
+                tokio::select! {
+                    _ = cancel.cancelled() => return false,
+                    _ = self.notify.notified() => {}
+                    _ = tokio::time::sleep(ACK_FALLBACK_TIMEOUT) => {
+                        if !self.acks_supported.load(Ordering::Acquire) {
+                            self.legacy_control_plane.store(true, Ordering::Release);
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -216,8 +297,13 @@ async fn pump_tunnel(
     cancel: CancellationToken,
     state: Arc<Mutex<TunnelState>>,
     outgoing: mpsc::Sender<LinkOutgoing>,
+    gate: Arc<FlowGate>,
 ) {
+    let mut sent: u64 = 0;
     loop {
+        if !gate.wait_for_window(sent, &cancel).await {
+            break;
+        }
         let event = tokio::select! {
             _ = cancel.cancelled() => break,
             event = stream.recv() => event,
@@ -238,10 +324,12 @@ async fn pump_tunnel(
                     .await;
                     break;
                 }
+                let len = data.len() as u64;
                 let frame = encode_binary(tunnel_id, data);
                 if !send_outgoing(&outgoing, &cancel, LinkOutgoing::Binary(frame)).await {
                     break;
                 }
+                sent = sent.saturating_add(len);
             }
             Some(StreamEvent::Exited { code }) => {
                 remove_tunnel(&state, tunnel_id);

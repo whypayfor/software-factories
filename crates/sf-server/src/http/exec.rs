@@ -148,29 +148,64 @@ async fn handle_socket(
         }
     };
     let handle = tunnel.handle();
+    let send_timeout = state.hub.client_send_timeout();
+    let mut delivered: u64 = 0;
 
     loop {
         tokio::select! {
             event = tunnel.recv() => {
                 match event {
                     Some(TunnelEvent::Data(data)) => {
-                        if sender.send(Message::Binary(data.into())).await.is_err() {
-                            break;
+                        let len = data.len() as u64;
+                        match tokio::time::timeout(
+                            send_timeout,
+                            sender.send(Message::Binary(data.into())),
+                        )
+                        .await
+                        {
+                            Ok(Ok(())) => {
+                                delivered = delivered.saturating_add(len);
+                                let _ = handle.ack(delivered).await;
+                            }
+                            Ok(Err(_)) => break,
+                            Err(_) => {
+                                handle.fail("client is not reading").await;
+                            }
                         }
                     }
                     Some(TunnelEvent::Exited { code }) => {
-                        send_exit(&mut sender, Some(code)).await;
+                        let _ = tokio::time::timeout(
+                            send_timeout,
+                            send_exit(&mut sender, Some(code)),
+                        )
+                        .await;
                         break;
                     }
                     Some(TunnelEvent::Closed { error }) => {
                         match error {
-                            Some(message) => send_error(&mut sender, &message).await,
-                            None => send_exit(&mut sender, None).await,
+                            Some(message) => {
+                                let _ = tokio::time::timeout(
+                                    send_timeout,
+                                    send_error(&mut sender, &message),
+                                )
+                                .await;
+                            }
+                            None => {
+                                let _ = tokio::time::timeout(
+                                    send_timeout,
+                                    send_exit(&mut sender, None),
+                                )
+                                .await;
+                            }
                         }
                         break;
                     }
                     None => {
-                        send_error(&mut sender, "tunnel closed").await;
+                        let _ = tokio::time::timeout(
+                            send_timeout,
+                            send_error(&mut sender, "tunnel closed"),
+                        )
+                        .await;
                         break;
                     }
                 }
@@ -211,7 +246,7 @@ async fn handle_socket(
     }
 
     handle.close().await;
-    let _ = sender.send(Message::Close(None)).await;
+    let _ = tokio::time::timeout(send_timeout, sender.send(Message::Close(None))).await;
 }
 
 async fn authenticate(
@@ -339,7 +374,14 @@ async fn close_with_code(sender: &mut SplitSink<WebSocket, Message>, code: u16) 
 
 #[cfg(test)]
 mod tests {
-    use std::{net::SocketAddr, sync::Arc, time::Duration};
+    use std::{
+        net::SocketAddr,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::{Duration, Instant},
+    };
 
     use axum::http::{StatusCode, header};
     use serde_json::{Value, json};
@@ -388,7 +430,14 @@ mod tests {
 
     impl TestNodeEnv {
         async fn start() -> Option<Self> {
-            let env = test_env().await?;
+            Self::start_with_client_timeout(None).await
+        }
+
+        async fn start_with_client_timeout(client_send_timeout: Option<Duration>) -> Option<Self> {
+            let mut env = test_env().await?;
+            if let Some(timeout) = client_send_timeout {
+                env.state.hub.set_client_send_timeout(timeout);
+            }
             let pool = env
                 .state
                 .pools
@@ -769,5 +818,97 @@ mod tests {
         assert_eq!(first_result.1, Some(0));
         assert_eq!(second_result.0, b"two");
         assert_eq!(second_result.1, Some(0));
+    }
+
+    #[tokio::test]
+    async fn large_tunnel_output_is_complete_and_another_tunnel_stays_responsive() {
+        let Some(env) = TestNodeEnv::start().await else {
+            return;
+        };
+        let id = env.create_running_computer().await;
+        let mut first = env.connect(id, Some(&env.env.owner_key)).await;
+        start_exec(
+            &mut first,
+            &["sh", "-c", "yes 0123456789abcdef | head -c 67108864"],
+        )
+        .await;
+        let received = Arc::new(AtomicUsize::new(0));
+        let progress = Arc::clone(&received);
+        let first_task = tokio::spawn(async move {
+            let mut output = Vec::with_capacity(64 * 1024 * 1024);
+            let mut code = None;
+            loop {
+                match recv_ws(&mut first).await {
+                    WsMessage::Binary(bytes) => {
+                        output.extend_from_slice(&bytes);
+                        progress.store(output.len(), Ordering::Relaxed);
+                    }
+                    WsMessage::Text(text) => {
+                        let value: Value =
+                            serde_json::from_str(text.as_str()).expect("server text is json");
+                        match value["type"].as_str() {
+                            Some("exit") => {
+                                code = value["code"].as_i64().map(|value| value as i32);
+                            }
+                            Some("error") => panic!("server sent an error: {value}"),
+                            other => panic!("unexpected server message {other:?}: {value}"),
+                        }
+                    }
+                    WsMessage::Close(_) => break,
+                    other => panic!("unexpected websocket message: {other:?}"),
+                }
+            }
+            (output, code)
+        });
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while received.load(Ordering::Relaxed) < 1024 * 1024 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("first tunnel produced output");
+
+        let mut second = env.connect(id, Some(&env.env.owner_key)).await;
+        let started = Instant::now();
+        start_exec(&mut second, &["sh", "-c", "printf pong"]).await;
+        let (output, code) =
+            tokio::time::timeout(Duration::from_secs(1), collect_exec(&mut second))
+                .await
+                .expect("second tunnel round trip within 1s");
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(output, b"pong");
+        assert_eq!(code, Some(0));
+
+        let (first_output, first_code) = tokio::time::timeout(Duration::from_secs(60), first_task)
+            .await
+            .expect("first tunnel completes")
+            .expect("first task does not panic");
+        assert_eq!(first_code, Some(0));
+        assert_eq!(first_output.len(), 64 * 1024 * 1024);
+        let pattern = b"0123456789abcdef\n";
+        for chunk in first_output.chunks(pattern.len()) {
+            assert_eq!(chunk, &pattern[..chunk.len()]);
+        }
+    }
+
+    #[tokio::test]
+    async fn client_that_stops_reading_closes_with_reason_and_bounded_buffer() {
+        let Some(env) =
+            TestNodeEnv::start_with_client_timeout(Some(Duration::from_millis(500))).await
+        else {
+            return;
+        };
+        let id = env.create_running_computer().await;
+        let mut client = env.connect(id, Some(&env.env.owner_key)).await;
+        start_exec(&mut client, &["sh", "-c", "head -c 67108864 /dev/zero"]).await;
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert!(
+            env.env.state.hub.buffered_tunnel_bytes() < 4 * 1024 * 1024,
+            "control plane buffered too much for a stalled client"
+        );
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let message = recv_error(&mut client).await;
+        assert_eq!(message, "client is not reading");
+        assert!(env.env.state.hub.buffered_tunnel_bytes() < 4 * 1024 * 1024);
     }
 }

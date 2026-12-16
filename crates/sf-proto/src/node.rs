@@ -245,6 +245,16 @@ pub enum ControlMessage {
         /// The tunnel.
         tunnel_id: u64,
     },
+    /// Cumulative bytes delivered to the API client for a tunnel. The node
+    /// uses this to stop reading from the guest while more than a window of
+    /// output is unacknowledged. A control plane that supports flow control
+    /// sends a zero-byte acknowledgement just before opening a tunnel.
+    TunnelAck {
+        /// The tunnel.
+        tunnel_id: u64,
+        /// Cumulative bytes delivered to the client since the tunnel opened.
+        acked_bytes: u64,
+    },
 }
 
 /// What a tunnel connects to inside a computer.

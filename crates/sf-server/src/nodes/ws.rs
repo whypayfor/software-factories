@@ -250,7 +250,8 @@ async fn handle_socket(socket: WebSocket, hub: NodeHub) {
                 }
             }
             Message::Binary(bytes) => {
-                hub.tunnel_binary(node_id, connection_id, bytes.as_ref());
+                hub.tunnel_binary(node_id, connection_id, bytes.as_ref())
+                    .await;
             }
             Message::Ping(_) | Message::Pong(_) => {}
             Message::Close(_) => break,

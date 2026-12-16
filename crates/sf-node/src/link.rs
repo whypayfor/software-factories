@@ -390,6 +390,12 @@ async fn run_connection(
                             ControlMessage::CloseTunnel { tunnel_id } => {
                                 tunnels.close(tunnel_id).await;
                             }
+                            ControlMessage::TunnelAck {
+                                tunnel_id,
+                                acked_bytes,
+                            } => {
+                                tunnels.ack(tunnel_id, acked_bytes);
+                            }
                             ControlMessage::EventsAck {
                                 session_id,
                                 local_seq,
@@ -1867,6 +1873,110 @@ mod tests {
             .expect("tunnel output timeout");
             assert_eq!(output_7, b"alpha\n");
             assert_eq!(output_8, b"bravo\n");
+            shutdown.cancel();
+            wait_run_ok(node).await;
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[tokio::test]
+    async fn tunnel_reading_pauses_above_window_and_resumes_on_ack() {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let backend = serving_backend();
+            let computer_id = create_running_computer(&backend).await;
+            let (server, mut control) = start_control_plane().await;
+            let (shutdown, node) = spawn_node(&server, backend, "tunnel-window");
+            assert!(matches!(
+                control.next_message().await,
+                NodeMessage::Hello { .. }
+            ));
+            control.send(ControlMessage::OpenTunnel {
+                tunnel_id: 20,
+                computer_id,
+                target: TunnelTarget::Exec {
+                    argv: vec!["sh".into(), "-c".into(), "head -c 4194304 /dev/zero".into()],
+                    cwd: None,
+                },
+            });
+            control.send(ControlMessage::TunnelAck {
+                tunnel_id: 20,
+                acked_bytes: 0,
+            });
+            let mut received: u64 = 0;
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while received < crate::tunnels::TUNNEL_WINDOW_BYTES {
+                    let (id, payload) = control.next_binary().await;
+                    assert_eq!(id, 20);
+                    received += payload.len() as u64;
+                }
+            })
+            .await
+            .expect("reaches the window");
+            loop {
+                match tokio::time::timeout(Duration::from_millis(300), control.binary.recv()).await
+                {
+                    Ok(Some(frame)) => {
+                        let (id_bytes, payload) =
+                            frame.split_at_checked(8).expect("tunnel frame has id");
+                        let mut id = [0u8; 8];
+                        id.copy_from_slice(id_bytes);
+                        assert_eq!(u64::from_be_bytes(id), 20);
+                        received += payload.len() as u64;
+                    }
+                    Ok(None) => panic!("binary channel closed"),
+                    Err(_) => break,
+                }
+            }
+            assert!(received >= crate::tunnels::TUNNEL_WINDOW_BYTES);
+            assert!(
+                received <= crate::tunnels::TUNNEL_WINDOW_BYTES + 64 * 1024,
+                "node sent {received} bytes without an acknowledgement"
+            );
+            control.send(ControlMessage::TunnelAck {
+                tunnel_id: 20,
+                acked_bytes: received,
+            });
+            let (id, payload) = tokio::time::timeout(Duration::from_secs(2), control.next_binary())
+                .await
+                .expect("resumes after acknowledgement");
+            assert_eq!(id, 20);
+            assert!(!payload.is_empty());
+            control.send(ControlMessage::CloseTunnel { tunnel_id: 20 });
+            shutdown.cancel();
+            wait_run_ok(node).await;
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[tokio::test]
+    async fn tunnel_without_acknowledgements_falls_back_without_flow_control() {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let backend = serving_backend();
+            let computer_id = create_running_computer(&backend).await;
+            let (server, mut control) = start_control_plane().await;
+            let (shutdown, node) = spawn_node(&server, backend, "tunnel-legacy");
+            assert!(matches!(
+                control.next_message().await,
+                NodeMessage::Hello { .. }
+            ));
+            control.send(ControlMessage::OpenTunnel {
+                tunnel_id: 21,
+                computer_id,
+                target: TunnelTarget::Exec {
+                    argv: vec!["sh".into(), "-c".into(), "head -c 2097152 /dev/zero".into()],
+                    cwd: None,
+                },
+            });
+            let mut received: u64 = 0;
+            while received < 2 * 1024 * 1024 {
+                let (id, payload) = control.next_binary().await;
+                assert_eq!(id, 21);
+                received += payload.len() as u64;
+            }
+            assert_eq!(received, 2 * 1024 * 1024);
+            control.send(ControlMessage::CloseTunnel { tunnel_id: 21 });
             shutdown.cancel();
             wait_run_ok(node).await;
         })
