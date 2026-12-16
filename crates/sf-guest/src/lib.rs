@@ -1,9 +1,14 @@
 //! Guest agent library: serves exec, terminals, files and TCP relays over the guest link.
 
 mod acp;
+mod children;
+/// Image configuration defaults and user resolution.
+pub mod config;
 mod exec;
 mod files;
 pub mod gateway_proxy;
+/// PID-1 setup shared by the development image and foreign OCI images.
+pub mod init;
 pub mod launch;
 mod server;
 pub mod sessions;
@@ -12,6 +17,8 @@ mod tcp;
 /// Build version reported by the guest agent.
 pub(crate) const VERSION: &str = env!("SF_BUILD_VERSION");
 
+pub use config::{ImageDefaults, RunUser};
+pub use init::setup_init;
 pub use launch::{AgentCommand, LaunchError, agent_command, rewrite_gateway_url};
 pub use server::{ServeError, serve};
 pub use sessions::{SessionHost, SessionHostOptions};

@@ -5,6 +5,8 @@ pub mod api;
 
 mod backend;
 mod disk;
+mod image;
 mod vm;
 
 pub use backend::{FirecrackerBackend, FirecrackerConfig};
+pub use image::ImageTools;

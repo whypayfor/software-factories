@@ -12,7 +12,7 @@ use tracing_subscriber::EnvFilter;
 #[derive(Debug, Parser)]
 struct Args {
     /// Listen address: `unix:<path>` or `vsock:<port>`.
-    #[arg(long)]
+    #[arg(long, default_value = "vsock:52")]
     listen: String,
     /// Local TCP address for the gateway proxy, for example `127.0.0.1:7080`.
     #[arg(long)]
@@ -20,6 +20,9 @@ struct Args {
     /// Local TCP address for the egress proxy, for example `127.0.0.1:3128`.
     #[arg(long)]
     egress_proxy: Option<SocketAddr>,
+    /// Run as PID 1: mount filesystems, configure loopback and reap zombies.
+    #[arg(long)]
+    init: bool,
 }
 
 #[tokio::main]
@@ -29,25 +32,56 @@ async fn main() -> Result<()> {
         .init();
 
     let args = Args::parse();
-    if let Some(address) = args.gateway_proxy {
+    let init = args.init || std::process::id() == 1;
+    let gateway_proxy = if init {
+        Some(
+            args.gateway_proxy.unwrap_or(
+                "127.0.0.1:7080"
+                    .parse()
+                    .context("invalid gateway address")?,
+            ),
+        )
+    } else {
+        args.gateway_proxy
+    };
+    let egress_proxy = if init {
+        Some(
+            args.egress_proxy
+                .unwrap_or("127.0.0.1:3128".parse().context("invalid egress address")?),
+        )
+    } else {
+        args.egress_proxy
+    };
+    if init {
+        sf_guest::setup_init().map_err(|message| anyhow::anyhow!(message))?;
+    }
+    if let Some(address) = gateway_proxy {
         tokio::spawn(async move {
             if let Err(error) = sf_guest::gateway_proxy::run(address, GATEWAY_VSOCK_PORT).await {
                 tracing::error!(error = %error, "gateway proxy failed");
             }
         });
     }
-    if let Some(address) = args.egress_proxy {
+    if let Some(address) = egress_proxy {
         tokio::spawn(async move {
             if let Err(error) = sf_guest::gateway_proxy::run(address, EGRESS_VSOCK_PORT).await {
                 tracing::error!(error = %error, "egress proxy failed");
             }
         });
     }
+    let defaults = match sf_guest::config::load_defaults(std::path::Path::new("/.sf/image.json")) {
+        Ok(defaults) => defaults,
+        Err(error) => {
+            tracing::warn!(error = %error, "failed to load image defaults");
+            sf_guest::ImageDefaults::default()
+        }
+    };
     let host = Arc::new(sf_guest::SessionHost::with_options(
         sf_guest::SessionHostOptions {
             agent_commands: BTreeMap::new(),
-            gateway_override: args.gateway_proxy.map(|address| address.to_string()),
-            egress_proxy: args.egress_proxy.map(|address| address.to_string()),
+            gateway_override: gateway_proxy.map(|address| address.to_string()),
+            egress_proxy: egress_proxy.map(|address| address.to_string()),
+            defaults,
         },
     ));
     if let Some(path) = args.listen.strip_prefix("unix:") {

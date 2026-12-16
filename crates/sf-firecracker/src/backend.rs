@@ -42,10 +42,13 @@ use tokio::{
 use crate::{
     api::{BootSource as ApiBootSource, Drive, FirecrackerApi, MachineConfig, Vsock},
     disk::{self, DiskResize},
+    image::{self, ImageCache, ImageTools},
     vm::{VmProcess, connect_guest_stream},
 };
 
 const BOOT_ARGS: &str = "console=ttyS0 reboot=k panic=1 pci=off init=/init root=/dev/vda rw quiet";
+const OCI_BOOT_ARGS: &str =
+    "console=ttyS0 reboot=k panic=1 pci=off root=/dev/vda rw quiet init=/.sf/sf-guest";
 const API_WAIT: Duration = Duration::from_secs(5);
 const API_POLL: Duration = Duration::from_millis(20);
 const GUEST_WAIT: Duration = Duration::from_secs(10);
@@ -81,6 +84,8 @@ pub struct FirecrackerBackend {
 struct Inner {
     capabilities: BackendCapabilities,
     config: FirecrackerConfig,
+    image_tools: ImageTools,
+    images: ImageCache,
     event_tx: mpsc::UnboundedSender<BackendEvent>,
     dial_tx: mpsc::UnboundedSender<GuestDial>,
     state: Mutex<State>,
@@ -186,6 +191,14 @@ impl StartFailure {
 impl FirecrackerBackend {
     /// Creates a backend after checking its configured paths exist.
     pub fn new(config: FirecrackerConfig) -> Result<Self, BackendError> {
+        Self::new_with_oci(config, ImageTools::default())
+    }
+
+    /// Creates a backend with explicit tools for booting OCI images.
+    pub fn new_with_oci(
+        config: FirecrackerConfig,
+        image_tools: ImageTools,
+    ) -> Result<Self, BackendError> {
         for (label, path) in [
             ("firecracker binary", &config.firecracker_bin),
             ("kernel", &config.kernel_path),
@@ -202,6 +215,7 @@ impl FirecrackerBackend {
             ))
         })?;
         let recovered = recover_leftovers(&config.state_dir)?;
+        let images = ImageCache::new(&config.state_dir);
         let arch = if cfg!(target_arch = "x86_64") {
             Arch::X86_64
         } else {
@@ -223,6 +237,8 @@ impl FirecrackerBackend {
             inner: Arc::new(Inner {
                 capabilities,
                 config,
+                image_tools,
+                images,
                 event_tx,
                 dial_tx,
                 state: Mutex::new(State {
@@ -326,8 +342,9 @@ impl FirecrackerBackend {
         self.spawn_watcher(id, &process);
         tracing::info!(computer_id = %id, pid = process.pid(), "starting firecracker");
 
+        let boot_args = boot_args_for(&spec);
         let boot = self
-            .boot_vm(&process, &spec, &api_sock, &vsock_sock, &disk)
+            .boot_vm(&process, &spec, &api_sock, &vsock_sock, &disk, &boot_args)
             .await;
         match boot {
             Ok(()) => {
@@ -386,6 +403,7 @@ impl FirecrackerBackend {
         api_sock: &Path,
         vsock_sock: &Path,
         disk: &Path,
+        boot_args: &str,
     ) -> Result<(), StartFailure> {
         let api = FirecrackerApi::new(api_sock);
         let deadline = Instant::now() + API_WAIT;
@@ -419,7 +437,7 @@ impl FirecrackerBackend {
         .map_err(|error| StartFailure::Other(format!("put machine config failed: {error}")))?;
         api.put_boot_source(&ApiBootSource {
             kernel_image_path: self.inner.config.kernel_path.to_string_lossy().into_owned(),
-            boot_args: Some(BOOT_ARGS.to_owned()),
+            boot_args: Some(boot_args.to_owned()),
             initrd_path: None,
         })
         .await
@@ -561,10 +579,7 @@ impl ComputeBackend for FirecrackerBackend {
         &self.inner.capabilities
     }
 
-    /// Creates a computer directory and copies the configured base rootfs.
-    ///
-    /// `BootSource::Oci` image references are ignored for now: every computer
-    /// boots the configured base rootfs.
+    /// Creates a computer directory and copies the configured base rootfs or OCI image.
     async fn create(&self, id: ComputerId, spec: ComputerSpec) -> BackendResult<()> {
         if let BootSource::Snapshot { .. } = &spec.boot {
             return Err(BackendError::Unsupported("boot from snapshot"));
@@ -595,20 +610,55 @@ impl ComputeBackend for FirecrackerBackend {
                     dir.display()
                 ))
             })?;
-            let base_bytes = tokio::fs::metadata(&self.inner.config.rootfs_path)
-                .await
-                .map_err(|error| {
-                    other(format!(
-                        "failed to read base rootfs metadata {}: {error}",
-                        self.inner.config.rootfs_path.display()
-                    ))
-                })?
-                .len();
-            let plan = disk::plan_resize(base_bytes, spec.resources.disk_gib).map_err(other)?;
+            let (base_path, base_bytes, image_digest) = match &spec.boot {
+                BootSource::Oci { reference, digest }
+                    if !image::is_dev_reference(reference) =>
+                {
+                    let prepared = self
+                        .inner
+                        .images
+                        .prepare(reference, digest, &self.inner.image_tools)
+                        .await
+                        .map_err(|error| {
+                            other(format!("failed to boot oci image {reference}: {error}"))
+                        })?;
+                    let bytes = tokio::fs::metadata(&prepared.path)
+                        .await
+                        .map_err(|error| {
+                            other(format!(
+                                "failed to read cached image metadata {}: {error}",
+                                prepared.path.display()
+                            ))
+                        })?
+                        .len();
+                    (prepared.path, bytes, Some(prepared.digest))
+                }
+                _ => {
+                    let bytes = tokio::fs::metadata(&self.inner.config.rootfs_path)
+                        .await
+                        .map_err(|error| {
+                            other(format!(
+                                "failed to read base rootfs metadata {}: {error}",
+                                self.inner.config.rootfs_path.display()
+                            ))
+                        })?
+                        .len();
+                    (self.inner.config.rootfs_path.clone(), bytes, None)
+                }
+            };
+            let plan = disk::plan_resize(base_bytes, spec.resources.disk_gib).map_err(|error| {
+                match &image_digest {
+                    Some(digest) => other(format!(
+                        "oci image {digest} does not fit on a {} GiB disk: {error}",
+                        spec.resources.disk_gib
+                    )),
+                    None => other(error),
+                }
+            })?;
             let disk = dir.join("disk.ext4");
             let status = tokio::process::Command::new("cp")
                 .arg("--reflink=auto")
-                .arg(&self.inner.config.rootfs_path)
+                .arg(&base_path)
                 .arg(&disk)
                 .status()
                 .await
@@ -626,6 +676,9 @@ impl ComputeBackend for FirecrackerBackend {
                 .await
                 .map_err(other)?;
             }
+            if let Some(digest) = &image_digest {
+                tracing::info!(computer_id = %id, digest = %digest, "created computer from oci image");
+            }
             Ok(())
         }
         .await;
@@ -639,7 +692,13 @@ impl ComputeBackend for FirecrackerBackend {
             }
             Err(error) => {
                 let _ = tokio::fs::remove_dir_all(&dir).await;
-                self.lock().computers.remove(&id);
+                let reason = error.to_string();
+                let mut state = self.lock();
+                if let Some(entry) = state.computers.get_mut(&id) {
+                    entry.state = ComputerState::Failed { reason };
+                    entry.process = None;
+                    entry.listeners.clear();
+                }
                 Err(error)
             }
         }
@@ -923,6 +982,9 @@ fn recover_leftovers(state_dir: &Path) -> Result<Vec<ComputerId>, BackendError> 
             tracing::warn!(path = %path.display(), "skipping leftover state with a non-utf8 name");
             continue;
         };
+        if name == "images" {
+            continue;
+        }
         let Ok(id) = name.parse::<ComputerId>() else {
             tracing::warn!(path = %path.display(), "skipping leftover state with an unknown name");
             continue;
@@ -990,6 +1052,15 @@ fn find_processes_using(needle: &[u8]) -> Vec<i32> {
         }
     }
     pids
+}
+
+fn boot_args_for(spec: &ComputerSpec) -> String {
+    match &spec.boot {
+        BootSource::Oci { reference, .. } if !image::is_dev_reference(reference) => {
+            OCI_BOOT_ARGS.to_owned()
+        }
+        _ => BOOT_ARGS.to_owned(),
+    }
 }
 
 fn other(message: impl Into<String>) -> BackendError {

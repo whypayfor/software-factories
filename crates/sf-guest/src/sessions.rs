@@ -18,6 +18,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::{
     acp::{AcpClient, AcpConnection, AcpError, AgentIncoming},
+    config::{ImageDefaults, RunUser},
     launch::{agent_command, rewrite_gateway_url},
     server::{Outbox, WeakOutbox},
 };
@@ -61,6 +62,8 @@ pub struct SessionHostOptions {
     /// Address of a local egress proxy; when set, every process the guest
     /// starts gets proxy environment variables pointing at it.
     pub egress_proxy: Option<String>,
+    /// Defaults loaded from the booted image's configuration.
+    pub defaults: ImageDefaults,
 }
 
 /// Owns running sessions and their agents, shared by every guest connection.
@@ -71,6 +74,7 @@ pub struct SessionHost {
     agent_commands: Arc<BTreeMap<String, Vec<String>>>,
     gateway_override: Option<String>,
     egress_proxy: Option<String>,
+    defaults: ImageDefaults,
 }
 
 struct HostInner {
@@ -177,6 +181,7 @@ impl SessionHost {
             agent_commands,
             gateway_override: None,
             egress_proxy: None,
+            defaults: ImageDefaults::default(),
         })
     }
 
@@ -190,7 +195,19 @@ impl SessionHost {
             agent_commands: Arc::new(options.agent_commands),
             gateway_override: options.gateway_override,
             egress_proxy: options.egress_proxy,
+            defaults: options.defaults,
         }
+    }
+
+    pub(crate) fn prepare_exec(
+        &self,
+        mut env: BTreeMap<String, String>,
+        cwd: Option<String>,
+    ) -> (BTreeMap<String, String>, Option<String>, Option<RunUser>) {
+        self.apply_egress_proxy_env(&mut env);
+        self.defaults.fill_env(&mut env);
+        let cwd = cwd.or_else(|| self.defaults.working_dir.clone());
+        (env, cwd, self.defaults.user)
     }
 
     /// Adds the egress proxy environment variables to `env` for names not
@@ -302,8 +319,17 @@ impl SessionHost {
             command.args = args.to_vec();
         }
         self.apply_egress_proxy_env(&mut command.env);
-        let connection =
-            AcpConnection::spawn(&command, &request.cwd).map_err(|error| error.to_string())?;
+        self.defaults.fill_env(&mut command.env);
+        let cwd = if request.cwd.is_empty() {
+            self.defaults
+                .working_dir
+                .clone()
+                .unwrap_or_else(|| request.cwd.clone())
+        } else {
+            request.cwd.clone()
+        };
+        let connection = AcpConnection::spawn(&command, &cwd, self.defaults.user)
+            .map_err(|error| error.to_string())?;
         let client = connection.client();
         let initialized = client
             .request("initialize", initialize_params())
@@ -313,7 +339,7 @@ impl SessionHost {
             return Err("agent does not support acp protocol version 1".to_string());
         }
         let created = client
-            .request("session/new", json!({"cwd": request.cwd, "mcpServers": []}))
+            .request("session/new", json!({"cwd": cwd, "mcpServers": []}))
             .await
             .map_err(|error| error.to_string())?;
         let acp_session_id = created

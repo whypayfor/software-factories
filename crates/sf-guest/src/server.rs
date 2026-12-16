@@ -258,14 +258,14 @@ async fn handle_request(
         GuestRequest::Exec {
             stream_id,
             argv,
-            mut env,
+            env,
             cwd,
             pty,
         } => {
             if stream_id % 2 != 0 {
                 return send_stream_error(outbox, stream_id, "stream id must be even").await;
             }
-            host.apply_egress_proxy_env(&mut env);
+            let (env, cwd, user) = host.prepare_exec(env, cwd);
             let is_pty = pty.is_some();
             let secondary = if is_pty { None } else { Some(stream_id + 1) };
             if let Err(message) = streams.reserve(stream_id, secondary) {
@@ -277,6 +277,7 @@ async fn handle_request(
                 argv,
                 env,
                 cwd,
+                user,
                 pty,
                 input_rx,
                 outbox: outbox.clone(),
@@ -785,6 +786,7 @@ mod tests {
                 agent_commands: BTreeMap::new(),
                 gateway_override: None,
                 egress_proxy: Some("127.0.0.1:3128".to_string()),
+                defaults: Default::default(),
             }));
             let (mut node, server) = start_guest_with_host(host);
             node.send(&exec_request(2, &["sh", "-c", PRINT_PROXY_ENV]))
@@ -820,6 +822,7 @@ mod tests {
                 agent_commands: BTreeMap::new(),
                 gateway_override: None,
                 egress_proxy: Some("127.0.0.1:3128".to_string()),
+                defaults: Default::default(),
             }));
             let (mut node, server) = start_guest_with_host(host);
             let mut env = BTreeMap::new();

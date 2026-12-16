@@ -22,8 +22,16 @@ if [ ! -f "$out/vmlinux" ]; then
 fi
 
 echo "building sf-guest"
-cargo build --quiet --release -p sf-guest --manifest-path "$root/Cargo.toml"
+if [ -z "${SF_STATIC_GLIBC:-}" ]; then
+  echo "build-guest-image: SF_STATIC_GLIBC is not set; run inside nix develop" >&2
+  exit 1
+fi
+cargo rustc --quiet --release -p sf-guest --bin sf-guest --manifest-path "$root/Cargo.toml" -- \
+  -C target-feature=+crt-static -C relocation-model=static \
+  -C link-arg=-L"$SF_STATIC_GLIBC/lib" -C link-arg=-static -C link-arg=-no-pie \
+  -A linker_messages
 guest_bin="$root/target/release/sf-guest"
+install -m 0755 "$guest_bin" "$out/sf-guest"
 
 nixpkgs_rev="$(
   nix eval --impure --raw --expr \
@@ -134,13 +142,6 @@ if [ -n "$opencode_bin" ]; then
   ln -s "$opencode_bin" "$stage/usr/bin/opencode"
 fi
 
-ldd "$guest_bin" | grep -o '/nix/store/[^ ]*' | sort -u | while read -r lib; do
-  real="$(readlink -f "$lib")"
-  mkdir -p "$stage$(dirname "$real")" "$stage$(dirname "$lib")"
-  [ -e "$stage$real" ] || install -m 0755 "$real" "$stage$real"
-  [ "$lib" = "$real" ] || [ -e "$stage$lib" ] || ln -s "$real" "$stage$lib"
-done
-
 if [ -n "${tool_path[coreutils]:-}" ]; then
   ln -s "${tool_path[coreutils]}/bin/env" "$stage/usr/bin/env"
 else
@@ -178,19 +179,9 @@ export NIX_SSL_CERT_FILE=$cacert_bundle
 export GIT_SSL_CAINFO=$cacert_bundle
 export LANG=C.UTF-8
 export TERM=xterm-256color
-mount -t proc proc /proc
-mount -t sysfs sysfs /sys
-mount -t devtmpfs devtmpfs /dev 2>/dev/null
-mkdir -p /dev/pts /dev/shm
-mount -t devpts devpts /dev/pts
-mount -t tmpfs tmpfs /tmp
-chmod 1777 /tmp
-mount -t tmpfs tmpfs /run
-hostname computer
-ip link set lo up
 cd /workspace
 echo "sf: starting guest agent"
-exec /usr/bin/sf-guest --listen vsock:52 --gateway-proxy 127.0.0.1:7080 --egress-proxy 127.0.0.1:3128
+exec /usr/bin/sf-guest --init --listen vsock:52 --gateway-proxy 127.0.0.1:7080 --egress-proxy 127.0.0.1:3128
 INIT
 chmod 0755 "$stage/init"
 

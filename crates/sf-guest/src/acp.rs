@@ -17,6 +17,8 @@ use tokio::{
     task::JoinHandle,
 };
 
+use crate::children::TrackedChild;
+use crate::config::RunUser;
 use crate::launch::AgentCommand;
 
 const OUTGOING_CAPACITY: usize = 64;
@@ -94,7 +96,11 @@ pub(crate) struct AcpConnection {
 
 impl AcpConnection {
     /// Spawns an agent process in `cwd` with piped standard streams.
-    pub(crate) fn spawn(command: &AgentCommand, cwd: &str) -> Result<Self, AcpError> {
+    pub(crate) fn spawn(
+        command: &AgentCommand,
+        cwd: &str,
+        user: Option<RunUser>,
+    ) -> Result<Self, AcpError> {
         let mut cmd = Command::new(&command.program);
         cmd.args(&command.args)
             .envs(&command.env)
@@ -103,11 +109,15 @@ impl AcpConnection {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        if let Some(user) = user {
+            cmd.uid(user.uid).gid(user.gid);
+        }
         let mut child = cmd.spawn().map_err(|source| AcpError::Spawn {
             program: command.program.clone(),
             source,
         })?;
         let pid = child.id();
+        let tracked = pid.map(TrackedChild::new);
         let stdin = child.stdin.take().ok_or(AcpError::MissingStdio)?;
         let stdout = child.stdout.take().ok_or(AcpError::MissingStdio)?;
         let stderr = child.stderr.take().ok_or(AcpError::MissingStdio)?;
@@ -144,6 +154,7 @@ impl AcpConnection {
         let pending_reader = Arc::clone(&pending);
         let (events_tx, events_rx) = mpsc::channel::<AgentIncoming>(INCOMING_CAPACITY);
         let reader = tokio::spawn(async move {
+            let _tracked = tracked;
             let mut reader = BufReader::new(stdout);
             let mut line = String::new();
             loop {
@@ -386,7 +397,8 @@ mod tests {
                 args: vec!["acp".to_string()],
                 env: BTreeMap::new(),
             };
-            let connection = AcpConnection::spawn(&command, "/tmp").expect("spawn opencode acp");
+            let connection =
+                AcpConnection::spawn(&command, "/tmp", None).expect("spawn opencode acp");
             let client = connection.client();
             let initialized = client
                 .request(
