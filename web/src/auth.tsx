@@ -38,6 +38,39 @@ function browserStorage(): CredentialStorage | null {
   }
 }
 
+function tryStoreApiKey(storage: CredentialStorage, key: string): void {
+  try {
+    storeApiKey(storage, key)
+  } catch {
+    return
+  }
+}
+
+function tryStoreLoginToken(
+  storage: CredentialStorage,
+  token: string,
+  name: string,
+): void {
+  try {
+    storeLoginToken(storage, token, name)
+  } catch {
+    return
+  }
+}
+
+function tryClearCredentials(storage: CredentialStorage): void {
+  try {
+    clearCredentials(storage)
+  } catch {
+    return
+  }
+}
+
+/**
+ * Provides authentication state. Storage can be unavailable in private modes,
+ * so credentials stay in memory when storing or clearing them fails. Signing
+ * out still clears local credentials if token revocation fails.
+ */
 export function AuthProvider({ children }: { children: ReactNode }) {
   const queryClient = useQueryClient()
   const [credential, setCredential] = useState<StoredCredential | null>(() => {
@@ -54,11 +87,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       const trimmed = key.trim()
       const storage = browserStorage()
       if (storage) {
-        try {
-          storeApiKey(storage, trimmed)
-        } catch {
-          // Storage can be unavailable in private modes; keep the key in memory.
-        }
+        tryStoreApiKey(storage, trimmed)
       }
       queryClient.clear()
       setCredential({
@@ -74,11 +103,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     (token: string, name: string) => {
       const storage = browserStorage()
       if (storage) {
-        try {
-          storeLoginToken(storage, token, name)
-        } catch {
-          // Storage can be unavailable in private modes; keep the token in memory.
-        }
+        tryStoreLoginToken(storage, token, name)
       }
       queryClient.clear()
       setCredential({ kind: 'loginToken', value: token })
@@ -89,19 +114,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const signOut = useCallback(async () => {
     if (credential?.kind === 'loginToken') {
-      try {
-        await logout(credential.value)
-      } catch {
-        // Signing out must still clear local credentials if revocation fails.
-      }
+      await logout(credential.value).catch(() => undefined)
     }
     const storage = browserStorage()
     if (storage) {
-      try {
-        clearCredentials(storage)
-      } catch {
-        // Ignore storage failures while signing out.
-      }
+      tryClearCredentials(storage)
     }
     queryClient.clear()
     setCredential(null)

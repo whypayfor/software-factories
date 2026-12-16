@@ -1,8 +1,4 @@
 #!/usr/bin/env bash
-# Builds the release binaries with the web UI embedded:
-#   target/release/sf
-#   target/release/sf-node
-# Run inside `nix develop` (needs pnpm, node and cargo).
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"

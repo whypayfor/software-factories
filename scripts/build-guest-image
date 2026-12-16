@@ -1,18 +1,4 @@
 #!/usr/bin/env bash
-# Builds a development guest image for the Firecracker backend:
-#   .sf/guest/vmlinux      guest kernel (Firecracker's CI kernel, x86_64)
-#   .sf/guest/rootfs.ext4  root filesystem: static busybox, sf-guest as init,
-#                          the development toolchain, and the OpenCode agent
-#                          with their Nix closures
-#
-# This is a development image, not the product's default environment: it has
-# no package manager and no network interface. Agents reach the inference
-# gateway through sf-guest's local proxy. Run inside `nix develop` (needs
-# mkfs.ext4, cargo, nix).
-#
-# OpenCode is taken from `opencode` on PATH when it lives in the Nix store,
-# otherwise from nixpkgs. Set SF_GUEST_OPENCODE=none to leave it out.
-# Set SF_GUEST_TOOLS=none to leave out the development toolchain.
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
@@ -128,7 +114,6 @@ if [ "${SF_GUEST_TOOLS:-auto}" != "none" ]; then
   cacert_bundle="${tool_path[cacert]}/etc/ssl/certs/ca-bundle.crt"
 fi
 
-# The agent. Copy its whole Nix closure to the same store paths.
 opencode_bin=""
 case "${SF_GUEST_OPENCODE:-auto}" in
   none) ;;
@@ -149,8 +134,6 @@ if [ -n "$opencode_bin" ]; then
   ln -s "$opencode_bin" "$stage/usr/bin/opencode"
 fi
 
-# sf-guest is dynamically linked against libraries in the Nix store; copy each
-# one to the same path inside the image.
 ldd "$guest_bin" | grep -o '/nix/store/[^ ]*' | sort -u | while read -r lib; do
   real="$(readlink -f "$lib")"
   mkdir -p "$stage$(dirname "$real")" "$stage$(dirname "$lib")"

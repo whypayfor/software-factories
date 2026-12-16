@@ -1,12 +1,4 @@
 #!/usr/bin/env bash
-# Starts and stops the real stack used by the Playwright end-to-end tests.
-#
-# Usage:
-#   web/e2e/stack.sh start   # starts fake provider, server and node; writes stack.env
-#   web/e2e/stack.sh stop    # stops only the pids this script started and drops the db
-#
-# All state lives under /tmp/sfn-e2e. Postgres must already be running on
-# /tmp/sf-pg; this script never starts, stops or resets it.
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -49,7 +41,6 @@ stop_stack() {
     rm -f "$pid_file"
   fi
   if [ -f "$env_file" ]; then
-    # shellcheck disable=SC1090
     source "$env_file"
     if [ -n "${SF_E2E_DB:-}" ]; then
       dropdb -h /tmp/sf-pg --if-exists --force "$SF_E2E_DB" >/dev/null 2>&1 || true

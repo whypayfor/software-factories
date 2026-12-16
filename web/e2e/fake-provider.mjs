@@ -1,26 +1,15 @@
-// Fake OpenAI Chat Completions provider for end-to-end tests.
-//
-// It speaks the streaming chat completions format the gateway forwards to,
-// never calls a real model and never uses a real API key. Behaviour is chosen
-// from the latest user prompt:
-//   - a prompt containing "run-shell" makes it request a shell tool call on
-//     the first model call, then answer once a tool result is present;
-//   - any other prompt gets a plain text answer.
-//
-// Requests are appended as JSON lines to FAKE_PROVIDER_LOG when it is set.
-
 import http from 'node:http'
 import { appendFileSync } from 'node:fs'
 
 const port = Number(process.env.FAKE_PROVIDER_PORT ?? '0')
 const logPath = process.env.FAKE_PROVIDER_LOG
 
-function log(entry) {
+function logDiagnostic(entry) {
   if (!logPath) return
   try {
     appendFileSync(logPath, `${JSON.stringify(entry)}\n`)
   } catch {
-    // Logging is diagnostic only.
+    return
   }
 }
 
@@ -211,7 +200,7 @@ const server = http.createServer((req, res) => {
       res.end(JSON.stringify({ error: { message: 'invalid json' } }))
       return
     }
-    log({ path: req.url, headers: req.headers, body })
+    logDiagnostic({ path: req.url, headers: req.headers, body })
     const messages = Array.isArray(body.messages) ? body.messages : []
     const prompt = lastUserText(messages)
     const titleRequest = isTitleRequest(messages)

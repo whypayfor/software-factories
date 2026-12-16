@@ -202,6 +202,8 @@ enum ConnectionEnd {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Runs the link connection; received commands run detached so they survive a
+/// dropped connection and a retry after reconnect finds their outcome.
 async fn run_connection(
     websocket: NodeWebSocket,
     config: &LinkConfig,
@@ -333,9 +335,6 @@ async fn run_connection(
                                 let backend = Arc::clone(backend);
                                 let dispatcher = Arc::clone(dispatcher);
                                 let out_tx = out_tx.clone();
-                                // Detached on purpose: a command keeps running if the
-                                // connection drops, so a retry after reconnect finds its
-                                // outcome instead of a half-applied operation.
                                 tokio::spawn(async move {
                                     let outcome = dispatcher.handle(command_id, command.clone()).await;
                                     if out_tx

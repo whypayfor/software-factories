@@ -154,7 +154,7 @@ mod tests {
     use crate::http::test_support::{RouteEnv, send_json, test_env};
 
     const PASSWORD: &str = "correct-horse-battery";
-    // Argon2id PHC string for PASSWORD with low test cost (m=8,t=1,p=1).
+    /// Argon2id PHC string for `PASSWORD` with low test cost (m=8, t=1, p=1).
     const LOW_COST_HASH: &str = "$argon2id$v=19$m=8,t=1,p=1$36ItautKwq+f1EWbZYUyVg$9Q59iKd0eL/ClJ6qRO7jz2vHnNC3oS5pUquI5AyRU5Q";
 
     async fn set_test_password(env: &RouteEnv, email: &str) {

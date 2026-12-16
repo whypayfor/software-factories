@@ -59,14 +59,10 @@ export function useSessionStream({
         }
         if (!response.ok) {
           let message = `stream request failed with status ${response.status}`
-          try {
-            const body = (await response.json()) as {
-              error?: { message?: string }
-            }
-            if (body.error?.message) message = body.error.message
-          } catch {
-            // Keep the status-based message.
-          }
+          const body = (await response.json().catch(() => null)) as {
+            error?: { message?: string }
+          } | null
+          if (body?.error?.message) message = body.error.message
           throw new Error(message)
         }
         if (!response.body) {

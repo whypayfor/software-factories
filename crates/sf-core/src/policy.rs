@@ -87,6 +87,7 @@ fn min_opt<T: Ord>(a: Option<T>, b: Option<T>) -> Option<T> {
     }
 }
 
+/// Narrows two egress policies: both allowlists intersect, and a single allowlist wins.
 fn narrow_egress(parent: EgressPolicy, child: EgressPolicy) -> EgressPolicy {
     let mut deny_hosts = parent.deny_hosts;
     for host in child.deny_hosts {
@@ -95,7 +96,6 @@ fn narrow_egress(parent: EgressPolicy, child: EgressPolicy) -> EgressPolicy {
         }
     }
     match (parent.default, child.default) {
-        // Both allowlists: only hosts on both survive.
         (EgressDefault::Deny, EgressDefault::Deny) => EgressPolicy {
             default: EgressDefault::Deny,
             allow_hosts: parent
@@ -105,7 +105,6 @@ fn narrow_egress(parent: EgressPolicy, child: EgressPolicy) -> EgressPolicy {
                 .collect(),
             deny_hosts,
         },
-        // Exactly one side is an allowlist: it wins.
         (EgressDefault::Deny, EgressDefault::Allow) => EgressPolicy {
             default: EgressDefault::Deny,
             allow_hosts: parent.allow_hosts,

@@ -10,7 +10,6 @@ license = "Apache-2.0"
 repository = "https://github.com/whypayfor/software-factories"
 publish = false
 
-# Every dependency version lives here; crates use `dep.workspace = true`.
 [workspace.dependencies]
 sf-core = { path = "crates/sf-core" }
 sf-proto = { path = "crates/sf-proto" }

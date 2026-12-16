@@ -44,7 +44,8 @@ pub enum GuestUpdate {
         /// The events.
         events: Vec<NewSessionEvent>,
     },
-    /// A live-only event from a session's agent, unsequenced.
+    /// A live-only event from a session's agent, unsequenced; it may be dropped
+    /// rather than block the link.
     SessionLive {
         /// The session.
         session_id: SessionId,
@@ -661,7 +662,6 @@ async fn reader_task(inner: Arc<LinkInner>, mut stream: NodeStream) {
                     }
                 }
                 GuestResponse::SessionLive { session_id, event } => {
-                    // Live events may be dropped: never block the link on them.
                     let _ = inner
                         .updates
                         .try_send(GuestUpdate::SessionLive { session_id, event });

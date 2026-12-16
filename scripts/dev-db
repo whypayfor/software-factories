@@ -1,10 +1,4 @@
 #!/usr/bin/env bash
-# Starts a throwaway Postgres for local development and tests.
-# The socket is in /tmp/sf-pg (no TCP port is opened). Data lives outside the
-# repository, in $SF_DEV_PG_DATA (default ~/.local/state/sf-dev-pg), so every
-# checkout and worktree shares one server and removing a worktree cannot take
-# the database with it.
-# Usage: scripts/dev-db [start|stop|reset]
 set -euo pipefail
 
 data="${SF_DEV_PG_DATA:-${XDG_STATE_HOME:-$HOME/.local/state}/sf-dev-pg}"

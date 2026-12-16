@@ -273,9 +273,10 @@ impl Dispatcher {
     }
 
     /// Handles one command, returning the cached outcome when `command_id` repeats.
+    ///
+    /// Commands for one computer run one at a time. A retry of a command that is
+    /// still running waits here, then finds the cached outcome.
     pub async fn handle(&self, command_id: u64, command: Command) -> CommandOutcome {
-        // Commands for one computer run one at a time. A retry of a command
-        // that is still running waits here, then finds the cached outcome.
         let lock = command_computer_id(&command).map(|id| self.computer_lock(id));
         let _guard = match &lock {
             Some(lock) => Some(lock.lock().await),
@@ -617,6 +618,7 @@ mod tests {
         }
     }
 
+    /// A second run of the same create would fail with `InvalidState`.
     #[tokio::test]
     async fn concurrent_retry_of_a_command_runs_it_once() {
         let backend = backend();
@@ -632,7 +634,6 @@ mod tests {
             dispatcher.handle(7, command),
         );
 
-        // A second run of the same create would fail with `InvalidState`.
         assert_eq!(first, CommandOutcome::Ok);
         assert_eq!(second, CommandOutcome::Ok);
     }

@@ -2145,6 +2145,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "sf-lint"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+]
+
+[[package]]
 name = "sf-node"
 version = "0.0.0"
 dependencies = [

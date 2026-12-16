@@ -52,6 +52,17 @@ const WAIT_TIMEOUT: Duration = Duration::from_secs(10);
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
 const TEST_TIMEOUT: Duration = Duration::from_secs(90);
 
+/// Busybox `wget` ignores `NO_PROXY`; the gateway listener is local, so `-Y off` disables the proxy.
+const WGET_LOCAL_GATEWAY_HEALTHZ: [&str; 7] = [
+    "wget",
+    "-Y",
+    "off",
+    "-q",
+    "-O",
+    "-",
+    "http://127.0.0.1:7080/healthz",
+];
+
 struct TempState {
     path: PathBuf,
 }
@@ -742,6 +753,7 @@ async fn exec_tunnel_returns_output_and_exit_code_through_microvm() {
     .expect("test timed out");
 }
 
+/// Checks the terminal runs a shell, then drains output already in flight before closing.
 #[tokio::test]
 async fn terminal_tunnel_runs_shell_and_close_stops_output() {
     let Some(harness) = firecracker_harness() else {
@@ -778,7 +790,6 @@ async fn terminal_tunnel_runs_shell_and_close_stops_output() {
             output.extend_from_slice(&payload);
         }
 
-        // Drain output that was already in flight before closing the tunnel.
         loop {
             match tokio::time::timeout(Duration::from_millis(200), control.binary.recv()).await {
                 Ok(Some(frame)) => {
@@ -925,16 +936,7 @@ async fn gateway_relay_reaches_control_plane_from_microvm() {
             &mut control,
             10,
             computer_id,
-            &[
-                "wget",
-                // busybox wget ignores NO_PROXY; the gateway listener is local.
-                "-Y",
-                "off",
-                "-q",
-                "-O",
-                "-",
-                "http://127.0.0.1:7080/healthz",
-            ],
+            &WGET_LOCAL_GATEWAY_HEALTHZ,
         )
         .await;
         assert_eq!(code, 0);
@@ -944,16 +946,7 @@ async fn gateway_relay_reaches_control_plane_from_microvm() {
             &mut control,
             11,
             computer_id,
-            &[
-                "wget",
-                // busybox wget ignores NO_PROXY; the gateway listener is local.
-                "-Y",
-                "off",
-                "-q",
-                "-O",
-                "-",
-                "http://127.0.0.1:7080/healthz",
-            ],
+            &WGET_LOCAL_GATEWAY_HEALTHZ,
         )
         .await;
         assert_eq!(code, 0);

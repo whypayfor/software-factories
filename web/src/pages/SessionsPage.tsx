@@ -33,6 +33,14 @@ function readStoredModel(): string {
   }
 }
 
+function tryPersistModelPreference(model: string): void {
+  try {
+    window.localStorage.setItem(MODEL_STORAGE_KEY, model)
+  } catch {
+    return
+  }
+}
+
 export function SessionsPage() {
   const params = useParams({ strict: false }) as { slug?: string }
   const slug = params.slug ?? ''
@@ -86,11 +94,7 @@ export function SessionsPage() {
       return
     }
     setFormError(null)
-    try {
-      window.localStorage.setItem(MODEL_STORAGE_KEY, trimmedModel)
-    } catch {
-      // Ignore storage failures.
-    }
+    tryPersistModelPreference(trimmedModel)
     const body: CreateSessionRequest = { model: trimmedModel }
     const trimmedPrompt = prompt.trim()
     if (trimmedPrompt) body.prompt = trimmedPrompt
