@@ -1857,7 +1857,7 @@ mod tests {
             }
             AuditAction::NodeComputersReconciled => {
                 control_events(env)
-                    .reconcile_node(env.real_node_id, Vec::new())
+                    .reconcile_node(env.real_node_id, Vec::new(), &[])
                     .await;
                 (
                     db,

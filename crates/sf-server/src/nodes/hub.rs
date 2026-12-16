@@ -56,8 +56,24 @@ pub trait NodeEvents: Send + Sync + 'static {
     /// A node's link closed.
     async fn node_offline(&self, node: NodeId);
 
+    /// Lists the computers recorded as live on a node, read before the node
+    /// counts as connected.
+    async fn computers_expected_on(&self, _node: NodeId) -> Vec<ComputerId> {
+        Vec::new()
+    }
+
     /// A node connected and reported the computers it currently holds.
-    async fn reconcile_node(&self, _node: NodeId, _computers: Vec<ComputerReport>) {}
+    ///
+    /// Only computers in `expected`, recorded before the node connected, may
+    /// be marked lost; one placed on the node after it connected is not in
+    /// the report and must be left alone.
+    async fn reconcile_node(
+        &self,
+        _node: NodeId,
+        _computers: Vec<ComputerReport>,
+        _expected: Vec<ComputerId>,
+    ) {
+    }
 
     /// A node registered for the first time by redeeming a join token.
     async fn node_registered(&self, _node: NodeId, _pool: PoolId, _agent_version: &str) {}
