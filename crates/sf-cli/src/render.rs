@@ -27,6 +27,7 @@ pub struct Renderer {
     verbose: bool,
     text_delta_seen: bool,
     thought_delta_seen: bool,
+    thought_line_open: bool,
     tool_statuses: HashMap<String, ToolStatus>,
     at_line_start: bool,
     total_cost_micros: u64,
@@ -43,8 +44,10 @@ impl Renderer {
     /// Creates a renderer that dims thoughts when `color` is true.
     ///
     /// When `verbose` is false, `model.usage` events update the running total
-    /// but print nothing; use [`Renderer::write_cost_summary`] to print the
-    /// total at the end of a run.
+    /// but print nothing, and thoughts are hidden; use
+    /// [`Renderer::write_cost_summary`] to print the total at the end of a
+    /// run. When `verbose` is true, thoughts are printed one line at a time,
+    /// prefixed with `· `.
     #[must_use]
     pub fn new(color: bool, verbose: bool) -> Self {
         Self {
@@ -52,6 +55,7 @@ impl Renderer {
             verbose,
             text_delta_seen: false,
             thought_delta_seen: false,
+            thought_line_open: false,
             tool_statuses: HashMap::new(),
             at_line_start: true,
             total_cost_micros: 0,
@@ -82,12 +86,15 @@ impl Renderer {
                 text,
             } => match channel {
                 Channel::Text => {
+                    self.finish_thought_line(out)?;
                     self.text_delta_seen = true;
                     self.write_text(out, text)?;
                 }
                 Channel::Thought => {
                     self.thought_delta_seen = true;
-                    self.write_thought(out, text)?;
+                    if self.verbose {
+                        self.write_thought(out, text)?;
+                    }
                 }
             },
             EventBody::MessageCompleted {
@@ -96,6 +103,7 @@ impl Renderer {
                 text,
             } => match channel {
                 Channel::Text => {
+                    self.finish_thought_line(out)?;
                     if !self.text_delta_seen {
                         self.ensure_line_start(out)?;
                         self.write_text(out, text)?;
@@ -105,13 +113,14 @@ impl Renderer {
                     self.at_line_start = true;
                 }
                 Channel::Thought => {
-                    if !self.thought_delta_seen {
-                        self.ensure_line_start(out)?;
-                        self.write_thought(out, text)?;
-                    }
+                    let had_delta = self.thought_delta_seen;
                     self.thought_delta_seen = false;
-                    out.write_all(b"\n")?;
-                    self.at_line_start = true;
+                    if self.verbose {
+                        if !had_delta {
+                            self.write_thought(out, text)?;
+                        }
+                        self.finish_thought_line(out)?;
+                    }
                 }
             },
             EventBody::ToolCall {
@@ -185,7 +194,23 @@ impl Renderer {
 
     fn ensure_line_start(&mut self, out: &mut impl Write) -> std::io::Result<()> {
         if !self.at_line_start {
+            if self.thought_line_open && self.color {
+                out.write_all(b"\x1b[0m")?;
+            }
+            self.thought_line_open = false;
             out.write_all(b"\n")?;
+            self.at_line_start = true;
+        }
+        Ok(())
+    }
+
+    fn finish_thought_line(&mut self, out: &mut impl Write) -> std::io::Result<()> {
+        if self.thought_line_open {
+            if self.color {
+                out.write_all(b"\x1b[0m")?;
+            }
+            out.write_all(b"\n")?;
+            self.thought_line_open = false;
             self.at_line_start = true;
         }
         Ok(())
@@ -198,14 +223,30 @@ impl Renderer {
     }
 
     fn write_thought(&mut self, out: &mut impl Write, text: &str) -> std::io::Result<()> {
-        if self.color {
-            out.write_all(b"\x1b[2m")?;
-            out.write_all(text.as_bytes())?;
-            out.write_all(b"\x1b[0m")?;
-        } else {
-            out.write_all(text.as_bytes())?;
+        let mut rest = text;
+        while !rest.is_empty() {
+            if !self.thought_line_open {
+                self.ensure_line_start(out)?;
+                if self.color {
+                    out.write_all(b"\x1b[2m")?;
+                }
+                out.write_all("· ".as_bytes())?;
+                self.thought_line_open = true;
+                self.at_line_start = false;
+            }
+            match rest.split_once('\n') {
+                Some((line, after)) => {
+                    out.write_all(line.as_bytes())?;
+                    self.finish_thought_line(out)?;
+                    rest = after;
+                }
+                None => {
+                    out.write_all(rest.as_bytes())?;
+                    self.at_line_start = false;
+                    rest = "";
+                }
+            }
         }
-        self.at_line_start = text.ends_with('\n');
         Ok(())
     }
 }
@@ -255,6 +296,46 @@ mod tests {
         let mut out = Vec::new();
         renderer.render(event, &mut out).expect("renders");
         String::from_utf8(out).expect("utf8")
+    }
+
+    fn render_all(renderer: &mut Renderer, events: &[SessionEvent]) -> String {
+        let mut out = Vec::new();
+        for event in events {
+            renderer.render(event, &mut out).expect("renders");
+        }
+        String::from_utf8(out).expect("utf8")
+    }
+
+    fn thought_delta(text: &str) -> SessionEvent {
+        event(EventBody::MessageDelta {
+            role: Role::Assistant,
+            channel: Channel::Thought,
+            text: text.to_owned(),
+        })
+    }
+
+    fn thought_completed(text: &str) -> SessionEvent {
+        event(EventBody::MessageCompleted {
+            role: Role::Assistant,
+            channel: Channel::Thought,
+            text: text.to_owned(),
+        })
+    }
+
+    fn text_delta(text: &str) -> SessionEvent {
+        event(EventBody::MessageDelta {
+            role: Role::Assistant,
+            channel: Channel::Text,
+            text: text.to_owned(),
+        })
+    }
+
+    fn text_completed(text: &str) -> SessionEvent {
+        event(EventBody::MessageCompleted {
+            role: Role::Assistant,
+            channel: Channel::Text,
+            text: text.to_owned(),
+        })
     }
 
     fn usage(cost_micros: u64) -> SessionEvent {
@@ -428,20 +509,94 @@ mod tests {
     }
 
     #[test]
-    fn thoughts_are_dimmed_only_when_color_is_on() {
-        let thought = event(EventBody::MessageDelta {
-            role: Role::Assistant,
-            channel: Channel::Thought,
-            text: "thinking".to_owned(),
-        });
-        let mut colored = Renderer::new(true, false);
-        assert_eq!(render_one(&mut colored, &thought), "\x1b[2mthinking\x1b[0m");
-        let mut plain = Renderer::new(false, false);
-        assert_eq!(render_one(&mut plain, &thought), "thinking");
+    fn should_color_requires_force_terminal_and_no_color_unset() {
         assert!(should_color(true, true, false));
         assert!(!should_color(true, false, false));
         assert!(!should_color(true, true, true));
         assert!(!should_color(false, true, false));
+    }
+
+    #[test]
+    fn thought_completed_without_deltas_is_hidden_by_default_and_prefixed_when_verbose() {
+        let events = [thought_completed("thinking")];
+        assert_eq!(render_all(&mut Renderer::new(false, false), &events), "");
+        assert_eq!(
+            render_all(&mut Renderer::new(false, true), &events),
+            "· thinking\n"
+        );
+        assert_eq!(
+            render_all(&mut Renderer::new(true, true), &events),
+            "\x1b[2m· thinking\x1b[0m\n"
+        );
+    }
+
+    #[test]
+    fn thought_deltas_followed_by_completed_render_one_prefixed_line() {
+        let events = [
+            thought_delta("thin"),
+            thought_delta("king"),
+            thought_completed("thinking"),
+        ];
+        assert_eq!(render_all(&mut Renderer::new(false, false), &events), "");
+        assert_eq!(
+            render_all(&mut Renderer::new(false, true), &events),
+            "· thinking\n"
+        );
+        assert_eq!(
+            render_all(&mut Renderer::new(true, true), &events),
+            "\x1b[2m· thinking\x1b[0m\n"
+        );
+    }
+
+    #[test]
+    fn thought_followed_by_text_never_shares_a_line() {
+        let events = [
+            thought_completed("thinking"),
+            text_delta("answer"),
+            text_completed("answer"),
+        ];
+        assert_eq!(
+            render_all(&mut Renderer::new(false, false), &events),
+            "answer\n"
+        );
+        assert_eq!(
+            render_all(&mut Renderer::new(false, true), &events),
+            "· thinking\nanswer\n"
+        );
+        assert_eq!(
+            render_all(&mut Renderer::new(true, true), &events),
+            "\x1b[2m· thinking\x1b[0m\nanswer\n"
+        );
+    }
+
+    #[test]
+    fn thought_delta_followed_by_text_starts_text_on_a_new_line() {
+        let events = [
+            thought_delta("thinking"),
+            text_delta("answer"),
+            text_completed("answer"),
+        ];
+        assert_eq!(
+            render_all(&mut Renderer::new(false, true), &events),
+            "· thinking\nanswer\n"
+        );
+        assert_eq!(
+            render_all(&mut Renderer::new(true, true), &events),
+            "\x1b[2m· thinking\x1b[0m\nanswer\n"
+        );
+    }
+
+    #[test]
+    fn verbose_multiline_thought_prefixes_each_line() {
+        let events = [thought_completed("first\nsecond")];
+        assert_eq!(
+            render_all(&mut Renderer::new(false, true), &events),
+            "· first\n· second\n"
+        );
+        assert_eq!(
+            render_all(&mut Renderer::new(true, true), &events),
+            "\x1b[2m· first\x1b[0m\n\x1b[2m· second\x1b[0m\n"
+        );
     }
 
     #[test]
