@@ -10,7 +10,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sf_core::{
-    authz::Permission,
+    authz::{Permission, Principal},
     ids::{ComputerId, SessionId},
 };
 use sf_db::{AuditAction, AuditActor, AuditCursor, AuditEventRow, AuditFilter};
@@ -25,6 +25,9 @@ const EXPORT_PAGE: u32 = 500;
 #[derive(Debug, Default, Deserialize)]
 pub(super) struct AuditQuery {
     actor: Option<String>,
+    actor_kind: Option<String>,
+    on_behalf_of: Option<String>,
+    include_agents: Option<bool>,
     action: Option<String>,
     target: Option<String>,
     session: Option<String>,
@@ -48,6 +51,7 @@ struct AuditItem {
     #[serde(with = "time::serde::rfc3339")]
     ts: OffsetDateTime,
     actor: ActorItem,
+    on_behalf_of: Option<Principal>,
     credential: Option<CredentialItem>,
     action: &'static str,
     target: String,
@@ -82,6 +86,7 @@ fn item_from_row(row: AuditEventRow) -> AuditItem {
             id: row.actor_id,
             display: row.actor_display,
         },
+        on_behalf_of: row.on_behalf_of,
         credential,
         action: row.action.as_str(),
         target: row.target,
@@ -91,7 +96,35 @@ fn item_from_row(row: AuditEventRow) -> AuditItem {
     }
 }
 
-fn parse_query(query: &AuditQuery) -> Result<(AuditFilter, u32), ApiError> {
+fn agent_specific_filter(query: &AuditQuery) -> bool {
+    query.actor_kind.as_deref() == Some("agent")
+        || query
+            .on_behalf_of
+            .as_deref()
+            .is_some_and(|value| !value.is_empty())
+        || query.actor.as_deref() == Some("agent")
+        || query
+            .action
+            .as_deref()
+            .is_some_and(|value| value == "agent" || value.starts_with("agent."))
+        || query
+            .session
+            .as_deref()
+            .is_some_and(|value| !value.is_empty())
+        || query
+            .computer
+            .as_deref()
+            .is_some_and(|value| !value.is_empty())
+        || query
+            .actor
+            .as_deref()
+            .is_some_and(|value| value.parse::<SessionId>().is_ok())
+}
+
+fn parse_query(
+    query: &AuditQuery,
+    default_include_agents: bool,
+) -> Result<(AuditFilter, u32), ApiError> {
     let session = match query.session.as_deref() {
         Some(raw) => Some(
             raw.parse::<SessionId>()
@@ -132,9 +165,15 @@ fn parse_query(query: &AuditQuery) -> Result<(AuditFilter, u32), ApiError> {
         Some(limit) => limit.min(MAX_LIMIT),
         None => DEFAULT_LIMIT,
     };
+    let include_agents = query
+        .include_agents
+        .unwrap_or(default_include_agents || agent_specific_filter(query));
     Ok((
         AuditFilter {
             actor: query.actor.clone().filter(|value| !value.is_empty()),
+            actor_kind: query.actor_kind.clone().filter(|value| !value.is_empty()),
+            on_behalf_of: query.on_behalf_of.clone().filter(|value| !value.is_empty()),
+            include_agents,
             action: query.action.clone().filter(|value| !value.is_empty()),
             target: query.target.clone().filter(|value| !value.is_empty()),
             session,
@@ -150,6 +189,9 @@ fn parse_query(query: &AuditQuery) -> Result<(AuditFilter, u32), ApiError> {
 fn filters_detail(query: &AuditQuery) -> Value {
     serde_json::json!({
         "actor": query.actor,
+        "actor_kind": query.actor_kind,
+        "on_behalf_of": query.on_behalf_of,
+        "include_agents": query.include_agents,
         "action": query.action,
         "target": query.target,
         "session": query.session,
@@ -190,7 +232,7 @@ pub(super) async fn list(
     let Query(query) =
         query.map_err(|_| ApiError::BadRequest("invalid query parameters".to_owned()))?;
     let org = authorize(&state, &auth, AuditAction::AuditRead).await?;
-    let (filter, limit) = parse_query(&query)?;
+    let (filter, limit) = parse_query(&query, false)?;
     let page = state.audit.list(org, &filter, limit).await?;
     let count = page.events.len();
     crate::audit::record_now(
@@ -226,7 +268,7 @@ pub(super) async fn export(
         return Err(ApiError::BadRequest("format must be jsonl".to_owned()));
     }
     let org = authorize(&state, &auth, AuditAction::AuditExported).await?;
-    let (filter, _) = parse_query(&query)?;
+    let (filter, _) = parse_query(&query, true)?;
     let first_page = state.audit.list(org, &filter, EXPORT_PAGE).await?;
     let first_text = encode_export_lines(first_page.events)?;
     let next_cursor = first_page
@@ -328,8 +370,12 @@ mod tests {
     use sf_core::{
         authz::Principal,
         compute::{ComputerState, StopMode},
-        ids::{ApprovalId, ComputerId, NodeId, OrgId, PoolId, ProviderId, SessionId, UserId},
-        session::SessionStatus,
+        ids::{
+            ApprovalId, ComputerId, NodeId, OrgId, PoolId, ProviderId, RunId, SessionId, UserId,
+        },
+        session::{
+            EventBody, NewSessionEvent, SessionStatus, StopReason, TokenUsage, ToolKind, ToolStatus,
+        },
     };
     use sf_db::{
         ApiKeys, AuditAction, AuditActor, AuditContext, AuditCredential, Computers, Db,
@@ -662,6 +708,19 @@ mod tests {
             id
         }
 
+        async fn create_agent_session(&self) -> (SessionId, ComputerId) {
+            let session = self.create_recording_session().await;
+            let row = self
+                .env
+                .state
+                .sessions
+                .get(session)
+                .await
+                .expect("loads session")
+                .expect("session exists");
+            (session, row.computer_id.expect("session has computer"))
+        }
+
         async fn create_recording_session(&self) -> SessionId {
             let computer = self.create_computer_row().await;
             assert!(
@@ -923,7 +982,7 @@ mod tests {
 
     async fn latest_event(db: &Db, action: AuditAction) -> Option<ObservedAudit> {
         let row = sqlx::query(
-            "SELECT actor_kind, actor_user_id, actor_service_account_id,
+            "SELECT actor_kind, actor_user_id, actor_service_account_id, actor_session_id,
                     credential_kind, target, detail, org_id
              FROM audit_events
              WHERE action = $1
@@ -939,10 +998,13 @@ mod tests {
         let actor_service_account_id: Option<Uuid> = row
             .try_get("actor_service_account_id")
             .expect("actor_service_account_id");
+        let actor_session_id: Option<Uuid> =
+            row.try_get("actor_session_id").expect("actor_session_id");
         let actor_id = match actor_kind.as_str() {
             "user" => actor_user_id.map(|id| UserId::from_uuid(id).to_string()),
             "service_account" => actor_service_account_id
                 .map(|id| sf_core::ids::ServiceAccountId::from_uuid(id).to_string()),
+            "agent" => actor_session_id.map(|id| SessionId::from_uuid(id).to_string()),
             _ => None,
         };
         Some(ObservedAudit {
@@ -1389,6 +1451,123 @@ mod tests {
                         approval.to_string(),
                         vec!["allowed", "decision"],
                         Some("api_key"),
+                        Some(org),
+                    ),
+                )
+            }
+            AuditAction::AgentRunStarted => {
+                let (session, computer) = env.create_agent_session().await;
+                env.env
+                    .state
+                    .events
+                    .append(
+                        session,
+                        vec![NewSessionEvent {
+                            run_id: Some(RunId::new()),
+                            ts: time::OffsetDateTime::now_utc(),
+                            body: EventBody::RunStarted,
+                        }],
+                    )
+                    .await
+                    .expect("appends run started");
+                (
+                    db,
+                    expected(
+                        AuditActor::Agent(session),
+                        computer.to_string(),
+                        vec!["run_id", "seq"],
+                        None,
+                        Some(org),
+                    ),
+                )
+            }
+            AuditAction::AgentRunEnded => {
+                let (session, computer) = env.create_agent_session().await;
+                let run_id = RunId::new();
+                let now = time::OffsetDateTime::now_utc();
+                env.env
+                    .state
+                    .events
+                    .append(
+                        session,
+                        vec![
+                            NewSessionEvent {
+                                run_id: Some(run_id),
+                                ts: now,
+                                body: EventBody::RunStarted,
+                            },
+                            NewSessionEvent {
+                                run_id: None,
+                                ts: now,
+                                body: EventBody::ModelUsage {
+                                    model: "test/model".to_owned(),
+                                    usage: TokenUsage {
+                                        input_tokens: 10,
+                                        cached_input_tokens: 2,
+                                        output_tokens: 5,
+                                        cost_micros: 100,
+                                    },
+                                },
+                            },
+                            NewSessionEvent {
+                                run_id: Some(run_id),
+                                ts: now,
+                                body: EventBody::RunCompleted {
+                                    stop_reason: StopReason::EndTurn,
+                                },
+                            },
+                        ],
+                    )
+                    .await
+                    .expect("appends run completion");
+                (
+                    db,
+                    expected(
+                        AuditActor::Agent(session),
+                        computer.to_string(),
+                        vec![
+                            "run_id",
+                            "seq",
+                            "stop_reason",
+                            "cost_micros",
+                            "input_tokens",
+                            "cached_input_tokens",
+                            "output_tokens",
+                        ],
+                        None,
+                        Some(org),
+                    ),
+                )
+            }
+            AuditAction::AgentToolCall => {
+                let (session, computer) = env.create_agent_session().await;
+                env.env
+                    .state
+                    .events
+                    .append(
+                        session,
+                        vec![NewSessionEvent {
+                            run_id: Some(RunId::new()),
+                            ts: time::OffsetDateTime::now_utc(),
+                            body: EventBody::ToolCall {
+                                tool_call_id: "call-audit".to_owned(),
+                                title: "echo hi".to_owned(),
+                                kind: ToolKind::Execute,
+                                status: ToolStatus::Completed,
+                                output: Some("hi".to_owned()),
+                                output_blob: None,
+                            },
+                        }],
+                    )
+                    .await
+                    .expect("appends tool call");
+                (
+                    db,
+                    expected(
+                        AuditActor::Agent(session),
+                        computer.to_string(),
+                        vec!["tool_call_id", "kind", "title", "status", "seq", "run_id"],
+                        None,
                         Some(org),
                     ),
                 )
@@ -2338,6 +2517,15 @@ mod tests {
                         "actor id for {action}"
                     );
                 }
+                AuditActor::Agent(id) => {
+                    let expected_id = id.to_string();
+                    assert_eq!(row.actor_kind, "agent", "actor kind for {action}");
+                    assert_eq!(
+                        row.actor_id.as_deref(),
+                        Some(expected_id.as_str()),
+                        "actor id for {action}"
+                    );
+                }
                 AuditActor::System => {
                     assert_eq!(row.actor_kind, "system", "actor kind for {action}");
                     assert_eq!(row.actor_id, None, "actor id for {action}");
@@ -2917,6 +3105,493 @@ mod tests {
             .expect("exported event");
         assert_eq!(exported.target, env.env.org.to_string());
         assert_eq!(exported.detail["format"], "jsonl");
+    }
+
+    #[tokio::test]
+    async fn agent_tool_calls_are_audited_once_with_safe_details() {
+        let Some(env) = AuditEnv::start().await else {
+            return;
+        };
+        let (session, computer) = env.create_agent_session().await;
+        let run_id = RunId::new();
+        let now = time::OffsetDateTime::now_utc();
+        let output_marker = "output-MARKER-agent-audit-7f3a";
+        let content_marker = "content-MARKER-agent-audit-7f3a";
+        let diff = format!(
+            "--- a/notes.txt\n+++ b/notes.txt\n@@ -1,2 +1,3 @@\n keep\n-old\n+new\n+{content_marker}\n"
+        );
+        let events = vec![
+            NewSessionEvent {
+                run_id: Some(run_id),
+                ts: now,
+                body: EventBody::ToolCall {
+                    tool_call_id: "call_exec".to_owned(),
+                    title: "echo output".to_owned(),
+                    kind: ToolKind::Execute,
+                    status: ToolStatus::Pending,
+                    output: None,
+                    output_blob: None,
+                },
+            },
+            NewSessionEvent {
+                run_id: Some(run_id),
+                ts: now,
+                body: EventBody::ToolCall {
+                    tool_call_id: "call_exec".to_owned(),
+                    title: "echo output".to_owned(),
+                    kind: ToolKind::Execute,
+                    status: ToolStatus::InProgress,
+                    output: Some("partial".to_owned()),
+                    output_blob: None,
+                },
+            },
+            NewSessionEvent {
+                run_id: Some(run_id),
+                ts: now,
+                body: EventBody::ToolCall {
+                    tool_call_id: "call_exec".to_owned(),
+                    title: "echo output".to_owned(),
+                    kind: ToolKind::Execute,
+                    status: ToolStatus::Completed,
+                    output: Some(output_marker.to_owned()),
+                    output_blob: None,
+                },
+            },
+            NewSessionEvent {
+                run_id: Some(run_id),
+                ts: now,
+                body: EventBody::ToolCall {
+                    tool_call_id: "call_edit".to_owned(),
+                    title: "edit notes.txt".to_owned(),
+                    kind: ToolKind::Edit,
+                    status: ToolStatus::Completed,
+                    output: Some(diff.clone()),
+                    output_blob: None,
+                },
+            },
+            NewSessionEvent {
+                run_id: Some(run_id),
+                ts: now,
+                body: EventBody::ToolCall {
+                    tool_call_id: "call_read".to_owned(),
+                    title: "read missing.txt".to_owned(),
+                    kind: ToolKind::Read,
+                    status: ToolStatus::Failed,
+                    output: Some(format!("{output_marker} not found")),
+                    output_blob: None,
+                },
+            },
+        ];
+        env.env
+            .state
+            .events
+            .append_from_guest(session, 1, events.clone())
+            .await
+            .expect("appends tool calls");
+        let redelivered = env
+            .env
+            .state
+            .events
+            .append_from_guest(session, 1, events)
+            .await
+            .expect("redelivery is ignored");
+        assert!(redelivered.is_empty());
+        env.env
+            .state
+            .events
+            .append_from_guest(
+                session,
+                6,
+                vec![NewSessionEvent {
+                    run_id: Some(run_id),
+                    ts: now,
+                    body: EventBody::ToolCall {
+                        tool_call_id: "call_exec".to_owned(),
+                        title: "echo output".to_owned(),
+                        kind: ToolKind::Execute,
+                        status: ToolStatus::Failed,
+                        output: None,
+                        output_blob: None,
+                    },
+                }],
+            )
+            .await
+            .expect("appends later update");
+        let rows: Vec<Value> = sqlx::query_scalar(
+            "SELECT detail FROM audit_events
+             WHERE action = 'agent.tool_call' AND session_id = $1
+             ORDER BY id ASC",
+        )
+        .bind(session.as_uuid())
+        .fetch_all(env.env.db.pool())
+        .await
+        .expect("reads tool audit details");
+        assert_eq!(rows.len(), 3, "details were {rows:?}");
+        let run_id = run_id.to_string();
+        assert_eq!(rows[0]["tool_call_id"], "call_exec");
+        assert_eq!(rows[0]["kind"], "execute");
+        assert_eq!(rows[0]["title"], "echo output");
+        assert_eq!(rows[0]["status"], "completed");
+        assert_eq!(rows[0]["seq"], 3);
+        assert_eq!(rows[0]["run_id"], run_id);
+        assert!(rows[0].get("path").is_none());
+        assert_eq!(rows[1]["tool_call_id"], "call_edit");
+        assert_eq!(rows[1]["kind"], "edit");
+        assert_eq!(rows[1]["title"], "edit notes.txt");
+        assert_eq!(rows[1]["status"], "completed");
+        assert_eq!(rows[1]["seq"], 4);
+        assert_eq!(rows[1]["run_id"], run_id);
+        assert_eq!(rows[1]["path"], "notes.txt");
+        assert_eq!(rows[1]["added_lines"], 2);
+        assert_eq!(rows[1]["removed_lines"], 1);
+        assert_eq!(rows[2]["tool_call_id"], "call_read");
+        assert_eq!(rows[2]["kind"], "read");
+        assert_eq!(rows[2]["status"], "failed");
+        assert_eq!(rows[2]["seq"], 5);
+        assert!(rows[2].get("path").is_none());
+        let all_rows: Vec<String> =
+            sqlx::query_scalar("SELECT row_to_json(a)::text FROM audit_events a")
+                .fetch_all(env.env.db.pool())
+                .await
+                .expect("reads all audit rows");
+        for row in &all_rows {
+            assert!(
+                !row.contains(output_marker),
+                "audit row leaked output: {row}"
+            );
+            assert!(
+                !row.contains(content_marker),
+                "audit row leaked content: {row}"
+            );
+            assert!(!row.contains("-old\\n+new"), "audit row leaked diff: {row}");
+        }
+        let (status, by_action) = send_json(
+            &env.env.state,
+            "GET",
+            "/v1/audit?action=agent.*",
+            Some(&env.env.owner_key),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let agent_events = by_action["events"].as_array().expect("events array");
+        assert_eq!(
+            agent_events
+                .iter()
+                .filter(|event| event["action"] == "agent.tool_call")
+                .count(),
+            3
+        );
+        for event in agent_events {
+            assert_eq!(event["actor"]["kind"], "agent");
+            assert_eq!(event["actor"]["id"], session.to_string());
+            assert_eq!(event["on_behalf_of"]["kind"], "user");
+            assert_eq!(event["on_behalf_of"]["id"], env.env.owner_user.to_string());
+        }
+        let (status, default_page) = send_json(
+            &env.env.state,
+            "GET",
+            "/v1/audit?limit=500",
+            Some(&env.env.owner_key),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            default_page["events"]
+                .as_array()
+                .expect("events array")
+                .iter()
+                .all(|event| !event["action"]
+                    .as_str()
+                    .expect("action")
+                    .starts_with("agent."))
+        );
+        for query in [
+            "/v1/audit?actor_kind=agent&action=agent.tool_call&limit=500".to_owned(),
+            format!(
+                "/v1/audit?on_behalf_of={}&action=agent.tool_call&limit=500",
+                env.env.owner_user
+            ),
+            format!("/v1/audit?session={session}&action=agent.tool_call&limit=500"),
+            format!("/v1/audit?computer={computer}&action=agent.tool_call&limit=500"),
+            "/v1/audit?include_agents=true&action=agent.tool_call&limit=500".to_owned(),
+        ] {
+            let (status, body) = send_json(
+                &env.env.state,
+                "GET",
+                &query,
+                Some(&env.env.owner_key),
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "query was {query}");
+            assert_eq!(
+                body["events"].as_array().expect("events array").len(),
+                3,
+                "query was {query}"
+            );
+        }
+        let (status, tool_page) = send_json(
+            &env.env.state,
+            "GET",
+            &format!("/v1/audit?session={session}&action=agent.tool_call&limit=500"),
+            Some(&env.env.owner_key),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        for event in tool_page["events"].as_array().expect("events array") {
+            assert_eq!(event["action"], "agent.tool_call");
+            assert_eq!(event["target"], computer.to_string());
+        }
+        let response = request(
+            &env.env.state,
+            "GET",
+            "/v1/audit/export?format=jsonl",
+            Some(&env.env.owner_key),
+            None,
+            &[],
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .expect("body collects")
+            .to_bytes();
+        let text = String::from_utf8(bytes.to_vec()).expect("body is utf8");
+        let exported_tool_calls = text
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).expect("jsonl line is json"))
+            .filter(|item| item["action"] == "agent.tool_call")
+            .count();
+        assert_eq!(exported_tool_calls, 3);
+    }
+
+    #[tokio::test]
+    async fn agent_runs_record_started_and_ended_with_usage_totals() {
+        let Some(env) = AuditEnv::start().await else {
+            return;
+        };
+        let (session, computer) = env.create_agent_session().await;
+        let first = RunId::new();
+        let second = RunId::new();
+        let now = time::OffsetDateTime::now_utc();
+        env.env
+            .state
+            .events
+            .append_from_guest(
+                session,
+                1,
+                vec![
+                    NewSessionEvent {
+                        run_id: Some(first),
+                        ts: now,
+                        body: EventBody::RunStarted,
+                    },
+                    NewSessionEvent {
+                        run_id: None,
+                        ts: now,
+                        body: EventBody::ModelUsage {
+                            model: "test/model".to_owned(),
+                            usage: TokenUsage {
+                                input_tokens: 10,
+                                cached_input_tokens: 2,
+                                output_tokens: 5,
+                                cost_micros: 100,
+                            },
+                        },
+                    },
+                    NewSessionEvent {
+                        run_id: None,
+                        ts: now,
+                        body: EventBody::ModelUsage {
+                            model: "test/model".to_owned(),
+                            usage: TokenUsage {
+                                input_tokens: 20,
+                                cached_input_tokens: 1,
+                                output_tokens: 7,
+                                cost_micros: 250,
+                            },
+                        },
+                    },
+                    NewSessionEvent {
+                        run_id: Some(first),
+                        ts: now,
+                        body: EventBody::RunCompleted {
+                            stop_reason: StopReason::EndTurn,
+                        },
+                    },
+                    NewSessionEvent {
+                        run_id: Some(second),
+                        ts: now,
+                        body: EventBody::RunStarted,
+                    },
+                    NewSessionEvent {
+                        run_id: None,
+                        ts: now,
+                        body: EventBody::ModelUsage {
+                            model: "test/model".to_owned(),
+                            usage: TokenUsage {
+                                input_tokens: 3,
+                                cached_input_tokens: 0,
+                                output_tokens: 1,
+                                cost_micros: 50,
+                            },
+                        },
+                    },
+                    NewSessionEvent {
+                        run_id: Some(second),
+                        ts: now,
+                        body: EventBody::RunFailed {
+                            error: "boom".to_owned(),
+                        },
+                    },
+                ],
+            )
+            .await
+            .expect("appends runs");
+        let started: Vec<Value> = sqlx::query_scalar(
+            "SELECT detail FROM audit_events
+             WHERE action = 'agent.run_started' AND session_id = $1
+             ORDER BY id ASC",
+        )
+        .bind(session.as_uuid())
+        .fetch_all(env.env.db.pool())
+        .await
+        .expect("reads run started details");
+        assert_eq!(started.len(), 2);
+        assert_eq!(started[0]["run_id"], first.to_string());
+        assert_eq!(started[0]["seq"], 1);
+        assert_eq!(started[1]["run_id"], second.to_string());
+        assert_eq!(started[1]["seq"], 5);
+        let ended: Vec<Value> = sqlx::query_scalar(
+            "SELECT detail FROM audit_events
+             WHERE action = 'agent.run_ended' AND session_id = $1
+             ORDER BY id ASC",
+        )
+        .bind(session.as_uuid())
+        .fetch_all(env.env.db.pool())
+        .await
+        .expect("reads run ended details");
+        assert_eq!(ended.len(), 2);
+        assert_eq!(ended[0]["run_id"], first.to_string());
+        assert_eq!(ended[0]["seq"], 4);
+        assert_eq!(ended[0]["stop_reason"], "end_turn");
+        assert_eq!(ended[0]["cost_micros"], 350);
+        assert_eq!(ended[0]["input_tokens"], 30);
+        assert_eq!(ended[0]["cached_input_tokens"], 3);
+        assert_eq!(ended[0]["output_tokens"], 12);
+        assert_eq!(ended[1]["run_id"], second.to_string());
+        assert_eq!(ended[1]["seq"], 7);
+        assert_eq!(ended[1]["stop_reason"], "failed");
+        assert_eq!(ended[1]["cost_micros"], 50);
+        assert_eq!(ended[1]["input_tokens"], 3);
+        assert_eq!(ended[1]["cached_input_tokens"], 0);
+        assert_eq!(ended[1]["output_tokens"], 1);
+        let model_calls: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM audit_events WHERE action = 'agent.model_call'",
+        )
+        .fetch_one(env.env.db.pool())
+        .await
+        .expect("counts model call audit rows");
+        assert_eq!(model_calls, 0);
+        let (status, body) = send_json(
+            &env.env.state,
+            "GET",
+            "/v1/audit?actor_kind=agent&action=agent.run_ended",
+            Some(&env.env.owner_key),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let events = body["events"].as_array().expect("events array");
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0]["actor"]["kind"], "agent");
+        assert_eq!(events[0]["actor"]["id"], session.to_string());
+        assert_eq!(events[0]["target"], computer.to_string());
+        assert_eq!(events[0]["on_behalf_of"]["kind"], "user");
+        assert_eq!(
+            events[0]["on_behalf_of"]["id"],
+            env.env.owner_user.to_string()
+        );
+    }
+
+    #[tokio::test]
+    async fn agent_audit_write_and_event_append_roll_back_together() {
+        let Some(env) = AuditEnv::start().await else {
+            return;
+        };
+        let (session, _computer) = env.create_agent_session().await;
+        let seq_before: i64 = sqlx::query_scalar("SELECT last_seq FROM sessions WHERE id = $1")
+            .bind(session.as_uuid())
+            .fetch_one(env.env.db.pool())
+            .await
+            .expect("reads last seq");
+        let events_before: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM session_events WHERE session_id = $1")
+                .bind(session.as_uuid())
+                .fetch_one(env.env.db.pool())
+                .await
+                .expect("counts session events");
+        let audits_before: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM audit_events WHERE action = 'agent.tool_call'",
+        )
+        .fetch_one(env.env.db.pool())
+        .await
+        .expect("counts agent tool audits");
+        sqlx::query(
+            "ALTER TABLE audit_events
+             ADD CONSTRAINT audit_events_reject_agent_tool_call
+             CHECK (action <> 'agent.tool_call')",
+        )
+        .execute(env.env.db.pool())
+        .await
+        .expect("adds failure constraint");
+        let result = env
+            .env
+            .state
+            .events
+            .append_from_guest(
+                session,
+                1,
+                vec![NewSessionEvent {
+                    run_id: Some(RunId::new()),
+                    ts: time::OffsetDateTime::now_utc(),
+                    body: EventBody::ToolCall {
+                        tool_call_id: "call_rollback".to_owned(),
+                        title: "echo rolled back".to_owned(),
+                        kind: ToolKind::Execute,
+                        status: ToolStatus::Completed,
+                        output: None,
+                        output_blob: None,
+                    },
+                }],
+            )
+            .await;
+        assert!(result.is_err());
+        let seq_after: i64 = sqlx::query_scalar("SELECT last_seq FROM sessions WHERE id = $1")
+            .bind(session.as_uuid())
+            .fetch_one(env.env.db.pool())
+            .await
+            .expect("reads last seq");
+        assert_eq!(seq_after, seq_before);
+        let events_after: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM session_events WHERE session_id = $1")
+                .bind(session.as_uuid())
+                .fetch_one(env.env.db.pool())
+                .await
+                .expect("counts session events");
+        assert_eq!(events_after, events_before);
+        let audits_after: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM audit_events WHERE action = 'agent.tool_call'",
+        )
+        .fetch_one(env.env.db.pool())
+        .await
+        .expect("counts agent tool audits");
+        assert_eq!(audits_after, audits_before);
     }
 
     #[tokio::test]

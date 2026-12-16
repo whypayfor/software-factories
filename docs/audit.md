@@ -1,6 +1,6 @@
 # Audit log
 
-The control plane records security-relevant actions in an append-only `audit_events` table. Every event is attributable to a user, service account, the control plane itself (`system`) or an `sf server` command (`cli`), and carries the credential used (`api_key`, `login_token` or `cli`), the client IP and user agent for HTTP requests, and non-secret detail.
+The control plane records security-relevant actions in an append-only `audit_events` table. Every event is attributable to a user, service account, agent (`agent`), the control plane itself (`system`) or an `sf server` command (`cli`), and carries the credential used (`api_key`, `login_token` or `cli`), the client IP and user agent for HTTP requests, and non-secret detail. An agent actor is identified by its session id and records the principal it acts for as `on_behalf_of`.
 
 Events are written in the same database transaction as the change when the change is a database write. Failed and refused actions that matter for security are recorded with `"outcome": "failed"` or `"outcome": "denied"` in `detail`.
 
@@ -12,7 +12,10 @@ Audit detail never contains secrets, tokens, API keys, password hashes, prompt t
 
 | Filter | Meaning |
 |---|---|
-| `actor` | A user or service account id, or an actor kind (`user`, `service_account`, `system`, `cli`). |
+| `actor` | A user, service account or session id, or an actor kind (`user`, `service_account`, `agent`, `system`, `cli`). |
+| `actor_kind` | An actor kind such as `agent` or `user`. |
+| `on_behalf_of` | A user or service account id the actor acted for. |
+| `include_agents` | Include agent events in list results. |
 | `action` | An exact action such as `provider.created`, or an area wildcard such as `provider.*`. |
 | `target` | An exact target string. |
 | `session` | A session id; matches events linked to that session. |
@@ -22,6 +25,8 @@ Audit detail never contains secrets, tokens, API keys, password hashes, prompt t
 | `limit` | Page size, default 100, maximum 500. |
 | `cursor` | `next_cursor` from the previous page. |
 
+`GET /v1/audit` excludes agent events by default so the human trail stays readable. Agent events are included when `include_agents=true`, or when an agent-specific filter is given (`actor_kind=agent`, `on_behalf_of`, an `agent.*` action, `actor=agent`, or a session, computer or session-actor filter). `GET /v1/audit/export` includes every event unless a filter excludes them.
+
 Each page is `{"events": [...], "next_cursor": "..."}`; `next_cursor` is `null` on the last page. Each event is:
 
 ```json
@@ -29,6 +34,7 @@ Each page is `{"events": [...], "next_cursor": "..."}`; `next_cursor` is `null` 
   "id": 42,
   "ts": "2026-01-01T00:00:00Z",
   "actor": {"kind": "user", "id": "usr_...", "display": "Owner"},
+  "on_behalf_of": null,
   "credential": {"kind": "api_key", "id": "key_..."},
   "action": "provider.created",
   "target": "prov_...",
@@ -45,7 +51,9 @@ Reading and exporting are themselves recorded as `audit.read` and `audit.exporte
 The CLI exposes the same filters:
 
 ```sh
-sf audit list [--actor ACTOR] [--action ACTION] [--target TARGET]
+sf audit list [--actor ACTOR] [--actor-kind KIND]
+              [--on-behalf-of PRINCIPAL] [--include-agents]
+              [--action ACTION] [--target TARGET]
               [--session SESSION] [--computer COMPUTER]
               [--since RFC3339] [--until RFC3339] [--limit N] [--cursor CURSOR]
               [--json]
@@ -74,6 +82,9 @@ sf audit export [same filters]
 | `session.cancelled` | session id | none. |
 | `session.ended` | session id | `status`, `reason` (string or null). |
 | `approval.decided` | approval id | `allowed`, `decision` (`allowed` or `denied`). |
+| `agent.run_started` | computer id | `run_id`, `seq`. |
+| `agent.run_ended` | computer id | `run_id`, `seq`, `stop_reason`, `cost_micros`, `input_tokens`, `cached_input_tokens`, `output_tokens`. Totals cover the run's model calls. |
+| `agent.tool_call` | computer id | `kind` (`execute`, `edit`, `read`, …), `title` (truncated to 2 KiB), `status`, `tool_call_id`, `seq`, `run_id`; for edits also `path`, `added_lines`, `removed_lines` computed from the diff. Never the tool output, file contents or diff text. |
 | `computer.created` | computer id | `image`, `resources` (`vcpus`, `memory_mib`, `disk_gib`), `lifetime`, `egress_default`, `allow_hosts_count`, `deny_hosts_count`, `env_names` (names only, never values). |
 | `computer.started` | computer id | none. |
 | `computer.stopped` | computer id | `mode` (`pause`, `suspend`, `shutdown` or `kill`). |
@@ -111,5 +122,7 @@ sf audit export [same filters]
 | `project.created` | project id | `slug`, `name`. |
 | `project.renamed` | project id | `slug`, `name`. |
 | `project.archived` | project id | `slug`. |
+
+Agent audit events use actor kind `agent`, actor id set to the session id, `on_behalf_of` set to the principal the session runs as, and target set to the computer. `agent.tool_call` is written once per tool call id when its status first becomes terminal (`completed` or `failed`), in the same transaction as the event append. `agent.model_call` is not recorded per call because usage is already in the usage ledger and summarised on `agent.run_ended`. Earlier transcript events are not backfilled.
 
 Permission refusals on audited routes record the same action with `detail.outcome = "denied"` and `detail.reason`. `provider.tested` failures and failed sign-ins record `outcome = "failed"`. `sf server` commands that change state (`bootstrap`, `create-join-token`, `add-provider`, `set-price`, `grant-credit`, `set-password`) record with actor `cli` and credential `cli`.
