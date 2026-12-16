@@ -6,6 +6,7 @@ import {
   blockingSessionIds,
   groupInbox,
   inboxItemKey,
+  inboxItemText,
   inboxKeyAction,
   isTypingTarget,
   nextSelectedIndex,
@@ -87,6 +88,94 @@ describe('inbox grouping and ordering', () => {
       }),
     ])
     expect([...ids]).toEqual(['ses_a'])
+  })
+})
+
+describe('inbox row text', () => {
+  it('prefixes approval summaries with wants permission', () => {
+    expect(
+      inboxItemText(
+        item({
+          kind: 'approval',
+          seq: 1,
+          ts: '2026-12-16T10:00:00Z',
+          summary: '.env',
+        }),
+      ),
+    ).toEqual({
+      primary: 'Wants permission: .env',
+      secondary: null,
+      showTitle: true,
+    })
+  })
+
+  it('shows the chat title for done rows with an empty or short summary', () => {
+    expect(
+      inboxItemText(
+        item({
+          kind: 'done',
+          seq: 1,
+          ts: '2026-12-16T10:00:00Z',
+          title: 'Fix the build',
+          summary: 'ok',
+        }),
+      ),
+    ).toEqual({
+      primary: 'Fix the build',
+      secondary: 'ok',
+      showTitle: false,
+    })
+    expect(
+      inboxItemText(
+        item({
+          kind: 'done',
+          seq: 2,
+          ts: '2026-12-16T10:00:00Z',
+          title: 'Fix the build',
+          summary: '',
+        }),
+      ),
+    ).toEqual({
+      primary: 'Fix the build',
+      secondary: null,
+      showTitle: false,
+    })
+  })
+
+  it('keeps a done summary of twelve or more characters as the main text', () => {
+    expect(
+      inboxItemText(
+        item({
+          kind: 'done',
+          seq: 1,
+          ts: '2026-12-16T10:00:00Z',
+          title: 'Fix the build',
+          summary: 'twelve chars',
+        }),
+      ),
+    ).toEqual({
+      primary: 'twelve chars',
+      secondary: null,
+      showTitle: true,
+    })
+  })
+
+  it('leaves failed summaries as the main text', () => {
+    expect(
+      inboxItemText(
+        item({
+          kind: 'failed',
+          seq: 1,
+          ts: '2026-12-16T10:00:00Z',
+          title: 'Fix the build',
+          summary: 'budget exhausted',
+        }),
+      ),
+    ).toEqual({
+      primary: 'budget exhausted',
+      secondary: null,
+      showTitle: true,
+    })
   })
 })
 

@@ -89,7 +89,7 @@ export function SignInPage() {
     <main className="relative flex min-h-screen items-center justify-center overflow-hidden bg-bg p-4">
       <Dither
         kind="hero"
-        className="pointer-events-none absolute inset-0 h-full w-full opacity-70"
+        className="signin-dither pointer-events-none absolute inset-0 h-full w-full"
       />
       <div className="relative w-full max-w-sm space-y-5">
         <div className="flex flex-col items-center gap-2 rounded-[6px] bg-bg/80 px-5 py-3 text-center backdrop-blur-[2px]">

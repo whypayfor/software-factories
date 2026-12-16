@@ -41,6 +41,39 @@ export function inboxItemKey(item: InboxItem): string {
   return `${item.kind}:${item.session_id}:${item.seq}`
 }
 
+export interface InboxItemText {
+  primary: string
+  secondary: string | null
+  showTitle: boolean
+}
+
+const SHORT_DONE_SUMMARY_LENGTH = 12
+
+/** Returns the main and secondary text shown for an inbox item. */
+export function inboxItemText(item: InboxItem): InboxItemText {
+  const summary = item.summary.trim()
+  const title = item.title || 'Untitled chat'
+  if (item.kind === 'approval') {
+    return {
+      primary: `Wants permission: ${summary || 'No details'}`,
+      secondary: null,
+      showTitle: true,
+    }
+  }
+  if (item.kind === 'done' && summary.length < SHORT_DONE_SUMMARY_LENGTH) {
+    return {
+      primary: title,
+      secondary: summary.length > 0 ? summary : null,
+      showTitle: false,
+    }
+  }
+  return {
+    primary: summary || (item.kind === 'done' ? 'Run finished' : 'No details'),
+    secondary: null,
+    showTitle: true,
+  }
+}
+
 function itemTime(item: InboxItem): number {
   const parsed = Date.parse(item.ts)
   return Number.isNaN(parsed) ? 0 : parsed

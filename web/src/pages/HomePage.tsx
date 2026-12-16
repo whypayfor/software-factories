@@ -330,11 +330,17 @@ export function HomePage() {
           className="pointer-events-none absolute inset-0 h-full w-full"
         />
         <div className="relative flex min-h-[360px] flex-col justify-end gap-4 p-4 sm:min-h-[420px] sm:p-6">
-          <div>
-            <div className="label-mono">{slug}</div>
-            <h1 className="mt-1 text-2xl font-medium tracking-[-0.045em] sm:text-[26px]">
-              What should we work on?
-            </h1>
+          <div className="relative w-fit max-w-full">
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute -inset-x-6 -inset-y-4 bg-panel shadow-[0_0_28px_20px_var(--panel)]"
+            />
+            <div className="relative">
+              <div className="label-mono">{slug}</div>
+              <h1 className="mt-1 text-2xl font-medium tracking-[-0.045em] sm:text-[26px]">
+                What should we work on?
+              </h1>
+            </div>
           </div>
 
           {checklist.showChecklist && setupQuery.data ? (

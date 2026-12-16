@@ -25,6 +25,7 @@ import { Textarea } from '../components/ui/textarea'
 import { useSessionStream } from '../hooks/useSessionStream'
 import { chatReducer, initialChatState } from '../lib/chatTranscript'
 import { sessionStatusLabel } from '../lib/format'
+import { followReducer, initialFollowState, type FollowEvent } from '../lib/follow'
 import { formatCost } from '../lib/money'
 import type { SessionEvent, SessionStatus } from '../types'
 
@@ -106,7 +107,8 @@ function SessionView({ slug, sessionId }: { slug: string; sessionId: string }) {
   const [panelWidth, setPanelWidth] = useState(DEFAULT_PANEL_WIDTH)
   const scrollRef = useRef<HTMLDivElement | null>(null)
   const layoutRef = useRef<HTMLDivElement | null>(null)
-  const followRef = useRef(true)
+  const followRef = useRef(initialFollowState())
+  const skipNextScrollRef = useRef(false)
   const resizeRef = useRef<{
     pointerId: number
     right: number
@@ -182,32 +184,80 @@ function SessionView({ slug, sessionId }: { slug: string; sessionId: string }) {
   useEffect(() => {
     const fromInbox =
       typeof window !== 'undefined' && window.location.hash === '#end'
-    if (!followRef.current && !fromInbox) return
+    if (fromInbox) {
+      followRef.current = followReducer(followRef.current, {
+        type: 'jump',
+      }).state
+      const element = scrollRef.current
+      if (element) element.scrollTop = element.scrollHeight
+      return
+    }
+    if (skipNextScrollRef.current) {
+      skipNextScrollRef.current = false
+      return
+    }
+    const result = followReducer(followRef.current, { type: 'content' })
+    followRef.current = result.state
+    if (!result.scroll) return
     const element = scrollRef.current
     if (!element) return
-    if (fromInbox) followRef.current = true
     element.scrollTop = element.scrollHeight
   }, [chat.entries])
+
+  useEffect(() => {
+    const release = (event: PointerEvent) => {
+      const result = followReducer(followRef.current, {
+        type: event.type === 'pointercancel' ? 'pointer-cancel' : 'pointer-up',
+      })
+      followRef.current = result.state
+      if (!result.scroll) return
+      const element = scrollRef.current
+      if (!element) return
+      element.scrollTop = element.scrollHeight
+      setAtBottom(true)
+    }
+    window.addEventListener('pointerup', release)
+    window.addEventListener('pointercancel', release)
+    return () => {
+      window.removeEventListener('pointerup', release)
+      window.removeEventListener('pointercancel', release)
+    }
+  }, [])
+
+  function applyFollow(event: FollowEvent) {
+    const result = followReducer(followRef.current, event)
+    followRef.current = result.state
+    if (!result.scroll) return
+    const element = scrollRef.current
+    if (!element) return
+    element.scrollTop = element.scrollHeight
+    setAtBottom(true)
+  }
 
   function handleScroll() {
     const element = scrollRef.current
     if (!element) return
     const nearBottom =
       element.scrollHeight - element.scrollTop - element.clientHeight < 32
-    followRef.current = nearBottom
+    followRef.current = followReducer(followRef.current, {
+      type: 'scroll',
+      nearBottom,
+    }).state
     setAtBottom(nearBottom)
   }
 
   function jumpToLatest() {
-    const element = scrollRef.current
-    if (!element) return
-    followRef.current = true
-    setAtBottom(true)
-    element.scrollTop = element.scrollHeight
+    applyFollow({ type: 'jump' })
+  }
+
+  function markExpansion() {
+    applyFollow({ type: 'expansion' })
   }
 
   function toggleThinking() {
     const next = !chat.showThinking
+    skipNextScrollRef.current = true
+    markExpansion()
     dispatch({ type: 'set-thinking', show: next })
     writeStoredBoolean(THINKING_STORAGE_KEY, next)
   }
@@ -311,7 +361,10 @@ function SessionView({ slug, sessionId }: { slug: string; sessionId: string }) {
             >
               Chats
             </Link>
-            <h1 className="min-w-0 truncate text-[15px] font-medium tracking-[-0.03em]">
+            <h1
+              title={session?.title || 'Chat'}
+              className="min-w-0 flex-1 line-clamp-2 break-words text-[15px] font-medium tracking-[-0.03em] sm:line-clamp-none sm:block sm:truncate"
+            >
               {session?.title || 'Chat'}
             </h1>
           </div>
@@ -392,17 +445,24 @@ function SessionView({ slug, sessionId }: { slug: string; sessionId: string }) {
               onScroll={handleScroll}
               className="min-h-0 flex-1 overflow-y-auto"
             >
-              <div className="mx-auto w-full max-w-[720px] px-4 py-5 sm:px-6">
+              <div
+                className="mx-auto w-full max-w-[720px] px-4 py-5 sm:px-6"
+                onPointerDown={() => applyFollow({ type: 'pointer-down' })}
+              >
                 <ChatTranscript
                   entries={chat.entries}
                   expandedGroups={chat.expandedGroups}
                   expandedCalls={chat.expandedCalls}
                   decidingApproval={decidingApproval}
                   decidedApprovals={decidedApprovals}
-                  onToggleGroup={(id) =>
+                  onToggleGroup={(id) => {
+                    markExpansion()
                     dispatch({ type: 'toggle-group', id })
-                  }
-                  onToggleCall={(id) => dispatch({ type: 'toggle-call', id })}
+                  }}
+                  onToggleCall={(id) => {
+                    markExpansion()
+                    dispatch({ type: 'toggle-call', id })
+                  }}
                   onDecide={(approvalId, allowed) => {
                     void handleDecide(approvalId, allowed)
                   }}
