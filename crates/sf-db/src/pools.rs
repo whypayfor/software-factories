@@ -1,0 +1,76 @@
+//! Pool lookup helpers.
+
+use sf_core::{
+    ids::{OrgId, PoolId},
+    store::StoreResult,
+};
+use uuid::Uuid;
+
+use crate::pool::{Db, store_error};
+
+/// Returns the id of the pool named `name`, owned by `org` or instance-level
+/// when `org` is `None`.
+pub async fn find_pool(db: &Db, org: Option<OrgId>, name: &str) -> StoreResult<Option<PoolId>> {
+    let id: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id
+         FROM pools
+         WHERE org_id IS NOT DISTINCT FROM $1 AND name = $2",
+    )
+    .bind(org.map(|id| id.as_uuid()))
+    .bind(name)
+    .fetch_optional(db.pool())
+    .await
+    .map_err(store_error)?;
+    Ok(id.map(PoolId::from_uuid))
+}
+
+#[cfg(test)]
+mod tests {
+    use sf_core::ids::PoolId;
+
+    use super::find_pool;
+    use crate::{Tenancy, test_db};
+
+    #[tokio::test]
+    async fn find_pool_matches_name_and_scope() {
+        let Some(db) = test_db().await else { return };
+        let org = Tenancy::new(db.clone())
+            .create_org("acme", "Acme")
+            .await
+            .expect("creates org");
+        let instance_pool = PoolId::new();
+        let org_pool = PoolId::new();
+        sqlx::query("INSERT INTO pools (id, org_id, name) VALUES ($1, NULL, 'default')")
+            .bind(instance_pool.as_uuid())
+            .execute(db.pool())
+            .await
+            .expect("inserts instance pool");
+        sqlx::query("INSERT INTO pools (id, org_id, name) VALUES ($1, $2, 'default')")
+            .bind(org_pool.as_uuid())
+            .bind(org.id.as_uuid())
+            .execute(db.pool())
+            .await
+            .expect("inserts org pool");
+
+        assert_eq!(
+            find_pool(&db, None, "default").await.expect("looks up"),
+            Some(instance_pool)
+        );
+        assert_eq!(
+            find_pool(&db, Some(org.id), "default")
+                .await
+                .expect("looks up"),
+            Some(org_pool)
+        );
+        assert_eq!(
+            find_pool(&db, None, "missing").await.expect("looks up"),
+            None
+        );
+        assert_eq!(
+            find_pool(&db, Some(org.id), "missing")
+                .await
+                .expect("looks up"),
+            None
+        );
+    }
+}

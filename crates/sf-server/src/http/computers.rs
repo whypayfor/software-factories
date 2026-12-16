@@ -184,7 +184,11 @@ pub(super) async fn create(
         },
         resources,
         retention,
-        egress: EgressPolicy::default(),
+        egress: EgressPolicy {
+            default: state.default_egress,
+            allow_hosts: Vec::new(),
+            deny_hosts: Vec::new(),
+        },
         env: BTreeMap::new(),
         min_isolation: IsolationLevel::MicroVm,
         arch: None,
@@ -366,7 +370,9 @@ mod tests {
     use serde_json::{Value, json};
     use sf_compute::{ComputeBackend, fake::FakeBackend};
     use sf_core::{
-        compute::{BootSource, ComputerState, EgressPolicy, IsolationLevel, Retention},
+        compute::{
+            BootSource, ComputerState, EgressDefault, EgressPolicy, IsolationLevel, Retention,
+        },
         ids::ComputerId,
     };
     use sf_db::{Computers, Sessions, insert_test_node};
@@ -508,6 +514,7 @@ mod tests {
                 hub: hub.clone(),
                 orchestrator: Arc::clone(&env.state.orchestrator),
                 default_min_isolation: env.state.default_min_isolation,
+                default_egress: env.state.default_egress,
             };
             let env = RouteEnv { state, ..env };
             Self {
@@ -702,6 +709,31 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(failed["state"], "failed");
         assert_eq!(failed["reason"], "out of memory");
+    }
+
+    #[tokio::test]
+    async fn create_computer_uses_configured_default_egress() {
+        let Some(mut env) = test_env().await else {
+            return;
+        };
+        let _pool = create_pool(&env).await;
+        env.state.default_egress = EgressDefault::Allow;
+        let id = create_computer(&env, &create_body(Some("dev"), None)).await;
+        let stored = env
+            .state
+            .computers
+            .get(id)
+            .await
+            .expect("gets computer")
+            .expect("computer exists");
+        assert_eq!(
+            stored.spec.egress,
+            EgressPolicy {
+                default: EgressDefault::Allow,
+                allow_hosts: Vec::new(),
+                deny_hosts: Vec::new(),
+            }
+        );
     }
 
     #[tokio::test]

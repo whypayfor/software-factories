@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use axum::Router;
 use sf_core::{
-    compute::IsolationLevel,
+    compute::{EgressDefault, IsolationLevel},
     store::{EventBus, EventStore},
 };
 use sf_db::{Computers, Sessions, Tenancy};
@@ -44,6 +44,8 @@ pub struct AppState {
     pub orchestrator: Arc<SessionOrchestrator>,
     /// Minimum isolation required by new sessions.
     pub default_min_isolation: IsolationLevel,
+    /// Default egress policy for new computers.
+    pub default_egress: EgressDefault,
 }
 
 /// Builds the HTTP API router.
@@ -315,7 +317,7 @@ pub(crate) mod test_support {
     use serde_json::Value;
     use sf_core::{
         authz::{BuiltinRole, Principal},
-        compute::IsolationLevel,
+        compute::{EgressDefault, IsolationLevel},
         ids::{NodeId, OrgId, ProjectId, SessionId, UserId},
         policy::Policy,
         session::{NewSessionEvent, Session},
@@ -390,6 +392,7 @@ pub(crate) mod test_support {
                 gateway_url: "http://gateway.test".to_owned(),
                 token_ttl: time::Duration::minutes(5),
                 workspace_dir: std::env::temp_dir().to_string_lossy().into_owned(),
+                default_egress: EgressDefault::Deny,
             },
         ));
         AppState {
@@ -403,6 +406,7 @@ pub(crate) mod test_support {
             hub,
             orchestrator,
             default_min_isolation: IsolationLevel::MicroVm,
+            default_egress: EgressDefault::Deny,
         }
     }
 
