@@ -119,6 +119,15 @@ pub enum NodeMessage {
         /// Human-readable cause.
         message: String,
     },
+    /// Secrets the egress proxy attached for a computer since the last
+    /// report, for the audit log. Sent at most every few seconds per
+    /// computer and once more when the computer is destroyed.
+    SecretsUsed {
+        /// The computer.
+        computer_id: ComputerId,
+        /// One entry per secret and host.
+        uses: Vec<SecretUse>,
+    },
     /// A tunnel was closed by the node side.
     TunnelClosed {
         /// The tunnel.
@@ -255,6 +264,77 @@ pub enum ControlMessage {
         /// Cumulative bytes delivered to the client since the tunnel opened.
         acked_bytes: u64,
     },
+    /// Replaces the secrets the node's egress proxy injects for a computer.
+    /// The node keeps them in memory only, never writes them to disk, never
+    /// passes them into the computer and never logs their values. Sent after
+    /// a computer is created, whenever its secrets change, and again after
+    /// the node reconnects. An empty list removes them all.
+    SetComputerSecrets {
+        /// The computer.
+        computer_id: ComputerId,
+        /// Every secret that applies to it.
+        rules: Vec<SecretRule>,
+    },
+}
+
+/// One secret the egress proxy attaches to matching outbound requests, so
+/// the secret never enters the computer.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecretRule {
+    /// The secret's name, used in audit records. Not sent upstream.
+    pub name: String,
+    /// Hosts the secret may be sent to. Same matching as
+    /// `EgressPolicy::allow_hosts`: an exact name, or `*.example.com` for
+    /// any subdomain. A request to any other host never carries it.
+    pub hosts: Vec<String>,
+    /// How the value is attached.
+    pub inject: SecretInjection,
+    /// The secret value.
+    pub value: String,
+}
+
+impl std::fmt::Debug for SecretRule {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SecretRule")
+            .field("name", &self.name)
+            .field("hosts", &self.hosts)
+            .field("inject", &self.inject)
+            .field("value", &"<redacted>")
+            .finish()
+    }
+}
+
+/// How a secret is attached to a request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SecretInjection {
+    /// Sets a request header to `prefix` followed by the value, replacing
+    /// any header of that name the computer sent. For a bearer token:
+    /// header `authorization`, prefix `Bearer `.
+    Header {
+        /// Header name, lowercase.
+        header: String,
+        /// Text placed before the value; may be empty.
+        prefix: String,
+    },
+    /// Sets HTTP Basic authentication with this user name and the value as
+    /// the password, replacing any `authorization` header the computer
+    /// sent. This is what git over HTTPS uses.
+    BasicAuth {
+        /// The user name.
+        username: String,
+    },
+}
+
+/// How often one secret was attached for one host since the last report.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecretUse {
+    /// The secret's name.
+    pub name: String,
+    /// The host it was sent to.
+    pub host: String,
+    /// Number of requests that carried it.
+    pub count: u64,
 }
 
 /// What a tunnel connects to inside a computer.
