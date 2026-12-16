@@ -9,7 +9,7 @@ use std::{
 use anyhow::{Context, anyhow, bail};
 use clap::{Parser, ValueEnum};
 use sf_compute::{ComputeBackend, fake::FakeBackend};
-use sf_firecracker::{FirecrackerBackend, FirecrackerConfig};
+use sf_firecracker::{FirecrackerBackend, FirecrackerConfig, ImageTools};
 use sf_node::{
     egress::{EgressTarget, run_egress},
     link::{LinkConfig, run},
@@ -62,6 +62,12 @@ struct Args {
     /// Path to the e2fsck binary, defaulting to a PATH lookup.
     #[arg(long, env = "SF_NODE_E2FSCK_BIN")]
     e2fsck_bin: Option<PathBuf>,
+    /// Path to the static sf-guest binary injected into OCI images.
+    #[arg(long, env = "SF_NODE_GUEST_BIN")]
+    guest_bin: Option<PathBuf>,
+    /// Path to the crane binary used to pull OCI images, defaulting to a PATH lookup.
+    #[arg(long, env = "SF_NODE_CRANE_BIN", default_value = "crane")]
+    crane_bin: PathBuf,
     /// Total vCPUs advertised to the scheduler, defaulting to the host CPU count.
     #[arg(long, env = "SF_NODE_VCPUS")]
     vcpus: Option<u32>,
@@ -116,7 +122,14 @@ async fn main() -> anyhow::Result<()> {
             let rootfs = args.rootfs.as_deref().ok_or_else(|| {
                 anyhow!("missing required --rootfs (or SF_NODE_ROOTFS) for the firecracker backend")
             })?;
-            let firecracker_bin = resolve_on_path(&args.firecracker_bin)?;
+            let firecracker_bin = resolve_on_path(&args.firecracker_bin, "firecracker binary")?;
+            let guest_bin = match &args.guest_bin {
+                Some(path) if path.is_file() => Some(path.clone()),
+                Some(path) => {
+                    bail!("guest binary does not exist: {}", path.display());
+                }
+                None => None,
+            };
             let config = FirecrackerConfig {
                 firecracker_bin,
                 kernel_path: kernel.to_path_buf(),
@@ -125,8 +138,13 @@ async fn main() -> anyhow::Result<()> {
                 resize2fs_bin: args.resize2fs_bin.clone(),
                 e2fsck_bin: args.e2fsck_bin.clone(),
             };
+            let tools = ImageTools {
+                guest_bin,
+                crane_bin: Some(args.crane_bin.clone()),
+                mke2fs_bin: None,
+            };
             let backend = Arc::new(
-                FirecrackerBackend::new(config)
+                FirecrackerBackend::new_with_oci(config, tools)
                     .context("failed to create the firecracker backend")?,
             );
             for computer_id in backend.take_recovered() {
@@ -211,23 +229,20 @@ fn default_memory_mib() -> anyhow::Result<u64> {
     Ok(total_kib.saturating_mul(75) / 100 / 1024)
 }
 
-fn resolve_on_path(program: &Path) -> anyhow::Result<PathBuf> {
+fn resolve_on_path(program: &Path, label: &str) -> anyhow::Result<PathBuf> {
     if program.components().count() > 1 || program.is_absolute() {
         if program.is_file() {
             return Ok(program.to_path_buf());
         }
-        bail!("firecracker binary does not exist: {}", program.display());
+        bail!("{label} does not exist: {}", program.display());
     }
     let path = std::env::var_os("PATH")
-        .context("PATH is not set while resolving the firecracker binary")?;
+        .with_context(|| format!("PATH is not set while resolving the {label}"))?;
     for dir in std::env::split_paths(&path) {
         let candidate = dir.join(program);
         if candidate.is_file() {
             return Ok(candidate);
         }
     }
-    bail!(
-        "firecracker binary {:?} was not found on PATH",
-        program.display()
-    )
+    bail!("{label} {:?} was not found on PATH", program.display())
 }

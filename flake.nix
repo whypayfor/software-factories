@@ -15,11 +15,13 @@
             postgresql_17
             firecracker
             e2fsprogs
+            crane
             nodejs_22
             pnpm
             playwright-driver.browsers
           ];
           SF_TEST_DATABASE_URL = "postgres:///sf_test?host=/tmp/sf-pg";
+          SF_STATIC_GLIBC = "${pkgs.glibc.static}";
           PLAYWRIGHT_BROWSERS_PATH = "${pkgs.playwright-driver.browsers}";
           PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD = "1";
         };

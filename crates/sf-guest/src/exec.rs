@@ -10,6 +10,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
+use crate::children::TrackedChild;
+use crate::config::RunUser;
 use crate::server::{Outbox, StreamInput};
 
 /// A spawned process and the task that drives its streams.
@@ -26,6 +28,7 @@ pub(crate) struct ExecSpec {
     pub(crate) argv: Vec<String>,
     pub(crate) env: BTreeMap<String, String>,
     pub(crate) cwd: Option<String>,
+    pub(crate) user: Option<RunUser>,
     pub(crate) pty: Option<TerminalSize>,
     pub(crate) input_rx: mpsc::Receiver<StreamInput>,
     pub(crate) outbox: Outbox,
@@ -39,6 +42,7 @@ pub(crate) fn spawn_exec(spec: ExecSpec) -> Result<ExecHandle, String> {
         argv,
         env,
         cwd,
+        user,
         pty,
         input_rx,
         outbox,
@@ -61,12 +65,17 @@ pub(crate) fn spawn_exec(spec: ExecSpec) -> Result<ExecHandle, String> {
         if let Some(cwd) = cwd {
             command = command.current_dir(cwd);
         }
+        if let Some(user) = user {
+            command = command.uid(user.uid).gid(user.gid);
+        }
         let child = command
             .spawn(pts)
             .map_err(|error| format!("failed to spawn {program}: {error}"))?;
         let pid = child.id();
+        let tracked = pid.map(TrackedChild::new);
         let (read_pty, write_pty) = pty.into_split();
         let task = tokio::spawn(async move {
+            let _tracked = tracked;
             run_pty(
                 stream_id, child, read_pty, write_pty, input_rx, outbox, done_tx,
             )
@@ -86,14 +95,19 @@ pub(crate) fn spawn_exec(spec: ExecSpec) -> Result<ExecHandle, String> {
     if let Some(cwd) = cwd {
         command.current_dir(cwd);
     }
+    if let Some(user) = user {
+        command.uid(user.uid).gid(user.gid);
+    }
     let mut child = command
         .spawn()
         .map_err(|error| format!("failed to spawn {program}: {error}"))?;
     let pid = child.id();
+    let tracked = pid.map(TrackedChild::new);
     let stdin = child.stdin.take();
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     let task = tokio::spawn(async move {
+        let _tracked = tracked;
         run_child(ChildTask {
             stream_id,
             child,

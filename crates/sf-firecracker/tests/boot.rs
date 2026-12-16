@@ -4,7 +4,7 @@ use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use bytes::Bytes;
@@ -17,7 +17,7 @@ use sf_core::{
     },
     ids::{ComputerId, SnapshotId},
 };
-use sf_firecracker::{FirecrackerBackend, FirecrackerConfig};
+use sf_firecracker::{FirecrackerBackend, FirecrackerConfig, ImageTools};
 use sf_proto::{
     PROTOCOL_VERSION,
     codec::{Incoming, NodeSide},
@@ -25,6 +25,7 @@ use sf_proto::{
 };
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(60);
+const OCI_TIMEOUT: Duration = Duration::from_secs(300);
 
 struct TempState {
     path: PathBuf,
@@ -701,6 +702,317 @@ async fn unsupported_operations_and_duplicate_create_are_rejected() {
         match snapshot_create {
             BackendError::Unsupported(message) => assert_eq!(message, "boot from snapshot"),
             other => panic!("expected unsupported boot from snapshot, got {other:?}"),
+        }
+    })
+    .await
+    .expect("test timed out");
+}
+
+fn find_program(name: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path) {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn oci_spec(reference: &str, digest: &str) -> ComputerSpec {
+    let mut request = spec();
+    request.boot = BootSource::Oci {
+        reference: reference.to_owned(),
+        digest: digest.to_owned(),
+    };
+    request.resources = Resources {
+        vcpus: 1,
+        memory_mib: 512,
+        disk_gib: 2,
+    };
+    request
+}
+
+fn oci_harness() -> Option<(Harness, FirecrackerBackend, PathBuf)> {
+    let harness = harness()?;
+    let guest_bin = harness.config.rootfs_path.parent()?.join("sf-guest");
+    assert!(
+        guest_bin.is_file(),
+        "missing static guest binary at {}",
+        guest_bin.display()
+    );
+    std::fs::create_dir_all(&harness.state.path).expect("create test state dir");
+    let crane = find_program("crane").expect("crane should be on PATH");
+    let counter = harness.state.path.join("crane-calls");
+    let wrapper = harness.state.path.join("crane-wrapper.sh");
+    let script = format!(
+        "#!/bin/sh\necho \"$@\" >> '{}'\nexec '{}' \"$@\"\n",
+        counter.display(),
+        crane.display()
+    );
+    std::fs::write(&wrapper, script).expect("write crane wrapper");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755))
+            .expect("make crane wrapper executable");
+    }
+    let tools = ImageTools {
+        guest_bin: Some(guest_bin),
+        crane_bin: Some(wrapper),
+        mke2fs_bin: None,
+    };
+    let backend =
+        FirecrackerBackend::new_with_oci(harness.config.clone(), tools).expect("create backend");
+    Some((harness, backend, counter))
+}
+
+fn crane_calls(counter: &Path) -> Vec<String> {
+    std::fs::read_to_string(counter)
+        .unwrap_or_default()
+        .lines()
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+fn cached_digest(state_dir: &Path) -> String {
+    let images = state_dir.join("images");
+    for entry in std::fs::read_dir(&images).expect("read images cache") {
+        let entry = entry.expect("read cache entry");
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if let Some(digest) = name.strip_suffix(".ext4") {
+            return digest.to_owned();
+        }
+    }
+    panic!("no cached ext4 image in {}", images.display());
+}
+
+fn cached_image_bytes(state_dir: &Path, digest: &str) -> u64 {
+    std::fs::metadata(state_dir.join("images").join(format!("{digest}.ext4")))
+        .expect("cached image metadata")
+        .len()
+}
+
+#[tokio::test]
+async fn boots_ubuntu_from_oci_image_and_reuses_cache() {
+    if std::env::var("SF_TEST_FC_OCI").as_deref() != Ok("1") {
+        return;
+    }
+    let Some((harness, backend, counter)) = oci_harness() else {
+        return;
+    };
+    let state_dir = harness.state.path.clone();
+    tokio::time::timeout(OCI_TIMEOUT, async move {
+        let id = ComputerId::new();
+        let create_started = Instant::now();
+        backend
+            .create(id, oci_spec("docker.io/library/ubuntu:24.04", ""))
+            .await
+            .expect("create ubuntu");
+        let create_elapsed = create_started.elapsed();
+        let boot_started = Instant::now();
+        backend.start(id).await.expect("start ubuntu");
+        let boot_elapsed = boot_started.elapsed();
+        let mut link = connect(&backend, id).await;
+        let (stdout, stderr, code) = exec(&mut link, 2, &["cat", "/etc/os-release"]).await;
+        assert_eq!(
+            code,
+            0,
+            "cat os-release failed: {}",
+            String::from_utf8_lossy(&stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&stdout).contains("Ubuntu"),
+            "unexpected os-release: {}",
+            String::from_utf8_lossy(&stdout)
+        );
+        let (stdout, _, code) = exec(&mut link, 4, &["id", "-u"]).await;
+        assert_eq!(code, 0);
+        assert_eq!(stdout, b"0\n");
+        let (stdout, _, code) =
+            exec(&mut link, 6, &["stat", "-c", "%U %a", "/usr/bin/passwd"]).await;
+        assert_eq!(code, 0);
+        assert_eq!(
+            String::from_utf8_lossy(&stdout).trim(),
+            "root 4755",
+            "stat output: {}",
+            String::from_utf8_lossy(&stdout)
+        );
+        let (stdout, _, code) = exec(&mut link, 8, &["sh", "-c", "echo $PATH"]).await;
+        assert_eq!(code, 0);
+        let path = String::from_utf8_lossy(&stdout);
+        assert!(
+            path.contains("/usr/local/bin"),
+            "image PATH not applied: {path}"
+        );
+
+        let first_calls = crane_calls(&counter);
+        let exports = first_calls
+            .iter()
+            .filter(|call| call.starts_with("export "))
+            .count();
+        assert_eq!(exports, 1, "expected one pull, calls: {first_calls:?}");
+        let digest = cached_digest(&state_dir);
+        let size = cached_image_bytes(&state_dir, &digest);
+        eprintln!(
+            "ubuntu: create={create_elapsed:?} boot={boot_elapsed:?} cached_ext4_bytes={size}"
+        );
+
+        let second = ComputerId::new();
+        let second_create_started = Instant::now();
+        backend
+            .create(second, oci_spec("docker.io/library/ubuntu:24.04", &digest))
+            .await
+            .expect("create second ubuntu");
+        let second_create_elapsed = second_create_started.elapsed();
+        let second_boot_started = Instant::now();
+        backend.start(second).await.expect("start second ubuntu");
+        let second_boot_elapsed = second_boot_started.elapsed();
+        let second_calls = crane_calls(&counter);
+        assert_eq!(
+            second_calls, first_calls,
+            "second boot should not pull or resolve again"
+        );
+        eprintln!("ubuntu cached: create={second_create_elapsed:?} boot={second_boot_elapsed:?}");
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test]
+async fn boots_python_slim_from_oci_image() {
+    if std::env::var("SF_TEST_FC_OCI").as_deref() != Ok("1") {
+        return;
+    }
+    let Some((harness, backend, counter)) = oci_harness() else {
+        return;
+    };
+    let state_dir = harness.state.path.clone();
+    tokio::time::timeout(OCI_TIMEOUT, async move {
+        let id = ComputerId::new();
+        let create_started = Instant::now();
+        backend
+            .create(id, oci_spec("docker.io/library/python:3.12-slim", ""))
+            .await
+            .expect("create python");
+        let create_elapsed = create_started.elapsed();
+        let boot_started = Instant::now();
+        backend.start(id).await.expect("start python");
+        let boot_elapsed = boot_started.elapsed();
+        let mut link = connect(&backend, id).await;
+        let (stdout, _, code) = exec(&mut link, 2, &["cat", "/etc/os-release"]).await;
+        assert_eq!(code, 0);
+        assert!(
+            String::from_utf8_lossy(&stdout).contains("Debian"),
+            "unexpected os-release: {}",
+            String::from_utf8_lossy(&stdout)
+        );
+        let (stdout, _, code) = exec(&mut link, 4, &["id", "-u"]).await;
+        assert_eq!(code, 0);
+        assert_eq!(stdout, b"0\n");
+        let (stdout, _, code) =
+            exec(&mut link, 6, &["stat", "-c", "%U %a", "/usr/bin/passwd"]).await;
+        assert_eq!(code, 0);
+        assert_eq!(String::from_utf8_lossy(&stdout).trim(), "root 4755");
+        let (stdout, stderr, code) = exec(&mut link, 8, &["python3", "--version"]).await;
+        assert_eq!(
+            code,
+            0,
+            "python3 failed: {}",
+            String::from_utf8_lossy(&stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&stdout).contains("Python 3.12"),
+            "unexpected python version: {}",
+            String::from_utf8_lossy(&stdout)
+        );
+        let (stdout, _, code) = exec(&mut link, 10, &["sh", "-c", "echo $PATH"]).await;
+        assert_eq!(code, 0);
+        assert!(
+            String::from_utf8_lossy(&stdout).contains("/usr/local/bin"),
+            "image PATH not applied: {}",
+            String::from_utf8_lossy(&stdout)
+        );
+        let digest = cached_digest(&state_dir);
+        let size = cached_image_bytes(&state_dir, &digest);
+        eprintln!(
+            "python: create={create_elapsed:?} boot={boot_elapsed:?} cached_ext4_bytes={size}"
+        );
+        let calls = crane_calls(&counter);
+        let second = ComputerId::new();
+        let second_create_started = Instant::now();
+        backend
+            .create(
+                second,
+                oci_spec("docker.io/library/python:3.12-slim", &digest),
+            )
+            .await
+            .expect("create second python");
+        let second_create_elapsed = second_create_started.elapsed();
+        let second_boot_started = Instant::now();
+        backend.start(second).await.expect("start second python");
+        let second_boot_elapsed = second_boot_started.elapsed();
+        assert_eq!(crane_calls(&counter), calls);
+        eprintln!("python cached: create={second_create_elapsed:?} boot={second_boot_elapsed:?}");
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test]
+async fn boots_image_with_non_root_user() {
+    if std::env::var("SF_TEST_FC_OCI").as_deref() != Ok("1") {
+        return;
+    }
+    let Some((harness, backend, _counter)) = oci_harness() else {
+        return;
+    };
+    let state_dir = harness.state.path.clone();
+    tokio::time::timeout(OCI_TIMEOUT, async move {
+        let id = ComputerId::new();
+        backend
+            .create(id, oci_spec("docker.io/curlimages/curl:8.11.1", ""))
+            .await
+            .expect("create curl");
+        backend.start(id).await.expect("start curl");
+        let mut link = connect(&backend, id).await;
+        let (stdout, _, code) = exec(&mut link, 2, &["id", "-u"]).await;
+        assert_eq!(code, 0);
+        assert_eq!(stdout, b"100\n");
+        let (stdout, _, code) = exec(&mut link, 4, &["pwd"]).await;
+        assert_eq!(code, 0);
+        assert_eq!(String::from_utf8_lossy(&stdout).trim(), "/home/curl_user");
+        let digest = cached_digest(&state_dir);
+        let size = cached_image_bytes(&state_dir, &digest);
+        eprintln!("curl: cached_ext4_bytes={size}");
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test]
+async fn oci_pull_failure_marks_computer_failed() {
+    if std::env::var("SF_TEST_FC_OCI").as_deref() != Ok("1") {
+        return;
+    }
+    let Some((_harness, backend, _counter)) = oci_harness() else {
+        return;
+    };
+    tokio::time::timeout(OCI_TIMEOUT, async move {
+        let id = ComputerId::new();
+        let reference = "docker.io/library/sf-missing-image-for-test:latest";
+        backend
+            .create(id, oci_spec(reference, ""))
+            .await
+            .expect_err("missing image should fail");
+        match backend.state(id).await.expect("state") {
+            ComputerState::Failed { reason } => {
+                assert!(
+                    reason.contains("sf-missing-image-for-test"),
+                    "failure reason should name the image: {reason}"
+                );
+            }
+            other => panic!("expected failed state, got {other:?}"),
         }
     })
     .await
