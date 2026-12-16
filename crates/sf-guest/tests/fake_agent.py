@@ -126,6 +126,46 @@ def handle_prompt(prompt_id, text):
         })
         message_chunk("done")
         respond(prompt_id, {"stopReason": "end_turn"})
+    elif text == "write":
+        notify({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call_write",
+            "name": "write",
+            "title": "write",
+            "kind": "edit",
+            "status": "pending",
+            "locations": [],
+            "rawInput": {},
+        })
+        notify({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "call_write",
+            "status": "in_progress",
+            "kind": "edit",
+            "title": "write",
+            "locations": [{"path": "/tmp/notes.txt"}],
+            "rawInput": {"path": "notes.txt", "content": "alpha\nBETA\ngamma\ndelta\n"},
+        })
+        notify({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "call_write",
+            "status": "completed",
+            "locations": [{"path": "/tmp/notes.txt"}],
+            "content": [
+                {
+                    "type": "content",
+                    "content": {"type": "text", "text": "Edited notes.txt"},
+                },
+                {
+                    "type": "diff",
+                    "path": "/tmp/notes.txt",
+                    "oldText": "alpha\nbeta\ngamma\ndelta\n",
+                    "newText": "alpha\nBETA\ngamma\ndelta\n",
+                },
+            ],
+        })
+        message_chunk("done")
+        respond(prompt_id, {"stopReason": "end_turn"})
     elif text == "plan":
         notify({
             "sessionUpdate": "plan",
