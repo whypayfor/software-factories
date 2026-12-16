@@ -49,6 +49,22 @@ function hasToolResult(messages) {
   )
 }
 
+function hasToolResultFor(messages, callId) {
+  return messages.some((message) => {
+    if (!message) return false
+    if (message.role === 'tool' && message.tool_call_id === callId) return true
+    return (
+      Array.isArray(message.content) &&
+      message.content.some(
+        (part) =>
+          part &&
+          part.type === 'tool_result' &&
+          (part.tool_use_id === callId || part.tool_call_id === callId),
+      )
+    )
+  })
+}
+
 function isTitleRequest(messages) {
   return messages.some(
     (message) =>
@@ -58,11 +74,31 @@ function isTitleRequest(messages) {
   )
 }
 
-function pickShellTool(body) {
+function toolNames(body) {
   const tools = Array.isArray(body.tools) ? body.tools : []
-  for (const tool of tools) {
-    const fn = tool?.function ?? tool
-    const name = typeof fn?.name === 'string' ? fn.name : ''
+  return tools
+    .map((tool) => {
+      const fn = tool?.function ?? tool
+      return typeof fn?.name === 'string' ? fn.name : ''
+    })
+    .filter(Boolean)
+}
+
+function pickNamedTool(body, names, fallback) {
+  const available = toolNames(body)
+  for (const name of names) {
+    if (available.includes(name)) return name
+  }
+  for (const name of names) {
+    const match = available.find((toolName) => toolName.includes(name))
+    if (match) return match
+  }
+  return fallback
+}
+
+function pickShellTool(body) {
+  const names = toolNames(body)
+  for (const name of names) {
     if (name === 'bash' || name === 'shell' || name.includes('shell')) {
       return name
     }
@@ -221,6 +257,9 @@ const server = http.createServer((req, res) => {
     const titleRequest = isTitleRequest(messages)
     const wantsApproval = !titleRequest && prompt.includes('read-env')
     const wantsShell = !titleRequest && prompt.includes('run-shell')
+    const wantsEdit =
+      !titleRequest &&
+      (prompt.includes('edit-file') || prompt.includes('make-edit'))
     const wantsSlow = !titleRequest && prompt.includes('slow-response')
     const stream = body.stream !== false
     let replyText = titleRequest
@@ -241,6 +280,27 @@ const server = http.createServer((req, res) => {
       }
     } else if (wantsApproval) {
       replyText = 'The environment file is ready.'
+    } else if (wantsEdit && !hasToolResultFor(messages, 'call_e2e_write')) {
+      toolCall = {
+        name: pickNamedTool(body, ['write'], 'write'),
+        args: {
+          path: 'notes.txt',
+          content: 'alpha\nbeta\ngamma\n',
+        },
+        id: 'call_e2e_write',
+      }
+    } else if (wantsEdit && !hasToolResultFor(messages, 'call_e2e_edit')) {
+      toolCall = {
+        name: pickNamedTool(body, ['edit'], 'edit'),
+        args: {
+          path: 'notes.txt',
+          oldString: 'beta',
+          newString: 'BETA',
+        },
+        id: 'call_e2e_edit',
+      }
+    } else if (wantsEdit) {
+      replyText = 'The file was edited.'
     } else if (wantsShell && !hasToolResult(messages)) {
       toolCall = {
         name: pickShellTool(body),

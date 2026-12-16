@@ -1,8 +1,10 @@
 import type { Principal } from '../types'
 import type { ChatEntry } from '../lib/chatTranscript'
 import type { ToolCallItem } from '../lib/transcript'
+import { toolCallPath } from '../lib/changes'
 import { formatCost } from '../lib/money'
 import { cn } from '../lib/utils'
+import { DiffView } from './DiffView'
 import { Dither } from './Dither'
 import { MarkdownContent } from './MarkdownContent'
 import { Badge } from './ui/badge'
@@ -16,6 +18,7 @@ interface ChatTranscriptProps {
   decidedApprovals: Record<string, boolean>
   onToggleGroup: (id: string) => void
   onToggleCall: (id: string) => void
+  onOpenFile: (path: string) => void
   onDecide: (approvalId: string, allowed: boolean) => void
 }
 
@@ -52,26 +55,41 @@ function ToolCallRow({
   call,
   expanded,
   onToggle,
+  onOpenFile,
 }: {
   call: ToolCallItem
   expanded: boolean
   onToggle: () => void
+  onOpenFile: (path: string) => void
 }) {
   const hasOutput = Boolean(call.output || call.outputBlob)
+  const path = toolCallPath(call)
+  const title = call.title || call.toolKind
   const row = (
     <div className="flex min-w-0 items-center gap-2 rounded-[4px] border border-line bg-panel px-2.5 py-1 font-mono text-[11px]">
       <span className={cn('shrink-0', statusClass(call.status))}>
         {statusMark(call.status)}
       </span>
-      <span className="min-w-0 flex-1 truncate" title={call.title}>
-        {call.title || call.toolKind}
-      </span>
+      {path ? (
+        <button
+          type="button"
+          title={title}
+          onClick={() => onOpenFile(path)}
+          className="min-w-0 flex-1 truncate text-left outline-none hover:text-fg focus-visible:ring-1 focus-visible:ring-acc"
+        >
+          {title}
+        </button>
+      ) : (
+        <span className="min-w-0 flex-1 truncate" title={call.title}>
+          {title}
+        </span>
+      )}
       {call.status !== 'completed' ? (
         <span className="shrink-0 text-[10px] text-mut">
           {call.status.replace(/_/g, ' ')}
         </span>
       ) : null}
-      {hasOutput ? (
+      {hasOutput && !path ? (
         <span aria-hidden="true" className="shrink-0 text-[10px] text-mut">
           {expanded ? '▾' : '▸'}
         </span>
@@ -79,10 +97,43 @@ function ToolCallRow({
     </div>
   )
 
-  if (!hasOutput) return row
+  if (!hasOutput) return <div data-tool-call-id={call.toolCallId}>{row}</div>
+
+  if (path) {
+    return (
+      <div data-tool-call-id={call.toolCallId}>
+        <div className="flex items-stretch gap-1">
+          <div className="min-w-0 flex-1">{row}</div>
+          <button
+            type="button"
+            aria-label={expanded ? 'Hide output' : 'Show output'}
+            aria-expanded={expanded}
+            onClick={onToggle}
+            className="shrink-0 rounded-[4px] border border-line bg-panel px-2 font-mono text-[10px] text-mut outline-none hover:text-fg focus-visible:ring-1 focus-visible:ring-acc"
+          >
+            {expanded ? 'Hide' : 'Output'}
+          </button>
+        </div>
+        {expanded ? (
+          <div className="mt-1">
+            {call.output ? (
+              <pre className="max-h-64 overflow-auto rounded-[4px] border border-line bg-bg p-2 font-mono text-[11px] whitespace-pre-wrap break-words text-mut">
+                {call.output}
+              </pre>
+            ) : null}
+            {call.outputBlob ? (
+              <p className="mt-1 font-mono text-[10px] text-mut">
+                Full output: {call.outputBlob}
+              </p>
+            ) : null}
+          </div>
+        ) : null}
+      </div>
+    )
+  }
 
   return (
-    <div>
+    <div data-tool-call-id={call.toolCallId}>
       <button
         type="button"
         aria-expanded={expanded}
@@ -109,46 +160,6 @@ function ToolCallRow({
   )
 }
 
-function EditDiffView({
-  entry,
-}: {
-  entry: Extract<ChatEntry, { kind: 'edit' }>
-}) {
-  return (
-    <div className="overflow-hidden rounded-[4px] border border-line bg-panel font-mono text-[11px]">
-      <div className="flex items-center gap-2 bg-panel2 px-2.5 py-1">
-        <span className="min-w-0 flex-1 truncate">
-          {entry.path ?? entry.title}
-        </span>
-        <span className="shrink-0 text-ok">+{entry.diff.additions}</span>
-        <span className="shrink-0 text-bad">−{entry.diff.deletions}</span>
-      </div>
-      <div className="overflow-x-auto py-1">
-        {entry.diff.lines.map((line, index) => (
-          <div
-            key={`${entry.id}-${index}`}
-            className={cn(
-              'whitespace-pre px-2.5',
-              line.kind === 'add' && 'bg-ok/10 text-ok',
-              line.kind === 'delete' && 'bg-bad/10 text-bad',
-              line.kind === 'context' && 'text-mut',
-              line.kind === 'hunk' && 'text-mut',
-            )}
-          >
-            {line.kind === 'add'
-              ? `+${line.text}`
-              : line.kind === 'delete'
-                ? `-${line.text}`
-                : line.kind === 'context'
-                  ? ` ${line.text}`
-                  : line.text}
-          </div>
-        ))}
-      </div>
-    </div>
-  )
-}
-
 export function ChatTranscript({
   entries,
   expandedGroups,
@@ -157,6 +168,7 @@ export function ChatTranscript({
   decidedApprovals,
   onToggleGroup,
   onToggleCall,
+  onOpenFile,
   onDecide,
 }: ChatTranscriptProps) {
   if (entries.length === 0) {
@@ -198,7 +210,11 @@ export function ChatTranscript({
           case 'tool_group': {
             const expanded = expandedGroups[entry.id] === true
             return (
-              <div key={entry.id} className="space-y-1">
+              <div
+                key={entry.id}
+                data-group-id={entry.id}
+                className="space-y-1"
+              >
                 <button
                   type="button"
                   aria-expanded={expanded}
@@ -227,6 +243,7 @@ export function ChatTranscript({
                         call={call}
                         expanded={expandedCalls[call.toolCallId] === true}
                         onToggle={() => onToggleCall(call.toolCallId)}
+                        onOpenFile={onOpenFile}
                       />
                     ))}
                   </div>
@@ -235,7 +252,17 @@ export function ChatTranscript({
             )
           }
           case 'edit':
-            return <EditDiffView key={entry.id} entry={entry} />
+            return (
+              <div key={entry.id} data-tool-call-id={entry.toolCallId}>
+                <DiffView
+                  diff={entry.diff}
+                  path={entry.path ?? entry.title}
+                  onOpenPath={
+                    entry.path ? () => onOpenFile(entry.path as string) : undefined
+                  }
+                />
+              </div>
+            )
           case 'plan':
             return (
               <div

@@ -87,17 +87,23 @@ test.describe('web UI end to end', () => {
     page: Page,
     prompt: string,
     spendCap?: string,
+    keepComputer = false,
   ): Promise<void> {
     const cfg = stack()
     await expect(page.getByRole('button', { name: 'Model' })).toContainText(
       cfg.model,
     )
     await page.getByLabel('Prompt').fill(prompt)
-    if (spendCap !== undefined) {
+    if (spendCap !== undefined || keepComputer) {
       await page.getByRole('button', { name: /Options/ }).click()
+    }
+    if (spendCap !== undefined) {
       await page
         .getByLabel('Spend cap in dollars (optional)')
         .fill(spendCap)
+    }
+    if (keepComputer) {
+      await page.getByLabel('Keep the computer after the run').check()
     }
     await page.getByRole('button', { name: 'Send' }).click()
     await expect(page).toHaveURL(/\/p\/default\/sessions\/ses_/)
@@ -655,6 +661,43 @@ test.describe('web UI end to end', () => {
     ).toBeVisible()
   })
 
+  test('changes tab lists an edited file, shows its diff and reveals it in chat', async ({
+    page,
+    request,
+  }) => {
+    await ensureProvider(request)
+    await signInWithApiKey(page)
+    const prompt = 'edit-file: change beta to BETA'
+    await createSessionFromComposer(page, prompt)
+
+    await expect(
+      page.getByText('The file was edited.', { exact: true }),
+    ).toBeVisible()
+    const panel = page.getByRole('complementary', { name: 'Workspace panel' })
+    const showPanel = page.getByRole('button', { name: 'Show panel' })
+    if (await showPanel.isVisible()) await showPanel.click()
+    await expect(panel).toBeVisible()
+    const changesTab = panel.getByRole('tab', { name: /Changes/ })
+    await expect(changesTab).toContainText('1')
+    await changesTab.click()
+
+    await expect(
+      panel.getByRole('button', { name: /notes\.txt/ }).first(),
+    ).toBeVisible()
+    await expect(panel.getByText('+1', { exact: true }).first()).toBeVisible()
+    await expect(panel.getByText('−1', { exact: true }).first()).toBeVisible()
+    await expect(panel.getByText('+BETA', { exact: true })).toBeVisible()
+    await expect(panel.getByText('Written (no diff available)')).toBeVisible()
+
+    const group = page.getByRole('button', { name: /Edited 1 file/ })
+    await expect(group).toHaveAttribute('aria-expanded', 'false')
+    await panel.getByRole('button', { name: 'Show in chat' }).first().click()
+    await expect(group).toHaveAttribute('aria-expanded', 'true')
+    await expect(
+      page.getByRole('button', { name: 'write notes.txt', exact: true }),
+    ).toBeVisible()
+  })
+
   test('expanding a tool group while a slow run streams keeps it expanded', async ({
     page,
     request,
@@ -690,7 +733,7 @@ test.describe('web UI end to end', () => {
     const cfg = stack()
     await signInWithApiKey(page)
     const prompt = 'run-shell: echo e2e-terminal-42'
-    await createSessionFromComposer(page, prompt)
+    await createSessionFromComposer(page, prompt, undefined, true)
     await expect(
       page.getByText('The shell command finished.', { exact: true }),
     ).toBeVisible()
