@@ -5,6 +5,7 @@ import { listProjects, listSessions } from '../api'
 import { useAuth } from '../auth'
 import { useInboxQuery } from '../hooks/useInboxQuery'
 import { blockingSessionIds } from '../lib/inbox'
+import { SETTINGS_RETURN_KEY } from '../lib/settings'
 import { Brand } from './Logo'
 
 interface AppShellProps {
@@ -51,6 +52,14 @@ export function AppShell({ slug, children }: AppShellProps) {
       document.title = 'Factories'
     }
   }, [inboxCount])
+
+  useEffect(() => {
+    try {
+      window.sessionStorage.setItem(SETTINGS_RETURN_KEY, pathname)
+    } catch {
+      return
+    }
+  }, [pathname])
 
   const sessions = useMemo(() => {
     const list = sessionsQuery.data ?? []
@@ -179,13 +188,6 @@ export function AppShell({ slug, children }: AppShellProps) {
             className={rowClass}
           >
             <span className="min-w-0 flex-1 truncate">Computers</span>
-          </Link>
-          <Link
-            to="/p/$slug/minions"
-            params={{ slug }}
-            className={rowClass}
-          >
-            <span className="min-w-0 flex-1 truncate">Minions</span>
           </Link>
           <Link
             to="/p/$slug/settings"

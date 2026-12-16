@@ -1,11 +1,6 @@
-import { useQuery } from '@tanstack/react-query'
-import { Link, useParams } from '@tanstack/react-router'
 import { useAppearance } from '../appearance'
-import { getSetup } from '../api'
-import { useAuth } from '../auth'
 import { Dither } from '../components/Dither'
 import { Brand } from '../components/Logo'
-import { buttonVariants } from '../components/ui/button'
 import {
   Card,
   CardContent,
@@ -37,49 +32,26 @@ const DITHER_LABELS: Record<DitherLevel, string> = {
 }
 
 export function SettingsPage() {
-  const params = useParams({ strict: false }) as { slug?: string }
-  const slug = params.slug ?? ''
-  const { apiKey } = useAuth()
   const { appearance, setMode, setTone, setDither } = useAppearance()
-  const setupQuery = useQuery({
-    queryKey: ['setup', apiKey],
-    queryFn: () => getSetup(apiKey ?? ''),
-    enabled: apiKey !== null,
-  })
-  const canManage = setupQuery.data?.can_manage === true
 
   return (
     <div className="space-y-5">
       <div>
         <div className="label-mono">Settings</div>
         <h1 className="mt-1 text-2xl font-medium tracking-[-0.04em]">
-          Settings
+          Appearance
         </h1>
+        <p className="mt-1 text-[12px] text-mut">
+          Choose how Factories looks on this device.
+        </p>
       </div>
-
-      {canManage ? (
-        <Card>
-          <CardHeader>
-            <CardTitle className="text-[13px]">Model providers</CardTitle>
-            <CardDescription>
-              Connect model providers, set model prices and test connections.
-            </CardDescription>
-          </CardHeader>
-          <CardContent>
-            <Link
-              to="/p/$slug/settings/providers"
-              params={{ slug }}
-              className={buttonVariants({ variant: 'outline', size: 'sm' })}
-            >
-              Model providers
-            </Link>
-          </CardContent>
-        </Card>
-      ) : null}
 
       <Card>
         <CardHeader>
-          <CardTitle className="text-[13px]">Appearance</CardTitle>
+          <CardTitle className="text-[13px]">Theme</CardTitle>
+          <CardDescription>
+            The mode, accent tone and dither intensity for this browser.
+          </CardDescription>
         </CardHeader>
         <CardContent className="space-y-5">
           <div className="space-y-2">
