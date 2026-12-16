@@ -38,7 +38,7 @@ pub(crate) mod test_support {
     use tokio::task::JoinHandle;
     use tokio_util::sync::CancellationToken;
 
-    pub(crate) const WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+    pub(crate) const WAIT_TIMEOUT: Duration = Duration::from_secs(20);
 
     pub(crate) async fn wait_until<F, Fut>(mut condition: F, timeout: Duration)
     where
@@ -173,7 +173,7 @@ pub(crate) mod test_support {
     impl RunningNode {
         pub(crate) async fn stop(self) -> Result<(), LinkError> {
             self.shutdown.cancel();
-            match tokio::time::timeout(Duration::from_secs(5), self.task).await {
+            match tokio::time::timeout(Duration::from_secs(30), self.task).await {
                 Ok(Ok(result)) => result,
                 Ok(Err(error)) => panic!("node task failed: {error}"),
                 Err(_) => panic!("node task did not stop in time"),

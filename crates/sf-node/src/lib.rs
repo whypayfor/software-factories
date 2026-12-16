@@ -6,3 +6,6 @@ pub mod guest;
 pub mod identity;
 pub mod link;
 mod tunnels;
+
+/// Build version reported by the node agent.
+pub(crate) const VERSION: &str = env!("SF_BUILD_VERSION");

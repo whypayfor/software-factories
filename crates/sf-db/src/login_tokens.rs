@@ -86,16 +86,16 @@ impl LoginTokens {
         .await
         .store()?;
         let Some(user_row) = user_row else {
-            let _ = passwords::verify_password(password, DUMMY_PASSWORD_HASH);
+            let _ = verify_password(password, DUMMY_PASSWORD_HASH).await?;
             return Ok(LoginOutcome::InvalidCredentials);
         };
         let user_id = UserId::from_uuid(user_row.try_get::<Uuid, _>("id").store()?);
         let password_hash: Option<String> = user_row.try_get("password_hash").store()?;
         let Some(password_hash) = password_hash else {
-            let _ = passwords::verify_password(password, DUMMY_PASSWORD_HASH);
+            let _ = verify_password(password, DUMMY_PASSWORD_HASH).await?;
             return Ok(LoginOutcome::InvalidCredentials);
         };
-        if !passwords::verify_password(password, &password_hash) {
+        if !verify_password(password, &password_hash).await? {
             return Ok(LoginOutcome::InvalidCredentials);
         }
 
@@ -236,6 +236,14 @@ impl LoginTokens {
         }
         Ok(())
     }
+}
+
+async fn verify_password(password: &str, phc: &str) -> StoreResult<bool> {
+    let password = password.to_owned();
+    let phc = phc.to_owned();
+    tokio::task::spawn_blocking(move || passwords::verify_password(&password, &phc))
+        .await
+        .map_err(|error| StoreError::Backend(Box::new(error)))
 }
 
 fn generate_token() -> StoreResult<String> {

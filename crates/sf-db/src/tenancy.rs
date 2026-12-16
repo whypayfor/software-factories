@@ -205,7 +205,10 @@ impl Tenancy {
     /// The password must be at least ten characters long and is stored as an
     /// Argon2id PHC string.
     pub async fn set_password(&self, email: &str, password: &str) -> Result<(), SetPasswordError> {
-        let hash = passwords::hash_password(password)?;
+        let password = password.to_owned();
+        let hash = tokio::task::spawn_blocking(move || passwords::hash_password(&password))
+            .await
+            .map_err(|error| SetPasswordError::Store(StoreError::Backend(Box::new(error))))??;
         let result =
             sqlx::query("UPDATE users SET password_hash = $1 WHERE lower(email) = lower($2)")
                 .bind(hash)

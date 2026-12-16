@@ -9,13 +9,13 @@ mod server;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use sf_cli::{
-    client::{Client, CreateComputerRequest},
+    client::{Client, CreateComputerRequest, CreateComputerResources},
     commands::{self, CommandError, RunOptions},
     config::{self, ConfigValues},
     render,
 };
 use sf_core::{
-    compute::{Resources, StopMode},
+    compute::StopMode,
     ids::{ApprovalId, ComputerId, SessionId},
 };
 
@@ -159,13 +159,13 @@ enum ComputersCommand {
     Create {
         /// Number of virtual CPUs
         #[arg(long)]
-        vcpus: u16,
+        vcpus: Option<u16>,
         /// Memory in MiB
         #[arg(long)]
-        memory_mib: u32,
+        memory_mib: Option<u32>,
         /// Disk in GiB
         #[arg(long)]
-        disk_gib: u32,
+        disk_gib: Option<u32>,
         /// Display name
         #[arg(long)]
         name: Option<String>,
@@ -382,13 +382,18 @@ async fn run() -> Result<i32, CommandError> {
                 persistent,
             } => {
                 let project = config::require_project(&config, &config_path)?;
-                let request = CreateComputerRequest {
-                    name,
-                    resources: Resources {
+                let resources = if vcpus.is_some() || memory_mib.is_some() || disk_gib.is_some() {
+                    Some(CreateComputerResources {
                         vcpus,
                         memory_mib,
                         disk_gib,
-                    },
+                    })
+                } else {
+                    None
+                };
+                let request = CreateComputerRequest {
+                    name,
+                    resources,
                     persistent: persistent.then_some(true),
                 };
                 commands::computers_create(&client, project, &request, &mut stdout).await?;
@@ -481,6 +486,35 @@ mod usd_tests {
     fn rejects_malformed_or_too_precise_amounts() {
         for bad in ["", ".", "-1", "1.0000001", "abc", "1e3"] {
             assert!(parse_usd_micros(bad).is_err(), "{bad}");
+        }
+    }
+}
+#[cfg(test)]
+mod cli_tests {
+    use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn computers_create_flags_are_optional() {
+        let cli = Cli::try_parse_from(["sf", "computers", "create"]).expect("parses");
+        match cli.command {
+            Command::Computers {
+                command:
+                    ComputersCommand::Create {
+                        vcpus,
+                        memory_mib,
+                        disk_gib,
+                        name,
+                        persistent,
+                    },
+            } => {
+                assert_eq!(vcpus, None);
+                assert_eq!(memory_mib, None);
+                assert_eq!(disk_gib, None);
+                assert_eq!(name, None);
+                assert!(!persistent);
+            }
+            _ => panic!("expected computers create"),
         }
     }
 }

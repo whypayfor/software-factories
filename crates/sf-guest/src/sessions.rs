@@ -461,7 +461,7 @@ fn initialize_params() -> Value {
         },
         "clientInfo": {
             "name": "sf-guest",
-            "version": env!("CARGO_PKG_VERSION"),
+            "version": crate::VERSION,
         },
     })
 }
