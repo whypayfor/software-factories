@@ -1,0 +1,94 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&display=swap" rel="stylesheet">
+<style>
+  .opt { margin: 0 0 14px; }
+  .opt h3 { font: 600 13px var(--font-sans); margin: 0 0 2px; color: var(--foreground); }
+  .opt h3 b { display: inline-block; min-width: 20px; height: 20px; line-height: 20px; text-align: center; border-radius: 4px; background: #b3262b; color: #fff4f1; font-size: 12px; margin-right: 6px; }
+  .opt p { font: 12px/1.4 var(--font-sans); margin: 0 0 7px; color: var(--muted-foreground); }
+  .f { --sans: "Geist", ui-sans-serif, system-ui, sans-serif; --mono: "Geist Mono", ui-monospace, Menlo, monospace;
+       --bg:#0d0b0a; --side:#090807; --panel:#161413; --panel2:#1d1a18; --line:#2e2c2b; --fg:#f3efec; --mut:#8a8380; --ok:#6fab78; --warn:#e2a336; --acc:#b3262b; --accfg:#fff4f1;
+       height: 262px; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; background: var(--bg); color: var(--fg); font: 11px/1.45 var(--sans); display: flex; flex-direction: column; }
+  .f * { box-sizing: border-box; }
+  .lab { font: 500 9px var(--mono); letter-spacing: .09em; text-transform: uppercase; color: var(--mut); }
+  .mut { color: var(--mut); } .mono { font-family: var(--mono); font-size: 10.5px; }
+  .top { flex: none; display: flex; align-items: center; gap: 9px; padding: 7px 12px; border-bottom: 1px solid var(--line); }
+  .top .t { font: 500 13px var(--sans); letter-spacing: -.02em; }
+  .who { display: flex; } .who i { width: 14px; height: 14px; border-radius: 50%; background: var(--panel2); border: 1px solid var(--bg); margin-left: -4px; font: 500 8px/13px var(--mono); text-align: center; font-style: normal; }
+  .sp { flex: 1; }
+  .body { flex: 1; display: flex; min-height: 0; }
+  .col { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+  .col > * { flex: none; }
+  .bl { border-left: 1px solid var(--line); } .bb { border-bottom: 1px solid var(--line); }
+  .pad { padding: 9px 12px; gap: 6px; }
+  .msg { max-width: 94%; }
+  .msg b { font-weight: 500; }
+  .msg.u { align-self: flex-end; background: var(--panel2); padding: 3px 8px; border-radius: 5px; }
+  .composer { margin-top: auto !important; border: 1px solid var(--line); border-radius: 5px; padding: 5px 8px; color: var(--mut); background: var(--panel); display: flex; }
+  .composer span:last-child { margin-left: auto; color: var(--acc); }
+  .tabs { display: flex; gap: 13px; padding: 7px 12px 0; border-bottom: 1px solid var(--line); }
+  .tabs span { padding-bottom: 5px; color: var(--mut); }
+  .tabs .on { color: var(--fg); border-bottom: 2px solid var(--acc); }
+  .tabs em { font: 500 9px var(--mono); font-style: normal; background: var(--acc); color: var(--accfg); padding: 0 4px; border-radius: 2px; margin-left: 3px; }
+  .ag { display: grid; grid-template-columns: 16px 1fr auto; gap: 1px 7px; align-items: center; padding: 3px 0; }
+  .ag canvas.av { width: 16px; height: 16px; image-rendering: pixelated; border-radius: 2px; grid-row: span 2; }
+  .ag .st { font: 9.5px var(--mono); color: var(--mut); }
+  .ag .st.w { color: var(--warn); }
+  .bar { height: 4px; background: var(--panel2); overflow: hidden; grid-column: 2 / 4; }
+  .bar canvas { width: 100%; height: 100%; image-rendering: pixelated; display: block; }
+  .btn { border-radius: 3px; padding: 1px 8px; font: 500 10px var(--sans); background: var(--acc); color: var(--accfg); white-space: nowrap; }
+  .btn.g { background: transparent; color: var(--fg); border: 1px solid var(--line); }
+  .card { border: 1px solid var(--line); border-radius: 4px; background: var(--panel); padding: 5px 8px; }
+  .kan { flex: 1; display: flex; gap: 8px; padding: 9px 12px; min-width: 0; }
+  .kan > div { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 5px; }
+  .strip { flex: none; display: flex; gap: 14px; align-items: center; padding: 6px 12px; border-bottom: 1px solid var(--line); background: var(--panel); }
+  .ev { display: flex; gap: 8px; padding: 2px 0; }
+  .ev .tm { font: 9.5px var(--mono); color: var(--mut); width: 34px; flex: none; }
+  .stat { flex: 1; border: 1px solid var(--line); border-radius: 4px; padding: 6px 9px; background: var(--panel); }
+  .stat b { display: block; font: 500 17px var(--sans); letter-spacing: -.03em; }
+  .li { display: flex; gap: 8px; align-items: center; padding: 3px 6px; border-radius: 4px; }
+  .li.on { background: var(--panel2); }
+  .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--ok); flex: none; } .dot.w { background: var(--warn); } .dot.i { background: var(--mut); }
+  .it { display: flex; gap: 9px; align-items: center; padding: 5px 12px; border-bottom: 1px solid var(--line); }
+  .it.on { background: var(--panel2); }
+  .it .k { font: 500 9px var(--mono); letter-spacing: .06em; text-transform: uppercase; width: 58px; flex: none; }
+  .it .k.a { color: var(--warn); } .it .k.q { color: #6c9bd1; } .it .k.d { color: var(--ok); } .it .k.fl { color: #e5645f; } .it .k.m { color: var(--mut); }
+  .it .src { color: var(--mut); font: 10px var(--mono); white-space: nowrap; }
+  .it .tx { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .sec { padding: 6px 12px 3px; }
+  .big { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 9px; padding: 14px; text-align: center; }
+  .big .q { font: 500 16px var(--sans); letter-spacing: -.03em; }
+  .pop { position: absolute; left: 150px; top: 34px; width: 300px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); box-shadow: 0 12px 30px -10px #000; }
+  kbd { font: 9.5px var(--mono); border: 1px solid var(--line); border-radius: 3px; padding: 0 4px; color: var(--mut); }
+  .sb { width: 122px; flex: none; border-right: 1px solid var(--line); background: var(--side); padding: 8px 6px; display: flex; flex-direction: column; gap: 1px; }
+  .sb > * { flex: none; } .sb .g { flex: 1; }
+  .nv { padding: 2px 7px; border-radius: 4px; white-space: nowrap; }
+  .nv.on { background: var(--panel2); } .nv.m { color: var(--mut); }
+  .sub { width: 132px; flex: none; border-right: 1px solid var(--line); padding: 8px 6px; display: flex; flex-direction: column; gap: 1px; }
+  .sub > * { flex: none; }
+  .pg { flex: 1; min-width: 0; padding: 10px 14px; display: flex; flex-direction: column; gap: 6px; }
+  .pg > * { flex: none; }
+  .h2 { font: 500 15px var(--sans); letter-spacing: -.03em; }
+  .rw { display: flex; gap: 8px; align-items: center; padding: 4px 8px; border: 1px solid var(--line); border-radius: 4px; background: var(--panel); }
+  .rw span:last-child { margin-left: auto; color: var(--mut); font: 10px var(--mono); }
+  .cards { display: grid; grid-template-columns: repeat(3, 1fr); gap: 7px; }
+  .cd { border: 1px solid var(--line); border-radius: 5px; background: var(--panel); padding: 7px 9px; }
+  .cd b { display: block; font-weight: 500; }
+  .tb { display: flex; gap: 12px; border-bottom: 1px solid var(--line); padding-bottom: 5px; }
+  .tb span { color: var(--mut); } .tb .on { color: var(--fg); box-shadow: 0 6px 0 -4px var(--acc); }
+  .t { width: 100%; border-collapse: collapse; }
+  .t th { text-align: left; font: 500 9px var(--mono); letter-spacing: .08em; text-transform: uppercase; color: var(--mut); padding: 3px 8px; border-bottom: 1px solid var(--line); }
+  .t td { padding: 4px 8px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+  .t tr.on td { background: var(--panel2); }
+  .tag { font: 9.5px var(--mono); border: 1px solid var(--line); border-radius: 3px; padding: 0 5px; margin-right: 3px; }
+  .sel { font: 10px var(--mono); border: 1px solid var(--line); border-radius: 3px; padding: 0 6px; background: var(--panel); }
+  .dr { width: 232px; flex: none; border-left: 1px solid var(--line); padding: 10px 12px; display: flex; flex-direction: column; gap: 5px; background: var(--panel); }
+  .dr > * { flex: none; }
+  .kv2 { display: flex; } .kv2 span:last-child { margin-left: auto; }
+  .hd { display: flex; align-items: center; gap: 8px; }
+</style>
+</head>
+<body><div id="root"><div class="opt"><h3><b>A</b>One people table</h3><p>Everyone in one table with their organisation role and teams. Teams have their own page. Role changes happen in the row.</p><div class="f"><div class="body"><div class="sub" style="width:128px;background:var(--side)"><div class="nv m">← Back</div><span class="lab" style="margin:6px 7px 2px">Organisation</span><div class="nv on">Members</div><div class="nv">Teams</div><div class="nv">Roles</div><div class="nv">Providers</div><div class="nv">Audit log</div></div><div class="pg"><div class="hd"><span class="h2">Members</span><span class="sp"></span><span class="btn">Invite</span></div><table class="t"><tr><th>Person</th><th>Role</th><th>Teams</th><th>Last active</th></tr><tr class=""><td>ana@acme.dev</td><td><span class="sel">Owner ▾</span></td><td><span class="tag">platform</span></td><td class="mut mono">2m ago</td></tr><tr class=""><td>luis@acme.dev</td><td><span class="sel">Member ▾</span></td><td><span class="tag">platform</span><span class="tag">data</span></td><td class="mut mono">1h ago</td></tr><tr class=""><td>mei@acme.dev</td><td><span class="sel">Admin ▾</span></td><td></td><td class="mut mono">yesterday</td></tr><tr class=""><td>sam@acme.dev (invited)</td><td><span class="sel">Viewer ▾</span></td><td></td><td class="mut mono">—</td></tr></table></div></div></div></div><div class="opt"><h3><b>B</b>Table plus a detail drawer</h3><p>The same table; clicking a person opens a drawer with their role in the organisation and in each project, their teams, API keys and recent activity. My recommendation.</p><div class="f"><div class="body"><div class="sub" style="width:128px;background:var(--side)"><div class="nv m">← Back</div><span class="lab" style="margin:6px 7px 2px">Organisation</span><div class="nv on">Members</div><div class="nv">Teams</div><div class="nv">Roles</div><div class="nv">Providers</div><div class="nv">Audit log</div></div><div class="pg"><div class="hd"><span class="h2">Members</span><span class="sp"></span><span class="btn">Invite</span></div><table class="t"><tr><th>Person</th><th>Role</th><th>Last active</th></tr><tr class=""><td>ana@acme.dev</td><td><span class="sel">Owner ▾</span></td><td class="mut mono">2m ago</td></tr><tr class="on"><td>luis@acme.dev</td><td><span class="sel">Member ▾</span></td><td class="mut mono">1h ago</td></tr><tr class=""><td>mei@acme.dev</td><td><span class="sel">Admin ▾</span></td><td class="mut mono">yesterday</td></tr><tr class=""><td>sam@acme.dev (invited)</td><td><span class="sel">Viewer ▾</span></td><td class="mut mono">—</td></tr></table></div><div class="dr"><b style="font-weight:500">luis@acme.dev</b><span class="lab">Organisation role</span><span class="sel" style="align-self:flex-start">Member ▾</span><span class="lab">Projects</span><div class="kv2"><span>api</span><span class="sel">Admin ▾</span></div><div class="kv2"><span>web</span><span class="mut mono">inherits Member</span></div><span class="lab">Teams</span><span><span class="tag">platform</span><span class="tag">data</span></span><span class="lab">API keys</span><div class="kv2"><span class="mono">sf_…a91c</span><span class="mut">used 1h ago</span></div><span class="lab">Recent activity</span><span class="mut mono">session.created · 1h ago</span></div></div></div></div><div class="opt"><h3><b>C</b>Tabs: Members, Teams, Invites, Service accounts</h3><p>One People page with four tabs, so everything about who has access is in one place.</p><div class="f"><div class="body"><div class="sub" style="width:128px;background:var(--side)"><div class="nv m">← Back</div><span class="lab" style="margin:6px 7px 2px">Organisation</span><div class="nv on">People</div><div class="nv">Minions</div><div class="nv">Roles</div><div class="nv">Providers</div><div class="nv">Audit log</div></div><div class="pg"><div class="hd"><span class="h2">People</span><span class="sp"></span><span class="btn">Invite</span></div><div class="tb"><span class="on">Members 3</span><span>Teams 2</span><span>Invites 1</span><span>Service accounts 1</span></div><table class="t"><tr><th>Person</th><th>Role</th><th>Teams</th><th>Last active</th></tr><tr class=""><td>ana@acme.dev</td><td><span class="sel">Owner ▾</span></td><td><span class="tag">platform</span></td><td class="mut mono">2m ago</td></tr><tr class=""><td>luis@acme.dev</td><td><span class="sel">Member ▾</span></td><td><span class="tag">platform</span><span class="tag">data</span></td><td class="mut mono">1h ago</td></tr><tr class=""><td>mei@acme.dev</td><td><span class="sel">Admin ▾</span></td><td></td><td class="mut mono">yesterday</td></tr><tr class=""><td>sam@acme.dev (invited)</td><td><span class="sel">Viewer ▾</span></td><td></td><td class="mut mono">—</td></tr></table></div></div></div></div><div class="opt"><h3><b>D</b>Access matrix</h3><p>People down the side, projects across the top, a role in each cell. Shows at a glance who can do what where; gets wide with many projects.</p><div class="f"><div class="body"><div class="sub" style="width:128px;background:var(--side)"><div class="nv m">← Back</div><span class="lab" style="margin:6px 7px 2px">Organisation</span><div class="nv on">Members</div><div class="nv">Teams</div><div class="nv">Roles</div><div class="nv">Providers</div><div class="nv">Audit log</div></div><div class="pg"><div class="hd"><span class="h2">Access</span><span class="sp"></span><span class="btn">Invite</span></div><table class="t"><tr><th>Person</th><th>Organisation</th><th>api</th><th>web</th><th>data</th></tr><tr><td>ana@acme.dev</td><td><span class="sel">Owner ▾</span></td><td class="mut mono">owner</td><td class="mut mono">owner</td><td class="mut mono">owner</td></tr><tr><td>luis@acme.dev</td><td><span class="sel">Member ▾</span></td><td><span class="sel">Admin ▾</span></td><td class="mut mono">member</td><td class="mut mono">member</td></tr><tr><td>mei@acme.dev</td><td><span class="sel">Viewer ▾</span></td><td class="mut mono">viewer</td><td><span class="sel">Member ▾</span></td><td class="mut mono">viewer</td></tr><tr><td><span class="tag">team</span>platform</td><td class="mut mono">—</td><td><span class="sel">Admin ▾</span></td><td class="mut mono">—</td><td class="mut mono">—</td></tr></table></div></div></div></div><div class="opt"><h3><b>E</b>Teams first</h3><p>Teams on the left, the selected team’s people and project access on the right. Suits organisations that manage access by team rather than by person.</p><div class="f"><div class="body"><div class="sub" style="width:128px;background:var(--side)"><div class="nv m">← Back</div><span class="lab" style="margin:6px 7px 2px">Organisation</span><div class="nv on">Teams</div><div class="nv">Members</div><div class="nv">Roles</div><div class="nv">Providers</div><div class="nv">Audit log</div></div><div class="sub" style="width:118px"><div class="nv on">platform · 2</div><div class="nv">data · 1</div><div class="nv m">Everyone · 3</div><div class="nv m">+ New team</div></div><div class="pg"><div class="hd"><span class="h2">platform</span><span class="sp"></span><span class="btn">Add person</span></div><span class="lab">Access</span><div class="rw"><span>Project api</span><span>Admin</span></div><div class="rw"><span>Monthly budget</span><span>$200</span></div><span class="lab">People</span><div class="rw"><span>ana@acme.dev</span><span>Owner (org)</span></div><div class="rw"><span>luis@acme.dev</span><span>via team</span></div></div></div></div></div></div></body></html>
