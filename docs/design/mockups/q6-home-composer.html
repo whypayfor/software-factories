@@ -1,0 +1,77 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  .opt { margin: 0 0 14px; }
+  .opt h3 { font: 600 13px var(--font-sans); margin: 0 0 2px; color: var(--foreground); }
+  .opt h3 b { display: inline-block; min-width: 20px; height: 20px; line-height: 20px; text-align: center; border-radius: 6px; background: var(--primary); color: var(--primary-foreground); font-size: 12px; margin-right: 6px; }
+  .opt p { font: 12px/1.4 var(--font-sans); margin: 0 0 7px; color: var(--muted-foreground); }
+  .frame { border: 1px solid var(--border); border-radius: 10px; overflow: hidden; background: var(--card); height: 216px; display: flex; font: 11px/1.45 var(--font-sans); color: var(--foreground); }
+  .side { width: 132px; flex: none; border-right: 1px solid var(--border); padding: 8px; display: flex; flex-direction: column; gap: 1px; background: var(--background); }
+  .side > * { flex: none; }
+  .side .sp { flex: 1; }
+  .side .org { font-weight: 600; margin-bottom: 4px; }
+  .side .new { border: 1px solid var(--border); border-radius: 6px; padding: 3px 7px; }
+  .side .row { display: flex; padding: 2px 7px; border-radius: 6px; white-space: nowrap; overflow: hidden; }
+  .side .row b { margin-left: auto; font-weight: 600; font-size: 10px; background: var(--primary); color: var(--primary-foreground); border-radius: 99px; padding: 0 5px; }
+  .side h4 { margin: 6px 7px 0; font: 600 9px var(--font-sans); letter-spacing: .06em; text-transform: uppercase; color: var(--muted-foreground); }
+  .side .dim, .dim { color: var(--muted-foreground); }
+  .main { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; padding: 10px 26px; gap: 8px; min-width: 0; }
+  .hello { font: 600 15px var(--font-sans); }
+  .box { width: 100%; border: 1px solid var(--border); border-radius: 10px; background: var(--background); padding: 8px 10px; display: flex; flex-direction: column; gap: 8px; }
+  .box .ph { color: var(--muted-foreground); min-height: 28px; }
+  .box .ph.t { color: var(--foreground); }
+  .rowf { display: flex; gap: 5px; align-items: center; flex-wrap: wrap; width: 100%; }
+  .chip { border: 1px solid var(--border); border-radius: 99px; padding: 1px 8px; font-size: 10px; white-space: nowrap; background: var(--card); }
+  .chip.on { background: var(--primary); color: var(--primary-foreground); border-color: transparent; }
+  .seg { display: inline-flex; border: 1px solid var(--border); border-radius: 7px; overflow: hidden; font-size: 10px; }
+  .seg span { padding: 1px 9px; }
+  .seg span.on { background: var(--secondary); font-weight: 600; }
+  .sp { flex: 1; }
+  .send { width: 20px; height: 20px; border-radius: 6px; background: var(--primary); color: var(--primary-foreground); display: grid; place-items: center; font-size: 11px; }
+  .cards { display: flex; gap: 8px; width: 100%; }
+  .card { flex: 1; border: 1px solid var(--border); border-radius: 9px; padding: 8px 10px; background: var(--background); min-width: 0; }
+  .card b { display: block; margin-bottom: 2px; }
+  .mono { font-family: var(--font-mono); font-size: 10.5px; }
+  .tag { background: var(--secondary); border-radius: 4px; padding: 0 4px; }
+  .note { width: 100%; border: 1px dashed var(--border); border-radius: 8px; padding: 6px 9px; display: flex; gap: 8px; align-items: center; }
+  .btn { border: 1px solid var(--border); border-radius: 6px; padding: 1px 8px; font-size: 10px; background: var(--card); white-space: nowrap; }
+  .btn.p { background: var(--primary); color: var(--primary-foreground); border-color: transparent; }
+  .kv { display: grid; grid-template-columns: 78px 1fr; gap: 3px 8px; width: 100%; font-size: 10.5px; }
+  .list { width: 100%; display: flex; flex-direction: column; gap: 2px; }
+  .li { display: flex; gap: 8px; padding: 2px 6px; border-radius: 6px; }
+  .li span:last-child { margin-left: auto; }
+  .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--warning); margin-top: 5px; flex: none; }
+  .dot.g { background: var(--success); }
+</style>
+</head>
+<body>
+<div id="root"></div>
+<script>
+const side = `<div class="side"><div class="org">acme ▾</div><div class="new">+ New chat</div><div class="row">Inbox <b>3</b></div><h4>Workstreams</h4><div class="row">Billing v2</div><div class="row dim">Bug triage</div><h4>Sessions</h4><div class="row">Fix flaky test</div><div class="row dim">Bump deps</div><div class="sp"></div><div class="row dim">Computers</div><div class="row dim">Minions</div><div class="row dim">Settings</div></div>`;
+const send = `<span class="send">↑</span>`;
+const chips = `<span class="chip">acme/api ▾</span><span class="chip">Sonnet ▾</span><span class="chip">as: me ▾</span>`;
+const box = (text, foot) => `<div class="box"><div class="ph${text ? ' t' : ''}">${text || 'What should we work on?'}</div><div class="rowf">${foot}</div></div>`;
+
+const options = [
+  ['A', 'One box, chips and a mode switch', 'A single input. Below it: project, model and run-as chips, plus a Chat / Workstream switch. My recommendation.',
+    `<div class="hello">What should we work on?</div>${box('', `${chips}<span class="sp"></span><span class="seg"><span class="on">Chat</span><span>Workstream</span></span>${send}`)}`],
+  ['B', 'Bare box, everything typed', 'No controls at all. @ picks a repo or minion, / picks a mode or model. Fast for keyboard users, invisible to new ones.',
+    `<div class="hello">What should we work on?</div>${box('<span class="tag mono">/workstream</span> migrate billing in <span class="tag mono">@acme/api</span> as <span class="tag mono">@release</span>', `<span class="dim">@ repo or minion · / mode, model, computer</span><span class="sp"></span>${send}`)}`],
+  ['C', 'Choose the mode first', 'Two entry cards: a quick chat or a workstream. Each opens its own composer with the fields that mode needs.',
+    `<div class="hello">Start something</div><div class="cards"><div class="card"><b>Chat</b><span class="dim">One agent, one computer. Best for a question or a single change.</span><div class="rowf" style="margin-top:8px"><span class="btn p">New chat</span></div></div><div class="card"><b>Workstream</b><span class="dim">An orchestrator and a team of agents on one goal, shared with teammates.</span><div class="rowf" style="margin-top:8px"><span class="btn">New workstream</span></div></div></div>`],
+  ['D', 'Box plus starting points', 'The input with chips, and below it a few task templates that fill the box when clicked.',
+    `<div class="hello">What should we work on?</div>${box('', `${chips}<span class="sp"></span>${send}`)}<div class="rowf"><span class="chip">Fix a failing test</span><span class="chip">Review a pull request</span><span class="chip">Upgrade dependencies</span><span class="chip">Explain this repo</span><span class="chip">Triage new issues</span></div>`],
+  ['E', 'Box with an options drawer', 'Simple by default; an Options row expands to computer size, environment, spend cap and autonomy.',
+    `${box('Fix the flaky retry test', `${chips}<span class="btn">Options ▴</span><span class="sp"></span>${send}`)}<div class="card" style="width:100%;flex:none"><div class="kv"><span class="dim">Computer</span><span>2 vCPU · 2 GiB · 10 GiB ▾ &nbsp; <span class="dim">keep after run</span> ☐</span><span class="dim">Environment</span><span>backend (snapshot from today) ▾</span><span class="dim">Spend cap</span><span>$2.00</span><span class="dim">Autonomy</span><span>ask before pushing ▾</span></div></div>`],
+  ['F', 'One box, the agent proposes the mode', 'Always starts as a chat. When the request looks large, the agent offers to turn it into a workstream.',
+    `${box('Migrate billing from v1 to v2 across api, web and worker', `${chips}<span class="sp"></span>${send}`)}<div class="note"><span>This spans 3 services. Run it as a <b>workstream</b> with an orchestrator and several agents?</span><span class="sp"></span><span class="btn p">Start workstream</span><span class="btn">Keep as chat</span></div>`],
+  ['G', 'Box plus what needs you', 'The input on top; under it, the things waiting on you and what is running, so the home page doubles as a status view.',
+    `${box('', `${chips}<span class="sp"></span><span class="seg"><span class="on">Chat</span><span>Workstream</span></span>${send}`)}<div class="list"><div class="li"><span class="dot"></span><span>api-agent wants to push to <span class="mono">main</span></span><span class="btn">Review</span></div><div class="li"><span class="dot"></span><span>Fix flaky test asked a question</span><span class="btn">Answer</span></div><div class="li"><span class="dot g"></span><span class="dim">Billing v2 · 3 agents working</span><span class="dim">4 of 9 tasks</span></div></div>`],
+];
+document.getElementById('root').innerHTML = options.map(([k, title, desc, html]) =>
+  `<div class="opt"><h3><b>${k}</b>${title}</h3><p>${desc}</p><div class="frame">${side}<div class="main">${html}</div></div></div>`).join('');
+</script>
+</body>
+</html>

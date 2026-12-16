@@ -1,0 +1,100 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&display=swap" rel="stylesheet">
+<style>
+  .opt { margin: 0 0 14px; }
+  .opt h3 { font: 600 13px var(--font-sans); margin: 0 0 2px; color: var(--foreground); }
+  .opt h3 b { display: inline-block; min-width: 20px; height: 20px; line-height: 20px; text-align: center; border-radius: 4px; background: #b3262b; color: #fff4f1; font-size: 12px; margin-right: 6px; }
+  .opt p { font: 12px/1.4 var(--font-sans); margin: 0 0 7px; color: var(--muted-foreground); }
+  .f { --sans: "Geist", ui-sans-serif, system-ui, sans-serif; --mono: "Geist Mono", ui-monospace, Menlo, monospace;
+       --bg:#0d0b0a; --side:#090807; --panel:#161413; --panel2:#1d1a18; --line:#2e2c2b; --fg:#f3efec; --mut:#8a8380; --ok:#6fab78; --warn:#e2a336; --acc:#b3262b; --accfg:#fff4f1;
+       height: 250px; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; background: var(--bg); color: var(--fg); font: 11px/1.45 var(--sans); display: flex; flex-direction: column; }
+  .f * { box-sizing: border-box; }
+  .lab { font: 500 9px var(--mono); letter-spacing: .09em; text-transform: uppercase; color: var(--mut); }
+  .mut { color: var(--mut); } .mono { font-family: var(--mono); font-size: 10.5px; }
+  .top { flex: none; display: flex; align-items: center; gap: 9px; padding: 7px 12px; border-bottom: 1px solid var(--line); }
+  .top .t { font: 500 13px var(--sans); letter-spacing: -.02em; }
+  .who { display: flex; } .who i { width: 14px; height: 14px; border-radius: 50%; background: var(--panel2); border: 1px solid var(--bg); margin-left: -4px; font: 500 8px/13px var(--mono); text-align: center; font-style: normal; }
+  .sp { flex: 1; }
+  .body { flex: 1; display: flex; min-height: 0; }
+  .col { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+  .col > * { flex: none; }
+  .bl { border-left: 1px solid var(--line); } .bb { border-bottom: 1px solid var(--line); }
+  .pad { padding: 9px 12px; gap: 6px; }
+  .msg { max-width: 94%; }
+  .msg b { font-weight: 500; }
+  .msg.u { align-self: flex-end; background: var(--panel2); padding: 3px 8px; border-radius: 5px; }
+  .composer { margin-top: auto !important; border: 1px solid var(--line); border-radius: 5px; padding: 5px 8px; color: var(--mut); background: var(--panel); display: flex; }
+  .composer span:last-child { margin-left: auto; color: var(--acc); }
+  .tabs { display: flex; gap: 13px; padding: 7px 12px 0; border-bottom: 1px solid var(--line); }
+  .tabs span { padding-bottom: 5px; color: var(--mut); }
+  .tabs .on { color: var(--fg); border-bottom: 2px solid var(--acc); }
+  .tabs em { font: 500 9px var(--mono); font-style: normal; background: var(--acc); color: var(--accfg); padding: 0 4px; border-radius: 2px; margin-left: 3px; }
+  .ag { display: grid; grid-template-columns: 16px 1fr auto; gap: 1px 7px; align-items: center; padding: 3px 0; }
+  .ag canvas.av { width: 16px; height: 16px; image-rendering: pixelated; border-radius: 2px; grid-row: span 2; }
+  .ag .st { font: 9.5px var(--mono); color: var(--mut); }
+  .ag .st.w { color: var(--warn); }
+  .bar { height: 4px; background: var(--panel2); overflow: hidden; grid-column: 2 / 4; }
+  .bar canvas { width: 100%; height: 100%; image-rendering: pixelated; display: block; }
+  .btn { border-radius: 3px; padding: 1px 8px; font: 500 10px var(--sans); background: var(--acc); color: var(--accfg); white-space: nowrap; }
+  .btn.g { background: transparent; color: var(--fg); border: 1px solid var(--line); }
+  .card { border: 1px solid var(--line); border-radius: 4px; background: var(--panel); padding: 5px 8px; }
+  .kan { flex: 1; display: flex; gap: 8px; padding: 9px 12px; min-width: 0; }
+  .kan > div { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 5px; }
+  .strip { flex: none; display: flex; gap: 14px; align-items: center; padding: 6px 12px; border-bottom: 1px solid var(--line); background: var(--panel); }
+  .ev { display: flex; gap: 8px; padding: 2px 0; }
+  .ev .tm { font: 9.5px var(--mono); color: var(--mut); width: 34px; flex: none; }
+  .stat { flex: 1; border: 1px solid var(--line); border-radius: 4px; padding: 6px 9px; background: var(--panel); }
+  .stat b { display: block; font: 500 17px var(--sans); letter-spacing: -.03em; }
+  .li { display: flex; gap: 8px; align-items: center; padding: 3px 6px; border-radius: 4px; }
+  .li.on { background: var(--panel2); }
+  .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--ok); flex: none; } .dot.w { background: var(--warn); } .dot.i { background: var(--mut); }
+</style>
+</head>
+<body>
+<div id="root"></div>
+<script>
+const hdr = (extra = '') => `<div class="top"><span class="lab">Goal</span><span class="t">Billing runs on v2</span><span class="mut mono">4 / 9 tasks · $18.40</span><span class="sp"></span>${extra}<span class="who"><i>Y</i><i>A</i><i>L</i></span><span class="btn g">Share</span></div>`;
+const ag = (seed, name, st, v, w) => `<div class="ag"><canvas class="av" data-k="av" data-seed="${seed}" width="8" height="8"></canvas><span>${name}</span><span class="st${w ? ' w' : ''}">${st}</span><div class="bar"><canvas data-k="bar" data-v="${v}" height="2"></canvas></div></div>`;
+const agents = ag(3, 'api-agent', 'waiting on you', .72, 1) + ag(11, 'db-agent', 'migration 4/9', .44) + ag(29, 'test-agent', 'running suite', .9) + ag(47, 'docs-agent', 'idle', .1);
+const chat = `<div class="msg u">Move invoices first, then subscriptions.</div><div class="msg"><b>Orchestrator</b> · Split into 3 areas. db-agent starts the invoice migration; api-agent follows once the schema lands.</div><div class="msg"><span class="mut">ana</span> · Skip the legacy exporter, it's being deleted.</div><div class="msg"><b>Orchestrator</b> · Noted. Removed that task and told docs-agent.</div>`;
+const composer = `<div class="composer"><span>Message the orchestrator…</span><span>↑</span></div>`;
+const tabs = (on, list) => `<div class="tabs">${list.map(t => `<span class="${t.startsWith(on) ? 'on' : ''}">${t}</span>`).join('')}</div>`;
+const needs = `<div class="card" style="display:flex;gap:8px;align-items:center"><span class="dot w"></span><span>api-agent wants to push to <span class="mono">main</span></span><span class="sp"></span><span class="btn">Approve</span><span class="btn g">Deny</span></div>`;
+
+const options = [
+  ['A', 'Orchestrator chat + side tabs', 'Factory’s layout: you talk to the orchestrator on the left; Agents, Tasks, PRs and Files are tabs on the right.',
+    `${hdr()}<div class="body"><div class="col pad" style="flex:1.1">${chat}${composer}</div><div class="col bl" style="flex:1">${tabs('Agents', ['Agents', 'Tasks <em>1</em>', 'PRs', 'Files'])}<div class="col pad" style="gap:2px">${agents}</div></div></div>`],
+  ['B', 'Task board, chat in a drawer', 'The goal is a board of tasks by state. The orchestrator chat slides in from the right when you need it.',
+    `${hdr('<span class="btn g">Chat ⟨</span>')}<div class="body"><div class="kan"><div><span class="lab">Waiting on you · 1</span><div class="card">Push invoice API<br><span class="mut mono">api-agent</span></div></div><div><span class="lab">Working · 3</span><div class="card">Migrate invoices table<br><span class="mut mono">db-agent · 4/9</span></div><div class="card">Run contract tests<br><span class="mut mono">test-agent</span></div></div><div><span class="lab">Done · 4</span><div class="card mut">Map v1 → v2 fields</div><div class="card mut">Add v2 schema</div><div class="card mut">Backfill script</div></div></div></div>`],
+  ['C', 'Overview first', 'Opens on a summary: progress, what needs you, agents and spend. Chat, Tasks, PRs and Files are tabs.',
+    `${hdr()}${tabs('Overview', ['Overview', 'Chat', 'Tasks <em>1</em>', 'PRs', 'Files'])}<div class="col pad" style="flex:1"><div style="display:flex;gap:8px"><div class="stat"><span class="lab">Tasks</span><b>4 / 9</b></div><div class="stat"><span class="lab">Agents</span><b>3 working</b></div><div class="stat"><span class="lab">PRs</span><b>2 open</b></div><div class="stat"><span class="lab">Spend</span><b>$18.40</b></div></div>${needs}<div style="display:grid;grid-template-columns:1fr 1fr;gap:0 18px">${agents}</div></div>`],
+  ['D', 'Agents list + selected agent', 'Three panes like a mail client: the orchestrator and agents on the left, the selected one’s chat in the middle, its work on the right.',
+    `${hdr()}<div class="body"><div class="col pad" style="width:150px;gap:1px"><div class="li on"><span class="dot"></span>Orchestrator</div><div class="li"><span class="dot w"></span>api-agent</div><div class="li"><span class="dot"></span>db-agent</div><div class="li"><span class="dot"></span>test-agent</div><div class="li mut"><span class="dot i"></span>docs-agent</div></div><div class="col pad bl" style="flex:1.2">${chat}${composer}</div><div class="col bl" style="flex:.9">${tabs('Tasks', ['Tasks <em>1</em>', 'PRs', 'Files'])}<div class="col pad"><div>○ Push invoice API</div><div>◐ Migrate invoices table</div><div class="mut">● Map v1 → v2 fields</div><div class="mut">● Add v2 schema</div></div></div></div>`],
+  ['E', 'One activity feed', 'Everything in one chronological stream: messages, agent updates, PRs, approvals. Filters on top, one composer below.',
+    `${hdr()}<div class="strip" style="background:none"><span class="btn">All</span><span class="btn g">Needs me</span><span class="btn g">Messages</span><span class="btn g">PRs</span><span class="btn g">Agents</span></div><div class="col pad" style="flex:1;gap:1px"><div class="ev"><span class="tm">10:02</span><span><b style="font-weight:500">Orchestrator</b> split the goal into 3 areas</span></div><div class="ev"><span class="tm">10:04</span><span>db-agent started <span class="mono">Migrate invoices table</span></span></div><div class="ev"><span class="tm">10:11</span><span><span class="mut">ana</span> · Skip the legacy exporter</span></div><div class="ev"><span class="tm">10:19</span><span>test-agent opened PR <span class="mono">#88</span> · checks running</span></div><div class="ev"><span class="tm">10:23</span><span style="flex:1">api-agent wants to push to <span class="mono">main</span></span><span class="btn">Approve</span><span class="btn g">Deny</span></div>${composer}</div>`],
+  ['F', 'Chat with a status strip', 'The orchestrator chat takes the page. A strip on top always shows progress and what is waiting; the rest opens as tabs or overlays.',
+    `${hdr()}<div class="strip"><span class="lab">Progress</span><div class="bar" style="width:120px;height:5px"><canvas data-k="bar" data-v=".46" height="2"></canvas></div><span class="mono mut">4 / 9</span><span class="dot w"></span><span>1 waiting on you</span><span class="btn">Review</span><span class="sp"></span><span class="mut">Agents 4 · PRs 2 · Files 7</span></div><div class="col pad" style="flex:1;max-width:560px;width:100%;margin:0 auto">${chat}${composer}</div>`],
+];
+document.getElementById('root').innerHTML = options.map(([k, title, desc, html]) => `<div class="opt"><h3><b>${k}</b>${title}</h3><p>${desc}</p><div class="f">${html}</div></div>`).join('');
+
+const B8 = [0,32,8,40,2,34,10,42,48,16,56,24,50,18,58,26,12,44,4,36,14,46,6,38,60,28,52,20,62,30,54,22,3,35,11,43,1,33,9,41,51,19,59,27,49,17,57,25,15,47,7,39,13,45,5,37,63,31,55,23,61,29,53,21];
+const thr = (x, y) => (B8[(y & 7) * 8 + (x & 7)] + .5) / 64;
+const hash = (a, b, s) => { let h = (a * 374761393 + b * 668265263 + s * 2147483647) | 0; h = (h ^ (h >>> 13)) * 1274126177 | 0; return ((h ^ (h >>> 16)) >>> 0) / 4294967295; };
+for (const c of document.querySelectorAll('canvas')) {
+  const k = c.dataset.k, g = c.getContext('2d');
+  if (k === 'bar') c.width = Math.max(8, Math.ceil(c.parentElement.clientWidth / 3));
+  g.fillStyle = '#b3262b';
+  for (let y = 0; y < c.height; y++) for (let x = 0; x < c.width; x++) {
+    let v;
+    if (k === 'bar') { const p = +c.dataset.v, u = x / c.width; v = u < p ? 1 - Math.max(0, (u - p + .18) / .18) * .75 : 0; }
+    else { const xx = x < 4 ? x : 7 - x; v = .25 + .75 * hash(xx, y, +c.dataset.seed); }
+    if (v > thr(x, y)) g.fillRect(x, y, 1, 1);
+  }
+}
+</script>
+</body>
+</html>

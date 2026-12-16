@@ -1,0 +1,161 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&display=swap" rel="stylesheet">
+<style>
+  .ctl { display: flex; flex-wrap: wrap; gap: 14px 22px; align-items: center; margin: 0 0 10px; font: 12px var(--font-sans); color: var(--muted-foreground); }
+  .ctl .g { display: flex; align-items: center; gap: 6px; }
+  .sw { width: 22px; height: 22px; border-radius: 4px; border: 2px solid transparent; cursor: pointer; padding: 0; }
+  .sw.on { border-color: var(--foreground); }
+  .tg { font: 12px var(--font-sans); border: 1px solid var(--border); background: transparent; color: var(--foreground); padding: 3px 9px; border-radius: 4px; cursor: pointer; }
+  .tg.on { background: var(--foreground); color: var(--background); }
+
+  #m { --sans: "Geist", ui-sans-serif, system-ui, sans-serif; --mono: "Geist Mono", ui-monospace, Menlo, monospace;
+       --bg:#0d0b0a; --side:#090807; --panel:#161413; --panel2:#1d1a18; --line:#2e2c2b; --fg:#f3efec; --mut:#8a8380; --ok:#6fab78; --bad:#e5645f;
+       border: 1px solid var(--line); border-radius: 6px; overflow: hidden; background: var(--bg); color: var(--fg); font: 12px/1.5 var(--sans); display: flex; height: 570px; }
+  #m.light { --bg:#fdfcfb; --side:#f6f3f0; --panel:#ffffff; --panel2:#f3efeb; --line:#e0dcd8; --fg:#1d1a18; --mut:#6b615c; --ok:#3f7d4a; --bad:#b3262b; }
+  #m * { box-sizing: border-box; }
+  .lab { font: 500 9.5px var(--mono); letter-spacing: .09em; text-transform: uppercase; color: var(--mut); }
+  .side { width: 168px; flex: none; background: var(--side); border-right: 1px solid var(--line); padding: 12px 10px; display: flex; flex-direction: column; gap: 2px; }
+  .side > * { flex: none; }
+  .brand { display: flex; align-items: center; gap: 8px; font: 600 13px var(--sans); letter-spacing: -.02em; margin-bottom: 10px; }
+  .brand canvas { width: 18px; height: 18px; image-rendering: pixelated; border-radius: 2px; }
+  .new { border: 1px solid var(--line); border-radius: 4px; padding: 5px 8px; background: var(--panel); margin-bottom: 6px; display: flex; }
+  .new kbd { margin-left: auto; font: 10px var(--mono); color: var(--mut); }
+  .row { display: flex; align-items: center; gap: 7px; padding: 4px 8px; border-radius: 4px; white-space: nowrap; }
+  .row.on { background: var(--panel2); }
+  .row .n { margin-left: auto; font: 500 10px var(--mono); color: var(--acc-fg); background: var(--acc); border-radius: 2px; padding: 0 5px; }
+  .row canvas { width: 10px; height: 10px; image-rendering: pixelated; flex: none; }
+  .side .lab { margin: 12px 8px 3px; }
+  .mut { color: var(--mut); }
+  .grow { flex: 1 !important; }
+  .main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+  .hero { position: relative; flex: none; height: 250px; border-bottom: 1px solid var(--line); display: flex; flex-direction: column; justify-content: flex-end; padding: 18px 22px; gap: 10px; }
+  .hero canvas { position: absolute; inset: 0; width: 100%; height: 100%; image-rendering: pixelated; }
+  .hero > *:not(canvas) { position: relative; }
+  h1 { font: 500 26px/1.1 var(--sans); letter-spacing: -.045em; margin: 0; }
+  .box { border: 1px solid var(--line); border-radius: 6px; background: color-mix(in oklab, var(--panel) 92%, transparent); padding: 10px 12px; display: flex; flex-direction: column; gap: 10px; backdrop-filter: blur(2px); }
+  .rowf { display: flex; gap: 6px; align-items: center; }
+  .chip { border: 1px solid var(--line); border-radius: 3px; padding: 1px 7px; font: 10.5px var(--mono); white-space: nowrap; }
+  .seg { display: inline-flex; border: 1px solid var(--line); border-radius: 3px; overflow: hidden; font: 10.5px var(--mono); }
+  .seg span { padding: 1px 8px; }
+  .seg .on { background: var(--fg); color: var(--bg); }
+  .send { width: 22px; height: 22px; border-radius: 3px; background: var(--acc); color: var(--acc-fg); display: grid; place-items: center; font-weight: 600; }
+  .cols { flex: 1; display: flex; min-height: 0; }
+  .colx { flex: 1; min-width: 0; padding: 14px 18px; display: flex; flex-direction: column; gap: 8px; }
+  .colx + .colx { border-left: 1px solid var(--line); }
+  .colx > * { flex: none; }
+  .tool { display: flex; gap: 8px; align-items: center; border: 1px solid var(--line); border-radius: 4px; padding: 3px 9px; font: 11px var(--mono); background: var(--panel); }
+  .tool i { font-style: normal; color: var(--ok); }
+  .tool .r { margin-left: auto; color: var(--mut); }
+  .diff { font: 11px/1.6 var(--mono); border: 1px solid var(--line); border-radius: 4px; overflow: hidden; background: var(--panel); }
+  .diff div { padding: 0 9px; white-space: pre; }
+  .add { background: color-mix(in oklab, var(--ok) 13%, transparent); color: var(--ok); }
+  .del { background: color-mix(in oklab, var(--bad) 13%, transparent); color: var(--bad); }
+  .btn { border-radius: 3px; padding: 3px 11px; font: 500 11px var(--sans); background: var(--acc); color: var(--acc-fg); }
+  .btn.g { background: transparent; color: var(--fg); border: 1px solid var(--line); }
+  .agent { display: grid; grid-template-columns: 22px 1fr auto; gap: 2px 9px; align-items: center; }
+  .agent canvas.av { width: 22px; height: 22px; image-rendering: pixelated; border-radius: 3px; grid-row: span 2; }
+  .agent .bar { grid-column: 2 / 4; height: 6px; background: var(--panel2); border-radius: 1px; overflow: hidden; }
+  .agent .bar canvas { width: 100%; height: 100%; image-rendering: pixelated; display: block; }
+  .agent .st { font: 10px var(--mono); color: var(--mut); }
+</style>
+</head>
+<body>
+<div class="ctl">
+  <div class="g">Tone <span id="tones"></span></div>
+  <div class="g">Mode <button class="tg on" data-mode="dark">Dark</button><button class="tg" data-mode="light">Light</button></div>
+  <div class="g">Dither <button class="tg" data-d="1">Subtle</button><button class="tg on" data-d="2">Medium</button><button class="tg" data-d="3">Bold</button></div>
+</div>
+<div id="m">
+  <div class="side">
+    <div class="brand"><canvas data-k="logo" width="6" height="6"></canvas>Factories</div>
+    <div class="new">New chat <kbd>⌘K</kbd></div>
+    <div class="row on">Inbox <span class="n">3</span></div>
+    <div class="lab">Workstreams</div>
+    <div class="row"><canvas data-k="dot" data-v=".85" width="5" height="5"></canvas>Billing v2</div>
+    <div class="row mut"><canvas data-k="dot" data-v=".3" width="5" height="5"></canvas>Bug triage</div>
+    <div class="lab">Sessions</div>
+    <div class="row">Fix flaky retry test</div>
+    <div class="row mut">Bump dependencies</div>
+    <div class="row mut">Explain the scheduler</div>
+    <div class="grow"></div>
+    <div class="row mut">Computers</div><div class="row mut">Minions</div><div class="row mut">Settings</div>
+  </div>
+  <div class="main">
+    <div class="hero">
+      <canvas data-k="hero"></canvas>
+      <div class="lab">acme / api</div>
+      <h1>What should we work on?</h1>
+      <div class="box"><span class="mut">Fix the flaky retry test…</span>
+        <div class="rowf"><span class="chip">acme/api ▾</span><span class="chip">sonnet ▾</span><span class="chip">as: me ▾</span><span class="grow"></span><span class="seg"><span class="on">Chat</span><span>Workstream</span></span><span class="send">↑</span></div></div>
+    </div>
+    <div class="cols">
+      <div class="colx">
+        <div class="lab">Session · running · $0.04</div>
+        <div class="tool"><i>✓</i><span>bash  pytest -k retry</span><span class="r">2 failed</span></div>
+        <div>The test sleeps on the real clock and races the retry timer. Switching it to the fake clock.</div>
+        <div class="diff"><div class="del">-     time.sleep(0.1)</div><div class="add">+     await clock.advance(0.1)</div></div>
+        <div class="rowf"><span class="mut">Push to <span style="font-family:var(--mono)">main</span>?</span><span class="grow"></span><span class="btn">Approve</span><span class="btn g">Deny</span></div>
+      </div>
+      <div class="colx">
+        <div class="lab">Billing v2 · 4 of 9 tasks</div>
+        <div class="agent"><canvas class="av" data-k="av" data-seed="3" width="8" height="8"></canvas><span>api-agent</span><span class="st">waiting on you</span><div class="bar"><canvas data-k="bar" data-v=".72" height="2"></canvas></div></div>
+        <div class="agent"><canvas class="av" data-k="av" data-seed="11" width="8" height="8"></canvas><span>db-agent</span><span class="st">migration 4/9</span><div class="bar"><canvas data-k="bar" data-v=".44" height="2"></canvas></div></div>
+        <div class="agent"><canvas class="av" data-k="av" data-seed="29" width="8" height="8"></canvas><span>test-agent</span><span class="st">running suite</span><div class="bar"><canvas data-k="bar" data-v=".9" height="2"></canvas></div></div>
+        <div class="agent"><canvas class="av" data-k="av" data-seed="47" width="8" height="8"></canvas><span class="mut">docs-agent</span><span class="st">idle</span><div class="bar"><canvas data-k="bar" data-v=".1" height="2"></canvas></div></div>
+      </div>
+    </div>
+  </div>
+</div>
+<script>
+const TONES = [
+  ['Oxblood', '#b3262b', '#fff4f1'], ['Ember', '#ef6f2e', '#1d0d04'], ['Amber', '#e2a336', '#1f1503'],
+  ['Moss', '#6fab78', '#07170a'], ['Steel', '#6c9bd1', '#06121f'], ['Bone', '#d6d3d2', '#1d1a18'],
+];
+const B8 = [0,32,8,40,2,34,10,42,48,16,56,24,50,18,58,26,12,44,4,36,14,46,6,38,60,28,52,20,62,30,54,22,3,35,11,43,1,33,9,41,51,19,59,27,49,17,57,25,15,47,7,39,13,45,5,37,63,31,55,23,61,29,53,21];
+const thr = (x, y) => (B8[(y & 7) * 8 + (x & 7)] + .5) / 64;
+const m = document.getElementById('m');
+let tone = 0, amount = 2;
+const hash = (a, b, s) => { let h = (a * 374761393 + b * 668265263 + s * 2147483647) | 0; h = (h ^ (h >>> 13)) * 1274126177 | 0; return ((h ^ (h >>> 16)) >>> 0) / 4294967295; };
+
+function paint() {
+  const acc = TONES[tone][1];
+  m.style.setProperty('--acc', acc); m.style.setProperty('--acc-fg', TONES[tone][2]);
+  for (const c of m.querySelectorAll('canvas')) {
+    const k = c.dataset.k, g = c.getContext('2d');
+    if (k === 'hero') { c.width = Math.ceil(c.clientWidth / 3); c.height = Math.ceil(c.clientHeight / 3); }
+    if (k === 'bar') { c.width = Math.ceil(c.parentElement.clientWidth / 3); }
+    const W = c.width, H = c.height;
+    g.clearRect(0, 0, W, H); g.fillStyle = acc;
+    for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+      let v = 0;
+      if (k === 'hero') {
+        const u = x / W, w = y / H;
+        const blob = Math.exp(-(((u - .82) ** 2) / .05 + ((w - .1) ** 2) / .12)) + .55 * Math.exp(-(((u - .45) ** 2) / .03 + ((w + .05) ** 2) / .06));
+        const wave = .08 * Math.sin(u * 9 + w * 5);
+        v = (blob + wave) * [0, .55, .8, 1.1][amount] * Math.max(0, 1 - w * 1.25);
+      } else if (k === 'bar') { const p = +c.dataset.v; v = x / W < p ? 1 - Math.max(0, (x / W - p + .18) / .18) * .75 : 0; }
+      else if (k === 'dot') v = +c.dataset.v;
+      else if (k === 'logo') v = [1, 1, 1, 1, 1, 1, 1, .5, .5, .5, .5, 1, 1, .5, 0, 0, .5, 1, 1, .5, 0, 0, .5, 1, 1, .5, .5, .5, .5, 1, 1, 1, 1, 1, 1, 1][y * 6 + x];
+      else if (k === 'av') { const s = +c.dataset.seed, xx = x < 4 ? x : 7 - x; v = .25 + .75 * hash(xx, y, s); }
+      if (v > thr(x, y)) g.fillRect(x, y, 1, 1);
+    }
+  }
+}
+document.getElementById('tones').innerHTML = TONES.map((t, i) => `<button class="sw${i ? '' : ' on'}" title="${t[0]}" data-t="${i}" style="background:${t[1]}"></button>`).join(' ');
+document.addEventListener('click', e => {
+  const b = e.target.closest('button'); if (!b) return;
+  const group = b.parentElement.querySelectorAll('button');
+  if (b.dataset.t) tone = +b.dataset.t;
+  if (b.dataset.mode) m.classList.toggle('light', b.dataset.mode === 'light');
+  if (b.dataset.d) amount = +b.dataset.d;
+  group.forEach(x => x.classList.toggle('on', x === b));
+  paint();
+});
+paint(); document.fonts && document.fonts.ready.then(paint);
+</script>
+</body>
+</html>

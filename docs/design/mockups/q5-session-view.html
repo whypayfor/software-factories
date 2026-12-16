@@ -1,0 +1,100 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  .opt { margin: 0 0 14px; }
+  .opt h3 { font: 600 13px var(--font-sans); margin: 0 0 2px; color: var(--foreground); }
+  .opt h3 b { display: inline-block; min-width: 20px; height: 20px; line-height: 20px; text-align: center; border-radius: 6px; background: var(--primary); color: var(--primary-foreground); font-size: 12px; margin-right: 6px; }
+  .opt p { font: 12px/1.4 var(--font-sans); margin: 0 0 7px; color: var(--muted-foreground); }
+  .frame { border: 1px solid var(--border); border-radius: 10px; overflow: hidden; background: var(--card); height: 216px; display: flex; flex-direction: column; font: 11px/1.45 var(--font-sans); color: var(--foreground); }
+  .top { display: flex; align-items: center; gap: 8px; padding: 6px 10px; border-bottom: 1px solid var(--border); font-size: 11px; flex: none; }
+  .top .t { font-weight: 600; }
+  .pill { font-size: 10px; padding: 1px 7px; border-radius: 99px; background: var(--accent-surface, var(--secondary)); color: var(--accent-foreground, var(--foreground)); }
+  .pill.run { background: color-mix(in oklab, var(--success) 18%, transparent); color: var(--success); }
+  .sp { flex: 1; }
+  .dim { color: var(--muted-foreground); }
+  .body { flex: 1; display: flex; min-height: 0; }
+  .col { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+  .chat { flex: 1; padding: 8px 10px; display: flex; flex-direction: column; gap: 5px; overflow: hidden; }
+  .chat > * { flex: none; }
+  .msg.u { align-self: flex-end; background: var(--secondary); padding: 3px 8px; border-radius: 9px; max-width: 85%; }
+  .msg.a { max-width: 95%; }
+  .tool { display: flex; gap: 6px; align-items: center; border: 1px solid var(--border); border-radius: 6px; padding: 2px 7px; font: 10.5px var(--font-mono); color: var(--muted-foreground); background: var(--background); white-space: nowrap; overflow: hidden; }
+  .tool i { font-style: normal; color: var(--success); }
+  .tool .r { margin-left: auto; font-family: var(--font-sans); }
+  .composer { margin: 0 10px 8px; border: 1px solid var(--border); border-radius: 8px; padding: 5px 8px; color: var(--muted-foreground); display: flex; flex: none; background: var(--background); }
+  .composer span:last-child { margin-left: auto; }
+  .bl { border-left: 1px solid var(--border); }
+  .bt { border-top: 1px solid var(--border); }
+  .br { border-right: 1px solid var(--border); }
+  .tabs { display: flex; gap: 12px; padding: 5px 10px 0; border-bottom: 1px solid var(--border); flex: none; }
+  .tabs span { padding-bottom: 4px; color: var(--muted-foreground); }
+  .tabs span.on { color: var(--foreground); font-weight: 600; border-bottom: 2px solid var(--primary); }
+  .code { font: 10.5px/1.5 var(--font-mono); padding: 6px 10px; overflow: hidden; white-space: pre; flex: 1; background: var(--code-background, var(--background)); }
+  .add { color: var(--success); } .del { color: color-mix(in oklab, var(--destructive) 55%, var(--foreground)); }
+  .fh { font: 10.5px var(--font-mono); padding: 3px 10px; background: var(--secondary); display: flex; }
+  .fh span:last-child { margin-left: auto; font-family: var(--font-sans); }
+  .rail { padding: 8px 10px; gap: 8px; overflow: hidden; }
+  .rail h4 { margin: 0 0 2px; font: 600 9.5px var(--font-sans); letter-spacing: .06em; text-transform: uppercase; color: var(--muted-foreground); }
+  .rail div.i { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .step { display: flex; gap: 6px; padding: 3px 8px; border-radius: 6px; white-space: nowrap; overflow: hidden; }
+  .step.on { background: var(--secondary); }
+  .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--success); margin-top: 5px; flex: none; }
+  .dot.w { background: var(--warning); }
+  .btn { border: 1px solid var(--border); border-radius: 6px; padding: 1px 7px; font-size: 10px; background: var(--background); }
+  .tile { flex: 1; display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+  .th { padding: 3px 10px; font-size: 10px; color: var(--muted-foreground); border-bottom: 1px solid var(--border); flex: none; }
+</style>
+</head>
+<body>
+<div id="root"></div>
+<script>
+const hdr = (extra = '') => `<div class="top"><span class="t">Fix the flaky retry test</span><span class="pill run">running</span><span class="dim">acme/api · $0.04</span><span class="sp"></span>${extra}</div>`;
+const tool = (ic, txt, r = '') => `<div class="tool"><i>${ic}</i><span>${txt}</span><span class="r">${r}</span></div>`;
+const chat = (rich = false) => `<div class="chat">
+  <div class="msg u">Fix the flaky retry test</div>
+  ${tool('✓', 'read tests/test_retry.py')}
+  ${tool('✓', 'bash  pytest -k retry', '2 failed')}
+  <div class="msg a">The test sleeps on the real clock and races the retry timer. I'll switch it to the fake clock.</div>
+  ${rich ? `<div class="col" style="border:1px solid var(--border);border-radius:6px;overflow:hidden"><div class="fh"><span>tests/test_retry.py</span><span><span class="add">+4</span> <span class="del">−2</span></span></div><div class="code" style="flex:none"><span class="del">-    time.sleep(0.1)</span>
+<span class="add">+    await clock.advance(0.1)</span></div></div>` : tool('✓', 'edit  tests/test_retry.py', '+4 −2')}
+  ${tool('●', 'bash  pytest -k retry', 'running…')}
+</div>`;
+const composer = `<div class="composer"><span>Message the agent…</span><span>⏎</span></div>`;
+const chatCol = (w, rich) => `<div class="col" style="${w}">${chat(rich)}${composer}</div>`;
+const diff = `<div class="fh"><span>tests/test_retry.py</span><span><span class="add">+4</span> <span class="del">−2</span></span></div><div class="code">  async def test_retries_then_succeeds(clock):
+      client = Client(retries=3)
+<span class="del">-     time.sleep(0.1)</span>
+<span class="add">+     await clock.advance(0.1)</span>
+<span class="add">+     await clock.advance(0.2)</span>
+      assert client.attempts == 3</div>`;
+const term = `<div class="code">$ pytest -k retry
+collected 16 items / 14 deselected
+tests/test_retry.py ..                 [100%]
+<span class="add">2 passed</span> in 0.41s
+$ ▍</div>`;
+const tabs = (on, list = ['Changes', 'Terminal', 'Files']) => `<div class="tabs">${list.map(t => `<span class="${t === on ? 'on' : ''}">${t}</span>`).join('')}</div>`;
+
+const options = [
+  ['A', 'Chat + collapsible workspace panel', 'Chat left; a right panel you can hide, with Changes, Terminal and Files tabs. My recommendation.',
+    `${hdr('<span class="btn">Hide panel ⟩</span>')}<div class="body">${chatCol('flex:1')}<div class="col bl" style="flex:1.15">${tabs('Changes')}${diff}</div></div>`],
+  ['B', 'Chat only, rich inline cards', 'One column. Diffs and output expand inside the conversation; terminal and files are separate pages.',
+    `${hdr('<span class="btn">Terminal ↗</span><span class="btn">Files ↗</span>')}<div class="body"><div class="col" style="flex:1;max-width:520px;margin:0 auto">${chat(true)}${composer}</div></div>`],
+  ['C', 'Workspace first, narrow chat', 'IDE-like: the computer fills the screen in tiles that follow the agent; chat is a side column.',
+    `${hdr()}<div class="body">${chatCol('width:200px;flex:none')}<div class="col bl" style="flex:1"><div class="tile"><div class="th">editor · tests/test_retry.py</div>${diff.replace(/<div class="fh">.*?<\/div>/, '')}</div><div class="body bt" style="flex:.8"><div class="tile br"><div class="th">terminal</div>${term}</div><div class="tile"><div class="th">browser · localhost:3000</div><div class="code dim" style="white-space:normal">Preview of the running app appears here.</div></div></div></div></div>`],
+  ['D', 'Chat + bottom drawer', 'Chat on top at full width; a pull-up drawer with Terminal, Changes and Files, like an editor’s bottom panel.',
+    `${hdr()}<div class="body" style="flex-direction:column"><div class="col" style="flex:1">${chat().replace(/<div class="tool"><i>●.*?<\/div>\s*<\/div>$/s, '</div>')}</div><div class="col bt" style="flex:none;height:98px">${tabs('Terminal', ['Terminal', 'Changes', 'Files'])}${term}</div></div>`],
+  ['E', 'Step timeline + detail', 'Left: the run as a list of steps. Right: whatever the selected step produced. Chat is one of the tabs.',
+    `${hdr()}<div class="body"><div class="col br" style="width:215px;flex:none;padding:6px;gap:1px"><div class="step"><span class="dot"></span>Read the test file</div><div class="step"><span class="dot"></span>Ran tests · 2 failed</div><div class="step on"><span class="dot"></span>Edited test_retry.py</div><div class="step"><span class="dot w"></span>Running tests…</div><div class="sp"></div>${composer.replace('margin: 0 10px 8px', '')}</div><div class="col" style="flex:1">${tabs('Step', ['Step', 'Chat', 'Terminal', 'Files'])}${diff}</div></div>`],
+  ['F', 'Chat + summary rail', 'Chat stays central; a slim rail shows plan, changed files, computer and cost. Clicking an item opens it as an overlay.',
+    `${hdr()}<div class="body">${chatCol('flex:1')}<div class="col bl rail" style="width:190px;flex:none"><div><h4>Plan</h4><div class="i">✓ Reproduce the failure</div><div class="i">✓ Use the fake clock</div><div class="i dim">○ Run the full suite</div></div><div><h4>Changed files</h4><div class="i">tests/test_retry.py <span class="add">+4</span> <span class="del">−2</span></div><div class="i">src/retry.py <span class="add">+1</span> <span class="del">−1</span></div></div><div><h4>Computer</h4><div class="i">2 vCPU · 2 GiB · running</div><div class="i"><span class="btn">Terminal</span> <span class="btn">Files</span></div></div></div></div>`],
+  ['G', 'Full-width tabs', 'Chat, Changes, Terminal and Files are equal tabs, each taking the whole page. Nothing side by side.',
+    `${hdr()}${tabs('Changes', ['Chat', 'Changes  2', 'Terminal', 'Files']).replace('Changes  2</span>', 'Changes  2</span>').replace('class="">Changes  2', 'class="on">Changes  2')}<div class="body"><div class="col" style="flex:1">${diff}<div class="fh bt"><span>src/retry.py</span><span><span class="add">+1</span> <span class="del">−1</span></span></div><div class="code" style="flex:.5"><span class="del">-     delay = base * attempt</span>
+<span class="add">+     delay = base * 2 ** attempt</span></div></div></div>`],
+];
+document.getElementById('root').innerHTML = options.map(([k, title, desc, html]) =>
+  `<div class="opt"><h3><b>${k}</b>${title}</h3><p>${desc}</p><div class="frame">${html}</div></div>`).join('');
+</script>
+</body>
+</html>
