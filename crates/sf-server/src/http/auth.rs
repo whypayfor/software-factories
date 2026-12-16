@@ -3,7 +3,7 @@
 use async_trait::async_trait;
 use axum::{
     extract::FromRequestParts,
-    http::{header, request::Parts},
+    http::{HeaderMap, header, request::Parts},
 };
 use sf_core::{
     authz::{AuthContext, Permission},
@@ -29,17 +29,7 @@ impl FromRequestParts<AppState> for Auth {
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
-        let header = parts
-            .headers
-            .get(header::AUTHORIZATION)
-            .and_then(|value| value.to_str().ok())
-            .ok_or(ApiError::Unauthorized)?;
-        let mut pieces = header.split_whitespace();
-        let scheme = pieces.next().ok_or(ApiError::Unauthorized)?;
-        let token = pieces.next().ok_or(ApiError::Unauthorized)?;
-        if !scheme.eq_ignore_ascii_case("bearer") || pieces.next().is_some() {
-            return Err(ApiError::Unauthorized);
-        }
+        let token = bearer_token(&parts.headers)?;
         let context = state
             .authenticator
             .authenticate(token)
@@ -47,6 +37,21 @@ impl FromRequestParts<AppState> for Auth {
             .ok_or(ApiError::Unauthorized)?;
         Ok(Self(context))
     }
+}
+
+/// Extracts the bearer token from an authorization header.
+pub(crate) fn bearer_token(headers: &HeaderMap) -> Result<&str, ApiError> {
+    let header = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .ok_or(ApiError::Unauthorized)?;
+    let mut pieces = header.split_whitespace();
+    let scheme = pieces.next().ok_or(ApiError::Unauthorized)?;
+    let token = pieces.next().ok_or(ApiError::Unauthorized)?;
+    if !scheme.eq_ignore_ascii_case("bearer") || pieces.next().is_some() {
+        return Err(ApiError::Unauthorized);
+    }
+    Ok(token)
 }
 
 impl Auth {

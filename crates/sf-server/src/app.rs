@@ -9,8 +9,8 @@ use sf_core::{
     store::{BlobStore, EventBus, EventStore, JobQueue, StoreError, UsageLedger},
 };
 use sf_db::{
-    ApiKeys, Computers, Db, DbError, FsBlobStore, PgEventBus, PgEventStore, PgJobQueue,
-    PgUsageLedger, Providers, SecretKey, Sessions, Tenancy, find_pool,
+    ApiKeys, Computers, Db, DbError, FsBlobStore, LoginTokens, PgEventBus, PgEventStore,
+    PgJobQueue, PgUsageLedger, Providers, SecretKey, Sessions, Tenancy, find_pool,
 };
 use sf_gateway::{
     proxy::{GatewayState, router as gateway_router},
@@ -25,7 +25,7 @@ use crate::{
         OrchestratorConfig, Reaper, SessionOrchestrator, ingest::ControlEvents,
         scheduler::Scheduler,
     },
-    http::{AppState, auth::Authenticator, router as api_router},
+    http::{AppState, auth::Authenticator, login::LoginLimiter, router as api_router},
     nodes::{HubConfig, NodeHub, router as node_router},
     pg::{PgAuthenticator, PgGatewayBackend, PgNodeRegistry},
 };
@@ -236,7 +236,9 @@ pub async fn build(config: ServerConfig) -> Result<Server, AppError> {
         authenticator,
         tenancy: Arc::new(tenancy),
         computers: Arc::new(Computers::new(db.clone())),
-        sessions: Arc::new(Sessions::new(db)),
+        sessions: Arc::new(Sessions::new(db.clone())),
+        login_tokens: Arc::new(LoginTokens::new(db)),
+        login_limiter: LoginLimiter::default(),
         pools: registry,
         events: event_store,
         bus: event_bus,

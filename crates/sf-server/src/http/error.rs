@@ -14,6 +14,15 @@ pub enum ApiError {
     /// No valid credentials were supplied.
     #[error("unauthorized")]
     Unauthorized,
+    /// An email and password sign-in did not match a user and org membership.
+    #[error("invalid credentials")]
+    InvalidCredentials,
+    /// The user belongs to multiple orgs and did not name one.
+    #[error("org is required")]
+    OrgRequired,
+    /// Too many failed sign-in attempts for the email.
+    #[error("too many attempts")]
+    TooManyAttempts,
     /// The authenticated principal lacks the required permission.
     #[error("forbidden")]
     Forbidden,
@@ -49,6 +58,21 @@ impl IntoResponse for ApiError {
                 StatusCode::UNAUTHORIZED,
                 "unauthorized",
                 "unauthorized".to_owned(),
+            ),
+            Self::InvalidCredentials => (
+                StatusCode::UNAUTHORIZED,
+                "invalid_credentials",
+                "invalid credentials".to_owned(),
+            ),
+            Self::OrgRequired => (
+                StatusCode::BAD_REQUEST,
+                "org_required",
+                "pass org to choose an org".to_owned(),
+            ),
+            Self::TooManyAttempts => (
+                StatusCode::TOO_MANY_REQUESTS,
+                "too_many_attempts",
+                "too many attempts".to_owned(),
             ),
             Self::Forbidden => (StatusCode::FORBIDDEN, "forbidden", "forbidden".to_owned()),
             Self::NotFound => (StatusCode::NOT_FOUND, "not_found", "not found".to_owned()),

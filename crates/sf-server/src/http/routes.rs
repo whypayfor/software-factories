@@ -7,12 +7,14 @@ use axum::{
 use serde::Serialize;
 use sf_core::{authz::Principal, ids::OrgId};
 
-use super::{AppState, auth::Auth, computers, error::ApiError, projects, sessions};
+use super::{AppState, auth::Auth, computers, error::ApiError, login, projects, sessions};
 
 /// Builds the API router.
 pub(super) fn router(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
+        .route("/v1/auth/login", post(login::login))
+        .route("/v1/auth/logout", post(login::logout))
         .route("/v1/whoami", get(whoami))
         .route("/v1/projects", get(projects::list))
         .route(

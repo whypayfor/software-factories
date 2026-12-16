@@ -44,7 +44,7 @@ pub async fn test_db() -> Option<Db> {
     .options([("search_path", schema.as_str())]);
     let pool = unwrap_or_panic(
         PgPoolOptions::new()
-            .max_connections(5)
+            .max_connections(3)
             .connect_with(options)
             .await,
         "failed to connect to test schema",

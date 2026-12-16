@@ -24,6 +24,8 @@ pub enum ServerCommand {
     SetPrice(SetPriceArgs),
     /// Add or remove prepaid credit for an org
     GrantCredit(GrantCreditArgs),
+    /// Set a user's sign-in password
+    SetPassword(SetPasswordArgs),
 }
 
 /// Connection to the database.
@@ -222,6 +224,20 @@ pub struct GrantCreditArgs {
     dollars: f64,
 }
 
+/// Arguments of `sf server set-password`.
+#[derive(Args)]
+pub struct SetPasswordArgs {
+    #[command(flatten)]
+    database: DatabaseArgs,
+    /// Email of the user whose password to set
+    #[arg(long)]
+    email: String,
+    /// Name of the environment variable holding the password. The password is
+    /// never taken from the command line, where other users could see it.
+    #[arg(long)]
+    password_env: String,
+}
+
 async fn connect(args: &DatabaseArgs) -> anyhow::Result<Db> {
     let db = Db::connect(&args.database_url, 5)
         .await
@@ -381,6 +397,21 @@ pub async fn run(command: ServerCommand) -> anyhow::Result<()> {
                 .context("failed to add credit")?;
             let dollars = balance as f64 / 1_000_000.0;
             println!("org {} credit: ${dollars:.2}", org.slug);
+            Ok(())
+        }
+        ServerCommand::SetPassword(args) => {
+            let password = std::env::var(&args.password_env)
+                .ok()
+                .filter(|value| !value.is_empty())
+                .with_context(|| {
+                    format!("environment variable {} is not set", args.password_env)
+                })?;
+            let db = connect(&args.database).await?;
+            Tenancy::new(db)
+                .set_password(&args.email, &password)
+                .await
+                .context("failed to set password")?;
+            println!("password set for {}", args.email);
             Ok(())
         }
     }
