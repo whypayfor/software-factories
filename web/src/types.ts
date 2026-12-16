@@ -284,6 +284,12 @@ export interface Provider {
   models: ModelPrice[]
 }
 
+export interface ModelInfo {
+  id: string
+  provider: string
+  model: string
+}
+
 export interface CreateProviderRequest {
   name: string
   kind: CreatableProviderKind

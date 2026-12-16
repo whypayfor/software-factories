@@ -118,10 +118,11 @@ function runCompletedNotice(
 }
 
 function sessionEndedText(status: SessionStatus, reason: string | null): string {
-  const label = status.replace(/_/g, ' ')
-  return reason
-    ? `Session ended (${label}): ${reason}`
-    : `Session ended (${label})`
+  const base =
+    status === 'completed'
+      ? 'Chat ended'
+      : `Chat ended (${status.replace(/_/g, ' ')})`
+  return reason ? `${base}: ${reason}` : base
 }
 
 function applyDelta(state: TranscriptState, event: SessionEvent): TranscriptState {

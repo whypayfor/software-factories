@@ -226,6 +226,22 @@ impl Providers {
         rows.iter().map(provider_row_from_row).collect()
     }
 
+    /// Lists the enabled providers usable by `org`, resolving name shadowing.
+    pub async fn list_enabled(&self, org: OrgId) -> StoreResult<Vec<ProviderRow>> {
+        let rows = sqlx::query(
+            "SELECT DISTINCT ON (name)
+                    id, org_id, name, kind, base_url, enabled, created_at
+             FROM providers
+             WHERE enabled AND (org_id = $1 OR org_id IS NULL)
+             ORDER BY name ASC, (org_id IS NULL) ASC, id ASC",
+        )
+        .bind(org.as_uuid())
+        .fetch_all(self.db.pool())
+        .await
+        .store()?;
+        rows.iter().map(provider_row_from_row).collect()
+    }
+
     /// Lists the providers owned by `org` without credentials.
     pub async fn list_for_org(&self, org: OrgId) -> StoreResult<Vec<ProviderRow>> {
         let rows = sqlx::query(

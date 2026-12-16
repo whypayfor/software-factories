@@ -6,6 +6,7 @@ pub mod error;
 mod exec;
 mod inbox;
 pub(crate) mod login;
+mod models;
 mod projects;
 mod providers;
 mod routes;
