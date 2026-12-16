@@ -2,7 +2,10 @@
 
 use std::{
     collections::{BTreeMap, HashMap},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use bytes::Bytes;
@@ -162,6 +165,7 @@ pub struct GuestConnections {
 
 struct ComputerSlot {
     link: tokio::sync::Mutex<Option<Arc<Link>>>,
+    version_warned: AtomicBool,
 }
 
 struct Link {
@@ -394,6 +398,7 @@ impl GuestConnections {
             Arc::clone(slots.entry(computer_id).or_insert_with(|| {
                 Arc::new(ComputerSlot {
                     link: tokio::sync::Mutex::new(None),
+                    version_warned: AtomicBool::new(false),
                 })
             }))
         };
@@ -404,12 +409,16 @@ impl GuestConnections {
             return Ok(Arc::clone(link));
         }
         *guard = None;
-        let link = self.connect(computer_id).await?;
+        let link = self.connect(computer_id, &slot.version_warned).await?;
         *guard = Some(Arc::clone(&link));
         Ok(link)
     }
 
-    async fn connect(&self, computer_id: ComputerId) -> Result<Arc<Link>, GuestError> {
+    async fn connect(
+        &self,
+        computer_id: ComputerId,
+        version_warned: &AtomicBool,
+    ) -> Result<Arc<Link>, GuestError> {
         let stream = self.backend.connect_guest(computer_id).await?;
         let mut link = NodeSide::new(stream);
         link.send(&GuestRequest::Hello {
@@ -423,12 +432,22 @@ impl GuestConnections {
             .map_err(|error| GuestError::Protocol(format!("failed to read hello: {error}")))?
         {
             Some(Incoming::Message(GuestResponse::Hello {
-                protocol_version, ..
+                protocol_version,
+                agent_version,
             })) => {
                 if protocol_version != PROTOCOL_VERSION {
                     return Err(GuestError::Protocol(format!(
                         "protocol version mismatch: guest speaks {protocol_version}, node speaks {PROTOCOL_VERSION}"
                     )));
+                }
+                if agent_version != crate::VERSION && !version_warned.swap(true, Ordering::Relaxed)
+                {
+                    tracing::warn!(
+                        computer_id = %computer_id,
+                        guest_version = %agent_version,
+                        node_version = %crate::VERSION,
+                        "guest agent version differs from node"
+                    );
                 }
             }
             Some(Incoming::Message(other)) => {

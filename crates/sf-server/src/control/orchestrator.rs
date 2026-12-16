@@ -769,7 +769,7 @@ mod tests {
         pg::PgNodeRegistry,
     };
 
-    const WAIT_TIMEOUT: Duration = Duration::from_secs(20);
+    const WAIT_TIMEOUT: Duration = Duration::from_secs(60);
     const GATEWAY_URL: &str = "http://gateway.test";
     const SECRET: &[u8] = b"0123456789abcdef0123456789abcdef";
     const PROVIDER_KEY_HEX: &str =

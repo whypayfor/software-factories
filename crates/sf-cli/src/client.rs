@@ -122,11 +122,26 @@ pub struct CreateComputerRequest {
     /// Optional display name.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    /// CPU, memory and disk.
-    pub resources: Resources,
+    /// CPU, memory and disk overrides.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resources: Option<CreateComputerResources>,
     /// Whether the computer is persistent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub persistent: Option<bool>,
+}
+
+/// Resource overrides for a new computer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CreateComputerResources {
+    /// Virtual CPUs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vcpus: Option<u16>,
+    /// Memory in MiB.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory_mib: Option<u32>,
+    /// Disk in GiB.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disk_gib: Option<u32>,
 }
 
 /// One item yielded by [`Client::stream_events`].

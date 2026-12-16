@@ -370,6 +370,7 @@ pub async fn computers_create(
 ) -> Result<(), CommandError> {
     let computer = client.create_computer(project, request).await?;
     print_computer(&computer, out)?;
+    writeln!(out, "{}", computer.id)?;
     Ok(())
 }
 
@@ -522,7 +523,7 @@ mod tests {
     use serde::Serialize;
     use serde_json::{Value, json};
     use sf_core::{
-        compute::{Resources, StopMode},
+        compute::StopMode,
         ids::{ApprovalId, ComputerId, OrgId, ProjectId, RunId, SessionId, UserId},
         session::{
             Channel, EventBody, PlanEntry, Role, SessionEvent, StopReason, TokenUsage, ToolKind,
@@ -534,7 +535,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        client::CreateComputerRequest,
+        client::{CreateComputerRequest, CreateComputerResources},
         config::{self, ConfigValues},
     };
 
@@ -1468,11 +1469,11 @@ mod tests {
             "web",
             &CreateComputerRequest {
                 name: Some("dev".to_owned()),
-                resources: Resources {
-                    vcpus: 2,
-                    memory_mib: 1024,
-                    disk_gib: 10,
-                },
+                resources: Some(CreateComputerResources {
+                    vcpus: Some(2),
+                    memory_mib: Some(1024),
+                    disk_gib: Some(10),
+                }),
                 persistent: Some(true),
             },
             &mut out,
@@ -1525,6 +1526,72 @@ mod tests {
         assert_eq!(requests[5].method, "DELETE");
         assert_eq!(requests[5].path, format!("/v1/computers/{computer_id}"));
         assert_eq!(requests[5].body, "");
+    }
+
+    #[tokio::test]
+    async fn computers_create_omits_unset_fields_and_prints_id_last() {
+        let computer_id = ComputerId::new();
+        let (base, recorded) = start_mock(move |request| {
+            if request.method == "POST" && request.path == "/v1/projects/web/computers" {
+                MockReply::json(201, computer_json(computer_id, "pending"))
+            } else {
+                MockReply::empty(404)
+            }
+        })
+        .await;
+        let client = Client::new(base, "key");
+        let id_text = computer_id.to_string();
+
+        let mut out = Vec::new();
+        computers_create(
+            &client,
+            "web",
+            &CreateComputerRequest {
+                name: None,
+                resources: None,
+                persistent: None,
+            },
+            &mut out,
+        )
+        .await
+        .expect("create without options");
+        let text = String::from_utf8(out).expect("utf8 output");
+        assert_eq!(text.lines().last(), Some(id_text.as_str()));
+
+        let mut out = Vec::new();
+        computers_create(
+            &client,
+            "web",
+            &CreateComputerRequest {
+                name: Some("dev".to_owned()),
+                resources: Some(CreateComputerResources {
+                    vcpus: Some(4),
+                    memory_mib: None,
+                    disk_gib: None,
+                }),
+                persistent: Some(true),
+            },
+            &mut out,
+        )
+        .await
+        .expect("create with some options");
+        let text = String::from_utf8(out).expect("utf8 output");
+        assert_eq!(text.lines().last(), Some(id_text.as_str()));
+
+        let requests = recorded.lock().expect("recorded lock").clone();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(
+            serde_json::from_str::<Value>(&requests[0].body).expect("json"),
+            json!({})
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&requests[1].body).expect("json"),
+            json!({
+                "name": "dev",
+                "resources": {"vcpus": 4},
+                "persistent": true,
+            })
+        );
     }
 
     #[tokio::test]

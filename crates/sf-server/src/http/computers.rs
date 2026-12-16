@@ -28,15 +28,15 @@ const LIST_LIMIT: u32 = 100;
 #[derive(Deserialize)]
 pub(super) struct CreateComputerRequest {
     name: Option<String>,
-    resources: ResourcesRequest,
+    resources: Option<ResourcesRequest>,
     persistent: Option<bool>,
 }
 
 #[derive(Deserialize)]
 pub(super) struct ResourcesRequest {
-    vcpus: i64,
-    memory_mib: i64,
-    disk_gib: i64,
+    vcpus: Option<i64>,
+    memory_mib: Option<i64>,
+    disk_gib: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -122,27 +122,39 @@ async fn load_computer(
     Ok(row)
 }
 
-fn validate_resources(resources: ResourcesRequest) -> Result<Resources, ApiError> {
-    if !(1..=64).contains(&resources.vcpus) {
+const DEFAULT_VCPUS: i64 = 2;
+const DEFAULT_MEMORY_MIB: i64 = 2048;
+const DEFAULT_DISK_GIB: i64 = 10;
+
+fn validate_resources(resources: Option<ResourcesRequest>) -> Result<Resources, ApiError> {
+    let resources = resources.unwrap_or(ResourcesRequest {
+        vcpus: None,
+        memory_mib: None,
+        disk_gib: None,
+    });
+    let vcpus = resources.vcpus.unwrap_or(DEFAULT_VCPUS);
+    let memory_mib = resources.memory_mib.unwrap_or(DEFAULT_MEMORY_MIB);
+    let disk_gib = resources.disk_gib.unwrap_or(DEFAULT_DISK_GIB);
+    if !(1..=64).contains(&vcpus) {
         return Err(ApiError::BadRequest(
             "vcpus must be between 1 and 64".to_owned(),
         ));
     }
-    if !(128..=262_144).contains(&resources.memory_mib) {
+    if !(128..=262_144).contains(&memory_mib) {
         return Err(ApiError::BadRequest(
             "memory_mib must be between 128 and 262144".to_owned(),
         ));
     }
-    if !(1..=1024).contains(&resources.disk_gib) {
+    if !(1..=1024).contains(&disk_gib) {
         return Err(ApiError::BadRequest(
             "disk_gib must be between 1 and 1024".to_owned(),
         ));
     }
-    let vcpus = u16::try_from(resources.vcpus)
+    let vcpus = u16::try_from(vcpus)
         .map_err(|_| ApiError::BadRequest("vcpus must be between 1 and 64".to_owned()))?;
-    let memory_mib = u32::try_from(resources.memory_mib)
+    let memory_mib = u32::try_from(memory_mib)
         .map_err(|_| ApiError::BadRequest("memory_mib is out of range".to_owned()))?;
-    let disk_gib = u32::try_from(resources.disk_gib)
+    let disk_gib = u32::try_from(disk_gib)
         .map_err(|_| ApiError::BadRequest("disk_gib is out of range".to_owned()))?;
     Ok(Resources {
         vcpus,
@@ -713,6 +725,41 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(failed["state"], "failed");
         assert_eq!(failed["reason"], "out of memory");
+    }
+
+    #[tokio::test]
+    async fn create_computer_defaults_resources_when_omitted() {
+        let Some(env) = test_env().await else { return };
+        let _pool = create_pool(&env).await;
+
+        let (status, created) = send_json(
+            &env.state,
+            "POST",
+            "/v1/projects/web/computers",
+            Some(&env.owner_key),
+            Some(&json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "response was {created}");
+        assert!(created["name"].is_null());
+        assert_eq!(
+            created["resources"],
+            json!({"vcpus": 2, "memory_mib": 2048, "disk_gib": 10})
+        );
+
+        let (status, partial) = send_json(
+            &env.state,
+            "POST",
+            "/v1/projects/web/computers",
+            Some(&env.owner_key),
+            Some(&json!({"resources": {"vcpus": 4}})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "response was {partial}");
+        assert_eq!(
+            partial["resources"],
+            json!({"vcpus": 4, "memory_mib": 2048, "disk_gib": 10})
+        );
     }
 
     #[tokio::test]

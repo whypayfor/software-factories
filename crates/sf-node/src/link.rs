@@ -142,7 +142,7 @@ pub async fn run(
         };
         let hello = NodeMessage::Hello {
             protocol_version: PROTOCOL_VERSION,
-            agent_version: env!("CARGO_PKG_VERSION").to_owned(),
+            agent_version: crate::VERSION.to_owned(),
             auth,
             capabilities: backend.capabilities().clone(),
             capacity: dispatcher.capacity(),

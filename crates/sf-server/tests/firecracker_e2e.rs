@@ -52,16 +52,19 @@ const WAIT_TIMEOUT: Duration = Duration::from_secs(10);
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
 const TEST_TIMEOUT: Duration = Duration::from_secs(90);
 
-static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
-
 struct TempState {
     path: PathBuf,
 }
 
 impl TempState {
     fn new() -> Self {
+        static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
         let counter = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("sf-fc-{}-{counter}", std::process::id()));
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        let seed = u64::from(std::process::id()) ^ (nanos as u64).rotate_left(32) ^ counter;
+        let path = PathBuf::from(format!("/tmp/sf-t-{:08x}", seed as u32));
         let _ = std::fs::remove_dir_all(&path);
         std::fs::create_dir_all(&path).expect("create temp state dir");
         Self { path }

@@ -244,7 +244,7 @@ async fn handle_request(
         GuestRequest::Hello { protocol_version } => {
             let reply = GuestResponse::Hello {
                 protocol_version: PROTOCOL_VERSION,
-                agent_version: env!("CARGO_PKG_VERSION").to_string(),
+                agent_version: crate::VERSION.to_string(),
             };
             if outbox.send_message(reply).await.is_err() {
                 return RequestOutcome::SendFailed;
@@ -721,7 +721,7 @@ mod tests {
                     agent_version,
                 } => {
                     assert_eq!(protocol_version, PROTOCOL_VERSION);
-                    assert_eq!(agent_version, env!("CARGO_PKG_VERSION"));
+                    assert_eq!(agent_version, crate::VERSION);
                 }
                 other => panic!("expected hello, got {other:?}"),
             }
