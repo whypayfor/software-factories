@@ -279,7 +279,7 @@ impl Computers {
         let mut tx = self.db.pool().begin().await.store()?;
         let existing = sqlx::query(
             "SELECT org_id, state FROM computers
-             WHERE id = $1 AND state <> 'destroyed' FOR UPDATE",
+             WHERE id = $1 FOR UPDATE",
         )
         .bind(id.as_uuid())
         .fetch_optional(&mut *tx)
@@ -367,6 +367,10 @@ impl Computers {
     }
 
     /// Marks a computer destroyed and records the deletion in one transaction.
+    ///
+    /// The deletion is recorded even when the node's own report has already
+    /// marked the computer destroyed, so callers must call this only after
+    /// deciding to destroy a computer that was not yet destroyed.
     pub async fn delete_audited(
         &self,
         id: ComputerId,
@@ -377,7 +381,7 @@ impl Computers {
         let mut tx = self.db.pool().begin().await.store()?;
         let row = sqlx::query(
             "SELECT org_id FROM computers
-             WHERE id = $1 AND state <> 'destroyed' FOR UPDATE",
+             WHERE id = $1 FOR UPDATE",
         )
         .bind(id.as_uuid())
         .fetch_optional(&mut *tx)
@@ -389,7 +393,8 @@ impl Computers {
         let org = OrgId::from_uuid(row.try_get::<Uuid, _>("org_id").store()?);
         sqlx::query(
             "UPDATE computers
-             SET state = 'destroyed', state_reason = NULL, destroyed_at = now()
+             SET state = 'destroyed', state_reason = NULL,
+                 destroyed_at = COALESCE(destroyed_at, now())
              WHERE id = $1",
         )
         .bind(id.as_uuid())

@@ -129,15 +129,15 @@ async fn handle_socket(
         return;
     }
     if computer.state != ComputerState::Running {
-        close_with_code(&mut sender, UNAVAILABLE_CLOSE).await;
+        close_unavailable(&mut sender, "computer is not running").await;
         return;
     }
     let Some(node) = computer.node_id else {
-        close_with_code(&mut sender, UNAVAILABLE_CLOSE).await;
+        close_unavailable(&mut sender, "computer has no node").await;
         return;
     };
     if !state.hub.is_connected(node) {
-        close_with_code(&mut sender, UNAVAILABLE_CLOSE).await;
+        close_unavailable(&mut sender, "node is not connected").await;
         return;
     }
 
@@ -161,7 +161,7 @@ async fn handle_socket(
     let mut tunnel = match state.hub.open_tunnel(node, computer.id, target).await {
         Ok(tunnel) => tunnel,
         Err(HubError::NotConnected) => {
-            close_with_code(&mut sender, UNAVAILABLE_CLOSE).await;
+            close_unavailable(&mut sender, "node is not connected").await;
             return;
         }
         Err(error) => {
@@ -427,6 +427,15 @@ async fn close_with_code(sender: &mut SplitSink<WebSocket, Message>, code: u16) 
         .await;
 }
 
+async fn close_unavailable(sender: &mut SplitSink<WebSocket, Message>, reason: &'static str) {
+    let _ = sender
+        .send(Message::Close(Some(CloseFrame {
+            code: UNAVAILABLE_CLOSE,
+            reason: reason.into(),
+        })))
+        .await;
+}
+
 fn truncate_argv(argv: &[String]) -> Vec<String> {
     let mut result = Vec::new();
     for arg in argv {
@@ -630,6 +639,21 @@ mod tests {
                 .await
                 .expect("create command succeeds");
             assert_eq!(outcome, CommandOutcome::Ok);
+            let computers = self.env.state.computers.clone();
+            wait_until(
+                || {
+                    let computers = computers.clone();
+                    async move {
+                        computers
+                            .get(id)
+                            .await
+                            .expect("computer loads")
+                            .is_some_and(|row| row.state == ComputerState::Running)
+                    }
+                },
+                WAIT_TIMEOUT,
+            )
+            .await;
             self.env
                 .state
                 .computers
@@ -716,6 +740,13 @@ mod tests {
                         Some("error") => panic!("server sent an error: {value}"),
                         other => panic!("unexpected server message {other:?}: {value}"),
                     }
+                }
+                WsMessage::Close(Some(frame)) if u16::from(frame.code) != 1000 => {
+                    panic!(
+                        "server closed with code {}: {}",
+                        u16::from(frame.code),
+                        frame.reason
+                    )
                 }
                 WsMessage::Close(_) => break,
                 other => panic!("unexpected websocket message: {other:?}"),
@@ -884,10 +915,8 @@ mod tests {
         start_exec(&mut second, &["sh", "-c", "printf two"]).await;
         let (first_result, second_result) =
             tokio::join!(collect_exec(&mut first), collect_exec(&mut second));
-        assert_eq!(first_result.0, b"one");
-        assert_eq!(first_result.1, Some(0));
-        assert_eq!(second_result.0, b"two");
-        assert_eq!(second_result.1, Some(0));
+        assert_eq!(first_result, (b"one".to_vec(), Some(0)));
+        assert_eq!(second_result, (b"two".to_vec(), Some(0)));
     }
 
     #[tokio::test]
