@@ -111,6 +111,7 @@ function SessionView({ slug, sessionId }: { slug: string; sessionId: string }) {
   const [panelOpen, setPanelOpen] = useState(readPanelOpen)
   const [panelWidth, setPanelWidth] = useState(DEFAULT_PANEL_WIDTH)
   const [panelTab, setPanelTab] = useState<WorkspaceTab>('changes')
+  const [runRevision, setRunRevision] = useState(0)
   const [selectedChangePath, setSelectedChangePath] = useState<string | null>(
     null,
   )
@@ -150,6 +151,9 @@ function SessionView({ slug, sessionId }: { slug: string; sessionId: string }) {
         void queryClient.invalidateQueries({
           queryKey: ['sessions', apiKey, slug],
         })
+      }
+      if (event.type === 'run.completed' || event.type === 'run.failed') {
+        setRunRevision((value) => value + 1)
       }
     },
     [apiKey, queryClient, sessionId, slug],
@@ -285,6 +289,12 @@ function SessionView({ slug, sessionId }: { slug: string; sessionId: string }) {
   }
 
   function openFile(path: string) {
+    setSelectedChangePath(path)
+    setPanelTab('changes')
+    if (!panelOpen) setPanelOpenState(true)
+  }
+
+  function showChanges(path: string) {
     setSelectedChangePath(path)
     setPanelTab('changes')
     if (!panelOpen) setPanelOpenState(true)
@@ -618,8 +628,10 @@ function SessionView({ slug, sessionId }: { slug: string; sessionId: string }) {
               activeTab={panelTab}
               onTabChange={setPanelTab}
               changes={changes}
+              runRevision={runRevision}
               selectedPath={selectedChangePath}
               onSelectPath={setSelectedChangePath}
+              onShowChanges={showChanges}
               onShowInChat={showInChat}
               onClose={() => setPanelOpenState(false)}
             />

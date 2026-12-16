@@ -188,7 +188,9 @@ export function ChangesTab({
               >
                 <div className="flex items-center justify-between gap-2">
                   <p className="font-mono text-[11px] text-mut">
-                    Written (no diff available)
+                    {change.badge === 'written'
+                      ? 'Written (no diff available)'
+                      : 'Edit (no diff available)'}
                   </p>
                   <ShowInChat
                     toolCallId={change.toolCallId}

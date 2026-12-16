@@ -1,10 +1,16 @@
-import { useQuery } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useState, type CSSProperties } from 'react'
-import { getComputer } from '../api'
+import { getComputer, startComputer } from '../api'
 import { useAuth } from '../auth'
 import type { ChangedFile } from '../lib/changes'
+import {
+  resolveComputerAvailability,
+  type ComputerAvailability,
+} from '../lib/computerState'
 import { cn } from '../lib/utils'
 import { ChangesTab } from './ChangesTab'
+import { ComputerStateNotice } from './ComputerStateNotice'
+import { FilesTab } from './FilesTab'
 import { TerminalView } from './TerminalView'
 import { Button } from './ui/button'
 import { Tabs } from './ui/tabs'
@@ -17,8 +23,10 @@ interface WorkspacePanelProps {
   activeTab: WorkspaceTab
   onTabChange: (tab: WorkspaceTab) => void
   changes: ChangedFile[]
+  runRevision: number
   selectedPath: string | null
   onSelectPath: (path: string) => void
+  onShowChanges: (path: string) => void
   onShowInChat: (toolCallId: string) => void
   onClose: () => void
 }
@@ -29,12 +37,15 @@ export function WorkspacePanel({
   activeTab,
   onTabChange,
   changes,
+  runRevision,
   selectedPath,
   onSelectPath,
+  onShowChanges,
   onShowInChat,
   onClose,
 }: WorkspacePanelProps) {
   const { apiKey } = useAuth()
+  const queryClient = useQueryClient()
   const [terminalMounted, setTerminalMounted] = useState(false)
   const [unavailable, setUnavailable] = useState<{
     computerId: string | null
@@ -45,14 +56,29 @@ export function WorkspacePanel({
       ? unavailable.message
       : null
 
+  const needsComputer = activeTab === 'terminal' || activeTab === 'files'
   const computerQuery = useQuery({
     queryKey: ['computer', apiKey, computerId],
     queryFn: () => getComputer(apiKey ?? '', computerId ?? ''),
-    enabled:
-      apiKey !== null &&
-      computerId !== null &&
-      activeTab === 'terminal',
+    enabled: apiKey !== null && computerId !== null && needsComputer,
     refetchInterval: 3000,
+  })
+
+  const startMutation = useMutation({
+    mutationFn: () => startComputer(apiKey ?? '', computerId ?? ''),
+    onSuccess: () => {
+      setUnavailable(null)
+      void queryClient.invalidateQueries({
+        queryKey: ['computer', apiKey, computerId],
+      })
+    },
+  })
+
+  const availability = resolveComputerAvailability({
+    computerId,
+    isPending: computerQuery.isPending,
+    error: computerQuery.error,
+    computer: computerQuery.data,
   })
 
   function handleTabChange(tab: WorkspaceTab) {
@@ -60,61 +86,101 @@ export function WorkspacePanel({
     if (tab === 'terminal') setTerminalMounted(true)
   }
 
-  function renderTerminal() {
-    if (!computerId) {
-      return (
-        <p className="text-[12px] text-mut">This chat has no computer.</p>
-      )
-    }
-    if (computerQuery.isPending) {
+  function startComputerNow() {
+    setUnavailable(null)
+    startMutation.mutate()
+  }
+
+  function renderComputerState(state: ComputerAvailability) {
+    if (state.kind === 'checking') {
       return (
         <p className="text-[12px] text-mut">Checking the computer...</p>
       )
     }
-    if (computerQuery.isError) {
+    if (state.kind === 'error') {
       return (
         <p className="text-[12px] text-bad" role="alert">
-          {computerQuery.error instanceof Error
-            ? computerQuery.error.message
-            : 'failed to load the computer'}
+          {state.message}
         </p>
       )
     }
-    const computer = computerQuery.data
-    if (!computer) {
-      return <p className="text-[12px] text-mut">Computer not found.</p>
-    }
-    if (computer.state !== 'running') {
-      return (
-        <div className="flex h-full items-center justify-center p-6 text-center">
-          <div>
-            <p className="text-[13px] font-medium">
-              The computer is not running
-            </p>
-            <p className="mt-1 text-[11px] text-mut">
-              State: {computer.state}
-              {computer.reason ? ` · ${computer.reason}` : ''}
-            </p>
-          </div>
-        </div>
-      )
+    if (state.kind === 'running') return null
+    return (
+      <ComputerStateNotice
+        availability={state}
+        onStart={startComputerNow}
+        starting={startMutation.isPending}
+        startError={
+          startMutation.isError
+            ? startMutation.error instanceof Error
+              ? startMutation.error.message
+              : 'failed to start the computer'
+            : null
+        }
+      />
+    )
+  }
+
+  function renderComputerDependent() {
+    if (availability.kind !== 'running') {
+      return renderComputerState(availability)
     }
     if (unavailableMessage) {
       return (
-        <div className="flex h-full items-center justify-center p-6 text-center">
-          <p className="text-[13px] font-medium">{unavailableMessage}</p>
-        </div>
+        <ComputerStateNotice
+          availability={{
+            kind: 'not-running',
+            computer: availability.computer,
+            title: "This chat's computer is not running",
+            detail: unavailableMessage,
+            canStart: true,
+          }}
+          onStart={startComputerNow}
+          starting={startMutation.isPending}
+          startError={
+            startMutation.isError
+              ? startMutation.error instanceof Error
+                ? startMutation.error.message
+                : 'failed to start the computer'
+              : null
+          }
+        />
       )
     }
+    return null
+  }
+
+  function renderTerminal() {
+    const blocked = renderComputerDependent()
+    if (blocked) return blocked
+    if (!computerId || !apiKey) return null
     return (
       <div className="min-h-0 flex-1 overflow-hidden rounded-[4px] border border-line bg-card p-2">
         <TerminalView
           computerId={computerId}
-          onUnavailable={(message) =>
+          onUnavailable={(message) => {
             setUnavailable({ computerId, message })
-          }
+            void queryClient.invalidateQueries({
+              queryKey: ['computer', apiKey, computerId],
+            })
+          }}
         />
       </div>
+    )
+  }
+
+  function renderFiles() {
+    const blocked = renderComputerDependent()
+    if (blocked) return blocked
+    if (!computerId || !apiKey) return null
+    return (
+      <FilesTab
+        apiKey={apiKey}
+        computerId={computerId}
+        changedFiles={changes}
+        runRevision={runRevision}
+        onShowChanges={onShowChanges}
+      />
     )
   }
 
@@ -142,7 +208,7 @@ export function WorkspacePanel({
             {
               value: 'changes',
               label: 'Changes',
-              count: changes.length,
+              count: changes.length > 0 ? changes.length : undefined,
             },
             { value: 'terminal', label: 'Terminal' },
             { value: 'files', label: 'Files' },
@@ -159,10 +225,8 @@ export function WorkspacePanel({
           />
         ) : null}
         {activeTab === 'files' ? (
-          <div className="h-full overflow-y-auto p-4">
-            <p className="text-[12px] text-mut">
-              Files are coming with the files API.
-            </p>
+          <div className="flex h-full min-h-0 flex-col">
+            {renderFiles()}
           </div>
         ) : null}
         {terminalMounted ? (
@@ -172,7 +236,10 @@ export function WorkspacePanel({
               activeTab !== 'terminal' && 'hidden',
             )}
           >
-            {renderTerminal()}
+            {activeTab === 'terminal' ||
+            (availability.kind === 'running' && !unavailableMessage)
+              ? renderTerminal()
+              : null}
           </div>
         ) : null}
       </div>
