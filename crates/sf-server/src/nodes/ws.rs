@@ -248,12 +248,7 @@ async fn handle_socket(socket: WebSocket, hub: NodeHub) {
                         events.session_failed(node_id, session_id, message).await;
                     }
                     NodeMessage::SecretsUsed { computer_id, uses } => {
-                        tracing::debug!(
-                            node_id = %node_id,
-                            computer_id = %computer_id,
-                            uses = uses.len(),
-                            "secret use report ignored: not recorded yet"
-                        );
+                        events.secrets_used(node_id, computer_id, uses).await;
                     }
                     NodeMessage::TunnelClosed { tunnel_id, error } => {
                         hub.tunnel_closed(node_id, connection_id, tunnel_id, error);

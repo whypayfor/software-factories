@@ -9,7 +9,7 @@ use sf_core::{authz::Principal, ids::OrgId};
 
 use super::{
     AppState, audit, auth::Auth, computers, error::ApiError, exec, files, inbox, invites, login,
-    members, models, projects, providers, service_accounts, sessions, setup, teams,
+    members, models, projects, providers, secrets, service_accounts, sessions, setup, teams,
 };
 
 /// Builds the API router.
@@ -78,6 +78,11 @@ pub(super) fn router(state: AppState) -> Router {
             axum::routing::patch(projects::update),
         )
         .route("/v1/projects/{slug}/archive", post(projects::archive))
+        .route("/v1/secrets", get(secrets::list).post(secrets::create))
+        .route(
+            "/v1/secrets/{id}",
+            axum::routing::patch(secrets::update).delete(secrets::delete),
+        )
         .route(
             "/v1/projects/{project}/computers",
             get(computers::list).post(computers::create),

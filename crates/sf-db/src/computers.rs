@@ -349,6 +349,40 @@ impl Computers {
         rows.iter().map(computer_from_row).collect()
     }
 
+    /// Lists running computers on `node`, oldest first.
+    pub async fn list_running_on_node(&self, node: NodeId) -> StoreResult<Vec<ComputerRow>> {
+        let rows = sqlx::query(
+            "SELECT id, org_id, project_id, pool_id, node_id, name, spec, persistent,
+                    state, state_reason, created_by_user_id, created_by_service_account_id,
+                    created_at, started_at, destroyed_at
+             FROM computers
+             WHERE node_id = $1 AND state = 'running'
+             ORDER BY created_at ASC, id ASC",
+        )
+        .bind(node.as_uuid())
+        .fetch_all(self.db.pool())
+        .await
+        .store()?;
+        rows.iter().map(computer_from_row).collect()
+    }
+
+    /// Lists running computers in `org`, oldest first.
+    pub async fn list_running_for_org(&self, org: OrgId) -> StoreResult<Vec<ComputerRow>> {
+        let rows = sqlx::query(
+            "SELECT id, org_id, project_id, pool_id, node_id, name, spec, persistent,
+                    state, state_reason, created_by_user_id, created_by_service_account_id,
+                    created_at, started_at, destroyed_at
+             FROM computers
+             WHERE org_id = $1 AND state = 'running'
+             ORDER BY created_at ASC, id ASC",
+        )
+        .bind(org.as_uuid())
+        .fetch_all(self.db.pool())
+        .await
+        .store()?;
+        rows.iter().map(computer_from_row).collect()
+    }
+
     /// Lists computers on `node` that are neither destroyed nor failed.
     pub async fn list_live_on_node(&self, node: NodeId) -> StoreResult<Vec<ComputerRow>> {
         let rows = sqlx::query(

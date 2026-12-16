@@ -16,6 +16,7 @@ mod org_tests;
 mod projects;
 mod providers;
 mod routes;
+mod secrets;
 mod service_accounts;
 mod sessions;
 mod setup;
@@ -30,10 +31,14 @@ use sf_core::{
     compute::{EgressDefault, IsolationLevel},
     store::{EventBus, EventStore},
 };
-use sf_db::{AuditLog, Computers, Db, LoginTokens, Providers, Sessions, Tenancy};
+use sf_db::{AuditLog, Computers, Db, LoginTokens, Providers, Secrets, Sessions, Tenancy};
 
 use self::{auth::Authenticator, login::LoginLimiter};
-use crate::{control::SessionOrchestrator, nodes::NodeHub, pg::PgNodeRegistry};
+use crate::{
+    control::{SecretDeliverer, SessionOrchestrator},
+    nodes::NodeHub,
+    pg::PgNodeRegistry,
+};
 
 /// Shared state available to HTTP handlers.
 #[derive(Clone)]
@@ -48,6 +53,10 @@ pub struct AppState {
     pub tenancy: Arc<Tenancy>,
     /// Provider repository for provider management routes.
     pub providers: Arc<Providers>,
+    /// Secret repository for secret management routes.
+    pub secrets: Arc<Secrets>,
+    /// Secret delivery and use recording.
+    pub secret_delivery: Arc<SecretDeliverer>,
     /// Whether provider test requests may reach non-public addresses.
     pub allow_private_providers: bool,
     /// Computer repository.
@@ -370,7 +379,9 @@ pub(crate) mod test_support {
 
     use super::{AppState, auth::Authenticator, login::LoginLimiter, router};
     use crate::{
-        control::{OrchestratorConfig, SessionOrchestrator, ingest::ControlEvents},
+        control::{
+            OrchestratorConfig, SecretDeliverer, SessionOrchestrator, ingest::ControlEvents,
+        },
         nodes::{HubConfig, NodeHub, NodeRegistry},
         pg::{PgAuthenticator, PgNodeRegistry},
     };
@@ -406,13 +417,20 @@ pub(crate) mod test_support {
             TokenSigner::new(b"0123456789abcdef0123456789abcdef")
                 .expect("test secret is long enough"),
         );
-        let providers = sf_db::Providers::new(
-            db.clone(),
-            sf_db::SecretKey::from_hex(
-                "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-            )
-            .expect("test provider key is valid"),
-        );
+        let secret_key = sf_db::SecretKey::from_hex(
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        )
+        .expect("test provider key is valid");
+        let providers = sf_db::Providers::new(db.clone(), secret_key.clone());
+        let secrets = Arc::new(sf_db::Secrets::new(db.clone(), secret_key));
+        let secret_delivery = Arc::new(SecretDeliverer::new(
+            Arc::clone(&secrets),
+            Arc::clone(&computers),
+            Arc::clone(&sessions),
+            hub.clone(),
+            audit.clone(),
+        ));
+        control_events.set_secret_delivery(Arc::clone(&secret_delivery));
         let orchestrator = Arc::new(SessionOrchestrator::new(
             Sessions::new(db.clone()),
             Computers::new(db.clone()),
@@ -436,6 +454,8 @@ pub(crate) mod test_support {
             audit,
             tenancy,
             providers: Arc::new(providers),
+            secrets,
+            secret_delivery,
             allow_private_providers: false,
             computers,
             sessions,

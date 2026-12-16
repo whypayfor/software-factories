@@ -8,9 +8,12 @@ use std::{
 
 mod server;
 
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
 use sf_cli::{
-    client::{AuditFilters, Client, CreateComputerRequest, CreateComputerResources},
+    client::{
+        AuditFilters, Client, CreateComputerRequest, CreateComputerResources, CreateSecretRequest,
+        SecretInjection,
+    },
     commands::{self, CommandError, RunOptions},
     config::{self, ConfigValues},
     render,
@@ -18,8 +21,9 @@ use sf_cli::{
 use sf_core::{
     authz::BuiltinRole,
     compute::{EgressDefault, EgressPolicy, StopMode},
-    ids::{ApprovalId, ComputerId, SessionId, TeamId, UserId},
+    ids::{ApprovalId, ComputerId, SecretId, SessionId, TeamId, UserId},
 };
+use tokio::io::AsyncReadExt;
 
 #[derive(Parser)]
 #[command(name = "sf", version, about = "Software Factories command line client")]
@@ -65,6 +69,11 @@ enum Command {
     Computers {
         #[command(subcommand)]
         command: ComputersCommand,
+    },
+    /// Manage secrets
+    Secrets {
+        #[command(subcommand)]
+        command: SecretsCommand,
     },
     /// Read and export the audit log
     Audit {
@@ -407,6 +416,66 @@ enum ComputersCommand {
     },
 }
 
+#[derive(Subcommand)]
+enum SecretsCommand {
+    /// List secrets for an owner without values
+    List {
+        /// Owner: me, org or service_account:<id>
+        #[arg(long, default_value = "me")]
+        owner: String,
+        /// Print raw JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Create a secret; the value comes from an environment variable or stdin
+    Set(SecretSetArgs),
+    /// Delete a secret
+    Rm {
+        /// Secret id
+        id: SecretId,
+    },
+}
+
+#[derive(Args)]
+#[command(group(
+    ArgGroup::new("secret_value_source")
+        .required(true)
+        .args(["value_env", "stdin"])
+))]
+#[command(group(
+    ArgGroup::new("secret_injection")
+        .required(true)
+        .args(["bearer", "header", "basic_auth"])
+))]
+struct SecretSetArgs {
+    /// Secret name
+    name: String,
+    /// Owner: me, org or service_account:<id>
+    #[arg(long, default_value = "me")]
+    owner: String,
+    /// Host the secret may be sent to; repeatable
+    #[arg(long = "host", required = true)]
+    hosts: Vec<String>,
+    /// Inject as an Authorization bearer header
+    #[arg(long, conflicts_with_all = ["header", "basic_auth"])]
+    bearer: bool,
+    /// Header to inject the value into
+    #[arg(long, conflicts_with_all = ["bearer", "basic_auth"])]
+    header: Option<String>,
+    /// Text placed before the value in the header
+    #[arg(long, requires = "header")]
+    prefix: Option<String>,
+    /// Inject as HTTP basic auth with this username
+    #[arg(long, conflicts_with_all = ["bearer", "header"])]
+    basic_auth: Option<String>,
+    /// Name of the environment variable holding the secret value
+    #[arg(long, conflicts_with = "stdin")]
+    value_env: Option<String>,
+    /// Read the secret value from standard input
+    #[arg(long, conflicts_with = "value_env")]
+    stdin: bool,
+}
+
 #[derive(Args)]
 struct CreateComputerArgs {
     /// Number of virtual CPUs
@@ -676,6 +745,58 @@ async fn run() -> Result<i32, CommandError> {
                 Ok(0)
             }
         },
+        Command::Secrets { command } => match command {
+            SecretsCommand::List { owner, json } => {
+                commands::secrets_list(&client, &owner, json, &mut stdout).await?;
+                Ok(0)
+            }
+            SecretsCommand::Set(args) => {
+                let injection = secret_injection(&args)?;
+                let value = match (&args.value_env, args.stdin) {
+                    (Some(name), false) => env::var(name)
+                        .ok()
+                        .filter(|value| !value.is_empty())
+                        .ok_or_else(|| {
+                            CommandError::InvalidArgument(format!(
+                                "environment variable {name} is not set"
+                            ))
+                        })?,
+                    (None, true) => {
+                        let mut value = String::new();
+                        tokio::io::stdin().read_to_string(&mut value).await?;
+                        if value.ends_with('\n') {
+                            value.pop();
+                            if value.ends_with('\r') {
+                                value.pop();
+                            }
+                        }
+                        value
+                    }
+                    (Some(_), true) => {
+                        return Err(CommandError::InvalidArgument(
+                            "pass only one of --value-env or --stdin".to_owned(),
+                        ));
+                    }
+                    (None, false) => {
+                        return Err(CommandError::InvalidArgument(
+                            "pass one of --value-env or --stdin".to_owned(),
+                        ));
+                    }
+                };
+                let request = CreateSecretRequest {
+                    name: args.name,
+                    value,
+                    hosts: args.hosts,
+                    injection,
+                };
+                commands::secrets_set(&client, &args.owner, &request, &mut stdout).await?;
+                Ok(0)
+            }
+            SecretsCommand::Rm { id } => {
+                commands::secrets_rm(&client, id).await?;
+                Ok(0)
+            }
+        },
         Command::Audit { command } => match command {
             AuditCommand::List { filters, json } => {
                 commands::audit_list(&client, &audit_filters(filters), json, &mut stdout).await?;
@@ -742,6 +863,29 @@ async fn run() -> Result<i32, CommandError> {
             }
         },
     }
+}
+
+fn secret_injection(args: &SecretSetArgs) -> Result<SecretInjection, CommandError> {
+    if args.bearer {
+        return Ok(SecretInjection::Header {
+            header: "authorization".to_owned(),
+            prefix: "Bearer ".to_owned(),
+        });
+    }
+    if let Some(header) = &args.header {
+        return Ok(SecretInjection::Header {
+            header: header.clone(),
+            prefix: args.prefix.clone().unwrap_or_default(),
+        });
+    }
+    if let Some(username) = &args.basic_auth {
+        return Ok(SecretInjection::BasicAuth {
+            username: username.clone(),
+        });
+    }
+    Err(CommandError::InvalidArgument(
+        "pass one of --bearer, --header or --basic-auth".to_owned(),
+    ))
 }
 
 fn audit_filters(args: AuditFilterArgs) -> AuditFilters {
@@ -987,6 +1131,96 @@ mod cli_tests {
             }
             _ => panic!("expected run"),
         }
+    }
+
+    #[test]
+    fn secrets_set_requires_env_or_stdin_value_and_never_takes_a_value_argument() {
+        let cli = Cli::try_parse_from([
+            "sf",
+            "secrets",
+            "set",
+            "API_KEY",
+            "--host",
+            "api.example.com",
+            "--bearer",
+            "--value-env",
+            "API_KEY_VALUE",
+        ])
+        .expect("parses");
+        match cli.command {
+            Command::Secrets {
+                command: SecretsCommand::Set(args),
+            } => {
+                assert_eq!(args.name, "API_KEY");
+                assert_eq!(args.owner, "me");
+                assert_eq!(args.hosts, vec!["api.example.com".to_owned()]);
+                assert!(args.bearer);
+                assert_eq!(args.value_env.as_deref(), Some("API_KEY_VALUE"));
+                assert!(!args.stdin);
+                assert_eq!(
+                    secret_injection(&args).expect("injection"),
+                    SecretInjection::Header {
+                        header: "authorization".to_owned(),
+                        prefix: "Bearer ".to_owned(),
+                    }
+                );
+            }
+            _ => panic!("expected secrets set"),
+        }
+        let cli = Cli::try_parse_from([
+            "sf",
+            "secrets",
+            "set",
+            "GIT_TOKEN",
+            "--owner",
+            "org",
+            "--host",
+            "github.com",
+            "--basic-auth",
+            "git",
+            "--stdin",
+        ])
+        .expect("parses");
+        match cli.command {
+            Command::Secrets {
+                command: SecretsCommand::Set(args),
+            } => {
+                assert_eq!(
+                    secret_injection(&args).expect("injection"),
+                    SecretInjection::BasicAuth {
+                        username: "git".to_owned(),
+                    }
+                );
+                assert!(args.stdin);
+            }
+            _ => panic!("expected secrets set"),
+        }
+        assert!(
+            Cli::try_parse_from([
+                "sf",
+                "secrets",
+                "set",
+                "API_KEY",
+                "--host",
+                "api.example.com",
+                "--bearer",
+                "--value",
+                "not-allowed",
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "sf",
+                "secrets",
+                "set",
+                "API_KEY",
+                "--host",
+                "api.example.com",
+                "--bearer",
+            ])
+            .is_err()
+        );
     }
 
     #[test]
