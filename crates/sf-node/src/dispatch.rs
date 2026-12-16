@@ -15,7 +15,10 @@ use sf_proto::{
     node::{Capacity, Command, CommandOutcome, ErrorCode},
 };
 
-use crate::guest::{GuestConnections, GuestError};
+use crate::{
+    egress::{EgressPolicies, default_egress_policies},
+    guest::{GuestConnections, GuestError},
+};
 
 const MAX_CACHED_COMMANDS: usize = 1024;
 
@@ -27,6 +30,7 @@ pub struct Dispatcher {
     computer_locks: Mutex<HashMap<ComputerId, Arc<tokio::sync::Mutex<()>>>>,
     sessions: Mutex<HashMap<SessionId, ComputerId>>,
     capacity: CapacityTracker,
+    egress_policies: Arc<EgressPolicies>,
 }
 
 struct CommandCache {
@@ -121,6 +125,7 @@ impl Dispatcher {
             computer_locks: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
             capacity: CapacityTracker::new(capacity),
+            egress_policies: default_egress_policies(),
         }
     }
 
@@ -227,6 +232,7 @@ impl Dispatcher {
         match command {
             Command::CreateComputer { computer_id, spec } => {
                 let reserved = self.capacity.reserve(computer_id, spec.resources);
+                let egress = spec.egress.clone();
                 if let Err(error) = self.backend.create(computer_id, spec).await {
                     if reserved {
                         self.capacity.release(computer_id);
@@ -234,7 +240,10 @@ impl Dispatcher {
                     return error_outcome(error);
                 }
                 match self.backend.start(computer_id).await {
-                    Ok(()) => CommandOutcome::Ok,
+                    Ok(()) => {
+                        self.egress_policies.insert(computer_id, egress);
+                        CommandOutcome::Ok
+                    }
                     Err(error) => {
                         match self.backend.destroy(computer_id).await {
                             Ok(()) => {
@@ -268,6 +277,7 @@ impl Dispatcher {
                 let outcome = unit_outcome(self.backend.destroy(computer_id).await);
                 if matches!(outcome, CommandOutcome::Ok) {
                     self.capacity.release(computer_id);
+                    self.egress_policies.remove(computer_id);
                     self.guests.close(computer_id).await;
                 }
                 outcome
@@ -420,8 +430,8 @@ mod tests {
     use sf_compute::fake::FakeBackend;
     use sf_core::{
         compute::{
-            BootSource, ComputerSpec, ComputerState, EgressPolicy, IsolationLevel, Resources,
-            Retention, StopMode,
+            BootSource, ComputerSpec, ComputerState, EgressDefault, EgressPolicy, IsolationLevel,
+            Resources, Retention, StopMode,
         },
         ids::{ApprovalId, ComputerId, RunId, SessionId, SnapshotId},
     };
@@ -870,6 +880,41 @@ mod tests {
             unsupported,
             "operation not supported by this backend: memory snapshot"
         );
+    }
+
+    #[tokio::test]
+    async fn create_keeps_egress_policy_and_destroy_drops_it() {
+        let backend = backend();
+        let dispatcher = new_dispatcher(Arc::clone(&backend));
+        let id = ComputerId::new();
+        let policy = EgressPolicy {
+            default: EgressDefault::Allow,
+            allow_hosts: vec!["example.com".to_owned()],
+            deny_hosts: vec!["blocked.example".to_owned()],
+        };
+        let mut spec = spec();
+        spec.egress = policy.clone();
+
+        assert_eq!(
+            dispatcher
+                .handle(
+                    1,
+                    Command::CreateComputer {
+                        computer_id: id,
+                        spec,
+                    },
+                )
+                .await,
+            CommandOutcome::Ok
+        );
+        assert_eq!(default_egress_policies().get(id), Some(policy));
+        assert_eq!(
+            dispatcher
+                .handle(2, Command::DestroyComputer { computer_id: id })
+                .await,
+            CommandOutcome::Ok
+        );
+        assert_eq!(default_egress_policies().get(id), None);
     }
 
     #[tokio::test]
