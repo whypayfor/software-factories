@@ -135,10 +135,14 @@ impl InboxState {
             EventBody::RunFailed { error } => {
                 self.set("failed", event.seq, event.ts, failure_summary(error))?;
             }
-            EventBody::SessionEnded { status, .. } => match status {
+            EventBody::SessionEnded { status, reason } => match status {
                 SessionStatus::Completed => {
                     let summary = self.last_assistant_line.clone().unwrap_or_default();
                     self.set("done", event.seq, event.ts, summary)?;
+                }
+                SessionStatus::Failed => {
+                    let summary = failure_summary(reason.as_deref().unwrap_or("session failed"));
+                    self.set("failed", event.seq, event.ts, summary)?;
                 }
                 SessionStatus::Cancelled => self.clear(),
                 _ => {}
