@@ -922,6 +922,68 @@ mod tests {
                 .status()
         }
 
+        async fn create_secret_http(
+            &self,
+            owner: &str,
+            name: &str,
+            value: &str,
+            hosts: &[&str],
+        ) -> String {
+            let (status, created) = send_json(
+                &self.env.state,
+                "POST",
+                &format!("/v1/secrets?owner={owner}"),
+                Some(&self.env.owner_key),
+                Some(&json!({
+                    "name": name,
+                    "value": value,
+                    "hosts": hosts,
+                    "injection": {
+                        "kind": "header",
+                        "header": "authorization",
+                        "prefix": "Bearer ",
+                    },
+                })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED, "response was {created}");
+            created["id"].as_str().expect("secret id string").to_owned()
+        }
+
+        async fn create_running_row_on_real_node(&self) -> ComputerId {
+            let (status, created) = send_json(
+                &self.env.state,
+                "POST",
+                "/v1/projects/web/computers",
+                Some(&self.env.owner_key),
+                Some(&json!({
+                    "resources": {"vcpus": 1, "memory_mib": 512, "disk_gib": 1},
+                })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED, "response was {created}");
+            let id: ComputerId = created["id"]
+                .as_str()
+                .expect("computer id string")
+                .parse()
+                .expect("computer id parses");
+            assert!(
+                self.env
+                    .state
+                    .computers
+                    .assign_node(id, self.real_node_id)
+                    .await
+                    .expect("assigns node")
+            );
+            self.env
+                .state
+                .computers
+                .set_state(id, &ComputerState::Running)
+                .await
+                .expect("sets running");
+            id
+        }
+
         async fn create_provider_http(
             &self,
             name: &str,
@@ -1325,6 +1387,138 @@ mod tests {
                         ],
                         Some("cli"),
                         None,
+                    ),
+                )
+            }
+            AuditAction::SecretCreated => {
+                let id = env
+                    .create_secret_http(
+                        "org",
+                        "AUDIT_CREATED",
+                        "MARKER-audit-created",
+                        &["api.example.com"],
+                    )
+                    .await;
+                (
+                    db,
+                    expected(
+                        AuditActor::User(owner),
+                        id,
+                        vec!["name", "owner_kind", "owner_id", "hosts", "injection"],
+                        Some("api_key"),
+                        Some(org),
+                    ),
+                )
+            }
+            AuditAction::SecretUpdated => {
+                let id = env
+                    .create_secret_http(
+                        "org",
+                        "AUDIT_UPDATED",
+                        "MARKER-audit-updated",
+                        &["api.example.com"],
+                    )
+                    .await;
+                let (status, body) = send_json(
+                    &env.env.state,
+                    "PATCH",
+                    &format!("/v1/secrets/{id}"),
+                    Some(&env.env.owner_key),
+                    Some(&json!({"hosts": ["other.example.com"]})),
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK, "response was {body}");
+                (
+                    db,
+                    expected(
+                        AuditActor::User(owner),
+                        id,
+                        vec!["changed"],
+                        Some("api_key"),
+                        Some(org),
+                    ),
+                )
+            }
+            AuditAction::SecretDeleted => {
+                let id = env
+                    .create_secret_http(
+                        "org",
+                        "AUDIT_DELETED",
+                        "MARKER-audit-deleted",
+                        &["api.example.com"],
+                    )
+                    .await;
+                let response = request(
+                    &env.env.state,
+                    "DELETE",
+                    &format!("/v1/secrets/{id}"),
+                    Some(&env.env.owner_key),
+                    None,
+                    &[],
+                )
+                .await;
+                assert_eq!(response.status(), StatusCode::NO_CONTENT);
+                (
+                    db,
+                    expected(
+                        AuditActor::User(owner),
+                        id,
+                        vec!["name", "owner_kind", "owner_id"],
+                        Some("api_key"),
+                        Some(org),
+                    ),
+                )
+            }
+            AuditAction::SecretDelivered => {
+                let id = env.create_running_row_on_real_node().await;
+                assert!(
+                    env.env
+                        .state
+                        .secret_delivery
+                        .deliver_computer(id)
+                        .await
+                        .expect("delivers secrets")
+                );
+                (
+                    db,
+                    expected(
+                        AuditActor::System,
+                        id.to_string(),
+                        vec!["computer_id", "secrets", "node_id"],
+                        None,
+                        Some(org),
+                    ),
+                )
+            }
+            AuditAction::SecretUsed => {
+                let secret_id = env
+                    .create_secret_http(
+                        "org",
+                        "AUDIT_USED",
+                        "MARKER-audit-used",
+                        &["api.example.com"],
+                    )
+                    .await;
+                let computer = env.create_running_row_on_real_node().await;
+                let uses = vec![sf_proto::node::SecretUse {
+                    name: "AUDIT_USED".to_owned(),
+                    host: "api.example.com".to_owned(),
+                    count: 2,
+                }];
+                env.env
+                    .state
+                    .hub
+                    .events()
+                    .secrets_used(env.real_node_id, computer, uses)
+                    .await;
+                (
+                    db,
+                    expected(
+                        AuditActor::System,
+                        secret_id,
+                        vec!["computer_id", "session_id", "name", "host", "count"],
+                        None,
+                        Some(org),
                     ),
                 )
             }

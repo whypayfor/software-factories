@@ -77,6 +77,11 @@ sf audit export [same filters]
 | `provider.deleted` | provider id | `name`, `kind`. |
 | `provider.tested` | provider id | `ok`; on failure also `outcome` (`failed`). |
 | `price.set` | model name | `kind`, `model`, `input_micros_per_mtok`, `cached_input_micros_per_mtok`, `output_micros_per_mtok`. |
+| `secret.created` | secret id | `name`, `owner_kind`, `owner_id`, `hosts`, `injection`. Never the value. |
+| `secret.updated` | secret id | `changed`: the changed fields among `value`, `hosts` and `injection`. Never the value. |
+| `secret.deleted` | secret id | `name`, `owner_kind`, `owner_id`. |
+| `secret.delivered` | computer id | `computer_id`, `secrets` (secret names), `node_id`. Never values. |
+| `secret.used` | secret id | `computer_id`, `session_id` (string or null), `name`, `host`, `count`. Never values. |
 | `credit.granted` | org id | `delta_micros`, `before_micros`, `after_micros`. |
 | `session.created` | session id | `model`, `computer_id`, `spend_cap_micros`, `existing_computer`. |
 | `session.cancelled` | session id | none. |

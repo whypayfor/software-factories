@@ -11,7 +11,7 @@ use sf_core::{
 use sf_db::{
     ApiKeys, AuditAction, AuditActor, AuditContext, AuditCredential, AuditLog, Computers, Db,
     DbError, FsBlobStore, LoginTokens, PgEventBus, PgEventStore, PgJobQueue, PgUsageLedger,
-    Providers, SecretKey, Sessions, Tenancy, find_pool,
+    Providers, SecretKey, Secrets, Sessions, Tenancy, find_pool,
 };
 use sf_gateway::{
     proxy::{GatewayState, router as gateway_router},
@@ -23,7 +23,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     control::{
-        OrchestratorConfig, Reaper, SessionOrchestrator, ingest::ControlEvents,
+        OrchestratorConfig, Reaper, SecretDeliverer, SessionOrchestrator, ingest::ControlEvents,
         scheduler::Scheduler,
     },
     http::{
@@ -188,7 +188,10 @@ pub async fn build(config: ServerConfig) -> Result<Server, AppError> {
     let jobs: Arc<dyn JobQueue> = Arc::new(PgJobQueue::new(db.clone()));
     let ledger: Arc<dyn UsageLedger> = Arc::new(PgUsageLedger::new(db.clone()));
     let tenancy = Tenancy::new(db.clone());
-    let providers = Providers::new(db.clone(), secret_key);
+    let providers = Providers::new(db.clone(), secret_key.clone());
+    let secrets = Arc::new(Secrets::new(db.clone(), secret_key));
+    let computers = Arc::new(Computers::new(db.clone()));
+    let sessions = Arc::new(Sessions::new(db.clone()));
     let registry = Arc::new(PgNodeRegistry::new(db.clone()));
     let control_events = Arc::new(ControlEvents::new(
         Computers::new(db.clone()),
@@ -206,7 +209,16 @@ pub async fn build(config: ServerConfig) -> Result<Server, AppError> {
         },
     );
     control_events.set_hub(hub.clone());
-    let scheduler = Scheduler::new(Computers::new(db.clone()), registry.clone(), hub.clone());
+    let secret_delivery = Arc::new(SecretDeliverer::new(
+        Arc::clone(&secrets),
+        Arc::clone(&computers),
+        Arc::clone(&sessions),
+        hub.clone(),
+        AuditLog::new(db.clone()),
+    ));
+    control_events.set_secret_delivery(Arc::clone(&secret_delivery));
+    let scheduler = Scheduler::new(Computers::new(db.clone()), registry.clone(), hub.clone())
+        .with_secret_delivery(Arc::clone(&secret_delivery));
     let reaper = Reaper::new(
         Computers::new(db.clone()),
         Sessions::new(db.clone()),
@@ -252,9 +264,11 @@ pub async fn build(config: ServerConfig) -> Result<Server, AppError> {
         audit: AuditLog::new(db.clone()),
         tenancy: Arc::new(tenancy),
         providers: Arc::new(providers),
+        secrets,
+        secret_delivery,
         allow_private_providers: config.allow_private_providers,
-        computers: Arc::new(Computers::new(db.clone())),
-        sessions: Arc::new(Sessions::new(db.clone())),
+        computers,
+        sessions,
         login_tokens: Arc::new(LoginTokens::new(db)),
         login_limiter: LoginLimiter::default(),
         pools: registry,

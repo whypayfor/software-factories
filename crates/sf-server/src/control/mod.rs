@@ -5,11 +5,13 @@ pub mod orchestrator;
 pub mod placement;
 pub mod reaper;
 pub mod scheduler;
+pub mod secrets;
 
 pub use orchestrator::{
     NewSessionRequest, OrchestratorConfig, OrchestratorError, SessionOrchestrator,
 };
 pub use reaper::Reaper;
+pub use secrets::SecretDeliverer;
 
 #[cfg(test)]
 pub(crate) mod test_support {

@@ -13,11 +13,14 @@ use sf_core::{
     store::{BusMessage, EventBus, EventStore, StoreError},
 };
 use sf_db::{AuditAction, AuditActor, AuditContext, Computers, Sessions};
-use sf_proto::node::{Command, CommandOutcome, ComputerReport};
+use sf_proto::node::{Command, CommandOutcome, ComputerReport, SecretUse};
 use time::OffsetDateTime;
 use tracing::warn;
 
-use crate::nodes::{NodeEvents, NodeHub};
+use crate::{
+    control::SecretDeliverer,
+    nodes::{NodeEvents, NodeHub},
+};
 
 const LOST_ON_RECONNECT_REASON: &str = "lost: not present on node after reconnect";
 const DESTROY_TIMEOUT: Duration = Duration::from_secs(30);
@@ -31,6 +34,7 @@ pub struct ControlEvents {
     event_bus: Arc<dyn EventBus>,
     node_loss_grace: Duration,
     hub: Arc<Mutex<Option<NodeHub>>>,
+    secret_delivery: Arc<Mutex<Option<Arc<SecretDeliverer>>>>,
     /// Per-session facts needed on the hot path, so a message delta does not
     /// cost a database query. Entries are dropped when a session ends.
     session_cache: Arc<Mutex<HashMap<SessionId, CachedSession>>>,
@@ -91,6 +95,7 @@ impl ControlEvents {
             event_bus,
             node_loss_grace,
             hub: Arc::new(Mutex::new(None)),
+            secret_delivery: Arc::new(Mutex::new(None)),
             session_cache: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -162,6 +167,11 @@ impl ControlEvents {
     /// Attaches the node hub used to check whether a node reconnected.
     pub fn set_hub(&self, hub: NodeHub) {
         *lock(&self.hub) = Some(hub);
+    }
+
+    /// Attaches the secret deliverer used on node reconnect and use reports.
+    pub fn set_secret_delivery(&self, delivery: Arc<SecretDeliverer>) {
+        *lock(&self.secret_delivery) = Some(delivery);
     }
 
     async fn maybe_end_idle_session(
@@ -766,6 +776,26 @@ impl NodeEvents for ControlEvents {
         }
     }
 
+    async fn secrets_used(&self, node: NodeId, computer_id: ComputerId, uses: Vec<SecretUse>) {
+        let delivery = { lock(&self.secret_delivery).clone() };
+        let Some(delivery) = delivery else {
+            warn!(
+                node_id = %node,
+                computer_id = %computer_id,
+                "ignoring secret use report without a secret deliverer"
+            );
+            return;
+        };
+        if let Err(error) = delivery.record_uses(node, computer_id, uses).await {
+            warn!(
+                node_id = %node,
+                computer_id = %computer_id,
+                error = %error,
+                "failed to record secret use report"
+            );
+        }
+    }
+
     async fn node_offline(&self, node: NodeId) {
         let this = self.clone();
         tokio::spawn(async move {
@@ -808,6 +838,16 @@ impl NodeEvents for ControlEvents {
         .await
         {
             warn!(node_id = %node, error = %error, "failed to record node connection");
+        }
+        let delivery = { lock(&self.secret_delivery).clone() };
+        if let Some(delivery) = delivery
+            && let Err(error) = delivery.deliver_node(node).await
+        {
+            warn!(
+                node_id = %node,
+                error = %error,
+                "failed to deliver secrets after node reconnect"
+            );
         }
     }
 

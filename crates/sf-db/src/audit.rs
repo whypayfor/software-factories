@@ -37,6 +37,16 @@ pub enum AuditAction {
     ProviderTested,
     /// A model price was set.
     PriceSet,
+    /// A secret was created.
+    SecretCreated,
+    /// A secret was updated.
+    SecretUpdated,
+    /// A secret was deleted.
+    SecretDeleted,
+    /// A computer's secrets were delivered to its node.
+    SecretDelivered,
+    /// A node reported that a secret was attached to an outbound request.
+    SecretUsed,
     /// Credit was added to or removed from an org.
     CreditGranted,
     /// A session was created.
@@ -143,6 +153,11 @@ impl AuditAction {
         Self::ProviderDeleted,
         Self::ProviderTested,
         Self::PriceSet,
+        Self::SecretCreated,
+        Self::SecretUpdated,
+        Self::SecretDeleted,
+        Self::SecretDelivered,
+        Self::SecretUsed,
         Self::CreditGranted,
         Self::SessionCreated,
         Self::SessionCancelled,
@@ -205,6 +220,11 @@ impl AuditAction {
             Self::ProviderDeleted => "provider.deleted",
             Self::ProviderTested => "provider.tested",
             Self::PriceSet => "price.set",
+            Self::SecretCreated => "secret.created",
+            Self::SecretUpdated => "secret.updated",
+            Self::SecretDeleted => "secret.deleted",
+            Self::SecretDelivered => "secret.delivered",
+            Self::SecretUsed => "secret.used",
             Self::CreditGranted => "credit.granted",
             Self::SessionCreated => "session.created",
             Self::SessionCancelled => "session.cancelled",

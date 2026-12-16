@@ -16,7 +16,7 @@ use sf_core::{
 };
 use sf_proto::{
     codec::MAX_DATA_CHUNK,
-    node::{Command, CommandOutcome, ComputerReport, ControlMessage, TunnelTarget},
+    node::{Command, CommandOutcome, ComputerReport, ControlMessage, SecretUse, TunnelTarget},
 };
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -52,6 +52,9 @@ pub trait NodeEvents: Send + Sync + 'static {
 
     /// A node relayed a session-level request failure from the guest.
     async fn session_failed(&self, _node: NodeId, _session: SessionId, _message: String) {}
+
+    /// A node reported that secrets were attached to outbound requests.
+    async fn secrets_used(&self, _node: NodeId, _computer_id: ComputerId, _uses: Vec<SecretUse>) {}
 
     /// A node's link closed.
     async fn node_offline(&self, node: NodeId);
@@ -581,6 +584,20 @@ impl NodeHub {
         if let Some(sender) = sender {
             let _ = sender.send(outcome);
         }
+    }
+
+    /// Sends a control message to `node`'s current connection, if any.
+    pub async fn send_message(&self, node: NodeId, message: ControlMessage) -> bool {
+        let tx = {
+            let connections = lock(&self.connections);
+            connections
+                .get(&node)
+                .map(|connection| connection.tx.clone())
+        };
+        let Some(tx) = tx else {
+            return false;
+        };
+        tx.send(LinkOutgoing::Message(message)).await.is_ok()
     }
 
     pub(crate) async fn send_control(

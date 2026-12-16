@@ -28,6 +28,8 @@ pub mod pool;
 pub mod pools;
 /// Postgres model provider credentials and prices.
 pub mod providers;
+/// Postgres secrets repository with encrypted values and resolution.
+pub mod secrets;
 /// Postgres session repository.
 pub mod sessions;
 /// Postgres tenancy repository.
@@ -60,6 +62,11 @@ pub use pool::{Db, DbError};
 pub use pools::{find_pool, has_online_node_for_org};
 pub use providers::{
     ModelPriceRow, ProviderKind, ProviderRow, Providers, ResolvedProvider, SecretKey,
+};
+pub use secrets::{
+    SecretMaterial, SecretOwner, SecretOwnerKind, SecretRow, SecretValidationError, Secrets,
+    resolve_secret_materials, validate_secret, validate_secret_hosts, validate_secret_injection,
+    validate_secret_name, validate_secret_value,
 };
 pub use sessions::{NewSession, Sessions};
 pub use tenancy::{Bootstrap, Org, Project, SetPasswordError, Tenancy, User};

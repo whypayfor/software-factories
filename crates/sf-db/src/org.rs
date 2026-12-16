@@ -1867,6 +1867,23 @@ impl OrgStore {
         rows.iter().map(service_account_from_row).collect()
     }
 
+    /// Returns whether a service account with `id` belongs to `org`.
+    pub async fn service_account_in_org(
+        &self,
+        org: OrgId,
+        id: ServiceAccountId,
+    ) -> Result<bool, OrgError> {
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM service_accounts WHERE id = $1 AND org_id = $2)",
+        )
+        .bind(id.as_uuid())
+        .bind(org.as_uuid())
+        .fetch_one(self.db.pool())
+        .await
+        .store()?;
+        Ok(exists)
+    }
+
     /// Creates a service account in `org`.
     pub async fn create_service_account(
         &self,

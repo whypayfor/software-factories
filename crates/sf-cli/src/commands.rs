@@ -12,7 +12,7 @@ use serde::Serialize;
 use sf_core::{
     authz::{BuiltinRole, Principal},
     compute::{EgressDefault, StopMode},
-    ids::{ApprovalId, ComputerId, SessionId, TeamId, UserId},
+    ids::{ApprovalId, ComputerId, SecretId, SessionId, TeamId, UserId},
     session::{EventBody, SessionStatus, StopReason},
 };
 use tokio::io::AsyncRead;
@@ -20,7 +20,7 @@ use tokio::io::AsyncRead;
 use crate::{
     client::{
         AuditFilters, Client, ClientError, ComputerResponse, CreateComputerRequest,
-        CreateSessionRequest, SessionResponse, StreamItem,
+        CreateSecretRequest, CreateSessionRequest, SecretInjection, SessionResponse, StreamItem,
     },
     config::{Config, ConfigError, write_config},
     exec::{self, ExecError, TunnelEnd},
@@ -580,6 +580,64 @@ pub async fn computers_ls(
             entry.name, entry.kind, entry.size, entry.mode, entry.modified
         )?;
     }
+    Ok(())
+}
+
+/// Lists secrets for the requested owner without values.
+pub async fn secrets_list(
+    client: &Client,
+    owner: &str,
+    json: bool,
+    out: &mut impl Write,
+) -> Result<(), CommandError> {
+    let secrets = client.list_secrets(owner).await?;
+    if json {
+        return write_json(out, &secrets);
+    }
+    writeln!(out, "ID\tOWNER\tNAME\tHOSTS\tINJECTION\tLAST_USED")?;
+    for secret in secrets {
+        let injection = match &secret.injection {
+            SecretInjection::Header { header, prefix } => {
+                format!("header:{header} prefix={prefix:?}")
+            }
+            SecretInjection::BasicAuth { username } => format!("basic_auth:{username}"),
+        };
+        let last_used = secret
+            .last_used_at
+            .map_or_else(|| "-".to_owned(), |at| at.to_string());
+        writeln!(
+            out,
+            "{}\t{}:{}\t{}\t{}\t{}\t{}",
+            secret.id,
+            secret.owner_kind,
+            secret.owner_id,
+            secret.name,
+            secret.hosts.join(","),
+            injection,
+            last_used
+        )?;
+    }
+    Ok(())
+}
+
+/// Creates a secret without ever printing its value.
+pub async fn secrets_set(
+    client: &Client,
+    owner: &str,
+    request: &CreateSecretRequest,
+    out: &mut impl Write,
+) -> Result<(), CommandError> {
+    let secret = client.create_secret(owner, request).await?;
+    writeln!(out, "id: {}", secret.id)?;
+    writeln!(out, "name: {}", secret.name)?;
+    writeln!(out, "owner: {}:{}", secret.owner_kind, secret.owner_id)?;
+    writeln!(out, "hosts: {}", secret.hosts.join(", "))?;
+    Ok(())
+}
+
+/// Deletes a secret.
+pub async fn secrets_rm(client: &Client, id: SecretId) -> Result<(), CommandError> {
+    client.delete_secret(id).await?;
     Ok(())
 }
 
@@ -2400,5 +2458,88 @@ mod tests {
             .expect_err("local path is rejected");
         assert!(error.to_string().contains("computer id"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn secrets_commands_never_print_values() {
+        let secret_id = SecretId::new();
+        let org_id = OrgId::new();
+        let marker = "MARKER-cli-secret-value";
+        let secret = json!({
+            "id": secret_id.to_string(),
+            "org_id": org_id.to_string(),
+            "owner_kind": "org",
+            "owner_id": org_id.to_string(),
+            "name": "API_KEY",
+            "hosts": ["api.example.com"],
+            "injection": {"kind": "header", "header": "authorization", "prefix": "Bearer "},
+            "created_by": UserId::new().to_string(),
+            "created_at": "2026-01-01T00:00:00Z",
+            "updated_at": "2026-01-01T00:00:00Z",
+            "last_used_at": null,
+        });
+        let list_secret = secret.clone();
+        let (base, recorded) = start_mock(move |request| {
+            if request.method == "POST"
+                && request.path == "/v1/secrets"
+                && request.query.as_deref() == Some("owner=org")
+            {
+                MockReply::json(201, secret.clone())
+            } else if request.method == "GET"
+                && request.path == "/v1/secrets"
+                && request.query.as_deref() == Some("owner=org")
+            {
+                MockReply::json(200, json!({"secrets": [list_secret.clone()]}))
+            } else if request.method == "DELETE"
+                && request.path == format!("/v1/secrets/{secret_id}")
+            {
+                MockReply::empty(204)
+            } else {
+                MockReply::empty(404)
+            }
+        })
+        .await;
+        let client = Client::new(base, "key");
+        let request = CreateSecretRequest {
+            name: "API_KEY".to_owned(),
+            value: marker.to_owned(),
+            hosts: vec!["api.example.com".to_owned()],
+            injection: SecretInjection::Header {
+                header: "authorization".to_owned(),
+                prefix: "Bearer ".to_owned(),
+            },
+        };
+        let mut out = Vec::new();
+        secrets_set(&client, "org", &request, &mut out)
+            .await
+            .expect("sets secret");
+        let text = String::from_utf8(out).expect("utf8");
+        assert!(text.contains(&secret_id.to_string()));
+        assert!(!text.contains(marker));
+
+        let mut out = Vec::new();
+        secrets_list(&client, "org", false, &mut out)
+            .await
+            .expect("lists secrets");
+        let text = String::from_utf8(out).expect("utf8");
+        assert!(text.contains("API_KEY"));
+        assert!(!text.contains(marker));
+
+        let mut out = Vec::new();
+        secrets_list(&client, "org", true, &mut out)
+            .await
+            .expect("lists json secrets");
+        let text = String::from_utf8(out).expect("utf8");
+        assert!(text.contains(&secret_id.to_string()));
+        assert!(!text.contains(marker));
+
+        secrets_rm(&client, secret_id)
+            .await
+            .expect("deletes secret");
+        let requests = recorded.lock().expect("recorded lock").clone();
+        assert_eq!(requests.len(), 4);
+        let body: Value = serde_json::from_str(&requests[0].body).expect("json body");
+        assert_eq!(body["value"], marker);
+        assert_eq!(body["name"], "API_KEY");
     }
 }

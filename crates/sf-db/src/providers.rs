@@ -64,6 +64,11 @@ impl fmt::Debug for SecretKey {
 }
 
 impl SecretKey {
+    /// Returns the raw 32 key bytes.
+    pub(crate) fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
     /// Parses a key from exactly 64 hexadecimal characters.
     pub fn from_hex(value: &str) -> Result<Self, StoreError> {
         if value.len() != SECRET_KEY_HEX_CHARS {

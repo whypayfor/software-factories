@@ -99,6 +99,16 @@ Exit codes: 0 when the run completes with `end_turn`; 2 for other stop reasons (
 | `sf computers start <ID>` | — | Start a stopped or suspended computer. |
 | `sf computers rm <ID>` | — | Destroy a computer. |
 
+### `sf secrets`
+
+Secrets never enter a computer; the node's egress proxy attaches them to requests for their bound hosts. Secret values are write-only: no API response or CLI command prints a value. `--owner` accepts `me` (personal, the default), `org` or `service_account:<id>`. Organisation and service-account secrets require the `secrets.manage` permission.
+
+| Command | Arguments and flags | Description |
+|---|---|---|
+| `sf secrets list` | `--owner <OWNER>` (default `me`), `--json` | List the owner's secrets without values, including `last_used_at`. |
+| `sf secrets set <NAME>` | `--owner <OWNER>` (default `me`), `--host <HOST>` (required, repeatable), one of `--bearer`, `--header <HEADER>` (with optional `--prefix <PREFIX>`) or `--basic-auth <USERNAME>`, and one of `--value-env <VALUE_ENV>` or `--stdin` | Create a secret. The value is read from the named environment variable or standard input, never from a command-line argument. |
+| `sf secrets rm <ID>` | — | Delete a secret. |
+
 ### `sf audit`
 
 | Command | Arguments and flags | Description |
@@ -139,7 +149,7 @@ See [audit.md](audit.md) for the event shape and every recorded action.
 
 `sf server` subcommands run and set up the control plane. They do not need client configuration; the global client flags are accepted but ignored. `RUST_LOG` controls the tracing filter and defaults to `info`.
 
-`--database-url <DATABASE_URL>` (environment `SF_DATABASE_URL`) is required by every subcommand and connects to Postgres, running migrations first. `--secret-key <SECRET_KEY>` (environment `SF_SECRET_KEY`) is required by `run` and `add-provider`; it must be exactly 64 hexadecimal characters and encrypts provider credentials and signs session tokens.
+`--database-url <DATABASE_URL>` (environment `SF_DATABASE_URL`) is required by every subcommand and connects to Postgres, running migrations first. `--secret-key <SECRET_KEY>` (environment `SF_SECRET_KEY`) is required by `run` and `add-provider`; it must be exactly 64 hexadecimal characters and encrypts provider credentials and secrets and signs session tokens.
 
 ### `sf server run`
 
@@ -148,7 +158,7 @@ Runs the control plane: HTTP API, node link, inference gateway and scheduler.
 | Flag | Environment | Default | Description |
 |---|---|---|---|
 | `--database-url <DATABASE_URL>` | `SF_DATABASE_URL` | — | Postgres connection URL. Required. |
-| `--secret-key <SECRET_KEY>` | `SF_SECRET_KEY` | — | 64 hexadecimal characters; encrypts provider credentials and signs session tokens. Required. |
+| `--secret-key <SECRET_KEY>` | `SF_SECRET_KEY` | — | 64 hexadecimal characters; encrypts provider credentials and secrets and signs session tokens. Required. |
 | `--listen <LISTEN>` | `SF_LISTEN` | `127.0.0.1:8080` | Address to listen on. |
 | `--public-url <PUBLIC_URL>` | `SF_PUBLIC_URL` | `http://<listen>` | URL at which nodes reach this server. |
 | `--data-dir <DATA_DIR>` | `SF_DATA_DIR` | `.sf/data` | Directory for artifacts and large tool output; blobs are stored under `<data-dir>/blobs`. |
@@ -185,7 +195,7 @@ Stores a model provider credential, encrypted with the instance secret key. The 
 | Flag | Environment | Default | Description |
 |---|---|---|---|
 | `--database-url <DATABASE_URL>` | `SF_DATABASE_URL` | — | Postgres connection URL. Required. |
-| `--secret-key <SECRET_KEY>` | `SF_SECRET_KEY` | — | 64 hexadecimal characters used to encrypt the credential. Required. |
+| `--secret-key <SECRET_KEY>` | `SF_SECRET_KEY` | — | 64 hexadecimal characters used to encrypt the credential. Also the key used to encrypt stored secrets. Required. |
 | `--name <NAME>` | — | — | Name used in model ids. Required. |
 | `--kind <KIND>` | — | — | Wire protocol: `anthropic` (Anthropic Messages API), `openai` (OpenAI Chat Completions API) or `openai-compatible` (any OpenAI-compatible endpoint). Required. |
 | `--base-url <BASE_URL>` | — | provider default | Base URL override. Required for `openai-compatible`. |

@@ -893,6 +893,8 @@ mod tests {
                 audit: env.state.audit.clone(),
                 tenancy: Arc::clone(&env.state.tenancy),
                 providers: Arc::clone(&env.state.providers),
+                secrets: Arc::clone(&env.state.secrets),
+                secret_delivery: Arc::clone(&env.state.secret_delivery),
                 allow_private_providers: env.state.allow_private_providers,
                 computers: Arc::clone(&env.state.computers),
                 sessions: Arc::clone(&env.state.sessions),

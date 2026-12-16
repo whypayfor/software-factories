@@ -8,7 +8,7 @@ use sf_proto::node::{Command, CommandOutcome};
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
-use super::placement::pick_node;
+use super::{placement::pick_node, secrets::SecretDeliverer};
 use crate::nodes::{NodeHub, NodeRecord, NodeRegistry};
 
 const PENDING_LIMIT: u32 = 50;
@@ -20,6 +20,7 @@ pub struct Scheduler {
     computers: Arc<Computers>,
     registry: Arc<dyn NodeRegistry>,
     hub: NodeHub,
+    secret_delivery: Option<Arc<SecretDeliverer>>,
 }
 
 impl Scheduler {
@@ -29,7 +30,14 @@ impl Scheduler {
             computers: Arc::new(computers),
             registry,
             hub,
+            secret_delivery: None,
         }
+    }
+
+    /// Attaches the deliverer that sends secrets after a node accepts a computer.
+    pub fn with_secret_delivery(mut self, delivery: Arc<SecretDeliverer>) -> Self {
+        self.secret_delivery = Some(delivery);
+        self
     }
 
     /// Runs one placement pass and returns how many computers were assigned.
@@ -72,6 +80,7 @@ impl Scheduler {
             assigned += 1;
             let computers = Arc::clone(&self.computers);
             let hub = self.hub.clone();
+            let secret_delivery = self.secret_delivery.clone();
             let computer_id = computer.id;
             let spec = computer.spec;
             tokio::spawn(async move {
@@ -83,7 +92,19 @@ impl Scheduler {
                     )
                     .await;
                 let failure = match outcome {
-                    Ok(CommandOutcome::Ok) => None,
+                    Ok(CommandOutcome::Ok) => {
+                        if let Some(delivery) = secret_delivery
+                            && let Err(error) = delivery.deliver_computer(computer_id).await
+                        {
+                            warn!(
+                                node_id = %node_id,
+                                computer_id = %computer_id,
+                                error = %error,
+                                "failed to deliver computer secrets"
+                            );
+                        }
+                        None
+                    }
                     Ok(CommandOutcome::Error { message, .. }) => Some(message),
                     Ok(CommandOutcome::Snapshot(_)) => {
                         Some("unexpected snapshot outcome from create".to_owned())

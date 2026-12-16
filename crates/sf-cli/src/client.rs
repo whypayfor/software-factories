@@ -15,7 +15,10 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sf_core::{
     authz::{BuiltinRole, Principal},
     compute::{EgressPolicy, Resources, StopMode},
-    ids::{ApprovalId, ComputerId, NodeId, OrgId, ProjectId, RunId, SessionId, TeamId, UserId},
+    ids::{
+        ApprovalId, ComputerId, NodeId, OrgId, ProjectId, RunId, SecretId, SessionId, TeamId,
+        UserId,
+    },
     session::{EventBody, SessionEvent, SessionStatus},
 };
 use time::OffsetDateTime;
@@ -83,6 +86,72 @@ pub struct CreateSessionRequest {
     /// Working directory for the agent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
+}
+
+/// How a secret is attached to matching outbound requests.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SecretInjection {
+    /// Sets a request header to a prefix followed by the secret value.
+    Header {
+        /// Header name, lowercase.
+        header: String,
+        /// Text placed before the value.
+        prefix: String,
+    },
+    /// Sets HTTP basic authentication with this user name and the value.
+    BasicAuth {
+        /// User name.
+        username: String,
+    },
+}
+
+/// A secret returned by the API, without its value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecretResponse {
+    /// Secret id.
+    pub id: SecretId,
+    /// Owning org.
+    pub org_id: OrgId,
+    /// Owner kind: `user`, `org` or `service_account`.
+    pub owner_kind: String,
+    /// Owner id.
+    pub owner_id: String,
+    /// Secret name.
+    pub name: String,
+    /// Hosts the secret may be sent to.
+    pub hosts: Vec<String>,
+    /// How the secret is attached to a request.
+    pub injection: SecretInjection,
+    /// Principal that created the secret.
+    pub created_by: String,
+    /// Creation time.
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+    /// Last update time.
+    #[serde(with = "time::serde::rfc3339")]
+    pub updated_at: OffsetDateTime,
+    /// Last time the secret was reported used.
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub last_used_at: Option<OffsetDateTime>,
+}
+
+/// Body for `POST /v1/secrets`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CreateSecretRequest {
+    /// Secret name.
+    pub name: String,
+    /// Secret value, read from an environment variable or stdin by the CLI.
+    pub value: String,
+    /// Hosts the secret may be sent to.
+    pub hosts: Vec<String>,
+    /// How the secret is attached to a request.
+    pub injection: SecretInjection,
+}
+
+#[derive(Debug, Deserialize)]
+struct SecretListResponse {
+    secrets: Vec<SecretResponse>,
 }
 
 /// Response from `POST /v1/sessions/{id}/prompts`.
@@ -788,6 +857,43 @@ impl Client {
         let query = Self::audit_query(filters);
         let response = self.get(&format!("/v1/audit{query}")).send().await?;
         Self::decode(response).await
+    }
+
+    /// Lists the caller's secrets for `owner` without values.
+    pub async fn list_secrets(&self, owner: &str) -> Result<Vec<SecretResponse>, ClientError> {
+        let response = self
+            .get(&format!(
+                "/v1/secrets?owner={}",
+                Self::encoded_query_value(owner)
+            ))
+            .send()
+            .await?;
+        let list: SecretListResponse = Self::decode(response).await?;
+        Ok(list.secrets)
+    }
+
+    /// Creates a secret for `owner`.
+    pub async fn create_secret(
+        &self,
+        owner: &str,
+        request: &CreateSecretRequest,
+    ) -> Result<SecretResponse, ClientError> {
+        let response = self
+            .post(&format!(
+                "/v1/secrets?owner={}",
+                Self::encoded_query_value(owner)
+            ))
+            .json(request)
+            .send()
+            .await?;
+        Self::decode(response).await
+    }
+
+    /// Deletes a secret.
+    pub async fn delete_secret(&self, id: SecretId) -> Result<(), ClientError> {
+        let response = self.delete(&format!("/v1/secrets/{id}")).send().await?;
+        check_status(response).await?;
+        Ok(())
     }
 
     /// Streams audit events as JSON Lines into `out`.
