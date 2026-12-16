@@ -1,0 +1,773 @@
+//! WebSocket endpoint for exec and terminal access to computers.
+
+use std::time::Duration;
+
+use axum::{
+    extract::{
+        Path, State,
+        ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade},
+    },
+    http::{HeaderMap, header},
+    response::Response,
+};
+use futures::{
+    SinkExt, StreamExt,
+    stream::{SplitSink, SplitStream},
+};
+use serde::Deserialize;
+use sf_core::{
+    authz::{AuthContext, Permission},
+    compute::ComputerState,
+    ids::ComputerId,
+};
+use sf_db::ComputerRow;
+use sf_proto::node::TunnelTarget;
+
+use super::{AppState, auth::bearer_token, error::ApiError};
+use crate::nodes::{HubError, TunnelEvent};
+
+const AUTH_TIMEOUT: Duration = Duration::from_secs(5);
+const UNAUTHORIZED_CLOSE: u16 = 4401;
+const FORBIDDEN_CLOSE: u16 = 4403;
+const NOT_FOUND_CLOSE: u16 = 4404;
+const UNAVAILABLE_CLOSE: u16 = 4409;
+const INTERNAL_CLOSE: u16 = 1011;
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum ClientMessage {
+    Auth {
+        token: String,
+    },
+    Start {
+        argv: Vec<String>,
+        #[serde(default)]
+        cwd: Option<String>,
+        #[serde(default)]
+        tty: Option<TtySize>,
+    },
+    Resize {
+        cols: u16,
+        rows: u16,
+    },
+}
+
+#[derive(Deserialize)]
+struct TtySize {
+    cols: u16,
+    rows: u16,
+}
+
+struct StartRequest {
+    argv: Vec<String>,
+    cwd: Option<String>,
+    tty: Option<TtySize>,
+}
+
+/// Upgrades to a WebSocket that runs a process inside a computer.
+pub(super) async fn exec(
+    ws: WebSocketUpgrade,
+    State(state): State<AppState>,
+    Path(raw_id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let header_token = if headers.contains_key(header::AUTHORIZATION) {
+        Some(bearer_token(&headers).map(str::to_owned))
+    } else {
+        None
+    };
+    ws.on_upgrade(move |socket| handle_socket(socket, state, raw_id, header_token))
+}
+
+async fn handle_socket(
+    socket: WebSocket,
+    state: AppState,
+    raw_id: String,
+    header_token: Option<Result<String, ApiError>>,
+) {
+    let (mut sender, mut receiver) = socket.split();
+
+    let auth = match authenticate(&state, &mut receiver, header_token).await {
+        Ok(auth) => auth,
+        Err(code) => {
+            close_with_code(&mut sender, code).await;
+            return;
+        }
+    };
+
+    let computer = match load_computer(&state, &auth, &raw_id).await {
+        Ok(computer) => computer,
+        Err(code) => {
+            close_with_code(&mut sender, code).await;
+            return;
+        }
+    };
+    if !auth.can(Permission::ComputersAttach, Some(computer.project_id)) {
+        close_with_code(&mut sender, FORBIDDEN_CLOSE).await;
+        return;
+    }
+    if computer.state != ComputerState::Running {
+        close_with_code(&mut sender, UNAVAILABLE_CLOSE).await;
+        return;
+    }
+    let Some(node) = computer.node_id else {
+        close_with_code(&mut sender, UNAVAILABLE_CLOSE).await;
+        return;
+    };
+    if !state.hub.is_connected(node) {
+        close_with_code(&mut sender, UNAVAILABLE_CLOSE).await;
+        return;
+    }
+
+    let start = match wait_for_start(&mut sender, &mut receiver).await {
+        Ok(start) => start,
+        Err(()) => return,
+    };
+    let is_terminal = start.tty.is_some();
+    let target = match start.tty {
+        Some(tty) => TunnelTarget::Terminal {
+            argv: start.argv,
+            cols: tty.cols,
+            rows: tty.rows,
+        },
+        None => TunnelTarget::Exec {
+            argv: start.argv,
+            cwd: start.cwd,
+        },
+    };
+    let mut tunnel = match state.hub.open_tunnel(node, computer.id, target).await {
+        Ok(tunnel) => tunnel,
+        Err(HubError::NotConnected) => {
+            close_with_code(&mut sender, UNAVAILABLE_CLOSE).await;
+            return;
+        }
+        Err(error) => {
+            send_error(&mut sender, &error.to_string()).await;
+            close_socket(&mut sender).await;
+            return;
+        }
+    };
+    let handle = tunnel.handle();
+
+    loop {
+        tokio::select! {
+            event = tunnel.recv() => {
+                match event {
+                    Some(TunnelEvent::Data(data)) => {
+                        if sender.send(Message::Binary(data.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(TunnelEvent::Exited { code }) => {
+                        send_exit(&mut sender, Some(code)).await;
+                        break;
+                    }
+                    Some(TunnelEvent::Closed { error }) => {
+                        match error {
+                            Some(message) => send_error(&mut sender, &message).await,
+                            None => send_exit(&mut sender, None).await,
+                        }
+                        break;
+                    }
+                    None => {
+                        send_error(&mut sender, "tunnel closed").await;
+                        break;
+                    }
+                }
+            }
+            message = receiver.next() => {
+                match message {
+                    Some(Ok(Message::Binary(bytes))) => {
+                        if let Err(error) = handle.send(bytes.to_vec()).await {
+                            send_error(&mut sender, &error.to_string()).await;
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Text(text))) => {
+                        match serde_json::from_str::<ClientMessage>(text.as_str()) {
+                            Ok(ClientMessage::Resize { cols, rows }) => {
+                                if is_terminal
+                                    && let Err(error) = handle.resize(cols, rows).await
+                                {
+                                    send_error(&mut sender, &error.to_string()).await;
+                                    break;
+                                }
+                            }
+                            Ok(_) => {
+                                send_error(&mut sender, "expected resize message").await;
+                                break;
+                            }
+                            Err(_) => {
+                                send_error(&mut sender, "invalid message").await;
+                                break;
+                            }
+                        }
+                    }
+                    Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                }
+            }
+        }
+    }
+
+    handle.close().await;
+    let _ = sender.send(Message::Close(None)).await;
+}
+
+async fn authenticate(
+    state: &AppState,
+    receiver: &mut SplitStream<WebSocket>,
+    header_token: Option<Result<String, ApiError>>,
+) -> Result<AuthContext, u16> {
+    match header_token {
+        Some(Ok(token)) => authenticate_token(state, &token).await,
+        Some(Err(_)) => Err(UNAUTHORIZED_CLOSE),
+        None => {
+            let text = match tokio::time::timeout(AUTH_TIMEOUT, next_text(receiver)).await {
+                Ok(Some(text)) => text,
+                _ => return Err(UNAUTHORIZED_CLOSE),
+            };
+            let message: ClientMessage =
+                serde_json::from_str(&text).map_err(|_| UNAUTHORIZED_CLOSE)?;
+            match message {
+                ClientMessage::Auth { token } => authenticate_token(state, &token).await,
+                _ => Err(UNAUTHORIZED_CLOSE),
+            }
+        }
+    }
+}
+
+async fn authenticate_token(state: &AppState, token: &str) -> Result<AuthContext, u16> {
+    match state.authenticator.authenticate(token).await {
+        Ok(Some(context)) => Ok(context),
+        Ok(None) => Err(UNAUTHORIZED_CLOSE),
+        Err(error) => {
+            tracing::error!(error = %error, "failed to authenticate exec websocket");
+            Err(INTERNAL_CLOSE)
+        }
+    }
+}
+
+async fn load_computer(
+    state: &AppState,
+    auth: &AuthContext,
+    raw_id: &str,
+) -> Result<ComputerRow, u16> {
+    let Ok(id) = raw_id.parse::<ComputerId>() else {
+        return Err(NOT_FOUND_CLOSE);
+    };
+    let row = match state.computers.get(id).await {
+        Ok(Some(row)) => row,
+        Ok(None) => return Err(NOT_FOUND_CLOSE),
+        Err(error) => {
+            tracing::error!(error = %error, "failed to load computer for exec");
+            return Err(INTERNAL_CLOSE);
+        }
+    };
+    if Some(row.org_id) != auth.org {
+        return Err(NOT_FOUND_CLOSE);
+    }
+    Ok(row)
+}
+
+async fn next_text(receiver: &mut SplitStream<WebSocket>) -> Option<String> {
+    loop {
+        match receiver.next().await {
+            Some(Ok(Message::Text(text))) => return Some(text.to_string()),
+            Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
+            _ => return None,
+        }
+    }
+}
+
+async fn wait_for_start(
+    sender: &mut SplitSink<WebSocket, Message>,
+    receiver: &mut SplitStream<WebSocket>,
+) -> Result<StartRequest, ()> {
+    loop {
+        match receiver.next().await {
+            Some(Ok(Message::Text(text))) => {
+                return match serde_json::from_str::<ClientMessage>(text.as_str()) {
+                    Ok(ClientMessage::Start { argv, cwd, tty }) if !argv.is_empty() => {
+                        Ok(StartRequest { argv, cwd, tty })
+                    }
+                    Ok(ClientMessage::Start { .. }) => {
+                        send_error(sender, "argv must not be empty").await;
+                        close_socket(sender).await;
+                        Err(())
+                    }
+                    _ => {
+                        send_error(sender, "expected start message").await;
+                        close_socket(sender).await;
+                        Err(())
+                    }
+                };
+            }
+            Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
+            Some(Ok(Message::Binary(_))) => {
+                send_error(sender, "expected start message").await;
+                close_socket(sender).await;
+                return Err(());
+            }
+            Some(Ok(Message::Close(_))) | None | Some(Err(_)) => return Err(()),
+        }
+    }
+}
+
+async fn send_exit(sender: &mut SplitSink<WebSocket, Message>, code: Option<i32>) {
+    let text = serde_json::json!({"type": "exit", "code": code}).to_string();
+    let _ = sender.send(Message::text(text)).await;
+}
+
+async fn send_error(sender: &mut SplitSink<WebSocket, Message>, message: &str) {
+    let text = serde_json::json!({"type": "error", "message": message}).to_string();
+    let _ = sender.send(Message::text(text)).await;
+}
+
+async fn close_socket(sender: &mut SplitSink<WebSocket, Message>) {
+    let _ = sender.send(Message::Close(None)).await;
+}
+
+async fn close_with_code(sender: &mut SplitSink<WebSocket, Message>, code: u16) {
+    let _ = sender
+        .send(Message::Close(Some(CloseFrame {
+            code,
+            reason: "".into(),
+        })))
+        .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{net::SocketAddr, sync::Arc, time::Duration};
+
+    use axum::http::{StatusCode, header};
+    use serde_json::{Value, json};
+    use sf_compute::fake::FakeBackend;
+    use sf_core::{
+        compute::ComputerState,
+        ids::{ComputerId, NodeId},
+    };
+    use sf_proto::node::{Command, CommandOutcome};
+    use tokio::{
+        net::{TcpListener, TcpStream},
+        task::JoinHandle,
+    };
+    use tokio_tungstenite::{
+        MaybeTlsStream, WebSocketStream,
+        tungstenite::{Message as WsMessage, client::IntoClientRequest},
+    };
+
+    use super::*;
+    use crate::{
+        control::test_support::{
+            IdentityFile, RunningNode, WAIT_TIMEOUT, spawn_node, test_spec, wait_until,
+        },
+        http::test_support::{RouteEnv, send_json, test_env},
+        nodes::{NodeRegistry, router as node_router},
+    };
+
+    type Client = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+    struct TestNodeEnv {
+        env: RouteEnv,
+        node: Option<RunningNode>,
+        _identity: IdentityFile,
+        servers: Vec<JoinHandle<()>>,
+        api_addr: SocketAddr,
+        node_id: NodeId,
+    }
+
+    impl Drop for TestNodeEnv {
+        fn drop(&mut self) {
+            for server in &self.servers {
+                server.abort();
+            }
+        }
+    }
+
+    impl TestNodeEnv {
+        async fn start() -> Option<Self> {
+            let env = test_env().await?;
+            let pool = env
+                .state
+                .pools
+                .create_pool(None, "default")
+                .await
+                .expect("creates pool");
+            let join_token = env
+                .state
+                .pools
+                .create_join_token(pool, time::Duration::minutes(5))
+                .await
+                .expect("creates join token");
+            let hub = env.state.hub.clone();
+
+            let node_app = node_router(hub.clone());
+            let node_listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("binds node listener");
+            let node_addr = node_listener.local_addr().expect("node address");
+            let node_server = tokio::spawn(async move {
+                let _ = axum::serve(node_listener, node_app).await;
+            });
+
+            let api_app = crate::http::router(env.state.clone());
+            let api_listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("binds api listener");
+            let api_addr = api_listener.local_addr().expect("api address");
+            let api_server = tokio::spawn(async move {
+                let _ = axum::serve(api_listener, api_app).await;
+            });
+
+            let host = Arc::new(sf_guest::SessionHost::new());
+            let guest: sf_compute::fake::GuestHandler = Arc::new(move |_id, stream| {
+                let host = Arc::clone(&host);
+                tokio::spawn(async move {
+                    let _ = sf_guest::serve(stream, host).await;
+                });
+            });
+            let backend = Arc::new(FakeBackend::new(FakeBackend::default_capabilities(), guest));
+            let identity = IdentityFile::new("exec-ws");
+            let node = spawn_node(
+                format!("ws://{node_addr}/v1/node/connect"),
+                &identity,
+                Some(join_token),
+                backend,
+            );
+
+            wait_until(
+                || async {
+                    env.state
+                        .pools
+                        .list()
+                        .await
+                        .expect("lists nodes")
+                        .iter()
+                        .any(|node| node.online && hub.is_connected(node.node_id))
+                },
+                WAIT_TIMEOUT,
+            )
+            .await;
+            let node_id = env
+                .state
+                .pools
+                .list()
+                .await
+                .expect("lists nodes")
+                .into_iter()
+                .find(|node| node.online && hub.is_connected(node.node_id))
+                .expect("online node")
+                .node_id;
+
+            Some(Self {
+                env,
+                node: Some(node),
+                _identity: identity,
+                servers: vec![node_server, api_server],
+                api_addr,
+                node_id,
+            })
+        }
+
+        async fn create_running_computer(&self) -> ComputerId {
+            let (status, created) = send_json(
+                &self.env.state,
+                "POST",
+                "/v1/projects/web/computers",
+                Some(&self.env.owner_key),
+                Some(&json!({
+                    "resources": {"vcpus": 1, "memory_mib": 512, "disk_gib": 1}
+                })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED, "response was {created}");
+            let id: ComputerId = created["id"]
+                .as_str()
+                .expect("id is string")
+                .parse()
+                .expect("id parses");
+            assert!(
+                self.env
+                    .state
+                    .computers
+                    .assign_node(id, self.node_id)
+                    .await
+                    .expect("assigns node")
+            );
+            let outcome = self
+                .env
+                .state
+                .hub
+                .send_command(
+                    self.node_id,
+                    Command::CreateComputer {
+                        computer_id: id,
+                        spec: test_spec(),
+                    },
+                    WAIT_TIMEOUT,
+                )
+                .await
+                .expect("create command succeeds");
+            assert_eq!(outcome, CommandOutcome::Ok);
+            self.env
+                .state
+                .computers
+                .set_state(id, &ComputerState::Running)
+                .await
+                .expect("sets running");
+            id
+        }
+
+        async fn connect(&self, id: ComputerId, token: Option<&str>) -> Client {
+            let url = format!("ws://{}/v1/computers/{id}/exec", self.api_addr);
+            let mut request = url.into_client_request().expect("request builds");
+            if let Some(token) = token {
+                request.headers_mut().insert(
+                    header::AUTHORIZATION,
+                    format!("Bearer {token}")
+                        .parse()
+                        .expect("header value parses"),
+                );
+            }
+            let (client, response) = tokio_tungstenite::connect_async(request)
+                .await
+                .expect("websocket connects");
+            assert_eq!(response.status(), StatusCode::SWITCHING_PROTOCOLS);
+            client
+        }
+
+        async fn stop_node(&mut self) {
+            if let Some(node) = self.node.take() {
+                node.stop().await.expect("node stops");
+            }
+        }
+    }
+
+    async fn send_text(client: &mut Client, value: &Value) {
+        client
+            .send(WsMessage::Text(value.to_string().into()))
+            .await
+            .expect("text message sends");
+    }
+
+    async fn send_binary(client: &mut Client, data: &[u8]) {
+        client
+            .send(WsMessage::Binary(data.to_vec().into()))
+            .await
+            .expect("binary message sends");
+    }
+
+    async fn recv_ws(client: &mut Client) -> WsMessage {
+        loop {
+            let message = tokio::time::timeout(Duration::from_secs(10), client.next())
+                .await
+                .expect("message arrives")
+                .expect("websocket stays open")
+                .expect("message is valid");
+            match message {
+                WsMessage::Ping(_) | WsMessage::Pong(_) => continue,
+                other => return other,
+            }
+        }
+    }
+
+    async fn start_exec(client: &mut Client, argv: &[&str]) {
+        send_text(
+            client,
+            &json!({"type": "start", "argv": argv, "cwd": null, "tty": null}),
+        )
+        .await;
+    }
+
+    async fn collect_exec(client: &mut Client) -> (Vec<u8>, Option<i32>) {
+        let mut output = Vec::new();
+        let mut code = None;
+        loop {
+            match recv_ws(client).await {
+                WsMessage::Binary(bytes) => output.extend_from_slice(&bytes),
+                WsMessage::Text(text) => {
+                    let value: Value =
+                        serde_json::from_str(text.as_str()).expect("server text is json");
+                    match value["type"].as_str() {
+                        Some("exit") => {
+                            code = value["code"].as_i64().map(|value| value as i32);
+                        }
+                        Some("error") => panic!("server sent an error: {value}"),
+                        other => panic!("unexpected server message {other:?}: {value}"),
+                    }
+                }
+                WsMessage::Close(_) => break,
+                other => panic!("unexpected websocket message: {other:?}"),
+            }
+        }
+        (output, code)
+    }
+
+    async fn expect_close_code(client: &mut Client, expected: u16) {
+        match recv_ws(client).await {
+            WsMessage::Close(Some(frame)) => {
+                assert_eq!(u16::from(frame.code), expected);
+            }
+            other => panic!("expected close code {expected}, got {other:?}"),
+        }
+    }
+
+    async fn recv_error(client: &mut Client) -> String {
+        loop {
+            match recv_ws(client).await {
+                WsMessage::Text(text) => {
+                    let value: Value =
+                        serde_json::from_str(text.as_str()).expect("server text is json");
+                    if value["type"] == "error" {
+                        return value["message"]
+                            .as_str()
+                            .expect("error message is string")
+                            .to_owned();
+                    }
+                }
+                WsMessage::Binary(_) => continue,
+                WsMessage::Close(_) => panic!("closed before an error message"),
+                other => panic!("unexpected websocket message: {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn exec_returns_output_and_exit_code_over_websocket() {
+        let Some(env) = TestNodeEnv::start().await else {
+            return;
+        };
+        let id = env.create_running_computer().await;
+        let mut client = env.connect(id, Some(&env.env.owner_key)).await;
+
+        start_exec(&mut client, &["sh", "-c", "printf hello; exit 7"]).await;
+        let (output, code) = collect_exec(&mut client).await;
+        assert_eq!(output, b"hello");
+        assert_eq!(code, Some(7));
+    }
+
+    #[tokio::test]
+    async fn stdin_reaches_process_over_websocket() {
+        let Some(env) = TestNodeEnv::start().await else {
+            return;
+        };
+        let id = env.create_running_computer().await;
+        let mut client = env.connect(id, Some(&env.env.owner_key)).await;
+
+        start_exec(&mut client, &["cat"]).await;
+        send_binary(&mut client, b"hello stdin\n").await;
+        send_binary(&mut client, b"").await;
+        let (output, code) = collect_exec(&mut client).await;
+        assert_eq!(output, b"hello stdin\n");
+        assert_eq!(code, Some(0));
+    }
+
+    #[tokio::test]
+    async fn first_message_authentication_works_and_wrong_token_closes_with_4401() {
+        let Some(env) = TestNodeEnv::start().await else {
+            return;
+        };
+        let id = env.create_running_computer().await;
+
+        let mut wrong = env.connect(id, None).await;
+        send_text(&mut wrong, &json!({"type": "auth", "token": "wrong"})).await;
+        expect_close_code(&mut wrong, 4401).await;
+
+        let mut client = env.connect(id, None).await;
+        send_text(
+            &mut client,
+            &json!({"type": "auth", "token": env.env.owner_key}),
+        )
+        .await;
+        start_exec(&mut client, &["sh", "-c", "printf first"]).await;
+        let (output, code) = collect_exec(&mut client).await;
+        assert_eq!(output, b"first");
+        assert_eq!(code, Some(0));
+    }
+
+    #[tokio::test]
+    async fn caller_without_permission_closes_with_4403() {
+        let Some(env) = TestNodeEnv::start().await else {
+            return;
+        };
+        let id = env.create_running_computer().await;
+
+        let mut client = env.connect(id, Some(&env.env.viewer_key)).await;
+        expect_close_code(&mut client, 4403).await;
+    }
+
+    #[tokio::test]
+    async fn node_disconnect_during_tunnel_produces_error_message() {
+        let Some(mut env) = TestNodeEnv::start().await else {
+            return;
+        };
+        let id = env.create_running_computer().await;
+        let mut client = env.connect(id, Some(&env.env.owner_key)).await;
+
+        start_exec(&mut client, &["sh", "-c", "echo ready; cat"]).await;
+        let mut output = Vec::new();
+        while !output
+            .windows(b"ready".len())
+            .any(|window| window == b"ready")
+        {
+            match recv_ws(&mut client).await {
+                WsMessage::Binary(bytes) => output.extend_from_slice(&bytes),
+                other => panic!("expected output, got {other:?}"),
+            }
+        }
+        env.stop_node().await;
+        let message = recv_error(&mut client).await;
+        assert!(!message.is_empty());
+    }
+
+    #[tokio::test]
+    async fn unknown_and_unavailable_computers_close_with_4404_and_4409() {
+        let Some(env) = TestNodeEnv::start().await else {
+            return;
+        };
+        let mut unknown = env
+            .connect(ComputerId::new(), Some(&env.env.owner_key))
+            .await;
+        expect_close_code(&mut unknown, 4404).await;
+
+        let (status, created) = send_json(
+            &env.env.state,
+            "POST",
+            "/v1/projects/web/computers",
+            Some(&env.env.owner_key),
+            Some(&json!({
+                "resources": {"vcpus": 1, "memory_mib": 512, "disk_gib": 1}
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "response was {created}");
+        let pending: ComputerId = created["id"]
+            .as_str()
+            .expect("id is string")
+            .parse()
+            .expect("id parses");
+        let mut unavailable = env.connect(pending, Some(&env.env.owner_key)).await;
+        expect_close_code(&mut unavailable, 4409).await;
+    }
+
+    #[tokio::test]
+    async fn two_concurrent_tunnels_do_not_mix_output() {
+        let Some(env) = TestNodeEnv::start().await else {
+            return;
+        };
+        let id = env.create_running_computer().await;
+        let mut first = env.connect(id, Some(&env.env.owner_key)).await;
+        let mut second = env.connect(id, Some(&env.env.owner_key)).await;
+
+        start_exec(&mut first, &["sh", "-c", "printf one"]).await;
+        start_exec(&mut second, &["sh", "-c", "printf two"]).await;
+        let (first_result, second_result) =
+            tokio::join!(collect_exec(&mut first), collect_exec(&mut second));
+        assert_eq!(first_result.0, b"one");
+        assert_eq!(first_result.1, Some(0));
+        assert_eq!(second_result.0, b"two");
+        assert_eq!(second_result.1, Some(0));
+    }
+}
