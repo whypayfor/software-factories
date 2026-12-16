@@ -562,6 +562,7 @@ test.describe('web UI end to end', () => {
     } finally {
       await destroySessionComputer(request, session.id)
     }
+  })
 
   test('a model typed by hand in the picker starts a chat', async ({
     page,
