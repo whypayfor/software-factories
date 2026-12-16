@@ -52,9 +52,12 @@ async fn main() -> Result<()> {
     } else {
         args.egress_proxy
     };
-    if init {
+    let agent_image = if init {
         sf_guest::setup_init().map_err(|message| anyhow::anyhow!(message))?;
-    }
+        sf_guest::init::mount_agent_image()
+    } else {
+        sf_guest::AgentImage::NotMounted
+    };
     if let Some(address) = gateway_proxy {
         tokio::spawn(async move {
             if let Err(error) = sf_guest::gateway_proxy::run(address, GATEWAY_VSOCK_PORT).await {
@@ -82,6 +85,7 @@ async fn main() -> Result<()> {
             gateway_override: gateway_proxy.map(|address| address.to_string()),
             egress_proxy: egress_proxy.map(|address| address.to_string()),
             defaults,
+            agent_image,
         },
     ));
     if let Some(path) = args.listen.strip_prefix("unix:") {

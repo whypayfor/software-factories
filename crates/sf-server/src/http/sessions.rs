@@ -85,6 +85,8 @@ pub(super) struct CreateSessionRequest {
     #[serde(default)]
     end_when_idle: bool,
     max_cost_micros: Option<u64>,
+    computer_id: Option<ComputerId>,
+    cwd: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -247,6 +249,11 @@ fn map_orchestrator_error(error: OrchestratorError) -> ApiError {
         OrchestratorError::Store(error) => ApiError::from(error),
         OrchestratorError::Hub(error) => ApiError::Conflict(error.to_string()),
         OrchestratorError::Command(message) => ApiError::Conflict(message),
+        OrchestratorError::ComputerNotRunning => {
+            ApiError::Conflict("computer is not running".to_owned())
+        }
+        OrchestratorError::NodeOffline => ApiError::Conflict("node_offline".to_owned()),
+        OrchestratorError::ComputerBusy => ApiError::Conflict("computer_busy".to_owned()),
     }
 }
 
@@ -336,6 +343,17 @@ pub(super) async fn create(
         .title
         .unwrap_or_else(|| default_title(request.prompt.as_deref()));
     let org = auth.0.org.ok_or(ApiError::NotFound)?;
+    if let Some(computer_id) = request.computer_id {
+        let computer = state
+            .computers
+            .get(computer_id)
+            .await?
+            .ok_or(ApiError::NotFound)?;
+        if computer.org_id != org || computer.project_id != project.id {
+            return Err(ApiError::NotFound);
+        }
+        auth.require(Permission::ComputersAttach, Some(project.id))?;
+    }
     let policy = Policy {
         min_isolation: Some(state.default_min_isolation),
         max_session_cost_micros: request.max_cost_micros,
@@ -354,6 +372,8 @@ pub(super) async fn create(
             resources,
             prompt: request.prompt,
             end_when_idle: request.end_when_idle,
+            computer_id: request.computer_id,
+            cwd: request.cwd,
         })
         .await
         .map_err(map_orchestrator_error)?;
@@ -458,15 +478,18 @@ mod tests {
     use axum::http::StatusCode;
     use serde_json::json;
     use sf_core::{
-        authz::Principal,
-        compute::Resources,
-        ids::{ApprovalId, ComputerId, ServiceAccountId, SessionId},
+        authz::{Permission, Principal},
+        compute::{ComputerState, Resources},
+        ids::{ApprovalId, ComputerId, ProjectId, ServiceAccountId, SessionId},
         session::{EventBody, NewSessionEvent, SessionStatus},
     };
-    use sf_db::ApiKeys;
+    use sf_db::{ApiKeys, Computers, insert_test_node, insert_test_pool};
     use time::OffsetDateTime;
 
-    use crate::http::test_support::{RouteEnv, send_json, test_env};
+    use crate::{
+        control::test_support::{create_computer as insert_computer, test_spec},
+        http::test_support::{RouteEnv, send_json, test_env},
+    };
 
     fn event(body: EventBody) -> NewSessionEvent {
         NewSessionEvent {
@@ -891,6 +914,155 @@ mod tests {
                 disk_gib: 5,
             }
         );
+    }
+
+    async fn computer_in_project(env: &RouteEnv, project: ProjectId) -> ComputerId {
+        let pool = insert_test_pool(&env.db, Some(env.org)).await;
+        insert_computer(&env.db, pool, env.org, project, env.owner_user, test_spec())
+            .await
+            .id
+    }
+
+    #[tokio::test]
+    async fn create_session_on_existing_computer_returns_refusal_codes() {
+        let Some(env) = test_env().await else { return };
+        let unknown = ComputerId::new();
+        let (status, _) = send_json(
+            &env.state,
+            "POST",
+            "/v1/projects/web/sessions",
+            Some(&env.owner_key),
+            Some(&json!({"model": "test/model", "computer_id": unknown.to_string()})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        let other_project = env
+            .state
+            .tenancy
+            .create_project(env.org, "other", "Other")
+            .await
+            .expect("creates other project")
+            .id;
+        let other_computer = computer_in_project(&env, other_project).await;
+        let (status, _) = send_json(
+            &env.state,
+            "POST",
+            "/v1/projects/web/sessions",
+            Some(&env.owner_key),
+            Some(&json!({
+                "model": "test/model",
+                "computer_id": other_computer.to_string(),
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        let computer = computer_in_project(&env, env.project).await;
+        let keys = ApiKeys::new(env.db.clone());
+        let (_, create_only_key) = keys
+            .create(
+                env.org,
+                Principal::User(env.member_user),
+                "create-only",
+                Some(vec![Permission::SessionsCreate]),
+                None,
+            )
+            .await
+            .expect("creates scoped key");
+        let (status, _) = send_json(
+            &env.state,
+            "POST",
+            "/v1/projects/web/sessions",
+            Some(&create_only_key),
+            Some(&json!({"model": "test/model", "computer_id": computer.to_string()})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        let (status, _) = send_json(
+            &env.state,
+            "POST",
+            "/v1/projects/web/sessions",
+            Some(&env.owner_key),
+            Some(&json!({"model": "test/model", "computer_id": computer.to_string()})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+
+        let pool = insert_test_pool(&env.db, Some(env.org)).await;
+        let node = insert_test_node(&env.db, pool).await;
+        assert!(
+            env.state
+                .computers
+                .assign_node(computer, node)
+                .await
+                .expect("assigns node")
+        );
+        env.state
+            .computers
+            .set_state(computer, &ComputerState::Running)
+            .await
+            .expect("sets running");
+        let (status, body) = send_json(
+            &env.state,
+            "POST",
+            "/v1/projects/web/sessions",
+            Some(&env.owner_key),
+            Some(&json!({"model": "test/model", "computer_id": computer.to_string()})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "body was {body}");
+        assert_eq!(body["error"]["message"], "node_offline");
+
+        let (_connection_id, _rx, _cancel) = env.state.hub.connect(node);
+        let (status, created) = send_json(
+            &env.state,
+            "POST",
+            "/v1/projects/web/sessions",
+            Some(&env.owner_key),
+            Some(&json!({"model": "test/model", "computer_id": computer.to_string()})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "response was {created}");
+        assert_eq!(created["computer_id"], computer.to_string());
+        let first: SessionId = created["id"]
+            .as_str()
+            .expect("id is string")
+            .parse()
+            .expect("id parses");
+
+        let (status, body) = send_json(
+            &env.state,
+            "POST",
+            "/v1/projects/web/sessions",
+            Some(&env.owner_key),
+            Some(&json!({"model": "test/model", "computer_id": computer.to_string()})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "body was {body}");
+        assert_eq!(body["error"]["message"], "computer_busy");
+
+        env.state
+            .sessions
+            .set_status(first, SessionStatus::Completed)
+            .await
+            .expect("completes first session");
+        let (status, second) = send_json(
+            &env.state,
+            "POST",
+            "/v1/projects/web/sessions",
+            Some(&env.owner_key),
+            Some(&json!({"model": "test/model", "computer_id": computer.to_string()})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "response was {second}");
+        let count = Computers::new(env.db.clone())
+            .list_for_project(env.project, 10)
+            .await
+            .expect("lists computers")
+            .len();
+        assert_eq!(count, 1, "no computer is created for an attached session");
     }
 
     #[tokio::test]

@@ -84,6 +84,12 @@ struct RunArgs {
     /// Stop the session once its model spend reaches this many US dollars
     #[arg(long, value_name = "USD", value_parser = parse_usd_micros)]
     max_cost: Option<u64>,
+    /// Attach the session to an existing running computer
+    #[arg(long)]
+    computer: Option<ComputerId>,
+    /// Working directory for the agent inside the computer
+    #[arg(long)]
+    cwd: Option<String>,
     /// Prompt to send
     prompt: String,
 }
@@ -355,6 +361,8 @@ async fn run() -> Result<i32, CommandError> {
                     detach: args.detach,
                     keep: args.keep,
                     max_cost_micros: args.max_cost,
+                    computer_id: args.computer,
+                    cwd: args.cwd.as_deref(),
                     prompt: &args.prompt,
                     color,
                     verbose: cli.verbose,
@@ -664,5 +672,29 @@ mod cli_tests {
     fn computers_create_rejects_env_without_equals() {
         assert!(Cli::try_parse_from(["sf", "computers", "create", "--env", "NOEQUALS"]).is_err());
         assert!(Cli::try_parse_from(["sf", "computers", "create", "--env", "=value"]).is_err());
+    }
+
+    #[test]
+    fn run_accepts_computer_and_cwd_flags() {
+        let computer = ComputerId::new();
+        let cli = Cli::try_parse_from([
+            "sf",
+            "run",
+            "--model",
+            "m",
+            "--computer",
+            &computer.to_string(),
+            "--cwd",
+            "/app",
+            "hello",
+        ])
+        .expect("parses");
+        match cli.command {
+            Command::Run(args) => {
+                assert_eq!(args.computer, Some(computer));
+                assert_eq!(args.cwd.as_deref(), Some("/app"));
+            }
+            _ => panic!("expected run"),
+        }
     }
 }

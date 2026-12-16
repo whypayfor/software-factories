@@ -19,7 +19,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::{
     acp::{AcpClient, AcpConnection, AcpError, AgentIncoming},
-    config::{COMPUTER_ENV_PATH, ImageDefaults, RunUser, load_computer_env, merge_env},
+    config::{AgentImage, COMPUTER_ENV_PATH, ImageDefaults, RunUser, load_computer_env, merge_env},
     launch::{agent_command, rewrite_gateway_url},
     server::{Outbox, WeakOutbox},
 };
@@ -65,6 +65,8 @@ pub struct SessionHostOptions {
     pub egress_proxy: Option<String>,
     /// Defaults loaded from the booted image's configuration.
     pub defaults: ImageDefaults,
+    /// Mounted agent image, when one was attached to the computer.
+    pub agent_image: AgentImage,
 }
 
 /// Owns running sessions and their agents, shared by every guest connection.
@@ -76,6 +78,7 @@ pub struct SessionHost {
     gateway_override: Option<String>,
     egress_proxy: Option<String>,
     defaults: ImageDefaults,
+    agent_image: AgentImage,
 }
 
 struct HostInner {
@@ -183,6 +186,7 @@ impl SessionHost {
             gateway_override: None,
             egress_proxy: None,
             defaults: ImageDefaults::default(),
+            agent_image: AgentImage::NotMounted,
         })
     }
 
@@ -197,6 +201,7 @@ impl SessionHost {
             gateway_override: options.gateway_override,
             egress_proxy: options.egress_proxy,
             defaults: options.defaults,
+            agent_image: options.agent_image,
         }
     }
 
@@ -246,6 +251,9 @@ impl SessionHost {
 
     /// Starts a session's agent, or reattaches to it if it is already running.
     pub(crate) async fn start(&self, request: SessionStart, outbox: &Outbox) -> Result<(), String> {
+        if let AgentImage::Unavailable { message } = &self.agent_image {
+            return Err(message.clone());
+        }
         let existing = {
             let mut inner = lock(&self.inner);
             match inner.sessions.get(&request.session_id) {
@@ -336,6 +344,12 @@ impl SessionHost {
             command.program = program.clone();
             command.args = args.to_vec();
         }
+        let override_name = format!("SF_AGENT_COMMAND_{}", request.agent.to_uppercase());
+        let has_override = self.agent_commands.contains_key(&request.agent)
+            || std::env::var(&override_name).is_ok();
+        if !has_override && let AgentImage::Available { binary } = &self.agent_image {
+            command.program = binary.clone();
+        }
         let request_env = std::mem::take(&mut command.env);
         let computer = self.computer_env();
         let proxy = self.proxy_env();
@@ -344,7 +358,12 @@ impl SessionHost {
             self.defaults
                 .working_dir
                 .clone()
-                .unwrap_or_else(|| request.cwd.clone())
+                .unwrap_or_else(|| "/workspace".to_owned())
+        } else if request.cwd == "/workspace"
+            && let Some(working_dir) = &self.defaults.working_dir
+            && !Path::new(&request.cwd).exists()
+        {
+            working_dir.clone()
         } else {
             request.cwd.clone()
         };

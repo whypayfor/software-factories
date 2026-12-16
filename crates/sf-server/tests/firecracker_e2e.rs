@@ -99,15 +99,26 @@ struct FcHarness {
     config: FirecrackerConfig,
 }
 
+fn agent_image_from_env_or_sibling(rootfs_path: &std::path::Path) -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("SF_TEST_FC_AGENT_IMAGE") {
+        let path = PathBuf::from(path);
+        return path.is_file().then_some(path);
+    }
+    let sibling = rootfs_path.parent()?.join("agent.ext4");
+    sibling.is_file().then_some(sibling)
+}
+
 fn firecracker_harness() -> Option<FcHarness> {
     let firecracker_bin = std::env::var_os("SF_TEST_FC_BIN")?;
     let kernel_path = std::env::var_os("SF_TEST_FC_KERNEL")?;
-    let rootfs_path = std::env::var_os("SF_TEST_FC_ROOTFS")?;
+    let rootfs_path = PathBuf::from(std::env::var_os("SF_TEST_FC_ROOTFS")?);
+    let agent_image_path = agent_image_from_env_or_sibling(&rootfs_path);
     let state = TempState::new();
     let config = FirecrackerConfig {
         firecracker_bin: PathBuf::from(firecracker_bin),
         kernel_path: PathBuf::from(kernel_path),
-        rootfs_path: PathBuf::from(rootfs_path),
+        rootfs_path,
+        agent_image_path,
         state_dir: state.path.join("vms"),
         resize2fs_bin: None,
         e2fsck_bin: None,
@@ -1031,6 +1042,82 @@ async fn computer_environment_applies_to_exec_and_terminal_tunnels() {
         assert_eq!(request_output, b"adios");
 
         raw_destroy(&mut control, 2, computer_id).await;
+        node.stop().await.expect("node stops");
+        drop(state);
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test]
+async fn development_image_starts_a_session_with_agent_from_agent_image() {
+    let Some(harness) = firecracker_harness() else {
+        return;
+    };
+    if harness.config.agent_image_path.is_none() {
+        return;
+    }
+    let FcHarness { state, config } = harness;
+    tokio::time::timeout(Duration::from_secs(120), async move {
+        let identity_path = state.path.join("identity.json");
+        let backend =
+            Arc::new(FirecrackerBackend::new(config).expect("create firecracker backend"));
+        let (server, mut control) = start_raw_control().await;
+        let node = spawn_node(server.url.clone(), identity_path, backend);
+        assert!(matches!(
+            control.next_message().await,
+            NodeMessage::Hello { .. }
+        ));
+        let computer_id = ComputerId::new();
+        let mut session_spec = spec();
+        session_spec.resources = sf_core::compute::Resources {
+            vcpus: 2,
+            memory_mib: 512,
+            disk_gib: 2,
+        };
+        raw_create_running_with_spec(&mut control, 1, computer_id, session_spec).await;
+
+        let session_id = SessionId::new();
+        control.send(ControlMessage::Command {
+            command_id: 2,
+            command: Command::StartSession {
+                computer_id,
+                session_id,
+                agent: "opencode".to_owned(),
+                model: "test/model".to_owned(),
+                gateway_url: "http://127.0.0.1:1".to_owned(),
+                gateway_token: "test-token".to_owned(),
+                gateway_api: sf_proto::GatewayApi::default(),
+                cwd: "/workspace".to_owned(),
+            },
+        });
+        loop {
+            match control.next_message().await {
+                NodeMessage::SessionEvents {
+                    session_id: id,
+                    events,
+                    ..
+                } if id == session_id => {
+                    if events.iter().any(|event| {
+                        matches!(
+                            event.body,
+                            sf_core::session::EventBody::SessionStarted { .. }
+                        )
+                    }) {
+                        break;
+                    }
+                }
+                NodeMessage::CommandResult {
+                    command_id: 2,
+                    result,
+                } => {
+                    assert_eq!(result, CommandOutcome::Ok);
+                }
+                _ => {}
+            }
+        }
+
+        raw_destroy(&mut control, 3, computer_id).await;
         node.stop().await.expect("node stops");
         drop(state);
     })

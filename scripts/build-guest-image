@@ -6,6 +6,7 @@ out="$root/.sf/guest"
 kernel_url="https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/v1.15/x86_64/vmlinux-6.1.155"
 kernel_sha256="e20e46d0c36c55c0d1014eb20576171b3f3d922260d9f792017aeff53af3d4f2"
 free_mib=512
+agent_free_mib=128
 
 if [ "$(uname -m)" != "x86_64" ]; then
   echo "build-guest-image: only x86_64 is supported so far" >&2
@@ -46,7 +47,8 @@ busybox="$(
 )"
 
 stage="$(mktemp -d "$out/stage.XXXXXX")"
-trap 'chmod -R u+w "$stage" 2>/dev/null; rm -rf "$stage"' EXIT
+agent_stage="$(mktemp -d "$out/agent-stage.XXXXXX")"
+trap 'chmod -R u+w "$stage" "$agent_stage" 2>/dev/null; rm -rf "$stage" "$agent_stage"' EXIT
 
 mkdir -p "$stage"/{bin,dev,proc,sys,tmp,run,etc,root,usr/bin,workspace}
 chmod 1777 "$stage/tmp"
@@ -57,11 +59,13 @@ done
 install -m 0755 "$guest_bin" "$stage/usr/bin/sf-guest"
 
 copy_closure() {
-  local path="$1"
-  mkdir -p "$stage/nix/store"
+  local dest="$1"
+  local path="$2"
+  mkdir -p "$dest/store"
   while read -r store_path; do
-    if [ ! -e "$stage$store_path" ] && [ ! -L "$stage$store_path" ]; then
-      cp -a "$store_path" "$stage/nix/store/"
+    local target="$dest/store/${store_path#/nix/store/}"
+    if [ ! -e "$target" ] && [ ! -L "$target" ]; then
+      cp -a "$store_path" "$dest/store/"
     fi
   done < <(nix-store -qR "$path")
 }
@@ -117,7 +121,7 @@ if [ "${SF_GUEST_TOOLS:-auto}" != "none" ]; then
   done <<< "$tool_map"
 
   for name in "${tool_order[@]}"; do
-    copy_closure "${tool_path[$name]}"
+    copy_closure "$agent_stage" "${tool_path[$name]}"
   done
   cacert_bundle="${tool_path[cacert]}/etc/ssl/certs/ca-bundle.crt"
 fi
@@ -138,8 +142,8 @@ case "${SF_GUEST_OPENCODE:-auto}" in
 esac
 if [ -n "$opencode_bin" ]; then
   echo "adding $("$opencode_bin" --version 2>/dev/null || echo opencode) from ${opencode_bin%/bin/opencode}"
-  copy_closure "${opencode_bin%/bin/opencode}"
-  ln -s "$opencode_bin" "$stage/usr/bin/opencode"
+  copy_closure "$agent_stage" "${opencode_bin%/bin/opencode}"
+  printf '{"path":"%s"}\n' "$opencode_bin" > "$agent_stage/agent.json"
 fi
 
 if [ -n "${tool_path[coreutils]:-}" ]; then
@@ -185,26 +189,44 @@ exec /usr/bin/sf-guest --init --listen vsock:52 --gateway-proxy 127.0.0.1:7080 -
 INIT
 chmod 0755 "$stage/init"
 
-mib=$((1024 * 1024))
-content_bytes="$(du -s --block-size=1 "$stage" | cut -f1)"
-free_bytes=$((free_mib * mib))
-size_mib=$(((content_bytes + free_bytes + mib - 1) / mib))
+built_size_mib=0
+build_ext4() {
+  local stage_dir="$1"
+  local out_file="$2"
+  local label="$3"
+  local free="$4"
+  local mib=$((1024 * 1024))
+  local content_bytes
+  content_bytes="$(du -s --block-size=1 "$stage_dir" | cut -f1)"
+  local free_bytes=$((free * mib))
+  local size_mib=$(((content_bytes + free_bytes + mib - 1) / mib))
 
-rm -f "$out/rootfs.ext4.tmp"
-while :; do
-  mkfs.ext4 -q -d "$stage" -L sfroot "$out/rootfs.ext4.tmp" "${size_mib}M"
-  block_size="$(dumpe2fs -h "$out/rootfs.ext4.tmp" 2>/dev/null | awk '/^Block size:/ {print $3}')"
-  free_blocks="$(dumpe2fs -h "$out/rootfs.ext4.tmp" 2>/dev/null | awk '/^Free blocks:/ {print $3}')"
-  actual_free_bytes=$((free_blocks * block_size))
-  if [ "$actual_free_bytes" -ge "$free_bytes" ]; then
-    break
-  fi
-  missing_bytes=$((free_bytes - actual_free_bytes))
-  size_mib=$((size_mib + (missing_bytes + mib - 1) / mib))
-  rm -f "$out/rootfs.ext4.tmp"
-done
-mv "$out/rootfs.ext4.tmp" "$out/rootfs.ext4"
+  rm -f "$out_file.tmp"
+  while :; do
+    mkfs.ext4 -q -d "$stage_dir" -L "$label" "$out_file.tmp" "${size_mib}M"
+    local block_size
+    local free_blocks
+    block_size="$(dumpe2fs -h "$out_file.tmp" 2>/dev/null | awk '/^Block size:/ {print $3}')"
+    free_blocks="$(dumpe2fs -h "$out_file.tmp" 2>/dev/null | awk '/^Free blocks:/ {print $3}')"
+    local actual_free_bytes=$((free_blocks * block_size))
+    if [ "$actual_free_bytes" -ge "$free_bytes" ]; then
+      break
+    fi
+    local missing_bytes=$((free_bytes - actual_free_bytes))
+    size_mib=$((size_mib + (missing_bytes + mib - 1) / mib))
+    rm -f "$out_file.tmp"
+  done
+  mv "$out_file.tmp" "$out_file"
+  built_size_mib="$size_mib"
+}
+
+build_ext4 "$stage" "$out/rootfs.ext4" sfroot "$free_mib"
+rootfs_size_mib="$built_size_mib"
+build_ext4 "$agent_stage" "$out/agent.ext4" sfagent "$agent_free_mib"
+agent_size_mib="$built_size_mib"
 
 echo "kernel: $out/vmlinux"
 echo "rootfs: $out/rootfs.ext4"
-echo "size: ${size_mib} MiB"
+echo "rootfs size: ${rootfs_size_mib} MiB"
+echo "agent image: $out/agent.ext4"
+echo "agent image size: ${agent_size_mib} MiB"

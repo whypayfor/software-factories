@@ -34,7 +34,7 @@ Still in the first terminal:
 scripts/build-guest-image
 ```
 
-This downloads the Firecracker guest kernel to `.sf/guest/vmlinux` and builds `.sf/guest/rootfs.ext4`, containing the `sf-guest` agent, a development toolchain and OpenCode. It needs network access the first time to fetch the kernel and Nix packages, and only runs on x86_64. Rebuild it whenever `sf-guest` changes.
+This downloads the Firecracker guest kernel to `.sf/guest/vmlinux` and builds `.sf/guest/rootfs.ext4` with the `sf-guest` agent and a development toolchain, plus `.sf/guest/agent.ext4`, a read-only Nix store image carrying OpenCode. It needs network access the first time to fetch the kernel and Nix packages, and only runs on x86_64. Rebuild it whenever `sf-guest` changes.
 
 ## 3. Set up and run the control plane
 
@@ -96,7 +96,8 @@ sf-node \
   --join-token "$SF_JOIN_TOKEN" \
   --state-dir /tmp/sf-node \
   --kernel .sf/guest/vmlinux \
-  --rootfs .sf/guest/rootfs.ext4
+  --rootfs .sf/guest/rootfs.ext4 \
+  --agent-image .sf/guest/agent.ext4
 ```
 
 Keep `--state-dir` short: Firecracker's API and vsock Unix sockets live under `<state-dir>/vms/<computer-id>/`, and Unix socket paths have a length limit of about 108 bytes. The first run redeems the single-use join token and saves the node identity in `/tmp/sf-node/identity.json`. Later runs can omit `--join-token` and reuse that identity.
@@ -176,7 +177,7 @@ cd ..
 
 - **`/dev/kvm` permission denied.** Firecracker needs read and write access to `/dev/kvm`. Check with `ls -l /dev/kvm`. If your user is not allowed to use it, add the user to the `kvm` group (or otherwise grant access), then start a new login session and retry `sf-node`.
 - **Node rejected: join token already used or expired.** Join tokens are single-use and expire after `--ttl-hours` (24 hours by default). Issue a new one with `sf server create-join-token --pool default` and start `sf-node` with it. If `/tmp/sf-node/identity.json` exists, remove the state directory or use a new one so the node registers again with the new token.
-- **Guest image changes have no effect.** `sf-guest` is copied into `.sf/guest/rootfs.ext4` at image build time. After changing `crates/sf-guest`, run `scripts/build-guest-image` again and restart `sf-node`; existing computers keep using the old image, while new computers boot the rebuilt one.
+- **Guest image changes have no effect.** `sf-guest` is copied into `.sf/guest/rootfs.ext4` at image build time. After changing `crates/sf-guest`, run `scripts/build-guest-image` again and restart `sf-node`; existing computers keep using the old image, while new computers boot the rebuilt one. Pass the rebuilt `.sf/guest/agent.ext4` with `--agent-image` so every computer gets OpenCode.
 - **`budget_exhausted`.** The run stopped because the session reached its `--max-cost` cap, or because the org has no prepaid credit and no enabled model provider of its own. Raise the cap, add credit with `sf server grant-credit --org default --dollars 10`, or add an org-owned provider with `sf server add-provider --org default`. Check that the model price was set with `sf server set-price`; an unset price records zero cost.
 - **Firecracker fails with a Unix socket path error.** Shorten `--state-dir` for `sf-node`; paths under a long directory can exceed the Unix socket length limit.
 - **A model call is refused with `permission_error`.** The gateway forwards an OpenAI Chat Completions request only to providers of kind `openai` or `openai-compatible`, and an Anthropic Messages request only to providers of kind `anthropic`. The control plane selects the endpoint from the provider behind the session's model, so check that the provider is enabled and the model is `<provider-name>/<model>`.

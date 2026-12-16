@@ -63,7 +63,8 @@ impl Reaper {
             let sessions = self.sessions.list_on_computer(computer.id).await?;
             let all_terminal =
                 !sessions.is_empty() && sessions.iter().all(|session| session.status.is_terminal());
-            if !ttl_expired && !all_terminal {
+            let session_owned = self.computers.is_session_owned(computer.id).await?;
+            if !ttl_expired && !(all_terminal && session_owned) {
                 continue;
             }
             let node = match computer.node_id {

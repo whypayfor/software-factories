@@ -787,6 +787,7 @@ mod tests {
                 gateway_override: None,
                 egress_proxy: Some("127.0.0.1:3128".to_string()),
                 defaults: Default::default(),
+                agent_image: Default::default(),
             }));
             let (mut node, server) = start_guest_with_host(host);
             node.send(&exec_request(2, &["sh", "-c", PRINT_PROXY_ENV]))
@@ -823,6 +824,7 @@ mod tests {
                 gateway_override: None,
                 egress_proxy: Some("127.0.0.1:3128".to_string()),
                 defaults: Default::default(),
+                agent_image: Default::default(),
             }));
             let (mut node, server) = start_guest_with_host(host);
             let mut env = BTreeMap::new();
