@@ -82,6 +82,8 @@ Ephemeral and persistent computers differ only in `Retention`. A node advertises
 
 **Secrets** stay out of computers where possible. All outbound traffic passes through the node's egress proxy, which enforces the host allowlist and attaches credentials for matching hosts.
 
+**Network.** A microVM has no network interface. Two local listeners in the guest carry everything over vsock: `127.0.0.1:7080` reaches the inference gateway (`GATEWAY_VSOCK_PORT`), and `127.0.0.1:3128` is an HTTP forward proxy (`EGRESS_VSOCK_PORT`) that the guest agent sets as `HTTP_PROXY`/`HTTPS_PROXY` for every process it starts. The node's egress proxy applies the computer's `EgressPolicy` by host name, and always refuses destinations that resolve to loopback, private, link-local or otherwise non-public addresses.
+
 ## Sessions and events
 
 The control plane owns the transcript. Every event gets a gapless per-session `seq` when it is stored (`EventStore::append`). Clients read with `after_seq` and can reconnect without loss.
