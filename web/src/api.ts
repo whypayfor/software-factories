@@ -1,0 +1,194 @@
+import type {
+  ComputerResponse,
+  CreateSessionRequest,
+  Project,
+  PromptResponse,
+  SessionResponse,
+  StopMode,
+  Whoami,
+} from './types'
+
+export class ApiError extends Error {
+  status: number
+  code: string
+
+  constructor(status: number, code: string, message: string) {
+    super(message)
+    this.name = 'ApiError'
+    this.status = status
+    this.code = code
+  }
+}
+
+interface ErrorEnvelope {
+  error?: {
+    code?: string
+    message?: string
+  }
+}
+
+async function parseError(response: Response): Promise<ApiError> {
+  let code = 'error'
+  let message = `request failed with status ${response.status}`
+  try {
+    const body = (await response.json()) as ErrorEnvelope
+    if (body.error?.code) code = body.error.code
+    if (body.error?.message) message = body.error.message
+  } catch {
+    const text = await response.text().catch(() => '')
+    if (text.trim()) message = text.trim()
+  }
+  return new ApiError(response.status, code, message)
+}
+
+async function request<T>(
+  apiKey: string,
+  path: string,
+  init: RequestInit = {},
+): Promise<T> {
+  const headers = new Headers(init.headers)
+  headers.set('Authorization', `Bearer ${apiKey}`)
+  if (init.body !== undefined && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json')
+  }
+
+  let response: Response
+  try {
+    response = await fetch(path, { ...init, headers })
+  } catch (error) {
+    throw new ApiError(
+      0,
+      'network',
+      error instanceof Error ? error.message : 'network request failed',
+    )
+  }
+
+  if (response.status === 401) {
+    window.dispatchEvent(new Event('sf:unauthorized'))
+  }
+  if (!response.ok) {
+    throw await parseError(response)
+  }
+  if (response.status === 204) {
+    return undefined as T
+  }
+  return (await response.json()) as T
+}
+
+export function whoami(apiKey: string): Promise<Whoami> {
+  return request<Whoami>(apiKey, '/v1/whoami')
+}
+
+export async function listProjects(apiKey: string): Promise<Project[]> {
+  const body = await request<{ projects: Project[] }>(apiKey, '/v1/projects')
+  return body.projects
+}
+
+export function listSessions(
+  apiKey: string,
+  slug: string,
+): Promise<SessionResponse[]> {
+  return request<SessionResponse[]>(
+    apiKey,
+    `/v1/projects/${encodeURIComponent(slug)}/sessions`,
+  )
+}
+
+export function getSession(
+  apiKey: string,
+  sessionId: string,
+): Promise<SessionResponse> {
+  return request<SessionResponse>(
+    apiKey,
+    `/v1/sessions/${encodeURIComponent(sessionId)}`,
+  )
+}
+
+export function createSession(
+  apiKey: string,
+  slug: string,
+  body: CreateSessionRequest,
+): Promise<SessionResponse> {
+  return request<SessionResponse>(
+    apiKey,
+    `/v1/projects/${encodeURIComponent(slug)}/sessions`,
+    { method: 'POST', body: JSON.stringify(body) },
+  )
+}
+
+export function sendPrompt(
+  apiKey: string,
+  sessionId: string,
+  text: string,
+): Promise<PromptResponse> {
+  return request<PromptResponse>(
+    apiKey,
+    `/v1/sessions/${encodeURIComponent(sessionId)}/prompts`,
+    { method: 'POST', body: JSON.stringify({ text }) },
+  )
+}
+
+export function cancelSession(apiKey: string, sessionId: string): Promise<void> {
+  return request<void>(
+    apiKey,
+    `/v1/sessions/${encodeURIComponent(sessionId)}/cancel`,
+    { method: 'POST' },
+  )
+}
+
+export function decideApproval(
+  apiKey: string,
+  sessionId: string,
+  approvalId: string,
+  allowed: boolean,
+): Promise<void> {
+  return request<void>(
+    apiKey,
+    `/v1/sessions/${encodeURIComponent(sessionId)}/approvals/${encodeURIComponent(approvalId)}`,
+    { method: 'POST', body: JSON.stringify({ allowed }) },
+  )
+}
+
+export function listComputers(
+  apiKey: string,
+  slug: string,
+): Promise<ComputerResponse[]> {
+  return request<ComputerResponse[]>(
+    apiKey,
+    `/v1/projects/${encodeURIComponent(slug)}/computers`,
+  )
+}
+
+export function stopComputer(
+  apiKey: string,
+  computerId: string,
+  mode: StopMode,
+): Promise<ComputerResponse> {
+  return request<ComputerResponse>(
+    apiKey,
+    `/v1/computers/${encodeURIComponent(computerId)}/stop`,
+    { method: 'POST', body: JSON.stringify({ mode }) },
+  )
+}
+
+export function startComputer(
+  apiKey: string,
+  computerId: string,
+): Promise<ComputerResponse> {
+  return request<ComputerResponse>(
+    apiKey,
+    `/v1/computers/${encodeURIComponent(computerId)}/start`,
+    { method: 'POST' },
+  )
+}
+
+export function deleteComputer(
+  apiKey: string,
+  computerId: string,
+): Promise<void> {
+  return request<void>(
+    apiKey,
+    `/v1/computers/${encodeURIComponent(computerId)}`,
+    { method: 'DELETE' },
+  )
+}
