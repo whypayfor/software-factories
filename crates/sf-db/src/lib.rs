@@ -12,6 +12,10 @@ pub mod event_bus;
 pub mod event_store;
 /// Postgres implementation of the job queue.
 pub mod job_queue;
+/// Postgres-backed login tokens and email/password sign-in.
+pub mod login_tokens;
+/// Argon2id password hashing and verification.
+pub mod passwords;
 /// Postgres connection pool, errors and migrations.
 pub mod pool;
 /// Postgres node pool lookup helpers.
@@ -33,12 +37,14 @@ pub use computers::{ComputerRow, Computers, NewComputer};
 pub use event_bus::PgEventBus;
 pub use event_store::PgEventStore;
 pub use job_queue::PgJobQueue;
+pub use login_tokens::{LoginOutcome, LoginSession, LoginTokens};
+pub use passwords::{MIN_PASSWORD_LEN, PasswordError, hash_password, verify_password};
 pub use pool::{Db, DbError};
 pub use pools::find_pool;
 pub use providers::{
     ModelPriceRow, ProviderKind, ProviderRow, Providers, ResolvedProvider, SecretKey,
 };
 pub use sessions::{NewSession, Sessions};
-pub use tenancy::{Bootstrap, Org, Project, Tenancy, User};
+pub use tenancy::{Bootstrap, Org, Project, SetPasswordError, Tenancy, User};
 pub use testing::{insert_test_node, insert_test_pool, insert_test_session, test_db};
 pub use usage_ledger::PgUsageLedger;

@@ -8,7 +8,10 @@ use sf_core::{
 use sqlx::{Row, postgres::PgRow};
 use uuid::Uuid;
 
-use crate::pool::{Db, store_error};
+use crate::{
+    passwords::{self, PasswordError},
+    pool::{Db, store_error},
+};
 
 trait StoreExt<T> {
     fn store(self) -> StoreResult<T>;
@@ -84,6 +87,20 @@ pub struct Bootstrap {
     pub org: Org,
     /// The first project.
     pub project: Project,
+}
+
+/// Error from setting a user's password.
+#[derive(Debug, thiserror::Error)]
+pub enum SetPasswordError {
+    /// The password does not meet the requirements.
+    #[error(transparent)]
+    Password(#[from] PasswordError),
+    /// No user has the requested email address.
+    #[error("no user with email {0}")]
+    UserNotFound(String),
+    /// The storage backend failed.
+    #[error(transparent)]
+    Store(#[from] StoreError),
 }
 
 /// A Postgres-backed repository for orgs, users, projects and role bindings.
@@ -181,6 +198,25 @@ impl Tenancy {
         .await
         .store()?;
         row.as_ref().map(user_from_row).transpose()
+    }
+
+    /// Sets the password of the user with `email`, matching case-insensitively.
+    ///
+    /// The password must be at least ten characters long and is stored as an
+    /// Argon2id PHC string.
+    pub async fn set_password(&self, email: &str, password: &str) -> Result<(), SetPasswordError> {
+        let hash = passwords::hash_password(password)?;
+        let result =
+            sqlx::query("UPDATE users SET password_hash = $1 WHERE lower(email) = lower($2)")
+                .bind(hash)
+                .bind(email)
+                .execute(self.db.pool())
+                .await
+                .store()?;
+        if result.rows_affected() == 0 {
+            return Err(SetPasswordError::UserNotFound(email.to_owned()));
+        }
+        Ok(())
     }
 
     /// Creates a project inside `org`.
@@ -594,6 +630,53 @@ mod tests {
         assert_eq!(rows.len(), 1);
         let role: String = rows[0].try_get("role").expect("reads role");
         assert_eq!(role, "viewer");
+    }
+
+    #[tokio::test]
+    async fn set_password_rejects_short_passwords_and_stores_a_hash() {
+        let Some(db) = test_db().await else { return };
+        let tenancy = Tenancy::new(db.clone());
+        tenancy
+            .create_user("alice@example.com", "Alice", false)
+            .await
+            .expect("creates user");
+
+        let error = tenancy
+            .set_password("alice@example.com", "short")
+            .await
+            .expect_err("short password is rejected");
+        assert!(matches!(
+            error,
+            SetPasswordError::Password(PasswordError::TooShort)
+        ));
+        let stored: Option<String> =
+            sqlx::query_scalar("SELECT password_hash FROM users WHERE lower(email) = $1")
+                .bind("alice@example.com")
+                .fetch_one(db.pool())
+                .await
+                .expect("reads password hash");
+        assert_eq!(stored, None);
+
+        tenancy
+            .set_password("ALICE@example.com", "long-enough-password")
+            .await
+            .expect("sets password");
+        let stored: Option<String> =
+            sqlx::query_scalar("SELECT password_hash FROM users WHERE lower(email) = $1")
+                .bind("alice@example.com")
+                .fetch_one(db.pool())
+                .await
+                .expect("reads password hash");
+        let stored = stored.expect("password hash is set");
+        assert!(stored.starts_with("$argon2id$"));
+
+        let missing = tenancy
+            .set_password("nobody@example.com", "long-enough-password")
+            .await
+            .expect_err("unknown user is rejected");
+        assert!(
+            matches!(missing, SetPasswordError::UserNotFound(email) if email == "nobody@example.com")
+        );
     }
 
     #[tokio::test]

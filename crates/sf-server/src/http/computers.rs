@@ -508,6 +508,8 @@ mod tests {
                 tenancy: Arc::clone(&env.state.tenancy),
                 computers: Arc::clone(&env.state.computers),
                 sessions: Arc::clone(&env.state.sessions),
+                login_tokens: Arc::clone(&env.state.login_tokens),
+                login_limiter: env.state.login_limiter.clone(),
                 pools: Arc::clone(&env.state.pools),
                 events: Arc::clone(&env.state.events),
                 bus: Arc::clone(&env.state.bus),

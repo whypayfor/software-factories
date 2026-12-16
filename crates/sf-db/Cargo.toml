@@ -15,6 +15,7 @@ workspace = true
 sf-core.workspace = true
 sf-proto.workspace = true
 sqlx = { workspace = true, features = ["macros"] }
+argon2.workspace = true
 async-trait.workspace = true
 bytes.workspace = true
 chacha20poly1305.workspace = true

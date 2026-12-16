@@ -2,13 +2,16 @@
 
 use async_trait::async_trait;
 use sf_core::authz::AuthContext;
-use sf_db::{ApiKeys, Db};
+use sf_db::{ApiKeys, Db, LoginTokens};
 
 use crate::http::{auth::Authenticator, error::ApiError};
 
-/// An [`Authenticator`] that resolves API keys from Postgres.
+const LOGIN_TOKEN_PREFIX: &str = "sfl_";
+
+/// An [`Authenticator`] that resolves API keys and login tokens from Postgres.
 pub struct PgAuthenticator {
     keys: ApiKeys,
+    login_tokens: LoginTokens,
 }
 
 impl PgAuthenticator {
@@ -16,7 +19,8 @@ impl PgAuthenticator {
     #[must_use]
     pub fn new(db: Db) -> Self {
         Self {
-            keys: ApiKeys::new(db),
+            keys: ApiKeys::new(db.clone()),
+            login_tokens: LoginTokens::new(db),
         }
     }
 }
@@ -24,10 +28,17 @@ impl PgAuthenticator {
 #[async_trait]
 impl Authenticator for PgAuthenticator {
     async fn authenticate(&self, bearer_token: &str) -> Result<Option<AuthContext>, ApiError> {
-        self.keys
-            .resolve(bearer_token)
-            .await
-            .map_err(ApiError::from)
+        if bearer_token.starts_with(LOGIN_TOKEN_PREFIX) {
+            self.login_tokens
+                .resolve(bearer_token)
+                .await
+                .map_err(ApiError::from)
+        } else {
+            self.keys
+                .resolve(bearer_token)
+                .await
+                .map_err(ApiError::from)
+        }
     }
 }
 

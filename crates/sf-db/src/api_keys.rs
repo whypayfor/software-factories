@@ -161,87 +161,102 @@ impl ApiKeys {
             .store()?;
         let scopes: Option<Vec<String>> = row.try_get("scopes").store()?;
 
-        let (principal, instance_admin) = match (user_id, service_account_id) {
-            (Some(user_id), None) => {
-                let user_id = UserId::from_uuid(user_id);
-                let instance_admin: bool =
-                    sqlx::query_scalar("SELECT instance_admin FROM users WHERE id = $1")
-                        .bind(user_id.as_uuid())
-                        .fetch_one(self.db.pool())
-                        .await
-                        .store()?;
-                (Principal::User(user_id), instance_admin)
+        let principal = match (user_id, service_account_id) {
+            (Some(user_id), None) => Principal::User(UserId::from_uuid(user_id)),
+            (None, Some(service_account_id)) => {
+                Principal::ServiceAccount(ServiceAccountId::from_uuid(service_account_id))
             }
-            (None, Some(service_account_id)) => (
-                Principal::ServiceAccount(ServiceAccountId::from_uuid(service_account_id)),
-                false,
-            ),
             _ => return Err(StoreError::Backend(Box::new(InvalidOwner))),
         };
 
-        let mut org_permissions = BTreeSet::new();
-        let mut project_permissions: BTreeMap<ProjectId, BTreeSet<Permission>> = BTreeMap::new();
-        let binding_rows = match principal {
-            Principal::User(user_id) => sqlx::query(
-                "SELECT project_id, role
-                     FROM role_bindings
-                     WHERE org_id = $1
-                       AND (user_id = $2
-                            OR team_id IN (SELECT team_id FROM team_members WHERE user_id = $2))",
-            )
-            .bind(org_id.as_uuid())
-            .bind(user_id.as_uuid())
-            .fetch_all(self.db.pool())
-            .await
-            .store()?,
-            Principal::ServiceAccount(service_account_id) => sqlx::query(
-                "SELECT project_id, role
-                     FROM role_bindings
-                     WHERE org_id = $1 AND service_account_id = $2",
-            )
-            .bind(org_id.as_uuid())
-            .bind(service_account_id.as_uuid())
-            .fetch_all(self.db.pool())
-            .await
-            .store()?,
-        };
-
-        for row in binding_rows {
-            let role_name: String = row.try_get("role").store()?;
-            let role = role_from_str(&role_name)
-                .ok_or_else(|| StoreError::Backend(Box::new(UnknownRole(role_name.clone()))))?;
-            let project_id = row
-                .try_get::<Option<Uuid>, _>("project_id")
-                .store()?
-                .map(ProjectId::from_uuid);
-            match project_id {
-                None => org_permissions.extend(role.permissions()),
-                Some(project_id) => project_permissions
-                    .entry(project_id)
-                    .or_default()
-                    .extend(role.permissions()),
-            }
-        }
-
-        if let Some(scope_strings) = scopes {
-            let allowed: BTreeSet<Permission> = scope_strings
-                .iter()
-                .filter_map(|scope| scope.parse::<Permission>().ok())
-                .collect();
-            org_permissions.retain(|permission| allowed.contains(permission));
-            for permissions in project_permissions.values_mut() {
-                permissions.retain(|permission| allowed.contains(permission));
-            }
-        }
-
-        Ok(Some(AuthContext {
-            principal,
-            org: Some(org_id),
-            instance_admin,
-            org_permissions,
-            project_permissions: project_permissions.into_iter().collect(),
-        }))
+        Ok(Some(
+            resolve_context(&self.db, org_id, principal, scopes).await?,
+        ))
     }
+}
+
+/// Resolves the role bindings for `principal` in `org_id` to an auth context.
+///
+/// When `scopes` is set, permissions are narrowed to those strings.
+pub(crate) async fn resolve_context(
+    db: &Db,
+    org_id: OrgId,
+    principal: Principal,
+    scopes: Option<Vec<String>>,
+) -> StoreResult<AuthContext> {
+    let instance_admin = match principal {
+        Principal::User(user_id) => {
+            sqlx::query_scalar("SELECT instance_admin FROM users WHERE id = $1")
+                .bind(user_id.as_uuid())
+                .fetch_one(db.pool())
+                .await
+                .store()?
+        }
+        Principal::ServiceAccount(_) => false,
+    };
+
+    let mut org_permissions = BTreeSet::new();
+    let mut project_permissions: BTreeMap<ProjectId, BTreeSet<Permission>> = BTreeMap::new();
+    let binding_rows = match principal {
+        Principal::User(user_id) => sqlx::query(
+            "SELECT project_id, role
+                 FROM role_bindings
+                 WHERE org_id = $1
+                   AND (user_id = $2
+                        OR team_id IN (SELECT team_id FROM team_members WHERE user_id = $2))",
+        )
+        .bind(org_id.as_uuid())
+        .bind(user_id.as_uuid())
+        .fetch_all(db.pool())
+        .await
+        .store()?,
+        Principal::ServiceAccount(service_account_id) => sqlx::query(
+            "SELECT project_id, role
+                 FROM role_bindings
+                 WHERE org_id = $1 AND service_account_id = $2",
+        )
+        .bind(org_id.as_uuid())
+        .bind(service_account_id.as_uuid())
+        .fetch_all(db.pool())
+        .await
+        .store()?,
+    };
+
+    for row in binding_rows {
+        let role_name: String = row.try_get("role").store()?;
+        let role = role_from_str(&role_name)
+            .ok_or_else(|| StoreError::Backend(Box::new(UnknownRole(role_name.clone()))))?;
+        let project_id = row
+            .try_get::<Option<Uuid>, _>("project_id")
+            .store()?
+            .map(ProjectId::from_uuid);
+        match project_id {
+            None => org_permissions.extend(role.permissions()),
+            Some(project_id) => project_permissions
+                .entry(project_id)
+                .or_default()
+                .extend(role.permissions()),
+        }
+    }
+
+    if let Some(scope_strings) = scopes {
+        let allowed: BTreeSet<Permission> = scope_strings
+            .iter()
+            .filter_map(|scope| scope.parse::<Permission>().ok())
+            .collect();
+        org_permissions.retain(|permission| allowed.contains(permission));
+        for permissions in project_permissions.values_mut() {
+            permissions.retain(|permission| allowed.contains(permission));
+        }
+    }
+
+    Ok(AuthContext {
+        principal,
+        org: Some(org_id),
+        instance_admin,
+        org_permissions,
+        project_permissions: project_permissions.into_iter().collect(),
+    })
 }
 
 fn parse_key(key: &str) -> Option<(&str, &str)> {

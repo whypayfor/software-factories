@@ -3,6 +3,7 @@
 pub mod auth;
 mod computers;
 pub mod error;
+pub(crate) mod login;
 mod projects;
 mod routes;
 mod sessions;
@@ -16,9 +17,9 @@ use sf_core::{
     compute::{EgressDefault, IsolationLevel},
     store::{EventBus, EventStore},
 };
-use sf_db::{Computers, Sessions, Tenancy};
+use sf_db::{Computers, LoginTokens, Sessions, Tenancy};
 
-use self::auth::Authenticator;
+use self::{auth::Authenticator, login::LoginLimiter};
 use crate::{control::SessionOrchestrator, nodes::NodeHub, pg::PgNodeRegistry};
 
 /// Shared state available to HTTP handlers.
@@ -32,6 +33,10 @@ pub struct AppState {
     pub computers: Arc<Computers>,
     /// Session repository.
     pub sessions: Arc<Sessions>,
+    /// Login token repository.
+    pub(crate) login_tokens: Arc<LoginTokens>,
+    /// Failed sign-in attempt limiter.
+    pub(crate) login_limiter: LoginLimiter,
     /// Pool and node registry.
     pub pools: Arc<PgNodeRegistry>,
     /// Session event store.
@@ -330,7 +335,7 @@ pub(crate) mod test_support {
     use sf_proto::node::ComputerReport;
     use tower::ServiceExt;
 
-    use super::{AppState, auth::Authenticator, router};
+    use super::{AppState, auth::Authenticator, login::LoginLimiter, router};
     use crate::{
         control::{OrchestratorConfig, SessionOrchestrator},
         nodes::{HubConfig, NodeEvents, NodeHub, NodeRegistry},
@@ -362,6 +367,7 @@ pub(crate) mod test_support {
         let tenancy = Arc::new(Tenancy::new(db.clone()));
         let computers = Arc::new(Computers::new(db.clone()));
         let sessions = Arc::new(Sessions::new(db.clone()));
+        let login_tokens = Arc::new(sf_db::LoginTokens::new(db.clone()));
         let pools = Arc::new(PgNodeRegistry::new(db.clone()));
         let registry: Arc<dyn NodeRegistry> = pools.clone();
         let events: Arc<dyn EventStore> = Arc::new(PgEventStore::new(db.clone()));
@@ -400,6 +406,8 @@ pub(crate) mod test_support {
             tenancy,
             computers,
             sessions,
+            login_tokens,
+            login_limiter: LoginLimiter::default(),
             pools,
             events,
             bus,
