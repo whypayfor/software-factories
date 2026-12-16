@@ -10,9 +10,9 @@ use std::{
 use futures::StreamExt;
 use serde::Serialize;
 use sf_core::{
-    authz::Principal,
+    authz::{BuiltinRole, Principal},
     compute::{EgressDefault, StopMode},
-    ids::{ApprovalId, ComputerId, SessionId},
+    ids::{ApprovalId, ComputerId, SessionId, TeamId, UserId},
     session::{EventBody, SessionStatus, StopReason},
 };
 use tokio::io::AsyncRead;
@@ -669,6 +669,180 @@ fn map_tunnel_end(end: TunnelEnd, err: &mut impl Write) -> Result<i32, CommandEr
             Ok(2)
         }
     }
+}
+
+fn role_label(role: BuiltinRole) -> &'static str {
+    match role {
+        BuiltinRole::Owner => "owner",
+        BuiltinRole::Admin => "admin",
+        BuiltinRole::Member => "member",
+        BuiltinRole::Viewer => "viewer",
+    }
+}
+
+/// Lists members of the caller's org.
+pub async fn members_list(
+    client: &Client,
+    json: bool,
+    out: &mut impl Write,
+) -> Result<(), CommandError> {
+    let members = client.list_members().await?;
+    if json {
+        return write_json(out, &members);
+    }
+    writeln!(out, "USER\tEMAIL\tNAME\tROLE\tTEAMS\tSTATUS")?;
+    for member in members {
+        let role = member.org_role.map_or("-", role_label);
+        let teams = member
+            .teams
+            .iter()
+            .map(|team| team.name.as_str())
+            .collect::<Vec<_>>()
+            .join(",");
+        writeln!(
+            out,
+            "{}\t{}\t{}\t{}\t{}\t{}",
+            member.user,
+            member.email,
+            member.display_name,
+            role,
+            if teams.is_empty() { "-" } else { &teams },
+            member.status
+        )?;
+    }
+    Ok(())
+}
+
+/// Invites an email address to the caller's org.
+pub async fn members_invite(
+    client: &Client,
+    email: &str,
+    role: BuiltinRole,
+    teams: &[TeamId],
+    out: &mut impl Write,
+) -> Result<(), CommandError> {
+    let invite = client.invite_member(email, role, teams).await?;
+    writeln!(out, "id: {}", invite.id)?;
+    writeln!(out, "role: {}", role_label(invite.role))?;
+    if let Some(token) = invite.token {
+        writeln!(out, "token: {token}")?;
+    }
+    if let Some(url) = invite.accept_url {
+        writeln!(out, "accept_url: {url}")?;
+    }
+    Ok(())
+}
+
+/// Removes a member from the caller's org.
+pub async fn members_remove(client: &Client, user: UserId) -> Result<(), CommandError> {
+    client.remove_member(user).await?;
+    Ok(())
+}
+
+/// Changes a member's organisation role.
+pub async fn members_set_role(
+    client: &Client,
+    user: UserId,
+    role: BuiltinRole,
+    out: &mut impl Write,
+) -> Result<(), CommandError> {
+    let member = client.set_member_role(user, role).await?;
+    writeln!(
+        out,
+        "{} {}",
+        member.user,
+        member.org_role.map_or("-", role_label)
+    )?;
+    Ok(())
+}
+
+/// Lists teams in the caller's org.
+pub async fn teams_list(
+    client: &Client,
+    json: bool,
+    out: &mut impl Write,
+) -> Result<(), CommandError> {
+    let teams = client.list_teams().await?;
+    if json {
+        return write_json(out, &teams);
+    }
+    writeln!(out, "ID\tNAME\tMEMBERS")?;
+    for team in teams {
+        writeln!(out, "{}\t{}\t{}", team.id, team.name, team.members.len())?;
+    }
+    Ok(())
+}
+
+/// Creates a team in the caller's org.
+pub async fn teams_create(
+    client: &Client,
+    name: &str,
+    out: &mut impl Write,
+) -> Result<(), CommandError> {
+    let team = client.create_team(name).await?;
+    writeln!(out, "{}\t{}", team.id, team.name)?;
+    Ok(())
+}
+
+/// Renames a team in the caller's org.
+pub async fn teams_rename(
+    client: &Client,
+    team: TeamId,
+    name: &str,
+    out: &mut impl Write,
+) -> Result<(), CommandError> {
+    let team = client.rename_team(team, name).await?;
+    writeln!(out, "{}\t{}", team.id, team.name)?;
+    Ok(())
+}
+
+/// Deletes a team in the caller's org.
+pub async fn teams_delete(client: &Client, team: TeamId) -> Result<(), CommandError> {
+    client.delete_team(team).await?;
+    Ok(())
+}
+
+/// Adds a user to a team.
+pub async fn teams_add_member(
+    client: &Client,
+    team: TeamId,
+    user: UserId,
+) -> Result<(), CommandError> {
+    client.add_team_member(team, user).await?;
+    Ok(())
+}
+
+/// Removes a user from a team.
+pub async fn teams_remove_member(
+    client: &Client,
+    team: TeamId,
+    user: UserId,
+) -> Result<(), CommandError> {
+    client.remove_team_member(team, user).await?;
+    Ok(())
+}
+
+/// Creates a project in the caller's org.
+pub async fn projects_create(
+    client: &Client,
+    slug: &str,
+    name: &str,
+    out: &mut impl Write,
+) -> Result<(), CommandError> {
+    let project = client.create_project(slug, name).await?;
+    writeln!(out, "{}\t{}\t{}", project.id, project.slug, project.name)?;
+    Ok(())
+}
+
+/// Archives a project in the caller's org.
+pub async fn projects_archive(
+    client: &Client,
+    slug: &str,
+    out: &mut impl Write,
+) -> Result<(), CommandError> {
+    let project = client.archive_project(slug).await?;
+    writeln!(out, "{}\t{}\t{}", project.id, project.slug, project.name)?;
+    Ok(())
 }
 
 fn write_json<T: Serialize>(out: &mut impl Write, value: &T) -> Result<(), CommandError> {

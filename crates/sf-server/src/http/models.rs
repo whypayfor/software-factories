@@ -31,6 +31,7 @@ pub(super) async fn list(
     let projects = state.tenancy.list_projects(org).await?;
     if !projects
         .iter()
+        .filter(|project| project.archived_at.is_none())
         .any(|project| auth.0.can(Permission::SessionsCreate, Some(project.id)))
     {
         return Err(ApiError::Forbidden);

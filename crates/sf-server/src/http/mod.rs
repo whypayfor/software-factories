@@ -7,14 +7,20 @@ pub mod error;
 mod exec;
 mod files;
 mod inbox;
+mod invites;
 pub(crate) mod login;
+mod members;
 mod models;
+#[cfg(test)]
+mod org_tests;
 mod projects;
 mod providers;
 mod routes;
+mod service_accounts;
 mod sessions;
 mod setup;
 mod sse;
+mod teams;
 pub(crate) mod web;
 
 use std::sync::Arc;
@@ -66,6 +72,18 @@ pub struct AppState {
     pub default_min_isolation: IsolationLevel,
     /// Default egress policy for new computers.
     pub default_egress: EgressDefault,
+}
+
+impl AppState {
+    /// Creates an organisation management repository backed by this state's db.
+    pub(crate) fn org_store(&self) -> sf_db::OrgStore {
+        sf_db::OrgStore::new(self.db.clone())
+    }
+
+    /// Creates the temporary audit writer backed by this state's db.
+    pub(crate) fn audit_log(&self) -> sf_db::AuditLog {
+        sf_db::AuditLog::new(self.db.clone())
+    }
 }
 
 /// Builds the HTTP API router.
@@ -445,6 +463,7 @@ pub(crate) mod test_support {
         pub(crate) project: ProjectId,
         pub(crate) owner_user: UserId,
         pub(crate) member_user: UserId,
+        pub(crate) viewer_user: UserId,
         pub(crate) other_org: OrgId,
         pub(crate) other_project: ProjectId,
         pub(crate) other_user: UserId,
@@ -553,6 +572,7 @@ pub(crate) mod test_support {
                 project: project.id,
                 owner_user: owner.id,
                 member_user: member.id,
+                viewer_user: viewer.id,
                 other_org: other_org.id,
                 other_project: other_project.id,
                 other_user: other_user.id,
