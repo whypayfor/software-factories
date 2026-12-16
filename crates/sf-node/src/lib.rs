@@ -1,10 +1,12 @@
 //! Node agent library: identity, command dispatch, guest links, tunnels and the control plane link.
 
+pub mod ca;
 pub mod dispatch;
 pub mod egress;
 pub mod guest;
 pub mod identity;
 pub mod link;
+pub mod secrets;
 mod tunnels;
 
 /// Build version reported by the node agent.

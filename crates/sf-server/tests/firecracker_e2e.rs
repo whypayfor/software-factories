@@ -33,8 +33,9 @@ use sf_core::{
 };
 use sf_firecracker::{FirecrackerBackend, FirecrackerConfig, ImageTools};
 use sf_node::{
+    ca::CertificateAuthority,
     egress::{EgressTarget, run_egress},
-    link::{LinkConfig, LinkError, run},
+    link::{LinkConfig, LinkError, run_with_ca},
 };
 use sf_proto::{
     PROTOCOL_VERSION,
@@ -46,7 +47,7 @@ use sf_proto::{
     guest::{GuestRequest, GuestResponse},
     node::{
         Capacity, Command, CommandOutcome, ComputerReport, ControlMessage, NodeMessage,
-        TunnelTarget,
+        SecretInjection, SecretRule, TunnelTarget,
     },
 };
 use sf_server::nodes::{
@@ -302,6 +303,15 @@ fn spawn_node(
 ) -> RunningNode {
     let egress_target = EgressTarget::parse(&url).expect("parse egress target");
     let dials = backend.guest_dials();
+    let state_dir = identity_path
+        .parent()
+        .expect("identity path has a parent")
+        .to_path_buf();
+    let ca = Arc::new(
+        CertificateAuthority::load_or_create(&state_dir)
+            .expect("create node certificate authority"),
+    );
+    let ca_pem = ca.cert_pem().to_owned();
     let config = LinkConfig {
         url,
         join_token: Some(JOIN_TOKEN.to_owned()),
@@ -313,8 +323,11 @@ fn spawn_node(
     let task_shutdown = shutdown.clone();
     let egress_shutdown = shutdown.clone();
     let backend: Arc<dyn ComputeBackend> = backend;
-    let task = tokio::spawn(async move { run(config, backend, task_shutdown).await });
-    let egress = tokio::spawn(run_egress(dials, egress_target, egress_shutdown));
+    let task =
+        tokio::spawn(
+            async move { run_with_ca(config, backend, task_shutdown, Some(ca_pem)).await },
+        );
+    let egress = tokio::spawn(run_egress(dials, egress_target, ca, egress_shutdown));
     RunningNode {
         shutdown,
         task,
@@ -1676,6 +1689,169 @@ async fn uploaded_file_in_non_root_oci_image_is_owned_by_image_user() {
         assert_eq!(outcome, CommandOutcome::Ok);
         wait_for_state(&env.events, computer_id, ComputerState::Destroyed).await;
         node.stop().await.expect("node stops");
+        drop(state);
+    })
+    .await
+    .expect("test timed out");
+}
+
+async fn run_secret_injection_microvm_check(
+    state_path: &std::path::Path,
+    backend: Arc<FirecrackerBackend>,
+    computer_spec: ComputerSpec,
+    marker: &str,
+    httpbin_command: &[&str],
+    example_command: &[&str],
+    expect_issuer_in_example_output: bool,
+) {
+    let identity_path = state_path.join("identity.json");
+    let (server, mut control) = start_raw_control().await;
+    let node = spawn_node(server.url.clone(), identity_path, backend);
+    assert!(matches!(
+        control.next_message().await,
+        NodeMessage::Hello { .. }
+    ));
+    let computer_id = ComputerId::new();
+    raw_create_running_with_spec(&mut control, 1, computer_id, computer_spec).await;
+    control.send(ControlMessage::SetComputerSecrets {
+        computer_id,
+        rules: vec![SecretRule {
+            name: "marker".to_owned(),
+            hosts: vec!["httpbin.org".to_owned()],
+            inject: SecretInjection::Header {
+                header: "authorization".to_owned(),
+                prefix: "Bearer ".to_owned(),
+            },
+            value: marker.to_owned(),
+        }],
+    });
+    let (output, code) = raw_exec(&mut control, 1, computer_id, httpbin_command).await;
+    let output_text = String::from_utf8_lossy(&output);
+    assert_eq!(code, 0, "httpbin command failed: {output_text}");
+    assert!(
+        output_text.contains(marker),
+        "httpbin response did not echo the marker: {output_text}"
+    );
+
+    let check = format!(
+        "env; cat /.sf/* 2>/dev/null; grep -r {marker} /.sf /tmp /root /etc 2>/dev/null; cat /proc/1/environ"
+    );
+    let (leak, _) = raw_exec(&mut control, 2, computer_id, &["sh", "-c", &check]).await;
+    let leak_text = String::from_utf8_lossy(&leak);
+    assert!(
+        !leak_text.contains(marker),
+        "marker leaked into the computer: {leak_text}"
+    );
+
+    let (example, code) = raw_exec(&mut control, 3, computer_id, example_command).await;
+    let example_text = String::from_utf8_lossy(&example);
+    assert_eq!(code, 0, "example.com command failed: {example_text}");
+    assert!(
+        !example_text.contains("Software Factories Node CA"),
+        "example.com used the node ca: {example_text}"
+    );
+    if expect_issuer_in_example_output {
+        assert!(
+            example_text.to_ascii_lowercase().contains("issuer:"),
+            "curl verbose output did not include the certificate issuer: {example_text}"
+        );
+    }
+
+    let (uses, _) = raw_exec(
+        &mut control,
+        4,
+        computer_id,
+        &["sh", "-c", "test -f /.sf/ca.pem && echo present"],
+    )
+    .await;
+    assert_eq!(String::from_utf8_lossy(&uses).trim(), "present");
+
+    raw_destroy(&mut control, 2, computer_id).await;
+    node.stop().await.expect("node stops");
+    drop(server);
+}
+
+fn secret_test_spec() -> ComputerSpec {
+    let mut request = spec();
+    request.egress = EgressPolicy {
+        default: sf_core::compute::EgressDefault::Allow,
+        allow_hosts: Vec::new(),
+        deny_hosts: Vec::new(),
+    };
+    request.resources = Resources {
+        vcpus: 1,
+        memory_mib: 512,
+        disk_gib: 2,
+    };
+    request
+}
+
+#[tokio::test]
+async fn secret_injection_reaches_httpbin_without_entering_development_computer() {
+    if std::env::var("SF_TEST_FC_OCI").as_deref() != Ok("1") {
+        return;
+    }
+    let Some(harness) = firecracker_harness() else {
+        return;
+    };
+    let FcHarness { state, config } = harness;
+    tokio::time::timeout(Duration::from_secs(300), async move {
+        let backend =
+            Arc::new(FirecrackerBackend::new(config).expect("create firecracker backend"));
+        let marker = "sf-marker-dev-175-a1b2c3d4";
+        run_secret_injection_microvm_check(
+            &state.path,
+            backend,
+            secret_test_spec(),
+            marker,
+            &["curl", "-sS", "https://httpbin.org/headers"],
+            &["sh", "-c", "curl -sv https://example.com -o /dev/null 2>&1"],
+            true,
+        )
+        .await;
+        drop(state);
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test]
+async fn secret_injection_reaches_httpbin_without_entering_python_computer() {
+    if std::env::var("SF_TEST_FC_OCI").as_deref() != Ok("1") {
+        return;
+    }
+    let Some(harness) = firecracker_harness() else {
+        return;
+    };
+    let FcHarness { state, config } = harness;
+    let Some(backend) = oci_backend(config) else {
+        return;
+    };
+    tokio::time::timeout(Duration::from_secs(300), async move {
+        let mut request = secret_test_spec();
+        request.boot = BootSource::Oci {
+            reference: "docker.io/library/python:3.12-slim".to_owned(),
+            digest: String::new(),
+        };
+        let marker = "sf-marker-python-175-e5f6a7b8";
+        run_secret_injection_microvm_check(
+            &state.path,
+            backend,
+            request,
+            marker,
+            &[
+                "python3",
+                "-c",
+                "import urllib.request; print(urllib.request.urlopen('https://httpbin.org/headers').read().decode())",
+            ],
+            &[
+                "python3",
+                "-c",
+                "import urllib.request; print(urllib.request.urlopen('https://example.com').status)",
+            ],
+            false,
+        )
+        .await;
         drop(state);
     })
     .await

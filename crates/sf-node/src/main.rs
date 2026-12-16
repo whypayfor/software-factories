@@ -11,8 +11,9 @@ use clap::{Parser, ValueEnum};
 use sf_compute::{ComputeBackend, fake::FakeBackend};
 use sf_firecracker::{FirecrackerBackend, FirecrackerConfig, ImageTools};
 use sf_node::{
+    ca::CertificateAuthority,
     egress::{EgressTarget, run_egress},
-    link::{LinkConfig, run},
+    link::{LinkConfig, run_with_ca},
 };
 use sf_proto::node::Capacity;
 use tokio_util::sync::CancellationToken;
@@ -101,6 +102,10 @@ async fn main() -> anyhow::Result<()> {
 
     std::fs::create_dir_all(&args.state_dir)
         .with_context(|| format!("failed to create state dir {}", args.state_dir.display()))?;
+    let ca = Arc::new(
+        CertificateAuthority::load_or_create(&args.state_dir)
+            .context("failed to load node certificate authority")?,
+    );
 
     let vcpus = match args.vcpus {
         Some(vcpus) => vcpus,
@@ -201,15 +206,17 @@ async fn main() -> anyhow::Result<()> {
         signal_shutdown.cancel();
     });
 
+    let ca_pem = ca.cert_pem().to_owned();
     let egress_target = EgressTarget::parse(&config.url)
         .context("failed to derive egress target from the control plane url")?;
     let egress_task = tokio::spawn(run_egress(
         backend.guest_dials(),
         egress_target,
+        ca,
         shutdown.clone(),
     ));
     let link_shutdown = shutdown.clone();
-    let link_result = run(config, backend, link_shutdown).await;
+    let link_result = run_with_ca(config, backend, link_shutdown, Some(ca_pem)).await;
     shutdown.cancel();
     let egress_result = egress_task.await;
     if let Some(backend) = firecracker_backend {

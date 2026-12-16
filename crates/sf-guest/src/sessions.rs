@@ -77,6 +77,7 @@ pub struct SessionHost {
     egress_proxy: Option<String>,
     defaults: ImageDefaults,
     agent_image: AgentImage,
+    ca_bundle_ca: Mutex<Option<Vec<u8>>>,
 }
 
 struct HostInner {
@@ -182,6 +183,7 @@ impl SessionHost {
             egress_proxy: options.egress_proxy,
             defaults: options.defaults,
             agent_image: options.agent_image,
+            ca_bundle_ca: Mutex::new(None),
         }
     }
 
@@ -190,11 +192,34 @@ impl SessionHost {
         env: BTreeMap<String, String>,
         cwd: Option<String>,
     ) -> (BTreeMap<String, String>, Option<String>, Option<RunUser>) {
+        let request = env;
         let computer = self.computer_env();
         let proxy = self.proxy_env();
-        let env = merge_env(&self.defaults.env, &computer, &proxy, &env);
+        let mut env = merge_env(&self.defaults.env, &computer, &proxy, &request);
+        self.apply_ca_env(&mut env, &[&computer, &request]);
         let cwd = cwd.or_else(|| self.defaults.working_dir.clone());
         (env, cwd, self.defaults.user)
+    }
+
+    pub(crate) fn apply_ca_env(
+        &self,
+        env: &mut BTreeMap<String, String>,
+        explicit: &[&BTreeMap<String, String>],
+    ) {
+        let Some(ca) = crate::ca::read_node_ca() else {
+            return;
+        };
+        {
+            let mut cached = lock(&self.ca_bundle_ca);
+            if cached.as_deref() != Some(ca.as_slice()) {
+                if let Err(error) = crate::ca::write_bundle(&self.defaults.env, &ca) {
+                    tracing::warn!(error = %error, "failed to build ca bundle");
+                    return;
+                }
+                *cached = Some(ca);
+            }
+        }
+        crate::ca::apply_env(env, explicit, &crate::ca::ca_env_values());
     }
 
     pub(crate) fn default_user(&self) -> Option<RunUser> {
@@ -339,6 +364,7 @@ impl SessionHost {
         let computer = self.computer_env();
         let proxy = self.proxy_env();
         command.env = merge_env(&self.defaults.env, &computer, &proxy, &request_env);
+        self.apply_ca_env(&mut command.env, &[&computer, &request_env]);
         let cwd = if request.cwd.is_empty() {
             self.defaults
                 .working_dir
