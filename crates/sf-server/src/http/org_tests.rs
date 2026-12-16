@@ -1422,7 +1422,13 @@ async fn service_accounts_crud_keys_and_audit() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(listed["service_accounts"][0]["id"], account_id);
+    assert!(
+        listed["service_accounts"]
+            .as_array()
+            .expect("accounts")
+            .iter()
+            .any(|account| account["id"] == account_id.as_str())
+    );
 
     let (status, renamed) = send_json(
         &env.state,
@@ -1562,7 +1568,9 @@ async fn service_accounts_crud_keys_and_audit() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(listed, json!({"service_accounts": []}));
+    let accounts = listed["service_accounts"].as_array().expect("accounts");
+    assert_eq!(accounts.len(), 1);
+    assert_eq!(accounts[0]["name"], "Default");
 }
 
 #[tokio::test]

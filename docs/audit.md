@@ -83,14 +83,14 @@ sf audit export [same filters]
 | `secret.delivered` | computer id | `computer_id`, `secrets` (secret names), `node_id`. Never values. |
 | `secret.used` | secret id | `computer_id`, `session_id` (string or null), `name`, `host`, `count`. Never values. |
 | `credit.granted` | org id | `delta_micros`, `before_micros`, `after_micros`. |
-| `session.created` | session id | `model`, `computer_id`, `spend_cap_micros`, `existing_computer`. |
+| `session.created` | session id | `model`, `computer_id`, `spend_cap_micros`, `existing_computer`, and `requested_by` when it runs as a minion. Never the instructions text. |
 | `session.cancelled` | session id | none. |
 | `session.ended` | session id | `status`, `reason` (string or null). |
 | `approval.decided` | approval id | `allowed`, `decision` (`allowed` or `denied`). |
 | `agent.run_started` | computer id | `run_id`, `seq`. |
 | `agent.run_ended` | computer id | `run_id`, `seq`, `stop_reason`, `cost_micros`, `input_tokens`, `cached_input_tokens`, `output_tokens`. Totals cover the run's model calls. |
 | `agent.tool_call` | computer id | `kind` (`execute`, `edit`, `read`, …), `title` (truncated to 2 KiB), `status`, `tool_call_id`, `seq`, `run_id`; for edits also `path`, `added_lines`, `removed_lines` computed from the diff. Never the tool output, file contents or diff text. |
-| `computer.created` | computer id | `image`, `resources` (`vcpus`, `memory_mib`, `disk_gib`), `lifetime`, `egress_default`, `allow_hosts_count`, `deny_hosts_count`, `env_names` (names only, never values). |
+| `computer.created` | computer id | `image`, `resources` (`vcpus`, `memory_mib`, `disk_gib`), `lifetime`, `egress_default`, `allow_hosts_count`, `deny_hosts_count`, `env_names` (names only, never values), and `requested_by` when it runs as a minion. |
 | `computer.started` | computer id | none. |
 | `computer.stopped` | computer id | `mode` (`pause`, `suspend`, `shutdown` or `kill`). |
 | `computer.deleted` | computer id | none, or `reason` (`ttl_expired` or `session_ended`) when reaped. |
@@ -124,6 +124,13 @@ sf audit export [same filters]
 | `service_account.created` | service account id | `name`. |
 | `service_account.updated` | service account id | `name`, or `change` (`api_key.created` or `api_key.revoked`) with `api_key` and, on creation, `name`. Never the key. |
 | `service_account.deleted` | service account id | none. |
+| `minion.created` | minion id | `name`, `description`, `default_model`, `computer`, `locked`, `service_account_id`. Never the instructions text. |
+| `minion.updated` | minion id | `changed` (changed field names among `name`, `description`, `default_model`, `instructions`, `computer`, `locked`), plus `before` and `after` values for `name`, `default_model` and `locked` when they changed. Never the instructions text. |
+| `minion.deleted` | minion id | none. |
+| `minion.access_granted` | minion id | `subject_kind`, `subject_id`. |
+| `minion.access_revoked` | minion id | `subject_kind`, `subject_id`. |
+| `minion.editor_added` | minion id | `user`. |
+| `minion.editor_removed` | minion id | `user`. |
 | `project.created` | project id | `slug`, `name`. |
 | `project.renamed` | project id | `slug`, `name`. |
 | `project.archived` | project id | `slug`. |

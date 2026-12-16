@@ -1960,6 +1960,7 @@ impl OrgStore {
     ) -> Result<ServiceAccountRecord, OrgError> {
         let name = validate_name(name, "service account name")?;
         let mut tx = self.db.pool().begin().await.store()?;
+        ensure_not_minion_account(&mut tx, org, id).await?;
         let row = sqlx::query(
             "UPDATE service_accounts
              SET name = $3
@@ -2008,6 +2009,7 @@ impl OrgStore {
         context: &AuditContext,
     ) -> Result<(), OrgError> {
         let mut tx = self.db.pool().begin().await.store()?;
+        ensure_not_minion_account(&mut tx, org, id).await?;
         let result = sqlx::query(
             "DELETE FROM service_accounts
              WHERE id = $1 AND org_id = $2",
@@ -2560,6 +2562,29 @@ async fn ensure_service_account(
     .store()?;
     if !exists {
         return Err(OrgError::NotFound);
+    }
+    Ok(())
+}
+
+async fn ensure_not_minion_account(
+    tx: &mut Transaction<'_, Postgres>,
+    org: OrgId,
+    id: ServiceAccountId,
+) -> Result<(), OrgError> {
+    let exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT 1 FROM minions WHERE service_account_id = $1 AND org_id = $2
+         )",
+    )
+    .bind(id.as_uuid())
+    .bind(org.as_uuid())
+    .fetch_one(&mut **tx)
+    .await
+    .store()?;
+    if exists {
+        return Err(OrgError::Conflict(
+            "service account belongs to a minion".to_owned(),
+        ));
     }
     Ok(())
 }

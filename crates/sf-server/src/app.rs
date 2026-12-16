@@ -966,6 +966,8 @@ mod tests {
                 org_id: org.id,
                 project_id: project.id,
                 created_by: Principal::User(user.id),
+                requested_by: None,
+                instructions: String::new(),
                 agent: "opencode".to_owned(),
                 model: "mock/gpt-test".to_owned(),
                 policy: Policy::default(),

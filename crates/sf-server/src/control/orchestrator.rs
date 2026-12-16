@@ -63,6 +63,14 @@ pub struct NewSessionRequest {
     pub project_id: ProjectId,
     /// Who started the session.
     pub created_by: Principal,
+    /// The person who requested it when it runs as a minion.
+    pub requested_by: Option<UserId>,
+    /// Standing instructions stored with the session.
+    pub instructions: String,
+    /// Boot source for the session's new computer, or the default when `None`.
+    pub boot: Option<BootSource>,
+    /// Egress policy for the session's new computer, or the policy default.
+    pub egress: Option<EgressPolicy>,
     /// ACP agent to launch.
     pub agent: String,
     /// Model as `provider/model`.
@@ -215,6 +223,8 @@ impl SessionOrchestrator {
                         org_id: request.org_id,
                         project_id: request.project_id,
                         created_by: request.created_by,
+                        requested_by: request.requested_by,
+                        instructions: request.instructions.clone(),
                         agent: request.agent,
                         model: request.model,
                         policy: request.policy,
@@ -233,16 +243,15 @@ impl SessionOrchestrator {
                 .await?
                 .ok_or(OrchestratorError::NoPool)?;
             let spec = ComputerSpec {
-                boot: BootSource::Oci {
+                boot: request.boot.unwrap_or_else(|| BootSource::Oci {
                     reference: "sf/dev".to_owned(),
                     digest: String::new(),
-                },
+                }),
                 resources: request.resources,
                 retention: Retention::Ephemeral { ttl_secs: 3600 },
                 egress: request
-                    .policy
                     .egress
-                    .clone()
+                    .or_else(|| request.policy.egress.clone())
                     .unwrap_or_else(|| EgressPolicy {
                         default: self.config.default_egress,
                         allow_hosts: Vec::new(),
@@ -266,6 +275,7 @@ impl SessionOrchestrator {
                         name: None,
                         spec,
                         created_by: request.created_by,
+                        requested_by: request.requested_by,
                     },
                     context,
                 )
@@ -276,6 +286,8 @@ impl SessionOrchestrator {
                         org_id: request.org_id,
                         project_id: request.project_id,
                         created_by: request.created_by,
+                        requested_by: request.requested_by,
+                        instructions: request.instructions.clone(),
                         agent: request.agent,
                         model: request.model,
                         policy: request.policy,
@@ -1215,6 +1227,10 @@ mod tests {
             org_id: org,
             project_id: project,
             created_by: Principal::User(user),
+            requested_by: None,
+            instructions: String::new(),
+            boot: None,
+            egress: None,
             agent: "opencode".to_owned(),
             model: "test/model".to_owned(),
             title: "Test session".to_owned(),

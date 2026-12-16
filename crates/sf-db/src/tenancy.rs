@@ -11,6 +11,7 @@ use uuid::Uuid;
 
 use crate::{
     audit::{AuditAction, AuditActor, AuditContext, AuditLog},
+    minions::insert_default_minion,
     passwords::{self, PasswordError},
     pool::{Db, store_error},
 };
@@ -119,9 +120,10 @@ impl Tenancy {
         Self { db }
     }
 
-    /// Creates an org with `slug` and `name`.
+    /// Creates an org with `slug` and `name` and its default minion.
     pub async fn create_org(&self, slug: &str, name: &str) -> StoreResult<Org> {
         let id = OrgId::new();
+        let mut tx = self.db.pool().begin().await.store()?;
         let row = sqlx::query(
             "INSERT INTO orgs (id, slug, name)
              VALUES ($1, $2, $3)
@@ -130,10 +132,13 @@ impl Tenancy {
         .bind(id.as_uuid())
         .bind(slug)
         .bind(name)
-        .fetch_one(self.db.pool())
+        .fetch_one(&mut *tx)
         .await
         .store_slug()?;
-        org_from_row(&row)
+        let org = org_from_row(&row)?;
+        insert_default_minion(&mut tx, org.id).await?;
+        tx.commit().await.store()?;
+        Ok(org)
     }
 
     /// Returns the org with `slug`, if it exists.
@@ -468,6 +473,7 @@ impl Tenancy {
         .await
         .store_slug()?;
         let org = org_from_row(&org_row)?;
+        insert_default_minion(&mut tx, org.id).await?;
 
         let project_id = ProjectId::new();
         let project_row = sqlx::query(

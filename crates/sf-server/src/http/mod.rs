@@ -10,6 +10,7 @@ mod inbox;
 mod invites;
 pub(crate) mod login;
 mod members;
+mod minions;
 mod models;
 #[cfg(test)]
 mod org_tests;
@@ -87,6 +88,11 @@ impl AppState {
     /// Creates an organisation management repository backed by this state's db.
     pub(crate) fn org_store(&self) -> sf_db::OrgStore {
         sf_db::OrgStore::new(self.db.clone())
+    }
+
+    /// Creates a minion repository backed by this state's db.
+    pub(crate) fn minion_store(&self) -> sf_db::MinionStore {
+        sf_db::MinionStore::new(self.db.clone())
     }
 }
 
@@ -611,6 +617,8 @@ pub(crate) mod test_support {
                     org_id: org,
                     project_id: project,
                     created_by: Principal::User(created_by),
+                    requested_by: None,
+                    instructions: String::new(),
                     agent: "opencode".to_owned(),
                     model: "anthropic/claude".to_owned(),
                     policy: Policy::default(),

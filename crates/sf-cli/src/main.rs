@@ -11,8 +11,8 @@ mod server;
 use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
 use sf_cli::{
     client::{
-        AuditFilters, Client, CreateComputerRequest, CreateComputerResources, CreateSecretRequest,
-        SecretInjection,
+        AuditFilters, Client, CreateComputerRequest, CreateComputerResources, CreateMinionRequest,
+        CreateSecretRequest, CreateSessionRequest, SecretInjection, UpdateMinionRequest,
     },
     commands::{self, CommandError, RunOptions},
     config::{self, ConfigValues},
@@ -23,6 +23,7 @@ use sf_core::{
     compute::{EgressDefault, EgressPolicy, StopMode},
     ids::{ApprovalId, ComputerId, SecretId, SessionId, TeamId, UserId},
 };
+use sf_db::MinionId;
 use tokio::io::AsyncReadExt;
 
 #[derive(Parser)]
@@ -94,6 +95,11 @@ enum Command {
     Projects {
         #[command(subcommand)]
         command: ProjectsCommand,
+    },
+    /// Manage minions
+    Minions {
+        #[command(subcommand)]
+        command: MinionsCommand,
     },
 }
 
@@ -246,6 +252,107 @@ enum ProjectsCommand {
     },
 }
 
+#[derive(Subcommand)]
+enum MinionsCommand {
+    /// List minions visible to the caller
+    List {
+        /// Print raw JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show one minion
+    Show {
+        /// Minion id
+        id: MinionId,
+        /// Print raw JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Create a minion
+    Create {
+        /// Minion name
+        name: String,
+        /// Description
+        #[arg(long)]
+        description: Option<String>,
+        /// Default model as provider/model
+        #[arg(long = "default-model", visible_alias = "model")]
+        default_model: Option<String>,
+        /// Standing instructions
+        #[arg(long)]
+        instructions: Option<String>,
+        /// Only editors and owners may change it
+        #[arg(long)]
+        lock: bool,
+    },
+    /// Update a minion
+    Update {
+        /// Minion id
+        id: MinionId,
+        /// New name
+        #[arg(long)]
+        name: Option<String>,
+        /// New description
+        #[arg(long)]
+        description: Option<String>,
+        /// New default model as provider/model
+        #[arg(long = "default-model", visible_alias = "model")]
+        default_model: Option<String>,
+        /// Clear the default model
+        #[arg(long = "clear-default-model", conflicts_with = "default_model")]
+        clear_default_model: bool,
+        /// New standing instructions
+        #[arg(long)]
+        instructions: Option<String>,
+        /// Lock the minion
+        #[arg(long, conflicts_with = "unlock")]
+        lock: bool,
+        /// Unlock the minion
+        #[arg(long, conflicts_with = "lock")]
+        unlock: bool,
+    },
+    /// Delete a minion
+    Rm {
+        /// Minion id
+        id: MinionId,
+    },
+    /// Grant a user or team access to a minion
+    Grant {
+        /// Minion id
+        id: MinionId,
+        /// Subject kind
+        #[arg(long, value_enum)]
+        kind: MinionSubjectKindArg,
+        /// User or team id
+        subject: String,
+    },
+    /// Revoke a user or team's access to a minion
+    Revoke {
+        /// Minion id
+        id: MinionId,
+        /// Subject kind
+        #[arg(long, value_enum)]
+        kind: MinionSubjectKindArg,
+        /// User or team id
+        subject: String,
+    },
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum MinionSubjectKindArg {
+    User,
+    Team,
+}
+
+impl MinionSubjectKindArg {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Team => "team",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum RoleArg {
     Owner,
@@ -288,12 +395,45 @@ struct RunArgs {
     /// Working directory for the agent inside the computer
     #[arg(long)]
     cwd: Option<String>,
+    /// Minion to run as
+    #[arg(long)]
+    minion: Option<MinionId>,
     /// Prompt to send
     prompt: String,
 }
 
 #[derive(Subcommand)]
 enum SessionsCommand {
+    /// Create a session
+    Create {
+        /// Model as provider/model; defaults to the minion's default model
+        #[arg(long)]
+        model: Option<String>,
+        /// Minion to run as
+        #[arg(long)]
+        minion: Option<MinionId>,
+        /// Session title
+        #[arg(long)]
+        title: Option<String>,
+        /// Initial prompt
+        #[arg(long)]
+        prompt: Option<String>,
+        /// Keep the session open after its run
+        #[arg(long)]
+        keep: bool,
+        /// Spend cap in US dollars
+        #[arg(long, value_name = "USD", value_parser = parse_usd_micros)]
+        max_cost: Option<u64>,
+        /// Attach to an existing running computer
+        #[arg(long)]
+        computer: Option<ComputerId>,
+        /// Working directory for the agent
+        #[arg(long)]
+        cwd: Option<String>,
+        /// Print raw JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// List sessions in the project
     List {
         /// Print raw JSON
@@ -511,6 +651,9 @@ struct CreateComputerArgs {
     /// Hostname or *.wildcard to deny through egress; repeatable
     #[arg(long = "deny-host")]
     deny_hosts: Vec<String>,
+    /// Minion to run as
+    #[arg(long)]
+    minion: Option<MinionId>,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -619,14 +762,17 @@ async fn run() -> Result<i32, CommandError> {
         Command::Run(args) => {
             let model = args
                 .model
-                .or_else(|| env::var("SF_MODEL").ok().filter(|value| !value.is_empty()))
-                .ok_or(CommandError::MissingModel)?;
+                .or_else(|| env::var("SF_MODEL").ok().filter(|value| !value.is_empty()));
+            if model.is_none() && args.minion.is_none() {
+                return Err(CommandError::MissingModel);
+            }
             let project = config::require_project(&config, &config_path)?;
             commands::run(
                 &client,
                 RunOptions {
                     project,
-                    model: &model,
+                    model: model.as_deref(),
+                    minion: args.minion,
                     title: args.title.as_deref(),
                     detach: args.detach,
                     keep: args.keep,
@@ -643,6 +789,31 @@ async fn run() -> Result<i32, CommandError> {
             .await
         }
         Command::Sessions { command } => match command {
+            SessionsCommand::Create {
+                model,
+                minion,
+                title,
+                prompt,
+                keep,
+                max_cost,
+                computer,
+                cwd,
+                json,
+            } => {
+                let project = config::require_project(&config, &config_path)?;
+                let request = CreateSessionRequest {
+                    model,
+                    minion: minion.map(|id| id.to_string()),
+                    prompt,
+                    title,
+                    end_when_idle: (!keep).then_some(true),
+                    max_cost_micros: max_cost,
+                    computer_id: computer,
+                    cwd,
+                };
+                commands::sessions_create(&client, project, &request, json, &mut stdout).await?;
+                Ok(0)
+            }
             SessionsCommand::List { json } => {
                 let project = config::require_project(&config, &config_path)?;
                 commands::sessions_list(&client, project, json, &mut stdout).await?;
@@ -862,6 +1033,77 @@ async fn run() -> Result<i32, CommandError> {
                 Ok(0)
             }
         },
+        Command::Minions { command } => match command {
+            MinionsCommand::List { json } => {
+                commands::minions_list(&client, json, &mut stdout).await?;
+                Ok(0)
+            }
+            MinionsCommand::Show { id, json } => {
+                commands::minions_show(&client, id, json, &mut stdout).await?;
+                Ok(0)
+            }
+            MinionsCommand::Create {
+                name,
+                description,
+                default_model,
+                instructions,
+                lock,
+            } => {
+                let request = CreateMinionRequest {
+                    name,
+                    description,
+                    default_model,
+                    instructions,
+                    locked: lock.then_some(true),
+                };
+                commands::minions_create(&client, &request, &mut stdout).await?;
+                Ok(0)
+            }
+            MinionsCommand::Update {
+                id,
+                name,
+                description,
+                default_model,
+                clear_default_model,
+                instructions,
+                lock,
+                unlock,
+            } => {
+                let default_model = if clear_default_model {
+                    Some(None)
+                } else {
+                    default_model.map(Some)
+                };
+                let locked = if lock {
+                    Some(true)
+                } else if unlock {
+                    Some(false)
+                } else {
+                    None
+                };
+                let request = UpdateMinionRequest {
+                    name,
+                    description,
+                    default_model,
+                    instructions,
+                    locked,
+                };
+                commands::minions_update(&client, id, &request, &mut stdout).await?;
+                Ok(0)
+            }
+            MinionsCommand::Rm { id } => {
+                commands::minions_rm(&client, id).await?;
+                Ok(0)
+            }
+            MinionsCommand::Grant { id, kind, subject } => {
+                commands::minions_grant(&client, id, kind.as_str(), &subject).await?;
+                Ok(0)
+            }
+            MinionsCommand::Revoke { id, kind, subject } => {
+                commands::minions_revoke(&client, id, kind.as_str(), &subject).await?;
+                Ok(0)
+            }
+        },
     }
 }
 
@@ -941,6 +1183,7 @@ fn create_computer_request(args: CreateComputerArgs) -> CreateComputerRequest {
         egress,
         env,
         ttl_secs: args.ttl_secs,
+        minion: args.minion.map(|id| id.to_string()),
     }
 }
 

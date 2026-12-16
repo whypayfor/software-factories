@@ -15,12 +15,14 @@ use sf_core::{
     ids::{ApprovalId, ComputerId, SecretId, SessionId, TeamId, UserId},
     session::{EventBody, SessionStatus, StopReason},
 };
+use sf_db::MinionId;
 use tokio::io::AsyncRead;
 
 use crate::{
     client::{
         AuditFilters, Client, ClientError, ComputerResponse, CreateComputerRequest,
-        CreateSecretRequest, CreateSessionRequest, SecretInjection, SessionResponse, StreamItem,
+        CreateMinionRequest, CreateSecretRequest, CreateSessionRequest, MinionResponse,
+        SecretInjection, SessionResponse, StreamItem, UpdateMinionRequest,
     },
     config::{Config, ConfigError, write_config},
     exec::{self, ExecError, TunnelEnd},
@@ -61,8 +63,10 @@ pub enum CommandError {
 pub struct RunOptions<'a> {
     /// Project slug.
     pub project: &'a str,
-    /// Model as `provider/model`.
-    pub model: &'a str,
+    /// Model as `provider/model`, or the minion default when `None`.
+    pub model: Option<&'a str>,
+    /// Minion to run as.
+    pub minion: Option<MinionId>,
     /// Optional session title.
     pub title: Option<&'a str>,
     /// Print the session id and return without streaming.
@@ -125,7 +129,8 @@ pub async fn run(
         .create_session(
             options.project,
             &CreateSessionRequest {
-                model: options.model.to_owned(),
+                model: options.model.map(str::to_owned),
+                minion: options.minion.map(|id| id.to_string()),
                 prompt: Some(options.prompt.to_owned()),
                 title: options.title.map(str::to_owned),
                 end_when_idle: (!options.keep).then_some(true),
@@ -301,6 +306,23 @@ pub async fn sessions_show(
         return write_json(out, &session);
     }
     print_session(&session, out)?;
+    Ok(())
+}
+
+/// Creates a session without streaming.
+pub async fn sessions_create(
+    client: &Client,
+    project: &str,
+    request: &CreateSessionRequest,
+    json: bool,
+    out: &mut impl Write,
+) -> Result<(), CommandError> {
+    let session = client.create_session(project, request).await?;
+    if json {
+        return write_json(out, &session);
+    }
+    print_session(&session, out)?;
+    writeln!(out, "{}", session.id)?;
     Ok(())
 }
 
@@ -903,6 +925,133 @@ pub async fn projects_archive(
     Ok(())
 }
 
+/// Lists minions visible to the caller.
+pub async fn minions_list(
+    client: &Client,
+    json: bool,
+    out: &mut impl Write,
+) -> Result<(), CommandError> {
+    let minions = client.list_minions().await?;
+    if json {
+        return write_json(out, &minions);
+    }
+    writeln!(out, "ID\tNAME\tDEFAULT\tLOCKED\tMODEL")?;
+    for minion in minions {
+        writeln!(
+            out,
+            "{}\t{}\t{}\t{}\t{}",
+            minion.id,
+            minion.name,
+            minion.is_default,
+            minion.locked,
+            minion.default_model.as_deref().unwrap_or("-")
+        )?;
+    }
+    Ok(())
+}
+
+/// Shows one minion.
+pub async fn minions_show(
+    client: &Client,
+    id: MinionId,
+    json: bool,
+    out: &mut impl Write,
+) -> Result<(), CommandError> {
+    let minion = client.get_minion(id).await?;
+    if json {
+        return write_json(out, &minion);
+    }
+    print_minion(&minion, out)?;
+    Ok(())
+}
+
+/// Creates a minion.
+pub async fn minions_create(
+    client: &Client,
+    request: &CreateMinionRequest,
+    out: &mut impl Write,
+) -> Result<(), CommandError> {
+    let minion = client.create_minion(request).await?;
+    writeln!(out, "{}\t{}", minion.id, minion.name)?;
+    Ok(())
+}
+
+/// Updates a minion.
+pub async fn minions_update(
+    client: &Client,
+    id: MinionId,
+    request: &UpdateMinionRequest,
+    out: &mut impl Write,
+) -> Result<(), CommandError> {
+    if request.is_empty() {
+        return Err(CommandError::InvalidArgument(
+            "pass at least one field to update".to_owned(),
+        ));
+    }
+    let minion = client.update_minion(id, request).await?;
+    writeln!(out, "{}\t{}", minion.id, minion.name)?;
+    Ok(())
+}
+
+/// Deletes a minion.
+pub async fn minions_rm(client: &Client, id: MinionId) -> Result<(), CommandError> {
+    client.delete_minion(id).await?;
+    Ok(())
+}
+
+/// Grants a user or team access to a minion.
+pub async fn minions_grant(
+    client: &Client,
+    id: MinionId,
+    kind: &str,
+    subject: &str,
+) -> Result<(), CommandError> {
+    client.grant_minion_access(id, kind, subject).await?;
+    Ok(())
+}
+
+/// Revokes a user or team's access to a minion.
+pub async fn minions_revoke(
+    client: &Client,
+    id: MinionId,
+    kind: &str,
+    subject: &str,
+) -> Result<(), CommandError> {
+    client.revoke_minion_access(id, kind, subject).await?;
+    Ok(())
+}
+
+fn print_minion(minion: &MinionResponse, out: &mut impl Write) -> Result<(), CommandError> {
+    writeln!(out, "id: {}", minion.id)?;
+    writeln!(out, "name: {}", minion.name)?;
+    writeln!(out, "description: {}", minion.description)?;
+    writeln!(out, "service_account: {}", minion.service_account_id)?;
+    writeln!(
+        out,
+        "default_model: {}",
+        minion.default_model.as_deref().unwrap_or("-")
+    )?;
+    writeln!(out, "default: {}", minion.is_default)?;
+    writeln!(out, "locked: {}", minion.locked)?;
+    writeln!(out, "can_edit: {}", minion.can_edit)?;
+    writeln!(
+        out,
+        "instructions: {} characters",
+        minion.instructions.chars().count()
+    )?;
+    for entry in &minion.access {
+        writeln!(
+            out,
+            "access: {} {} ({})",
+            entry.subject_kind, entry.subject_id, entry.display_name
+        )?;
+    }
+    for editor in &minion.editors {
+        writeln!(out, "editor: {} ({})", editor.user, editor.display_name)?;
+    }
+    Ok(())
+}
+
 fn write_json<T: Serialize>(out: &mut impl Write, value: &T) -> Result<(), CommandError> {
     let text = serde_json::to_string_pretty(value)?;
     writeln!(out, "{text}")?;
@@ -1147,6 +1296,8 @@ mod tests {
             "model": "anthropic/claude",
             "status": "running",
             "title": "Test",
+            "requested_by_user_id": null,
+            "instructions": "",
             "created_at": "2026-01-01T00:00:00Z",
         })
     }
@@ -1410,7 +1561,8 @@ mod tests {
             &client,
             RunOptions {
                 project: "web",
-                model: "anthropic/claude",
+                model: Some("anthropic/claude"),
+                minion: None,
                 title: Some("T"),
                 detach: false,
                 keep: false,
@@ -1476,7 +1628,8 @@ mod tests {
             &client,
             RunOptions {
                 project: "web",
-                model: "m",
+                model: Some("m"),
+                minion: None,
                 title: None,
                 detach: true,
                 keep: false,
@@ -1526,7 +1679,8 @@ mod tests {
             &client,
             RunOptions {
                 project: "web",
-                model: "m",
+                model: Some("m"),
+                minion: None,
                 title: None,
                 detach: true,
                 keep: false,
@@ -1575,7 +1729,8 @@ mod tests {
             &client,
             RunOptions {
                 project: "web",
-                model: "m",
+                model: Some("m"),
+                minion: None,
                 title: None,
                 detach: true,
                 keep: true,
@@ -1657,7 +1812,8 @@ mod tests {
             &client,
             RunOptions {
                 project: "web",
-                model: "m",
+                model: Some("m"),
+                minion: None,
                 title: None,
                 detach: false,
                 keep: false,
@@ -1711,7 +1867,8 @@ mod tests {
             &client,
             RunOptions {
                 project: "web",
-                model: "m",
+                model: Some("m"),
+                minion: None,
                 title: None,
                 detach: false,
                 keep: false,
@@ -2137,6 +2294,7 @@ mod tests {
                     "bar".to_owned(),
                 )])),
                 ttl_secs: Some(7200),
+                minion: None,
             },
             &mut out,
         )
@@ -2224,6 +2382,7 @@ mod tests {
                 egress: None,
                 env: None,
                 ttl_secs: None,
+                minion: None,
             },
             &mut out,
         )
@@ -2248,6 +2407,7 @@ mod tests {
                 egress: None,
                 env: None,
                 ttl_secs: None,
+                minion: None,
             },
             &mut out,
         )

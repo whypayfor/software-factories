@@ -9,18 +9,18 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use sf_core::{
-    authz::Permission,
+    authz::{Permission, Principal},
     compute::{
         BootSource, ComputerSpec, ComputerState, EgressDefault, EgressPolicy, IsolationLevel,
         Resources, Retention, StopMode,
     },
-    ids::{ComputerId, NodeId, ProjectId},
+    ids::{ComputerId, NodeId, ProjectId, UserId},
 };
-use sf_db::{AuditAction, AuditActor, ComputerRow};
+use sf_db::{AuditAction, AuditActor, ComputerRow, MinionComputer};
 use sf_proto::node::{Command, CommandOutcome};
 use time::OffsetDateTime;
 
-use super::{AppState, auth::Auth, error::ApiError};
+use super::{AppState, auth::Auth, error::ApiError, minions};
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 const LIST_LIMIT: u32 = 100;
@@ -41,6 +41,7 @@ pub(super) struct CreateComputerRequest {
     egress: Option<EgressRequest>,
     env: Option<BTreeMap<String, String>>,
     ttl_secs: Option<u64>,
+    minion: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -79,6 +80,7 @@ pub(super) struct ComputerResponse {
     egress: EgressPolicy,
     ttl_secs: Option<u64>,
     node_id: Option<NodeId>,
+    requested_by_user_id: Option<UserId>,
     #[serde(with = "time::serde::rfc3339")]
     created_at: OffsetDateTime,
     #[serde(with = "time::serde::rfc3339::option")]
@@ -121,6 +123,7 @@ impl ComputerResponse {
             egress: row.spec.egress,
             ttl_secs,
             node_id: row.node_id,
+            requested_by_user_id: row.requested_by,
             created_at: row.created_at,
             started_at: row.started_at,
         }
@@ -225,7 +228,72 @@ fn validate_resources(resources: Option<ResourcesRequest>) -> Result<Resources, 
     })
 }
 
-fn validate_image(image: Option<String>) -> Result<(String, String), ApiError> {
+/// Validates computer defaults stored on a minion.
+pub(super) fn validate_minion_computer(
+    computer: &MinionComputer,
+) -> Result<MinionComputer, ApiError> {
+    if let Some(image) = &computer.image {
+        validate_image(Some(image.clone()))?;
+    }
+    if let Some(resources) = &computer.resources {
+        let _ = validate_resources(Some(ResourcesRequest {
+            vcpus: resources.vcpus,
+            memory_mib: resources.memory_mib,
+            disk_gib: resources.disk_gib,
+        }))?;
+    }
+    if let Some(egress) = &computer.egress {
+        validate_hosts("allow_hosts", &egress.allow_hosts)?;
+        validate_hosts("deny_hosts", &egress.deny_hosts)?;
+    }
+    Ok(computer.clone())
+}
+
+fn merge_resources(
+    request: Option<ResourcesRequest>,
+    minion: Option<&MinionComputer>,
+) -> Result<Resources, ApiError> {
+    let mut vcpus = DEFAULT_VCPUS;
+    let mut memory_mib = DEFAULT_MEMORY_MIB;
+    let mut disk_gib = DEFAULT_DISK_GIB;
+    if let Some(defaults) = minion.and_then(|computer| computer.resources.as_ref()) {
+        if let Some(value) = defaults.vcpus {
+            vcpus = value;
+        }
+        if let Some(value) = defaults.memory_mib {
+            memory_mib = value;
+        }
+        if let Some(value) = defaults.disk_gib {
+            disk_gib = value;
+        }
+    }
+    if let Some(request) = request {
+        if let Some(value) = request.vcpus {
+            vcpus = value;
+        }
+        if let Some(value) = request.memory_mib {
+            memory_mib = value;
+        }
+        if let Some(value) = request.disk_gib {
+            disk_gib = value;
+        }
+    }
+    validate_resources(Some(ResourcesRequest {
+        vcpus: Some(vcpus),
+        memory_mib: Some(memory_mib),
+        disk_gib: Some(disk_gib),
+    }))
+}
+
+fn merge_image(
+    request: Option<String>,
+    minion: Option<&MinionComputer>,
+) -> Result<(String, String), ApiError> {
+    let image = request.or_else(|| minion.and_then(|computer| computer.image.clone()));
+    validate_image(image)
+}
+
+pub(super) fn validate_image(image: Option<String>) -> Result<(String, String), ApiError> {
     let Some(image) = image else {
         return Ok((DEFAULT_IMAGE.to_owned(), String::new()));
     };
@@ -486,12 +554,41 @@ pub(super) async fn create(
     .await?;
     let Json(request) =
         payload.map_err(|_| ApiError::BadRequest("invalid request body".to_owned()))?;
-    let resources = validate_resources(request.resources)?;
-    let (image_reference, image_digest) = validate_image(request.image)?;
-    let egress = validate_egress(request.egress, state.default_egress)?;
+    let org = auth.0.org.ok_or(ApiError::NotFound)?;
+    let minion_id = match request.minion.as_deref() {
+        Some(raw) => Some(minions::parse_minion_id(raw)?),
+        None => None,
+    };
+    let minion = match minion_id {
+        Some(id) => Some(
+            minions::authorize_use(
+                &state,
+                &auth,
+                org,
+                id,
+                AuditAction::ComputerCreated,
+                &target,
+            )
+            .await?,
+        ),
+        None => None,
+    };
+    let minion_computer = minion.as_ref().map(|record| &record.computer);
+    let resources = merge_resources(request.resources, minion_computer)?;
+    let (image_reference, image_digest) = merge_image(request.image, minion_computer)?;
+    let egress = match request.egress {
+        Some(egress) => validate_egress(Some(egress), state.default_egress)?,
+        None => match minion_computer.and_then(|computer| computer.egress.clone()) {
+            Some(egress) => egress,
+            None => EgressPolicy {
+                default: state.default_egress,
+                allow_hosts: Vec::new(),
+                deny_hosts: Vec::new(),
+            },
+        },
+    };
     let env = validate_env(request.env)?;
     let ttl_secs = validate_ttl(request.ttl_secs)?;
-    let org = auth.0.org.ok_or(ApiError::NotFound)?;
     let pool_id = state
         .pools
         .default_pool_for_org(org)
@@ -518,6 +615,17 @@ pub(super) async fn create(
         arch: None,
         node_selector: BTreeMap::new(),
     };
+    let created_by = minion.as_ref().map_or(auth.0.principal, |record| {
+        Principal::ServiceAccount(record.service_account_id)
+    });
+    let requested_by = if minion.is_some() {
+        match auth.0.principal {
+            Principal::User(id) => Some(id),
+            Principal::ServiceAccount(_) => None,
+        }
+    } else {
+        None
+    };
     let row = state
         .computers
         .create_audited(
@@ -527,7 +635,8 @@ pub(super) async fn create(
                 pool_id,
                 name: request.name,
                 spec,
-                created_by: auth.0.principal,
+                created_by,
+                requested_by,
             },
             &auth.audit_context(None, None),
         )
