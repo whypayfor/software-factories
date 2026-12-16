@@ -55,6 +55,23 @@ export interface SessionResponse {
   created_at: string
 }
 
+export type InboxKind = 'approval' | 'failed' | 'done'
+
+export interface InboxItem {
+  kind: InboxKind
+  session_id: string
+  title: string
+  summary: string
+  seq: number
+  ts: string
+  approval_id?: string
+}
+
+export interface InboxResponse {
+  blocking: number
+  items: InboxItem[]
+}
+
 export interface CreateSessionRequest {
   model: string
   prompt?: string

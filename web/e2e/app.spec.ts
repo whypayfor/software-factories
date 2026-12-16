@@ -189,6 +189,61 @@ test.describe('web UI end to end', () => {
     if (session.computer_id) await deleteComputer(request, session.computer_id)
   }
 
+
+  interface InboxItemResponse {
+    kind: 'approval' | 'failed' | 'done'
+    session_id: string
+    title: string
+    summary: string
+    seq: number
+    ts: string
+    approval_id?: string
+  }
+
+  interface InboxResponse {
+    blocking: number
+    items: InboxItemResponse[]
+  }
+
+  async function getInbox(request: APIRequestContext): Promise<InboxResponse> {
+    const cfg = stack()
+    const response = await request.get(
+      `${cfg.baseURL}/v1/projects/default/inbox`,
+      { headers: authHeaders() },
+    )
+    expect(response.status(), await response.text()).toBe(200)
+    return (await response.json()) as InboxResponse
+  }
+
+  async function waitForInboxItem(
+    request: APIRequestContext,
+    match: (item: InboxItemResponse) => boolean,
+    timeout = 120_000,
+  ): Promise<InboxItemResponse> {
+    const deadline = Date.now() + timeout
+    while (Date.now() < deadline) {
+      const inbox = await getInbox(request)
+      const found = inbox.items.find(match)
+      if (found) return found
+      await new Promise((resolve) => setTimeout(resolve, 500))
+    }
+    throw new Error('inbox item did not appear')
+  }
+
+  async function waitForInboxGone(
+    request: APIRequestContext,
+    match: (item: InboxItemResponse) => boolean,
+    timeout = 60_000,
+  ): Promise<void> {
+    const deadline = Date.now() + timeout
+    while (Date.now() < deadline) {
+      const inbox = await getInbox(request)
+      if (!inbox.items.some(match)) return
+      await new Promise((resolve) => setTimeout(resolve, 500))
+    }
+    throw new Error('inbox item did not disappear')
+  }
+
   async function expectNoHorizontalScroll(page: Page): Promise<void> {
     const overflow = await page.evaluate(() => ({
       document: document.documentElement.scrollWidth,
@@ -297,6 +352,212 @@ test.describe('web UI end to end', () => {
         exact: true,
       }),
     ).toBeVisible()
+  })
+
+  test('an approval appears and is approved from the inbox with the keyboard', async ({
+    page,
+    request,
+  }) => {
+    const cfg = stack()
+    await ensureProvider(request)
+    const title = `Inbox approval ${Date.now()}`
+    const session = await apiSession(request, {
+      model: cfg.model,
+      prompt: 'read-env: approve from the inbox',
+      title,
+    })
+    try {
+      const item = await waitForInboxItem(
+        request,
+        (entry) => entry.kind === 'approval' && entry.session_id === session.id,
+      )
+      expect(item.approval_id).toBeTruthy()
+
+      await signInWithApiKey(page)
+      await page
+        .getByRole('complementary', { name: 'Sidebar' })
+        .getByRole('link', { name: /^Inbox/ })
+        .click()
+      await expect(page).toHaveURL(/\/p\/default\/inbox$/)
+      await expect(
+        page.getByRole('heading', { name: 'Inbox', exact: true }),
+      ).toBeVisible()
+
+      const selectedRow = page
+        .locator('main li[data-selected="true"]:visible')
+        .first()
+      await expect(selectedRow).toContainText(title)
+      await expect(selectedRow).toContainText('Approve')
+
+      await page.keyboard.press('a')
+      await waitForInboxGone(
+        request,
+        (entry) => entry.kind === 'approval' && entry.session_id === session.id,
+      )
+      await expect(
+        page.locator('main li').filter({ hasText: title }),
+      ).toHaveCount(0)
+
+      const eventsResponse = await request.get(
+        `${cfg.baseURL}/v1/sessions/${session.id}/events`,
+        { headers: { Authorization: `Bearer ${cfg.apiKey}` } },
+      )
+      expect(eventsResponse.ok()).toBe(true)
+      const events = (await eventsResponse.json()) as {
+        events: Array<{
+          type: string
+          payload?: { allowed?: boolean; approval_id?: string }
+        }>
+      }
+      expect(
+        events.events.some(
+          (event) =>
+            event.type === 'approval.resolved' &&
+            event.payload?.approval_id === item.approval_id &&
+            event.payload?.allowed === true,
+        ),
+      ).toBe(true)
+    } finally {
+      await destroySessionComputer(request, session.id)
+    }
+  })
+
+  test('a budget-exhausted chat appears under needs you', async ({
+    page,
+    request,
+  }) => {
+    const cfg = stack()
+    await ensureProvider(request)
+    const title = `Inbox budget ${Date.now()}`
+    const session = await apiSession(request, {
+      model: cfg.model,
+      prompt: 'run-shell: echo inbox-budget-check',
+      title,
+      max_cost_micros: 10_000,
+    })
+    try {
+      const item = await waitForInboxItem(
+        request,
+        (entry) => entry.kind === 'failed' && entry.session_id === session.id,
+      )
+      expect(item.summary).toContain('budget exhausted')
+
+      await signInWithApiKey(page)
+      await page.goto(`${cfg.baseURL}/p/default/inbox`)
+      const needsYou = page
+        .locator('main section:visible')
+        .filter({
+          has: page.getByRole('heading', { name: 'Needs you', exact: true }),
+        })
+        .first()
+      const row = needsYou.locator('li').filter({ hasText: title }).first()
+      await expect(row).toBeVisible()
+      await expect(row).toContainText('Failed')
+      await expect(row).toContainText('budget exhausted')
+
+      const dismissed = await request.post(
+        `${cfg.baseURL}/v1/sessions/${session.id}/inbox/dismiss`,
+        {
+          headers: { Authorization: `Bearer ${cfg.apiKey}` },
+          data: { upto_seq: item.seq },
+        },
+      )
+      expect(dismissed.ok(), await dismissed.text()).toBe(true)
+    } finally {
+      await destroySessionComputer(request, session.id)
+    }
+  })
+
+  test('a finished chat appears under updates and disappears after done', async ({
+    page,
+    request,
+  }) => {
+    const cfg = stack()
+    await ensureProvider(request)
+    const unique = Date.now()
+    const title = `Inbox done ${unique}`
+    const reply = `inbox-done-${unique}`
+    const session = await apiSession(request, {
+      model: cfg.model,
+      prompt: `reply: ${reply}`,
+      title,
+    })
+    try {
+      await waitForInboxItem(
+        request,
+        (entry) => entry.kind === 'done' && entry.session_id === session.id,
+      )
+
+      await signInWithApiKey(page)
+      await page.goto(`${cfg.baseURL}/p/default/inbox`)
+      const updates = page
+        .locator('main section:visible')
+        .filter({
+          has: page.getByRole('heading', { name: 'Updates', exact: true }),
+        })
+        .first()
+      const row = updates.locator('li').filter({ hasText: title }).first()
+      await expect(row).toBeVisible()
+      await expect(row).toContainText('Done')
+      await expect(row).toContainText(reply)
+
+      await row.getByRole('button', { name: 'Done', exact: true }).click()
+      await waitForInboxGone(
+        request,
+        (entry) => entry.kind === 'done' && entry.session_id === session.id,
+      )
+      await expect(
+        updates.locator('li').filter({ hasText: title }),
+      ).toHaveCount(0)
+    } finally {
+      await destroySessionComputer(request, session.id)
+    }
+  })
+
+  test('sidebar inbox count, title and chat dot match the inbox', async ({
+    page,
+    request,
+  }) => {
+    const cfg = stack()
+    await ensureProvider(request)
+    const title = `Inbox count ${Date.now()}`
+    const session = await apiSession(request, {
+      model: cfg.model,
+      prompt: 'read-env: sidebar count',
+      title,
+    })
+    try {
+      const item = await waitForInboxItem(
+        request,
+        (entry) => entry.kind === 'approval' && entry.session_id === session.id,
+      )
+
+      await signInWithApiKey(page)
+      const inbox = await getInbox(request)
+      expect(inbox.blocking).toBeGreaterThan(0)
+      const sidebar = page.getByRole('complementary', { name: 'Sidebar' })
+      const inboxLink = sidebar.getByRole('link', { name: /^Inbox/ })
+      await expect(
+        inboxLink.getByText(String(inbox.blocking), { exact: true }),
+      ).toBeVisible()
+      await expect(page).toHaveTitle(`(${inbox.blocking}) Factories`)
+      const chatRow = sidebar.locator('a').filter({ hasText: title }).first()
+      await expect(chatRow).toBeVisible()
+      await expect(chatRow.locator('[aria-label="Needs you"]')).toBeVisible()
+
+      if (item.approval_id) {
+        const response = await request.post(
+          `${cfg.baseURL}/v1/sessions/${session.id}/approvals/${item.approval_id}`,
+          {
+            headers: { Authorization: `Bearer ${cfg.apiKey}` },
+            data: { allowed: false },
+          },
+        )
+        expect(response.ok(), await response.text()).toBe(true)
+      }
+    } finally {
+      await destroySessionComputer(request, session.id)
+    }
   })
 
   test('new chat streams a reply and shows a cost line', async ({

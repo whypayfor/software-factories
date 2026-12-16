@@ -1,8 +1,10 @@
 import { useQuery } from '@tanstack/react-query'
 import { Link, useNavigate, useRouterState } from '@tanstack/react-router'
-import { useMemo, useState, type ReactNode } from 'react'
+import { useEffect, useMemo, useState, type ReactNode } from 'react'
 import { listProjects, listSessions } from '../api'
 import { useAuth } from '../auth'
+import { useInboxQuery } from '../hooks/useInboxQuery'
+import { blockingSessionIds } from '../lib/inbox'
 import { Brand } from './Logo'
 
 interface AppShellProps {
@@ -36,6 +38,20 @@ export function AppShell({ slug, children }: AppShellProps) {
   const projects = projectsQuery.data ?? []
   const hasCurrent = projects.some((project) => project.slug === slug)
 
+  const inboxQuery = useInboxQuery(apiKey, slug)
+  const inboxCount = inboxQuery.data?.blocking ?? 0
+  const blockingSessions = useMemo(
+    () => blockingSessionIds(inboxQuery.data?.items ?? []),
+    [inboxQuery.data?.items],
+  )
+
+  useEffect(() => {
+    document.title = inboxCount > 0 ? `(${inboxCount}) Factories` : 'Factories'
+    return () => {
+      document.title = 'Factories'
+    }
+  }, [inboxCount])
+
   const sessions = useMemo(() => {
     const list = sessionsQuery.data ?? []
     return [...list].sort(
@@ -44,9 +60,6 @@ export function AppShell({ slug, children }: AppShellProps) {
     )
   }, [sessionsQuery.data])
 
-  const inboxCount = sessions.filter(
-    (session) => session.status === 'awaiting_approval',
-  ).length
   const recentSessions = sessions.slice(0, 8)
 
   const rowClass =
@@ -145,9 +158,9 @@ export function AppShell({ slug, children }: AppShellProps) {
                 params={{ slug, sessionId: session.id }}
                 className={rowClass}
                   >
-                {session.status === 'awaiting_approval' ? (
+                {blockingSessions.has(session.id) ? (
                   <span
-                    aria-label="Waiting on approval"
+                    aria-label="Needs you"
                     className="size-1.5 shrink-0 rounded-full bg-warn"
                   />
                 ) : null}

@@ -2,6 +2,7 @@ import type {
   ComputerResponse,
   CreateProviderRequest,
   CreateSessionRequest,
+  InboxResponse,
   LoginRequest,
   LoginResponse,
   Project,
@@ -126,6 +127,28 @@ export function listSessions(
   return request<SessionResponse[]>(
     apiKey,
     `/v1/projects/${encodeURIComponent(slug)}/sessions`,
+  )
+}
+
+export function getInbox(
+  apiKey: string,
+  slug: string,
+): Promise<InboxResponse> {
+  return request<InboxResponse>(
+    apiKey,
+    `/v1/projects/${encodeURIComponent(slug)}/inbox`,
+  )
+}
+
+export function dismissInbox(
+  apiKey: string,
+  sessionId: string,
+  uptoSeq: number,
+): Promise<void> {
+  return request<void>(
+    apiKey,
+    `/v1/sessions/${encodeURIComponent(sessionId)}/inbox/dismiss`,
+    { method: 'POST', body: JSON.stringify({ upto_seq: uptoSeq }) },
   )
 }
 

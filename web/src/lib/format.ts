@@ -14,6 +14,24 @@ export function formatDateTime(iso: string): string {
   return date.toLocaleString()
 }
 
+export function formatRelativeTime(iso: string, now = Date.now()): string {
+  const time = new Date(iso).getTime()
+  if (Number.isNaN(time)) return iso
+  const diffSeconds = Math.round((time - now) / 1000)
+  const abs = Math.abs(diffSeconds)
+  if (abs < 45) return 'just now'
+  const suffix = diffSeconds < 0 ? 'ago' : 'from now'
+  const minutes = Math.round(abs / 60)
+  if (minutes < 60) return `${minutes}m ${suffix}`
+  const hours = Math.round(abs / 3600)
+  if (hours < 24) return `${hours}h ${suffix}`
+  const days = Math.round(abs / 86400)
+  if (days < 30) return `${days}d ${suffix}`
+  const months = Math.round(days / 30)
+  if (months < 12) return `${months}mo ${suffix}`
+  return `${Math.round(months / 12)}y ${suffix}`
+}
+
 export function sessionStatusVariant(status: SessionStatus): BadgeVariant {
   switch (status) {
     case 'running':
