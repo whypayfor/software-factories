@@ -46,7 +46,8 @@ use sf_proto::{
     },
 };
 use sf_server::nodes::{
-    HubConfig, MemoryNodeRegistry, NodeEvents, NodeHub, NodeRecord, NodeRegistry, router,
+    HubConfig, MemoryNodeRegistry, NodeEvents, NodeHub, NodeRecord, NodeRegistry, TunnelEvent,
+    router,
 };
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
@@ -615,6 +616,45 @@ async fn raw_destroy(control: &mut RawControl, command_id: u64, computer_id: Com
             return;
         }
     }
+}
+
+async fn hub_exec(
+    env: &HubEnv,
+    node_id: NodeId,
+    computer_id: ComputerId,
+    argv: &[&str],
+) -> (Vec<u8>, i32) {
+    let mut tunnel = env
+        .hub
+        .open_tunnel(
+            node_id,
+            computer_id,
+            TunnelTarget::Exec {
+                argv: argv.iter().map(|arg| (*arg).to_owned()).collect(),
+                cwd: None,
+            },
+        )
+        .await
+        .expect("open tunnel");
+    let handle = tunnel.handle();
+    let mut output = Vec::new();
+    let mut delivered = 0u64;
+    let mut exit_code = None;
+    loop {
+        match tunnel.recv().await.expect("tunnel event") {
+            TunnelEvent::Data(data) => {
+                output.extend_from_slice(&data);
+                delivered += data.len() as u64;
+                let _ = handle.ack(delivered).await;
+            }
+            TunnelEvent::Exited { code } => exit_code = Some(code),
+            TunnelEvent::Closed { error } => {
+                assert_eq!(error, None, "tunnel closed with error");
+                break;
+            }
+        }
+    }
+    (output, exit_code.expect("tunnel exited"))
 }
 
 async fn raw_exec(
@@ -1197,6 +1237,91 @@ async fn gateway_relay_reaches_control_plane_from_microvm() {
         assert!(hash.starts_with(&expected_sha), "hash mismatch: {hash}");
 
         raw_destroy(&mut control, 2, computer_id).await;
+        node.stop().await.expect("node stops");
+        drop(state);
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test]
+async fn large_exec_tunnel_matches_sha256_inside_microvm() {
+    let Some(harness) = firecracker_harness() else {
+        return;
+    };
+    let FcHarness { state, config } = harness;
+    tokio::time::timeout(Duration::from_secs(240), async move {
+        let identity_path = state.path.join("identity.json");
+        let backend =
+            Arc::new(FirecrackerBackend::new(config).expect("create firecracker backend"));
+        let env = HubEnv::start().await;
+        let node = spawn_node(env.url.clone(), identity_path, backend);
+        let record = env.wait_online().await;
+        let node_id = record.node_id;
+        let computer_id = ComputerId::new();
+        let outcome = env
+            .hub
+            .send_command(
+                node_id,
+                Command::CreateComputer {
+                    computer_id,
+                    spec: spec(),
+                },
+                COMMAND_TIMEOUT,
+            )
+            .await
+            .expect("create command succeeds");
+        assert_eq!(outcome, CommandOutcome::Ok);
+        wait_for_state(&env.events, computer_id, ComputerState::Running).await;
+
+        for iteration in 0..5 {
+            let (hash_output, code) = hub_exec(
+                &env,
+                node_id,
+                computer_id,
+                &[
+                    "sh",
+                    "-c",
+                    "head -c 33554432 /dev/urandom > /tmp/tunnel-data.bin && sha256sum /tmp/tunnel-data.bin",
+                ],
+            )
+            .await;
+            assert_eq!(
+                code,
+                0,
+                "iteration {iteration} hash failed: {}",
+                String::from_utf8_lossy(&hash_output)
+            );
+            let hash_text = String::from_utf8(hash_output).expect("hash output is utf-8");
+            let expected = hash_text
+                .split_whitespace()
+                .next()
+                .expect("hash output has a digest")
+                .to_owned();
+            let (data, code) =
+                hub_exec(&env, node_id, computer_id, &["cat", "/tmp/tunnel-data.bin"]).await;
+            assert_eq!(
+                code,
+                0,
+                "iteration {iteration} cat failed: {}",
+                String::from_utf8_lossy(&data[..data.len().min(256)])
+            );
+            assert_eq!(data.len(), 33554432, "iteration {iteration} length");
+            let actual = hex::encode(Sha256::digest(&data));
+            assert_eq!(actual, expected, "iteration {iteration} sha256 mismatch");
+        }
+
+        let outcome = env
+            .hub
+            .send_command(
+                node_id,
+                Command::DestroyComputer { computer_id },
+                COMMAND_TIMEOUT,
+            )
+            .await
+            .expect("destroy command succeeds");
+        assert_eq!(outcome, CommandOutcome::Ok);
+        wait_for_state(&env.events, computer_id, ComputerState::Destroyed).await;
         node.stop().await.expect("node stops");
         drop(state);
     })

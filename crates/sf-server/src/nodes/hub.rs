@@ -1,7 +1,7 @@
 //! Live node connections and command round trips.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicU64, Ordering},
@@ -14,15 +14,20 @@ use sf_core::{
     ids::{ComputerId, NodeId, SessionId},
     session::NewSessionEvent,
 };
-use sf_proto::node::{Command, CommandOutcome, ComputerReport, ControlMessage, TunnelTarget};
-use tokio::sync::{mpsc, oneshot};
+use sf_proto::{
+    codec::MAX_DATA_CHUNK,
+    node::{Command, CommandOutcome, ComputerReport, ControlMessage, TunnelTarget},
+};
+use tokio::sync::{Notify, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use super::registry::NodeRegistry;
 
 const CONNECTION_CHANNEL_CAPACITY: usize = 256;
-const TUNNEL_CHANNEL_CAPACITY: usize = 64;
 const TUNNEL_ID_LEN: usize = 8;
+const TUNNEL_WINDOW: usize = 1024 * 1024;
+const TUNNEL_BUFFER_LIMIT: usize = TUNNEL_WINDOW + MAX_DATA_CHUNK;
+const DEFAULT_CLIENT_SEND_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Events from nodes delivered to the rest of the control plane.
 #[async_trait]
@@ -138,12 +143,31 @@ impl TunnelHandle {
             .close_tunnel(self.node, self.connection_id, self.tunnel_id)
             .await;
     }
+
+    /// Acknowledges cumulative bytes delivered to the API client.
+    pub async fn ack(&self, acked_bytes: u64) -> Result<(), HubError> {
+        self.hub
+            .ack_tunnel(self.node, self.connection_id, self.tunnel_id, acked_bytes)
+            .await
+    }
+
+    /// Fails the tunnel with an error and asks the node to stop its process.
+    pub async fn fail(&self, reason: &str) {
+        self.hub
+            .fail_tunnel(
+                self.node,
+                self.connection_id,
+                self.tunnel_id,
+                reason.to_owned(),
+            )
+            .await;
+    }
 }
 
 /// An open tunnel and the stream of events from it.
 pub struct Tunnel {
     handle: TunnelHandle,
-    events: mpsc::Receiver<TunnelEvent>,
+    shared: Arc<TunnelShared>,
 }
 
 impl Tunnel {
@@ -159,7 +183,105 @@ impl Tunnel {
 
     /// Receives the next event, or `None` when the tunnel is gone.
     pub async fn recv(&mut self) -> Option<TunnelEvent> {
-        self.events.recv().await
+        self.shared.recv().await
+    }
+}
+
+struct TunnelShared {
+    state: Mutex<TunnelBuffer>,
+    ready: Notify,
+    space: Notify,
+}
+
+struct TunnelBuffer {
+    events: VecDeque<TunnelEvent>,
+    bytes: usize,
+    finished: bool,
+}
+
+impl TunnelShared {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(TunnelBuffer {
+                events: VecDeque::new(),
+                bytes: 0,
+                finished: false,
+            }),
+            ready: Notify::new(),
+            space: Notify::new(),
+        }
+    }
+
+    fn push_control(&self, event: TunnelEvent) {
+        let mut state = lock(&self.state);
+        if state.finished {
+            return;
+        }
+        state.events.push_back(event);
+        self.ready.notify_one();
+    }
+
+    async fn push_data(&self, data: Vec<u8>) {
+        let len = data.len();
+        loop {
+            let space = self.space.notified();
+            {
+                let mut state = lock(&self.state);
+                if state.finished {
+                    return;
+                }
+                if state.bytes + len <= TUNNEL_BUFFER_LIMIT || state.bytes == 0 {
+                    state.bytes += len;
+                    state.events.push_back(TunnelEvent::Data(data));
+                    self.ready.notify_one();
+                    return;
+                }
+            }
+            space.await;
+        }
+    }
+
+    fn finish(&self, event: Option<TunnelEvent>, clear: bool) {
+        let mut state = lock(&self.state);
+        if state.finished {
+            return;
+        }
+        if clear {
+            state.events.clear();
+            state.bytes = 0;
+        }
+        if let Some(event) = event {
+            state.events.push_back(event);
+        }
+        state.finished = true;
+        self.ready.notify_one();
+        self.space.notify_one();
+    }
+
+    async fn recv(&self) -> Option<TunnelEvent> {
+        loop {
+            let ready = self.ready.notified();
+            {
+                let mut state = lock(&self.state);
+                if let Some(event) = state.events.pop_front() {
+                    if let TunnelEvent::Data(data) = &event {
+                        state.bytes = state.bytes.saturating_sub(data.len());
+                    }
+                    drop(state);
+                    self.space.notify_one();
+                    return Some(event);
+                }
+                if state.finished {
+                    return None;
+                }
+            }
+            ready.await;
+        }
+    }
+
+    #[cfg(test)]
+    fn buffered_bytes(&self) -> usize {
+        lock(&self.state).bytes
     }
 }
 
@@ -176,6 +298,7 @@ pub struct NodeHub {
     next_command_id: Arc<AtomicU64>,
     /// Tunnel ids are unique across connections and never reused while open.
     next_tunnel_id: Arc<AtomicU64>,
+    client_send_timeout: Duration,
 }
 
 struct Connection {
@@ -187,7 +310,7 @@ struct Connection {
 }
 
 struct TunnelEntry {
-    events: mpsc::Sender<TunnelEvent>,
+    shared: Arc<TunnelShared>,
 }
 
 /// Starts the command id sequence at the current time in microseconds, so ids
@@ -218,7 +341,18 @@ impl NodeHub {
             next_connection_id: Arc::new(AtomicU64::new(1)),
             next_command_id: Arc::new(AtomicU64::new(initial_command_id())),
             next_tunnel_id: Arc::new(AtomicU64::new(1)),
+            client_send_timeout: DEFAULT_CLIENT_SEND_TIMEOUT,
         }
+    }
+
+    /// Sets how long a tunnel may make no progress sending to an API client.
+    pub fn set_client_send_timeout(&mut self, timeout: Duration) {
+        self.client_send_timeout = timeout;
+    }
+
+    /// Returns how long a tunnel may make no progress sending to an API client.
+    pub fn client_send_timeout(&self) -> Duration {
+        self.client_send_timeout
     }
 
     /// Sends a command to a connected node and waits for its result.
@@ -283,22 +417,33 @@ impl NodeHub {
         computer_id: ComputerId,
         target: TunnelTarget,
     ) -> Result<Tunnel, HubError> {
-        let (connection_id, tx, tunnel_id, events) = {
+        let (connection_id, tx, tunnel_id, shared) = {
             let mut connections = lock(&self.connections);
             let connection = connections.get_mut(&node).ok_or(HubError::NotConnected)?;
             let tunnel_id = self.next_tunnel_id.fetch_add(1, Ordering::Relaxed);
-            let (events_tx, events_rx) = mpsc::channel(TUNNEL_CHANNEL_CAPACITY);
-            connection
-                .tunnels
-                .insert(tunnel_id, TunnelEntry { events: events_tx });
-            (connection.id, connection.tx.clone(), tunnel_id, events_rx)
+            let shared = Arc::new(TunnelShared::new());
+            connection.tunnels.insert(
+                tunnel_id,
+                TunnelEntry {
+                    shared: Arc::clone(&shared),
+                },
+            );
+            (connection.id, connection.tx.clone(), tunnel_id, shared)
         };
-        let message = LinkOutgoing::Message(ControlMessage::OpenTunnel {
+        let announce = LinkOutgoing::Message(ControlMessage::TunnelAck {
+            tunnel_id,
+            acked_bytes: 0,
+        });
+        if tx.send(announce).await.is_err() {
+            self.remove_tunnel(node, connection_id, tunnel_id);
+            return Err(HubError::Disconnected);
+        }
+        let open = LinkOutgoing::Message(ControlMessage::OpenTunnel {
             tunnel_id,
             computer_id,
             target,
         });
-        if tx.send(message).await.is_err() {
+        if tx.send(open).await.is_err() {
             self.remove_tunnel(node, connection_id, tunnel_id);
             return Err(HubError::Disconnected);
         }
@@ -308,7 +453,7 @@ impl NodeHub {
             connection_id,
             tunnel_id,
         };
-        Ok(Tunnel { handle, events })
+        Ok(Tunnel { handle, shared })
     }
 
     pub(crate) fn connect(
@@ -331,7 +476,7 @@ impl NodeHub {
                 old.cancel.cancel();
                 old.tunnels
                     .into_values()
-                    .map(|entry| entry.events)
+                    .map(|entry| entry.shared)
                     .collect::<Vec<_>>()
             })
         };
@@ -355,7 +500,7 @@ impl NodeHub {
                         connection
                             .tunnels
                             .into_values()
-                            .map(|entry| entry.events)
+                            .map(|entry| entry.shared)
                             .collect::<Vec<_>>()
                     })
                     .unwrap_or_default()
@@ -373,9 +518,18 @@ impl NodeHub {
     /// Closes the active connection for `node`, if any.
     #[cfg(test)]
     pub(crate) fn disconnect_node(&self, node: NodeId) -> bool {
-        let mut connections = lock(&self.connections);
-        if let Some(connection) = connections.remove(&node) {
+        let removed = {
+            let mut connections = lock(&self.connections);
+            connections.remove(&node)
+        };
+        if let Some(connection) = removed {
             connection.cancel.cancel();
+            let tunnels = connection
+                .tunnels
+                .into_values()
+                .map(|entry| entry.shared)
+                .collect();
+            fail_tunnels(tunnels, "node disconnected");
             true
         } else {
             false
@@ -426,7 +580,7 @@ impl NodeHub {
         tx.send(LinkOutgoing::Message(message)).await.is_ok()
     }
 
-    pub(crate) fn tunnel_binary(&self, node: NodeId, connection_id: u64, frame: &[u8]) {
+    pub(crate) async fn tunnel_binary(&self, node: NodeId, connection_id: u64, frame: &[u8]) {
         let Some((id_bytes, payload)) = frame.split_at_checked(TUNNEL_ID_LEN) else {
             tracing::warn!(len = frame.len(), "ignoring short tunnel frame");
             return;
@@ -434,18 +588,10 @@ impl NodeHub {
         let mut id = [0u8; TUNNEL_ID_LEN];
         id.copy_from_slice(id_bytes);
         let tunnel_id = u64::from_be_bytes(id);
-        let Some(sender) = self.tunnel_sender(node, connection_id, tunnel_id) else {
+        let Some(shared) = self.tunnel_shared(node, connection_id, tunnel_id) else {
             return;
         };
-        match sender.try_send(TunnelEvent::Data(payload.to_vec())) {
-            Ok(()) => {}
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                self.close_slow_tunnel(node, connection_id, tunnel_id);
-            }
-            Err(mpsc::error::TrySendError::Closed(_)) => {
-                self.remove_tunnel(node, connection_id, tunnel_id);
-            }
-        }
+        shared.push_data(payload.to_vec()).await;
     }
 
     pub(crate) fn tunnel_exited(
@@ -455,18 +601,10 @@ impl NodeHub {
         tunnel_id: u64,
         code: i32,
     ) {
-        let Some(sender) = self.tunnel_sender(node, connection_id, tunnel_id) else {
+        let Some(shared) = self.tunnel_shared(node, connection_id, tunnel_id) else {
             return;
         };
-        match sender.try_send(TunnelEvent::Exited { code }) {
-            Ok(()) => {}
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                self.close_slow_tunnel(node, connection_id, tunnel_id);
-            }
-            Err(mpsc::error::TrySendError::Closed(_)) => {
-                self.remove_tunnel(node, connection_id, tunnel_id);
-            }
-        }
+        shared.push_control(TunnelEvent::Exited { code });
     }
 
     pub(crate) fn tunnel_closed(
@@ -476,10 +614,10 @@ impl NodeHub {
         tunnel_id: u64,
         error: Option<String>,
     ) {
-        let Some(sender) = self.remove_tunnel(node, connection_id, tunnel_id) else {
+        let Some(shared) = self.remove_tunnel(node, connection_id, tunnel_id) else {
             return;
         };
-        let _ = sender.try_send(TunnelEvent::Closed { error });
+        shared.finish(Some(TunnelEvent::Closed { error }), false);
     }
 
     async fn send_tunnel_data(
@@ -514,24 +652,72 @@ impl NodeHub {
     }
 
     async fn close_tunnel(&self, node: NodeId, connection_id: u64, tunnel_id: u64) {
-        let tx = {
+        let removed = {
             let mut connections = lock(&self.connections);
             connections.get_mut(&node).and_then(|connection| {
-                if connection.id == connection_id && connection.tunnels.remove(&tunnel_id).is_some()
-                {
-                    Some(connection.tx.clone())
+                if connection.id == connection_id {
+                    connection
+                        .tunnels
+                        .remove(&tunnel_id)
+                        .map(|entry| (entry.shared, connection.tx.clone()))
                 } else {
                     None
                 }
             })
         };
-        if let Some(tx) = tx {
+        if let Some((shared, tx)) = removed {
+            shared.finish(None, true);
             let _ = tx
                 .send(LinkOutgoing::Message(ControlMessage::CloseTunnel {
                     tunnel_id,
                 }))
                 .await;
         }
+    }
+
+    async fn fail_tunnel(&self, node: NodeId, connection_id: u64, tunnel_id: u64, reason: String) {
+        let removed = {
+            let mut connections = lock(&self.connections);
+            connections.get_mut(&node).and_then(|connection| {
+                if connection.id == connection_id {
+                    connection
+                        .tunnels
+                        .remove(&tunnel_id)
+                        .map(|entry| (entry.shared, connection.tx.clone()))
+                } else {
+                    None
+                }
+            })
+        };
+        if let Some((shared, tx)) = removed {
+            shared.finish(
+                Some(TunnelEvent::Closed {
+                    error: Some(reason),
+                }),
+                true,
+            );
+            let _ = tx
+                .send(LinkOutgoing::Message(ControlMessage::CloseTunnel {
+                    tunnel_id,
+                }))
+                .await;
+        }
+    }
+
+    async fn ack_tunnel(
+        &self,
+        node: NodeId,
+        connection_id: u64,
+        tunnel_id: u64,
+        acked_bytes: u64,
+    ) -> Result<(), HubError> {
+        let tx = self.tunnel_control_sender(node, connection_id, tunnel_id)?;
+        tx.send(LinkOutgoing::Message(ControlMessage::TunnelAck {
+            tunnel_id,
+            acked_bytes,
+        }))
+        .await
+        .map_err(|_| HubError::Disconnected)
     }
 
     fn tunnel_control_sender(
@@ -553,42 +739,23 @@ impl NodeHub {
             .ok_or(HubError::Disconnected)
     }
 
-    fn tunnel_sender(
+    fn tunnel_shared(
         &self,
         node: NodeId,
         connection_id: u64,
         tunnel_id: u64,
-    ) -> Option<mpsc::Sender<TunnelEvent>> {
+    ) -> Option<Arc<TunnelShared>> {
         let connections = lock(&self.connections);
         connections.get(&node).and_then(|connection| {
             if connection.id == connection_id {
                 connection
                     .tunnels
                     .get(&tunnel_id)
-                    .map(|entry| entry.events.clone())
+                    .map(|entry| Arc::clone(&entry.shared))
             } else {
                 None
             }
         })
-    }
-
-    fn close_slow_tunnel(&self, node: NodeId, connection_id: u64, tunnel_id: u64) {
-        let tx = {
-            let mut connections = lock(&self.connections);
-            connections.get_mut(&node).and_then(|connection| {
-                if connection.id == connection_id && connection.tunnels.remove(&tunnel_id).is_some()
-                {
-                    Some(connection.tx.clone())
-                } else {
-                    None
-                }
-            })
-        };
-        if let Some(tx) = tx {
-            let _ = tx.try_send(LinkOutgoing::Message(ControlMessage::CloseTunnel {
-                tunnel_id,
-            }));
-        }
     }
 
     fn remove_tunnel(
@@ -596,18 +763,35 @@ impl NodeHub {
         node: NodeId,
         connection_id: u64,
         tunnel_id: u64,
-    ) -> Option<mpsc::Sender<TunnelEvent>> {
+    ) -> Option<Arc<TunnelShared>> {
         let mut connections = lock(&self.connections);
         connections.get_mut(&node).and_then(|connection| {
             if connection.id == connection_id {
                 connection
                     .tunnels
                     .remove(&tunnel_id)
-                    .map(|entry| entry.events)
+                    .map(|entry| entry.shared)
             } else {
                 None
             }
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn buffered_tunnel_bytes(&self) -> usize {
+        let shared: Vec<Arc<TunnelShared>> = {
+            let connections = lock(&self.connections);
+            connections
+                .values()
+                .flat_map(|connection| {
+                    connection
+                        .tunnels
+                        .values()
+                        .map(|entry| Arc::clone(&entry.shared))
+                })
+                .collect()
+        };
+        shared.iter().map(|shared| shared.buffered_bytes()).sum()
     }
 
     fn remove_pending(&self, node: NodeId, connection_id: u64, command_id: u64) {
@@ -620,11 +804,14 @@ impl NodeHub {
     }
 }
 
-fn fail_tunnels(tunnels: Vec<mpsc::Sender<TunnelEvent>>, message: &str) {
-    for sender in tunnels {
-        let _ = sender.try_send(TunnelEvent::Closed {
-            error: Some(message.to_owned()),
-        });
+fn fail_tunnels(tunnels: Vec<Arc<TunnelShared>>, message: &str) {
+    for shared in tunnels {
+        shared.finish(
+            Some(TunnelEvent::Closed {
+                error: Some(message.to_owned()),
+            }),
+            false,
+        );
     }
 }
 
