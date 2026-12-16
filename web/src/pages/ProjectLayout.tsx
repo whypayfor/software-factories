@@ -1,18 +1,15 @@
 import { Outlet, useNavigate, useParams } from '@tanstack/react-router'
 import { useEffect } from 'react'
-import { AppHeader } from '../components/AppHeader'
+import { AppShell } from '../components/AppShell'
 
 export function ProjectLayout() {
   const params = useParams({ strict: false }) as { slug?: string }
   const slug = params.slug ?? ''
 
   return (
-    <div className="min-h-screen bg-background">
-      <AppHeader slug={slug} />
-      <main className="mx-auto max-w-5xl px-3 py-4 sm:px-4 sm:py-6">
-        <Outlet />
-      </main>
-    </div>
+    <AppShell slug={slug}>
+      <Outlet />
+    </AppShell>
   )
 }
 

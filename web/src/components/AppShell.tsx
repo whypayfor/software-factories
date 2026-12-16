@@ -1,0 +1,254 @@
+import { useQuery } from '@tanstack/react-query'
+import { Link, useNavigate } from '@tanstack/react-router'
+import { useMemo, useState, type ReactNode } from 'react'
+import { listProjects, listSessions } from '../api'
+import { useAuth } from '../auth'
+import { Brand } from './Logo'
+
+interface AppShellProps {
+  slug: string
+  children: ReactNode
+}
+
+export function AppShell({ slug, children }: AppShellProps) {
+  const { apiKey, orgName, signOut } = useAuth()
+  const navigate = useNavigate()
+  const [accountOpen, setAccountOpen] = useState(false)
+
+  const projectsQuery = useQuery({
+    queryKey: ['projects', apiKey],
+    queryFn: () => listProjects(apiKey ?? ''),
+    enabled: apiKey !== null,
+    staleTime: 30_000,
+  })
+
+  const sessionsQuery = useQuery({
+    queryKey: ['sessions', apiKey, slug],
+    queryFn: () => listSessions(apiKey ?? '', slug),
+    enabled: apiKey !== null && slug !== '',
+    refetchInterval: 3000,
+  })
+
+  const projects = projectsQuery.data ?? []
+  const hasCurrent = projects.some((project) => project.slug === slug)
+
+  const sessions = useMemo(() => {
+    const list = sessionsQuery.data ?? []
+    return [...list].sort(
+      (a, b) =>
+        new Date(b.created_at).getTime() - new Date(a.created_at).getTime(),
+    )
+  }, [sessionsQuery.data])
+
+  const inboxCount = sessions.filter(
+    (session) => session.status === 'awaiting_approval',
+  ).length
+  const recentSessions = sessions.slice(0, 8)
+
+  const rowClass =
+    'flex items-center gap-2 rounded-[4px] px-2 py-1.5 text-[12px] text-mut transition-colors hover:bg-panel2 hover:text-fg data-[status=active]:bg-panel2 data-[status=active]:text-fg'
+  const tabClass =
+    'flex flex-1 flex-col items-center justify-center py-2 text-[10px] text-mut data-[status=active]:text-fg data-[status=active]:[box-shadow:inset_0_2px_0_var(--acc)]'
+
+  return (
+    <div className="flex min-h-screen bg-bg text-fg">
+      <aside
+        aria-label="Sidebar"
+        className="sticky top-0 hidden h-screen w-56 shrink-0 flex-col border-r border-line bg-side md:flex"
+      >
+        <div className="px-3 pt-3 pb-2">
+          <Link
+            to="/p/$slug/sessions"
+            params={{ slug }}
+            className="inline-flex outline-none focus-visible:ring-1 focus-visible:ring-acc"
+          >
+            <Brand size={24} />
+          </Link>
+        </div>
+
+        <div className="space-y-2 px-2 pb-2">
+          <select
+            aria-label="Project"
+            value={slug}
+            disabled={projectsQuery.isPending || projects.length === 0}
+            onChange={(event) => {
+              const nextSlug = event.target.value
+              void navigate({
+                to: '/p/$slug/sessions',
+                params: { slug: nextSlug },
+              })
+            }}
+            className="h-7 w-full min-w-0 rounded-[4px] border border-line bg-panel px-2 font-mono text-[10.5px] text-fg outline-none focus-visible:ring-1 focus-visible:ring-acc disabled:opacity-50"
+          >
+            {!hasCurrent && slug ? (
+              <option value={slug}>{slug}</option>
+            ) : null}
+            {projects.map((project) => (
+              <option key={project.id} value={project.slug}>
+                {project.name}
+              </option>
+            ))}
+          </select>
+          <Link
+            to="/p/$slug/sessions"
+            params={{ slug }}
+            className="flex items-center justify-between rounded-[4px] border border-line bg-panel px-2 py-1.5 text-[12px] text-fg transition-colors hover:bg-panel2"
+          >
+            <span>New chat</span>
+            <span className="font-mono text-[11px] text-mut">+</span>
+          </Link>
+        </div>
+
+        <nav
+          aria-label="Sidebar navigation"
+          className="min-h-0 flex-1 overflow-y-auto px-2 pb-2"
+        >
+          <Link
+            to="/p/$slug/inbox"
+            params={{ slug }}
+            className={rowClass}
+          >
+            <span className="min-w-0 flex-1 truncate">Inbox</span>
+            {inboxCount > 0 ? (
+              <span className="rounded-[2px] bg-acc px-1.5 font-mono text-[10px] font-medium text-acc-fg">
+                {inboxCount}
+              </span>
+            ) : null}
+          </Link>
+          <Link
+            to="/p/$slug/goals"
+            params={{ slug }}
+            className={rowClass}
+          >
+            <span className="min-w-0 flex-1 truncate">Goals</span>
+          </Link>
+
+          <div className="label-mono px-2 pt-3 pb-1">Chats</div>
+          {recentSessions.length === 0 ? (
+            <p className="px-2 py-1 text-[11px] text-mut">No chats yet</p>
+          ) : (
+            recentSessions.map((session) => (
+              <Link
+                key={session.id}
+                to="/p/$slug/sessions/$sessionId"
+                params={{ slug, sessionId: session.id }}
+                className={rowClass}
+                  >
+                {session.status === 'awaiting_approval' ? (
+                  <span
+                    aria-label="Waiting on approval"
+                    className="size-1.5 shrink-0 rounded-full bg-warn"
+                  />
+                ) : null}
+                <span className="min-w-0 flex-1 truncate">
+                  {session.title || 'Untitled chat'}
+                </span>
+              </Link>
+            ))
+          )}
+        </nav>
+
+        <div className="space-y-0.5 border-t border-line px-2 py-2">
+          <Link
+            to="/p/$slug/computers"
+            params={{ slug }}
+            className={rowClass}
+          >
+            <span className="min-w-0 flex-1 truncate">Computers</span>
+          </Link>
+          <Link
+            to="/p/$slug/minions"
+            params={{ slug }}
+            className={rowClass}
+          >
+            <span className="min-w-0 flex-1 truncate">Minions</span>
+          </Link>
+          <Link
+            to="/p/$slug/settings"
+            params={{ slug }}
+            className={rowClass}
+          >
+            <span className="min-w-0 flex-1 truncate">Settings</span>
+          </Link>
+        </div>
+
+        <div className="relative border-t border-line px-2 py-2">
+          <button
+            type="button"
+            aria-label="Account menu"
+            aria-expanded={accountOpen}
+            onClick={() => setAccountOpen((open) => !open)}
+            className="flex w-full items-center justify-between rounded-[4px] px-2 py-1.5 text-left text-[12px] text-mut transition-colors hover:bg-panel2 hover:text-fg"
+          >
+            <span className="min-w-0 truncate">{orgName ?? 'Account'}</span>
+            <span className="font-mono text-[10px]">▾</span>
+          </button>
+          {accountOpen ? (
+            <div className="absolute right-2 bottom-full left-2 mb-1 rounded-[4px] border border-line bg-panel p-1">
+              <div className="truncate px-2 py-1 text-[11px] text-mut">
+                {orgName ?? 'Signed in'}
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setAccountOpen(false)
+                  void signOut()
+                }}
+                className="w-full rounded-[3px] px-2 py-1.5 text-left text-[12px] text-fg transition-colors hover:bg-panel2"
+              >
+                Sign out
+              </button>
+            </div>
+          ) : null}
+        </div>
+      </aside>
+
+      <main className="min-w-0 flex-1 pb-16 md:pb-0">
+        <div className="mx-auto w-full max-w-5xl px-3 py-4 sm:px-4 sm:py-6">
+          {children}
+        </div>
+      </main>
+
+      <nav
+        aria-label="Phone navigation"
+        className="fixed inset-x-0 bottom-0 z-30 flex border-t border-line bg-side md:hidden"
+      >
+        <Link
+          to="/p/$slug/sessions"
+          params={{ slug }}
+          className={tabClass}
+        >
+          Chat
+        </Link>
+        <Link
+          to="/p/$slug/inbox"
+          params={{ slug }}
+          className={tabClass}
+        >
+          <span className="inline-flex items-center gap-1">
+            Inbox
+            {inboxCount > 0 ? (
+              <span className="rounded-[2px] bg-acc px-1 font-mono text-[9px] font-medium text-acc-fg">
+                {inboxCount}
+              </span>
+            ) : null}
+          </span>
+        </Link>
+        <Link
+          to="/p/$slug/goals"
+          params={{ slug }}
+          className={tabClass}
+        >
+          Goals
+        </Link>
+        <Link
+          to="/p/$slug/more"
+          params={{ slug }}
+          className={tabClass}
+        >
+          More
+        </Link>
+      </nav>
+    </div>
+  )
+}

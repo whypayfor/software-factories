@@ -5,11 +5,15 @@ import {
   Outlet,
 } from '@tanstack/react-router'
 import { useAuth } from './auth'
+import { ComingSoonPage } from './pages/ComingSoonPage'
 import { ComputersPage } from './pages/ComputersPage'
 import { HomeRedirect } from './pages/HomeRedirect'
+import { InboxPage } from './pages/InboxPage'
+import { MorePage } from './pages/MorePage'
 import { ProjectIndexRedirect, ProjectLayout } from './pages/ProjectLayout'
 import { SessionPage } from './pages/SessionPage'
 import { SessionsPage } from './pages/SessionsPage'
+import { SettingsPage } from './pages/SettingsPage'
 import { SignInPage } from './pages/SignInPage'
 import { TerminalPage } from './pages/TerminalPage'
 
@@ -53,6 +57,46 @@ const sessionRoute = createRoute({
   component: SessionPage,
 })
 
+const inboxRoute = createRoute({
+  getParentRoute: () => projectRoute,
+  path: '/inbox',
+  component: InboxPage,
+})
+
+const goalsRoute = createRoute({
+  getParentRoute: () => projectRoute,
+  path: '/goals',
+  component: () => (
+    <ComingSoonPage
+      title="Goals"
+      description="Shared, outcome-level work with one orchestrator and the agents it starts."
+    />
+  ),
+})
+
+const minionsRoute = createRoute({
+  getParentRoute: () => projectRoute,
+  path: '/minions',
+  component: () => (
+    <ComingSoonPage
+      title="Minions"
+      description="Organisation-level profiles that work runs as, with their own credentials, secrets and computers."
+    />
+  ),
+})
+
+const settingsRoute = createRoute({
+  getParentRoute: () => projectRoute,
+  path: '/settings',
+  component: SettingsPage,
+})
+
+const moreRoute = createRoute({
+  getParentRoute: () => projectRoute,
+  path: '/more',
+  component: MorePage,
+})
+
 const computersRoute = createRoute({
   getParentRoute: () => projectRoute,
   path: '/computers',
@@ -71,6 +115,11 @@ const routeTree = rootRoute.addChildren([
     projectIndexRoute,
     sessionsRoute,
     sessionRoute,
+    inboxRoute,
+    goalsRoute,
+    minionsRoute,
+    settingsRoute,
+    moreRoute,
     computersRoute,
     terminalRoute,
   ]),
