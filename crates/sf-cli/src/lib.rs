@@ -4,4 +4,5 @@
 pub mod client;
 pub mod commands;
 pub mod config;
+pub mod exec;
 pub mod render;

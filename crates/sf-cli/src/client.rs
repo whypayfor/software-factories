@@ -180,6 +180,16 @@ impl Client {
         }
     }
 
+    /// Returns the API base URL without a trailing slash.
+    pub(crate) fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    /// Returns the API key used for authentication.
+    pub(crate) fn api_key(&self) -> &str {
+        &self.api_key
+    }
+
     fn url(&self, path: &str) -> String {
         format!("{}{}", self.base_url, path)
     }

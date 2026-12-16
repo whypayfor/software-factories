@@ -10,6 +10,7 @@ use sf_core::{
     ids::{ApprovalId, ComputerId, SessionId},
     session::{EventBody, SessionStatus, StopReason},
 };
+use tokio::io::AsyncRead;
 
 use crate::{
     client::{
@@ -17,6 +18,7 @@ use crate::{
         SessionResponse, StreamItem,
     },
     config::{Config, ConfigError, write_config},
+    exec::{self, ExecError, TunnelEnd},
     render::Renderer,
 };
 
@@ -38,6 +40,9 @@ pub enum CommandError {
     /// No model was supplied for a run.
     #[error("missing model: pass --model or set SF_MODEL")]
     MissingModel,
+    /// An exec or shell tunnel failed.
+    #[error(transparent)]
+    Exec(#[from] ExecError),
 }
 
 /// Options for `sf run`.
@@ -395,6 +400,45 @@ pub async fn computers_start(
 pub async fn computers_rm(client: &Client, computer: ComputerId) -> Result<(), CommandError> {
     client.delete_computer(computer).await?;
     Ok(())
+}
+
+/// Runs a command in a computer without a terminal and returns its exit code.
+pub async fn computers_exec(
+    client: &Client,
+    computer: ComputerId,
+    argv: &[String],
+    cwd: Option<&str>,
+    stdin: Option<Box<dyn AsyncRead + Unpin + Send>>,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> Result<i32, CommandError> {
+    let end = exec::exec(client, computer, argv, cwd, stdin, out).await?;
+    map_tunnel_end(end, err)
+}
+
+/// Opens an interactive shell in a computer and returns its exit code.
+pub async fn computers_shell(
+    client: &Client,
+    computer: ComputerId,
+    argv: &[String],
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> Result<i32, CommandError> {
+    let end = exec::shell(client, computer, argv, out).await?;
+    map_tunnel_end(end, err)
+}
+
+fn map_tunnel_end(end: TunnelEnd, err: &mut impl Write) -> Result<i32, CommandError> {
+    match end {
+        TunnelEnd::Exit(code) => Ok(code),
+        TunnelEnd::Refused { code, reason } => {
+            writeln!(
+                err,
+                "server refused the connection: {reason} (close code {code})"
+            )?;
+            Ok(2)
+        }
+    }
 }
 
 fn write_json<T: Serialize>(out: &mut impl Write, value: &T) -> Result<(), CommandError> {

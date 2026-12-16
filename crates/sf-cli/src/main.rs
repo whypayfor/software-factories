@@ -191,6 +191,25 @@ enum ComputersCommand {
         /// Computer id
         id: ComputerId,
     },
+    /// Run a command in a computer without a terminal
+    Exec {
+        /// Computer id
+        id: ComputerId,
+        /// Working directory inside the computer
+        #[arg(long)]
+        cwd: Option<String>,
+        /// Command and arguments
+        #[arg(last = true, required = true)]
+        argv: Vec<String>,
+    },
+    /// Open an interactive terminal in a computer
+    Shell {
+        /// Computer id
+        id: ComputerId,
+        /// Command and arguments (defaults to bash -l)
+        #[arg(last = true)]
+        argv: Vec<String>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -386,6 +405,32 @@ async fn run() -> Result<i32, CommandError> {
             ComputersCommand::Rm { id } => {
                 commands::computers_rm(&client, id).await?;
                 Ok(0)
+            }
+            ComputersCommand::Exec { id, cwd, argv } => {
+                let stdin: Option<Box<dyn tokio::io::AsyncRead + Unpin + Send>> =
+                    if std::io::stdin().is_terminal() {
+                        None
+                    } else {
+                        Some(Box::new(tokio::io::stdin()))
+                    };
+                commands::computers_exec(
+                    &client,
+                    id,
+                    &argv,
+                    cwd.as_deref(),
+                    stdin,
+                    &mut stdout,
+                    &mut stderr,
+                )
+                .await
+            }
+            ComputersCommand::Shell { id, argv } => {
+                let argv = if argv.is_empty() {
+                    vec!["bash".to_owned(), "-l".to_owned()]
+                } else {
+                    argv
+                };
+                commands::computers_shell(&client, id, &argv, &mut stdout, &mut stderr).await
             }
         },
     }
