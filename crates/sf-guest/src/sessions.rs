@@ -37,6 +37,17 @@ pub(crate) struct SessionStart {
     pub(crate) cwd: String,
 }
 
+const PROXY_ENV_VARS: [&str; 6] = [
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+];
+const NO_PROXY_ENV_VARS: [&str; 2] = ["NO_PROXY", "no_proxy"];
+const NO_PROXY_VALUE: &str = "127.0.0.1,localhost";
+
 /// Options for creating a [`SessionHost`].
 #[derive(Debug, Clone, Default)]
 pub struct SessionHostOptions {
@@ -46,6 +57,9 @@ pub struct SessionHostOptions {
     /// Address of a local gateway proxy; when set, every session's gateway URL
     /// is rewritten to `http://<address>` before its agent is launched.
     pub gateway_override: Option<String>,
+    /// Address of a local egress proxy; when set, every process the guest
+    /// starts gets proxy environment variables pointing at it.
+    pub egress_proxy: Option<String>,
 }
 
 /// Owns running sessions and their agents, shared by every guest connection.
@@ -55,6 +69,7 @@ pub struct SessionHost {
     /// built-in command for that agent.
     agent_commands: Arc<BTreeMap<String, Vec<String>>>,
     gateway_override: Option<String>,
+    egress_proxy: Option<String>,
 }
 
 struct HostInner {
@@ -160,6 +175,7 @@ impl SessionHost {
         Self::with_options(SessionHostOptions {
             agent_commands,
             gateway_override: None,
+            egress_proxy: None,
         })
     }
 
@@ -172,6 +188,23 @@ impl SessionHost {
             })),
             agent_commands: Arc::new(options.agent_commands),
             gateway_override: options.gateway_override,
+            egress_proxy: options.egress_proxy,
+        }
+    }
+
+    /// Adds the egress proxy environment variables to `env` for names not
+    /// already set in it.
+    pub(crate) fn apply_egress_proxy_env(&self, env: &mut BTreeMap<String, String>) {
+        let Some(address) = &self.egress_proxy else {
+            return;
+        };
+        let url = format!("http://{address}");
+        for name in PROXY_ENV_VARS {
+            env.entry(name.to_string()).or_insert_with(|| url.clone());
+        }
+        for name in NO_PROXY_ENV_VARS {
+            env.entry(name.to_string())
+                .or_insert_with(|| NO_PROXY_VALUE.to_string());
         }
     }
 
@@ -266,6 +299,7 @@ impl SessionHost {
             command.program = program.clone();
             command.args = args.to_vec();
         }
+        self.apply_egress_proxy_env(&mut command.env);
         let connection =
             AcpConnection::spawn(&command, &request.cwd).map_err(|error| error.to_string())?;
         let client = connection.client();

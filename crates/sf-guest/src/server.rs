@@ -258,13 +258,14 @@ async fn handle_request(
         GuestRequest::Exec {
             stream_id,
             argv,
-            env,
+            mut env,
             cwd,
             pty,
         } => {
             if stream_id % 2 != 0 {
                 return send_stream_error(outbox, stream_id, "stream id must be even").await;
             }
+            host.apply_egress_proxy_env(&mut env);
             let is_pty = pty.is_some();
             let secondary = if is_pty { None } else { Some(stream_id + 1) };
             if let Err(message) = streams.reserve(stream_id, secondary) {
@@ -542,9 +543,43 @@ mod tests {
     use tokio::task::JoinHandle;
 
     use super::{ServeError, serve};
-    use crate::sessions::SessionHost;
+    use crate::sessions::{SessionHost, SessionHostOptions};
 
     const TEST_TIMEOUT: Duration = Duration::from_secs(30);
+    const PROXY_ENV_VARS: [&str; 8] = [
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+        "NO_PROXY",
+        "no_proxy",
+    ];
+    const PRINT_PROXY_ENV: &str = r#"printf '%s\n' "${HTTP_PROXY-unset}" "${HTTPS_PROXY-unset}" "${http_proxy-unset}" "${https_proxy-unset}" "${ALL_PROXY-unset}" "${all_proxy-unset}" "${NO_PROXY-unset}" "${no_proxy-unset}""#;
+
+    fn enter_without_proxy_env(test_name: &str) -> bool {
+        if std::env::var_os("SF_TEST_PROXY_ENV_CLEAN").is_some() {
+            return true;
+        }
+        let exe = std::env::current_exe().expect("current test executable");
+        let mut command = std::process::Command::new(exe);
+        command
+            .arg("--exact")
+            .arg(test_name)
+            .env("SF_TEST_PROXY_ENV_CLEAN", "1");
+        for name in PROXY_ENV_VARS {
+            command.env_remove(name);
+        }
+        let output = command.output().expect("run child test process");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "child test {test_name} failed:\n{stdout}\n{stderr}"
+        );
+        false
+    }
 
     type TestNode = NodeSide<DuplexStream>;
     type ServerTask = JoinHandle<Result<(), ServeError>>;
@@ -735,6 +770,112 @@ mod tests {
             assert!(result.stdout_closed);
             assert!(result.stderr_closed);
             assert_eq!(result.code, 3);
+            finish_guest(node, server).await;
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[tokio::test]
+    async fn exec_with_egress_proxy_sets_proxy_environment() {
+        tokio::time::timeout(TEST_TIMEOUT, async {
+            let host = Arc::new(SessionHost::with_options(SessionHostOptions {
+                agent_commands: BTreeMap::new(),
+                gateway_override: None,
+                egress_proxy: Some("127.0.0.1:3128".to_string()),
+            }));
+            let (mut node, server) = start_guest_with_host(host);
+            node.send(&exec_request(2, &["sh", "-c", PRINT_PROXY_ENV]))
+                .await
+                .expect("send exec");
+            let result = wait_for_exit(&mut node, 2).await;
+            assert_eq!(result.code, 0);
+            let expected = [
+                "http://127.0.0.1:3128",
+                "http://127.0.0.1:3128",
+                "http://127.0.0.1:3128",
+                "http://127.0.0.1:3128",
+                "http://127.0.0.1:3128",
+                "http://127.0.0.1:3128",
+                "127.0.0.1,localhost",
+                "127.0.0.1,localhost",
+            ];
+            let expected = expected.join("\n") + "\n";
+            assert_eq!(
+                String::from_utf8(result.stdout).expect("stdout is utf-8"),
+                expected
+            );
+            finish_guest(node, server).await;
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[tokio::test]
+    async fn exec_request_env_overrides_egress_proxy_environment() {
+        tokio::time::timeout(TEST_TIMEOUT, async {
+            let host = Arc::new(SessionHost::with_options(SessionHostOptions {
+                agent_commands: BTreeMap::new(),
+                gateway_override: None,
+                egress_proxy: Some("127.0.0.1:3128".to_string()),
+            }));
+            let (mut node, server) = start_guest_with_host(host);
+            let mut env = BTreeMap::new();
+            env.insert(
+                "HTTP_PROXY".to_string(),
+                "http://request-proxy:9000".to_string(),
+            );
+            env.insert("no_proxy".to_string(), "internal.example".to_string());
+            node.send(&GuestRequest::Exec {
+                stream_id: 2,
+                argv: vec!["sh".into(), "-c".into(), PRINT_PROXY_ENV.into()],
+                env,
+                cwd: None,
+                pty: None,
+            })
+            .await
+            .expect("send exec");
+            let result = wait_for_exit(&mut node, 2).await;
+            assert_eq!(result.code, 0);
+            let expected = [
+                "http://request-proxy:9000",
+                "http://127.0.0.1:3128",
+                "http://127.0.0.1:3128",
+                "http://127.0.0.1:3128",
+                "http://127.0.0.1:3128",
+                "http://127.0.0.1:3128",
+                "127.0.0.1,localhost",
+                "internal.example",
+            ];
+            let expected = expected.join("\n") + "\n";
+            assert_eq!(
+                String::from_utf8(result.stdout).expect("stdout is utf-8"),
+                expected
+            );
+            finish_guest(node, server).await;
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[tokio::test]
+    async fn exec_without_egress_proxy_does_not_add_proxy_environment() {
+        if !enter_without_proxy_env(
+            "server::tests::exec_without_egress_proxy_does_not_add_proxy_environment",
+        ) {
+            return;
+        }
+        tokio::time::timeout(TEST_TIMEOUT, async {
+            let (mut node, server) = start_guest();
+            node.send(&exec_request(2, &["sh", "-c", PRINT_PROXY_ENV]))
+                .await
+                .expect("send exec");
+            let result = wait_for_exit(&mut node, 2).await;
+            assert_eq!(result.code, 0);
+            assert_eq!(
+                String::from_utf8(result.stdout).expect("stdout is utf-8"),
+                "unset\n".repeat(PROXY_ENV_VARS.len())
+            );
             finish_guest(node, server).await;
         })
         .await
