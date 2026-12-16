@@ -27,3 +27,16 @@ pub const GATEWAY_VSOCK_PORT: u32 = 53;
 /// answers as an HTTP forward proxy (`CONNECT` and absolute-form requests)
 /// and applies the computer's `EgressPolicy`.
 pub const EGRESS_VSOCK_PORT: u32 = 54;
+
+/// Which inference API an agent must speak to the gateway. It follows from
+/// the kind of provider behind the session's model: the gateway forwards a
+/// request only to a provider that speaks the same API.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GatewayApi {
+    /// OpenAI Chat Completions, under `<gateway>/openai/v1`.
+    #[default]
+    OpenAiChat,
+    /// Anthropic Messages, under `<gateway>/anthropic`.
+    AnthropicMessages,
+}

@@ -1805,6 +1805,7 @@ mod tests {
                     model: "openai/gpt".to_owned(),
                     gateway_url: "http://gateway".to_owned(),
                     gateway_token: "token".to_owned(),
+                    gateway_api: sf_proto::GatewayApi::default(),
                     cwd: "/workspace".to_owned(),
                 },
             });
@@ -1830,6 +1831,7 @@ mod tests {
                     model: "openai/gpt".to_owned(),
                     gateway_url: "http://gateway".to_owned(),
                     gateway_token: "token".to_owned(),
+                    gateway_api: sf_proto::GatewayApi::default(),
                     cwd: "/workspace".to_owned(),
                 }
             );
@@ -1931,6 +1933,7 @@ mod tests {
                     model: "openai/gpt".to_owned(),
                     gateway_url: "http://gateway".to_owned(),
                     gateway_token: "token".to_owned(),
+                    gateway_api: sf_proto::GatewayApi::default(),
                     cwd: "/workspace".to_owned(),
                 },
             });

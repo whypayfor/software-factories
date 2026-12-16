@@ -317,6 +317,9 @@ pub enum Command {
         gateway_url: String,
         /// Short-lived token scoped to this session.
         gateway_token: String,
+        /// API the agent must use to reach the gateway.
+        #[serde(default)]
+        gateway_api: crate::GatewayApi,
         /// Working directory for the agent.
         cwd: String,
     },
