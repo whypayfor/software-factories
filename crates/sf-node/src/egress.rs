@@ -217,8 +217,27 @@ fn is_public_ipv6(address: Ipv6Addr) -> bool {
     if (segments[0] & 0xffc0) == 0xfe80 {
         return false;
     }
+    if (segments[0] & 0xffc0) == 0xfec0 {
+        return false;
+    }
     if segments[0] == 0x2001 && segments[1] == 0x0db8 {
         return false;
+    }
+    // Addresses that carry an IPv4 address are only as public as that address:
+    // IPv4-compatible (::/96), NAT64 (64:ff9b::/96) and 6to4 (2002::/16).
+    let embedded = if segments[..6] == [0, 0, 0, 0, 0, 0]
+        || (segments[0] == 0x0064 && segments[1] == 0xff9b && segments[2..6] == [0, 0, 0, 0])
+    {
+        Some((segments[6], segments[7]))
+    } else if segments[0] == 0x2002 {
+        Some((segments[1], segments[2]))
+    } else {
+        None
+    };
+    if let Some((high, low)) = embedded {
+        let [a, b] = high.to_be_bytes();
+        let [c, d] = low.to_be_bytes();
+        return is_public_ipv4(Ipv4Addr::new(a, b, c, d));
     }
     true
 }
@@ -916,6 +935,26 @@ mod tests {
         for address in non_public {
             let parsed: IpAddr = address.parse().expect("parse address");
             assert!(!is_public_address(parsed), "{address} should not be public");
+        }
+    }
+
+    #[test]
+    fn public_address_check_follows_ipv4_addresses_embedded_in_ipv6() {
+        for refused in [
+            "::127.0.0.1",
+            "::10.0.0.1",
+            "64:ff9b::a9fe:a9fe",
+            "64:ff9b::c0a8:1",
+            "2002:7f00:1::1",
+            "2002:a00:1::1",
+            "fec0::1",
+        ] {
+            let address: IpAddr = refused.parse().expect("address parses");
+            assert!(!is_public_address(address), "{refused}");
+        }
+        for allowed in ["64:ff9b::808:808", "2002:808:808::1"] {
+            let address: IpAddr = allowed.parse().expect("address parses");
+            assert!(is_public_address(address), "{allowed}");
         }
     }
 
