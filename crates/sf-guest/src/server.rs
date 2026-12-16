@@ -396,6 +396,7 @@ async fn handle_request(
             model,
             gateway_url,
             gateway_token,
+            gateway_api,
             cwd,
         } => {
             let start = SessionStart {
@@ -404,6 +405,7 @@ async fn handle_request(
                 model,
                 gateway_url,
                 gateway_token,
+                gateway_api,
                 cwd,
             };
             match host.start(start, outbox).await {
@@ -1150,6 +1152,7 @@ mod tests {
                 model: "provider/model".into(),
                 gateway_url: "http://127.0.0.1:8080".into(),
                 gateway_token: "token".into(),
+                gateway_api: sf_proto::GatewayApi::default(),
                 cwd: "/tmp".into(),
             })
             .await
@@ -1359,6 +1362,7 @@ mod tests {
                     model: model.into(),
                     gateway_url: "http://127.0.0.1:8080".into(),
                     gateway_token: "secret-gateway-token".into(),
+                    gateway_api: sf_proto::GatewayApi::default(),
                     cwd: "/tmp".into(),
                 })
                 .await
@@ -1976,6 +1980,7 @@ mod tests {
                     model: "test-model".into(),
                     gateway_url: "http://127.0.0.1:8080".into(),
                     gateway_token: "secret-gateway-token".into(),
+                    gateway_api: sf_proto::GatewayApi::default(),
                     cwd: "/tmp".into(),
                 })
                 .await
@@ -2019,6 +2024,7 @@ mod tests {
                     model: "test-model".into(),
                     gateway_url: "http://127.0.0.1:8080".into(),
                     gateway_token: "secret-gateway-token".into(),
+                    gateway_api: sf_proto::GatewayApi::default(),
                     cwd: "/tmp".into(),
                 })
                 .await

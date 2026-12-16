@@ -34,6 +34,8 @@ pub(crate) struct SessionStart {
     pub(crate) model: String,
     pub(crate) gateway_url: String,
     pub(crate) gateway_token: String,
+    #[allow(dead_code)]
+    pub(crate) gateway_api: sf_proto::GatewayApi,
     pub(crate) cwd: String,
 }
 
@@ -1242,6 +1244,7 @@ mod tests {
                 model: "test-model".into(),
                 gateway_url: "http://127.0.0.1:8080".into(),
                 gateway_token: "secret-gateway-token".into(),
+                gateway_api: sf_proto::GatewayApi::default(),
                 cwd: "/tmp".into(),
             })
             .await

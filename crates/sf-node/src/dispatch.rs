@@ -301,6 +301,7 @@ impl Dispatcher {
                 model,
                 gateway_url,
                 gateway_token,
+                gateway_api,
                 cwd,
             } => {
                 let request = GuestRequest::SessionStart {
@@ -309,6 +310,7 @@ impl Dispatcher {
                     model,
                     gateway_url,
                     gateway_token,
+                    gateway_api,
                     cwd,
                 };
                 match self.guests.send_request(computer_id, request).await {
@@ -1020,6 +1022,7 @@ mod tests {
                             model: "openai/gpt".to_owned(),
                             gateway_url: "http://gateway".to_owned(),
                             gateway_token: "token".to_owned(),
+                            gateway_api: sf_proto::GatewayApi::default(),
                             cwd: "/workspace".to_owned(),
                         },
                     )
@@ -1078,6 +1081,7 @@ mod tests {
                         model: "openai/gpt".to_owned(),
                         gateway_url: "http://gateway".to_owned(),
                         gateway_token: "token".to_owned(),
+                        gateway_api: sf_proto::GatewayApi::default(),
                         cwd: "/workspace".to_owned(),
                     },
                     GuestRequest::SessionPrompt {

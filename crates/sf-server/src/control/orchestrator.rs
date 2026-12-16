@@ -506,6 +506,7 @@ impl SessionOrchestrator {
             model: session.model.clone(),
             gateway_url: self.config.gateway_url.clone(),
             gateway_token: token,
+            gateway_api: sf_proto::GatewayApi::default(),
             cwd: self.config.workspace_dir.clone(),
         };
         match self.hub.send_command(node_id, command, START_TIMEOUT).await {
@@ -1560,6 +1561,7 @@ mod tests {
                 model,
                 gateway_url,
                 gateway_token,
+                gateway_api: _,
                 cwd,
             }) = requests.try_recv()
             {
