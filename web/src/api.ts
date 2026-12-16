@@ -3,6 +3,8 @@ import type {
   CreateComputerRequest,
   CreateProviderRequest,
   CreateSessionRequest,
+  FileListResponse,
+  FileUploadResponse,
   InboxResponse,
   LoginRequest,
   LoginResponse,
@@ -287,6 +289,143 @@ export function deleteComputer(
     `/v1/computers/${encodeURIComponent(computerId)}`,
     { method: 'DELETE' },
   )
+}
+
+export function listFiles(
+  apiKey: string,
+  computerId: string,
+  path: string,
+): Promise<FileListResponse> {
+  return request<FileListResponse>(
+    apiKey,
+    `/v1/computers/${encodeURIComponent(computerId)}/files?path=${encodeURIComponent(path)}`,
+  )
+}
+
+export interface FileContentResult {
+  bytes: Uint8Array
+  contentRange: string | null
+  mode: string | null
+}
+
+async function fetchFile(
+  apiKey: string,
+  computerId: string,
+  path: string,
+  range?: string,
+): Promise<Response> {
+  const headers = new Headers({ Authorization: `Bearer ${apiKey}` })
+  if (range) headers.set('Range', range)
+  let response: Response
+  try {
+    response = await fetch(
+      `/v1/computers/${encodeURIComponent(computerId)}/files/content?path=${encodeURIComponent(path)}`,
+      { headers },
+    )
+  } catch (error) {
+    throw new ApiError(
+      0,
+      'network',
+      error instanceof Error ? error.message : 'network request failed',
+    )
+  }
+  if (response.status === 401) {
+    window.dispatchEvent(new Event('sf:unauthorized'))
+  }
+  if (!response.ok) {
+    throw await parseError(response)
+  }
+  return response
+}
+
+export async function fetchFileBytes(
+  apiKey: string,
+  computerId: string,
+  path: string,
+  range?: string,
+): Promise<FileContentResult> {
+  const response = await fetchFile(apiKey, computerId, path, range)
+  const buffer = await response.arrayBuffer()
+  return {
+    bytes: new Uint8Array(buffer),
+    contentRange: response.headers.get('Content-Range'),
+    mode: response.headers.get('x-sf-mode'),
+  }
+}
+
+export async function fetchFileBlob(
+  apiKey: string,
+  computerId: string,
+  path: string,
+): Promise<Blob> {
+  const response = await fetchFile(apiKey, computerId, path)
+  return response.blob()
+}
+
+export function deleteFile(
+  apiKey: string,
+  computerId: string,
+  path: string,
+): Promise<void> {
+  return request<void>(
+    apiKey,
+    `/v1/computers/${encodeURIComponent(computerId)}/files?path=${encodeURIComponent(path)}`,
+    { method: 'DELETE' },
+  )
+}
+
+export function uploadFile(
+  apiKey: string,
+  computerId: string,
+  path: string,
+  file: File,
+  onProgress: (percent: number) => void,
+): Promise<FileUploadResponse> {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest()
+    xhr.open(
+      'PUT',
+      `/v1/computers/${encodeURIComponent(computerId)}/files/content?path=${encodeURIComponent(path)}`,
+    )
+    xhr.setRequestHeader('Authorization', `Bearer ${apiKey}`)
+    xhr.setRequestHeader('Content-Type', 'application/octet-stream')
+    xhr.upload.onprogress = (event) => {
+      if (event.lengthComputable && event.total > 0) {
+        onProgress(Math.min(100, Math.round((event.loaded / event.total) * 100)))
+      }
+    }
+    xhr.onload = () => {
+      if (xhr.status >= 200 && xhr.status < 300) {
+        try {
+          resolve(JSON.parse(xhr.responseText) as FileUploadResponse)
+        } catch {
+          reject(new ApiError(xhr.status, 'error', 'invalid upload response'))
+        }
+        return
+      }
+      if (xhr.status === 401) {
+        window.dispatchEvent(new Event('sf:unauthorized'))
+      }
+      let code = 'error'
+      let message = `request failed with status ${xhr.status}`
+      try {
+        const body = JSON.parse(xhr.responseText) as ErrorEnvelope
+        if (body.error?.code) code = body.error.code
+        if (body.error?.message) message = body.error.message
+      } catch {
+        const text = xhr.responseText.trim()
+        if (text) message = text
+      }
+      reject(new ApiError(xhr.status, code, message))
+    }
+    xhr.onerror = () => {
+      reject(new ApiError(0, 'network', 'network request failed'))
+    }
+    xhr.onabort = () => {
+      reject(new ApiError(0, 'network', 'upload aborted'))
+    }
+    xhr.send(file)
+  })
 }
 
 export function getSetup(apiKey: string): Promise<SetupStatus> {

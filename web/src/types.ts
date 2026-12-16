@@ -125,6 +125,28 @@ export interface CreateComputerRequest {
   egress?: EgressPolicy
 }
 
+export type FileKind = 'file' | 'dir' | 'symlink' | 'other'
+
+export interface FileEntry {
+  name: string
+  kind: FileKind
+  size: number
+  mode: number
+  modified: string
+  target?: string
+}
+
+export interface FileListResponse {
+  path: string
+  entries: FileEntry[]
+  truncated: boolean
+}
+
+export interface FileUploadResponse {
+  size: number
+  sha256: string
+}
+
 export type StopMode = 'pause' | 'suspend' | 'shutdown' | 'kill'
 
 export type Role = 'user' | 'assistant'

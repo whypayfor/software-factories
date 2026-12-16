@@ -1,3 +1,4 @@
+import { readFile } from 'node:fs/promises'
 import { test, expect, type APIRequestContext, type Page } from '@playwright/test'
 import { readStackConfig, skipReason, type StackConfig } from './stack-env'
 
@@ -687,7 +688,10 @@ test.describe('web UI end to end', () => {
     await expect(panel.getByText('+1', { exact: true }).first()).toBeVisible()
     await expect(panel.getByText('−1', { exact: true }).first()).toBeVisible()
     await expect(panel.getByText('+BETA', { exact: true })).toBeVisible()
-    await expect(panel.getByText('Written (no diff available)')).toBeVisible()
+    await expect(
+      panel.getByText('edited', { exact: true }).first(),
+    ).toBeVisible()
+    await expect(panel.getByText('Written (no diff available)')).toHaveCount(1)
 
     const group = page.getByRole('button', { name: /Edited 1 file/ })
     await expect(group).toHaveAttribute('aria-expanded', 'false')
@@ -767,6 +771,141 @@ test.describe('web UI end to end', () => {
     await page.keyboard.press('Enter')
     await expect(rows).toContainText('e2e-42', { timeout: 30_000 })
     await deleteComputer(request, computerId)
+  })
+
+  test('files tab browses, uploads, downloads and deletes files on the chat computer', async ({
+    page,
+    request,
+  }) => {
+    const cfg = stack()
+    await ensureProvider(request)
+    await signInWithApiKey(page)
+    const prompt = 'edit-file: change beta to BETA'
+    await createSessionFromComposer(page, prompt, undefined, true)
+    await expect(
+      page.getByText('The file was edited.', { exact: true }),
+    ).toBeVisible()
+
+    const sessionId = /\/sessions\/([^/]+)$/.exec(page.url())?.[1]
+    expect(sessionId).toBeTruthy()
+    const sessionResponse = await request.get(
+      `${cfg.baseURL}/v1/sessions/${sessionId}`,
+      { headers: authHeaders() },
+    )
+    expect(sessionResponse.status(), await sessionResponse.text()).toBe(200)
+    const session = (await sessionResponse.json()) as {
+      computer_id: string | null
+    }
+    const computerId = session.computer_id
+    if (!computerId) throw new Error('session has no computer')
+    await waitForComputerRunning(request, computerId)
+
+    try {
+      const showPanel = page.getByRole('button', { name: 'Show panel' })
+      if (await showPanel.isVisible()) await showPanel.click()
+      const panel = page.getByRole('complementary', {
+        name: 'Workspace panel',
+      })
+      await expect(panel).toBeVisible()
+      await panel.getByRole('tab', { name: 'Files' }).click()
+
+      await expect(
+        panel.getByText('notes.txt', { exact: true }),
+      ).toBeVisible({ timeout: 30_000 })
+      await panel.getByText('notes.txt', { exact: true }).click()
+      await expect(panel.getByText('BETA', { exact: true })).toBeVisible()
+      await expect(
+        panel.getByRole('button', { name: 'Show changes' }),
+      ).toBeVisible()
+
+      const uploadBytes = Buffer.from('e2e upload bytes\nsecond line\n')
+      await panel.getByLabel('Upload file').setInputFiles({
+        name: 'e2e-upload.txt',
+        mimeType: 'text/plain',
+        buffer: uploadBytes,
+      })
+      await expect(
+        panel.getByText(/Uploaded e2e-upload\.txt · 29 B · sha256 [0-9a-f]{12}…/),
+      ).toBeVisible()
+      await expect(
+        panel.getByText('e2e-upload.txt', { exact: true }),
+      ).toBeVisible()
+      await panel.getByText('e2e-upload.txt', { exact: true }).click()
+      await expect(
+        panel.getByText('e2e upload bytes', { exact: true }),
+      ).toBeVisible()
+
+      const downloadPromise = page.waitForEvent('download')
+      await panel.getByRole('button', { name: 'Download' }).click()
+      const download = await downloadPromise
+      expect(download.suggestedFilename()).toBe('e2e-upload.txt')
+      const downloadPath = await download.path()
+      if (!downloadPath) throw new Error('download has no path')
+      expect(await readFile(downloadPath)).toEqual(uploadBytes)
+
+      await panel
+        .getByRole('button', { name: 'Delete e2e-upload.txt' })
+        .click()
+      const dialog = page.getByRole('dialog')
+      await expect(dialog).toContainText('e2e-upload.txt')
+      await dialog.getByRole('button', { name: 'Delete' }).click()
+      await expect(
+        panel.getByText('e2e-upload.txt', { exact: true }),
+      ).toHaveCount(0)
+    } finally {
+      await deleteComputer(request, computerId)
+    }
+  })
+
+  test('a chat without keep computer shows the computer-gone state in terminal and files', async ({
+    page,
+    request,
+  }) => {
+    await ensureProvider(request)
+    await signInWithApiKey(page)
+    const prompt = 'Say hello without keeping the computer'
+    await createSessionFromComposer(page, prompt)
+    await expect(
+      page
+        .getByRole('main')
+        .getByText('Hello from the fake provider.', { exact: true }),
+    ).toBeVisible()
+    const sessionId = /\/sessions\/([^/]+)$/.exec(page.url())?.[1]
+    expect(sessionId).toBeTruthy()
+
+    try {
+      const showPanel = page.getByRole('button', { name: 'Show panel' })
+      if (await showPanel.isVisible()) await showPanel.click()
+      const panel = page.getByRole('complementary', {
+        name: 'Workspace panel',
+      })
+      await expect(panel).toBeVisible()
+      await panel.getByRole('tab', { name: 'Terminal' }).click()
+      await expect(
+        panel.getByText(
+          "This chat's computer was removed when the chat ended",
+        ),
+      ).toBeVisible({ timeout: 60_000 })
+      await expect(
+        panel.getByText(
+          'Start a new chat with Options → Keep the computer after the run to keep its files and terminal',
+        ),
+      ).toBeVisible()
+
+      await panel.getByRole('tab', { name: 'Files' }).click()
+      await expect(
+        panel.getByText(
+          "This chat's computer was removed when the chat ended",
+        ),
+      ).toBeVisible()
+      await expect(
+        panel.getByText(
+          'Start a new chat with Options → Keep the computer after the run to keep its files and terminal',
+        ),
+      ).toBeVisible()
+    } finally {
+      if (sessionId) await destroySessionComputer(request, sessionId)
+    }
   })
 
   test('cancel stops an active run', async ({ page, request }) => {

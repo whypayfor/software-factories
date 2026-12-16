@@ -142,7 +142,7 @@ describe('buildChangeList', () => {
     expect(files).toEqual([
       {
         path: 'notes.txt',
-        badge: 'written',
+        badge: 'edited',
         additions: 1,
         deletions: 1,
         changes: [

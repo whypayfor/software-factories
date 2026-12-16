@@ -132,6 +132,12 @@ function compareRecords(a: ChangeRecord, b: ChangeRecord): number {
 
 function combinedBadge(records: ChangeRecord[]): ChangeBadge {
   if (records.some((record) => record.badge === 'created')) return 'created'
+  if (
+    records.some((record) => record.badge === 'written') &&
+    records.some((record) => record.badge === 'edited')
+  ) {
+    return 'edited'
+  }
   if (records.some((record) => record.badge === 'written')) return 'written'
   return 'edited'
 }
