@@ -1,6 +1,8 @@
 import type {
   ComputerResponse,
   CreateSessionRequest,
+  LoginRequest,
+  LoginResponse,
   Project,
   PromptResponse,
   SessionResponse,
@@ -41,13 +43,20 @@ async function parseError(response: Response): Promise<ApiError> {
   return new ApiError(response.status, code, message)
 }
 
+interface RequestOptions {
+  notifyUnauthorized?: boolean
+}
+
 async function request<T>(
-  apiKey: string,
+  credential: string | null,
   path: string,
   init: RequestInit = {},
+  options: RequestOptions = {},
 ): Promise<T> {
   const headers = new Headers(init.headers)
-  headers.set('Authorization', `Bearer ${apiKey}`)
+  if (credential !== null) {
+    headers.set('Authorization', `Bearer ${credential}`)
+  }
   if (init.body !== undefined && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json')
   }
@@ -63,7 +72,10 @@ async function request<T>(
     )
   }
 
-  if (response.status === 401) {
+  if (
+    response.status === 401 &&
+    options.notifyUnauthorized !== false
+  ) {
     window.dispatchEvent(new Event('sf:unauthorized'))
   }
   if (!response.ok) {
@@ -73,6 +85,24 @@ async function request<T>(
     return undefined as T
   }
   return (await response.json()) as T
+}
+
+export function login(body: LoginRequest): Promise<LoginResponse> {
+  return request<LoginResponse>(
+    null,
+    '/v1/auth/login',
+    { method: 'POST', body: JSON.stringify(body) },
+    { notifyUnauthorized: false },
+  )
+}
+
+export function logout(token: string): Promise<void> {
+  return request<void>(
+    token,
+    '/v1/auth/logout',
+    { method: 'POST' },
+    { notifyUnauthorized: false },
+  )
 }
 
 export function whoami(apiKey: string): Promise<Whoami> {

@@ -9,6 +9,24 @@ export interface Whoami {
   permissions: string[]
 }
 
+export interface LoginRequest {
+  email: string
+  password: string
+  org?: string
+}
+
+export interface OrgSummary {
+  id: string
+  slug: string
+  name: string
+}
+
+export interface LoginResponse {
+  token: string
+  expires_at: string
+  org: OrgSummary
+}
+
 export interface Project {
   id: string
   slug: string
