@@ -113,7 +113,11 @@ pub async fn run(
     let mut identity = Identity::load(&config.identity_path)?;
     let (updates_tx, mut updates_rx) = mpsc::channel::<GuestUpdate>(OUTGOING_CHANNEL_CAPACITY);
     let guests = Arc::new(GuestConnections::new(Arc::clone(&backend), updates_tx));
-    let dispatcher = Arc::new(Dispatcher::new(Arc::clone(&backend), Arc::clone(&guests)));
+    let dispatcher = Arc::new(Dispatcher::with_capacity(
+        Arc::clone(&backend),
+        Arc::clone(&guests),
+        config.capacity,
+    ));
     let mut backend_events = backend.events();
     let mut events_open = true;
     let mut backoff = INITIAL_BACKOFF;
@@ -140,7 +144,7 @@ pub async fn run(
             agent_version: env!("CARGO_PKG_VERSION").to_owned(),
             auth,
             capabilities: backend.capabilities().clone(),
-            capacity: config.capacity,
+            capacity: dispatcher.capacity(),
             labels: config.labels.clone(),
             computers: Vec::new(),
         };
@@ -439,7 +443,7 @@ async fn run_connection(
             }
             _ = heartbeat.tick() => {
                 let message = NodeMessage::Heartbeat {
-                    capacity: config.capacity,
+                    capacity: dispatcher.capacity(),
                 };
                 if out_tx.send(LinkOutgoing::Message(message)).await.is_err() {
                     break ConnectionEnd::Disconnected;
@@ -925,6 +929,176 @@ mod tests {
             }
         };
         assert_eq!(heartbeat, test_capacity());
+        shutdown.cancel();
+        wait_run_ok(handle).await;
+    }
+
+    #[tokio::test]
+    async fn heartbeat_reports_reduced_capacity_after_create() {
+        let computer_id = ComputerId::new();
+        let (message_tx, mut message_rx) = mpsc::unbounded_channel::<NodeMessage>();
+        let app = test_app(move |mut socket, _index| {
+            let message_tx = message_tx.clone();
+            async move {
+                let _hello = recv_node(&mut socket).await;
+                send_control(
+                    &mut socket,
+                    ControlMessage::Welcome {
+                        node_id: NodeId::new(),
+                        secret: None,
+                        heartbeat_secs: 1,
+                        lease_secs: 120,
+                    },
+                )
+                .await;
+                send_control(
+                    &mut socket,
+                    ControlMessage::Command {
+                        command_id: 1,
+                        command: Command::CreateComputer {
+                            computer_id,
+                            spec: test_spec(),
+                        },
+                    },
+                )
+                .await;
+                forward_node_messages(&mut socket, &message_tx).await;
+            }
+        });
+        let server = serve(app).await;
+        let shutdown = CancellationToken::new();
+        let handle = tokio::spawn(run(
+            test_config(
+                server.url.clone(),
+                temp_identity_path("heartbeat-capacity"),
+                Some("join".to_owned()),
+            ),
+            test_backend(),
+            shutdown.clone(),
+        ));
+
+        let reduced = Capacity {
+            vcpus_total: 4,
+            vcpus_free: 3,
+            memory_mib_total: 8192,
+            memory_mib_free: 7680,
+            disk_gib_total: 100,
+            disk_gib_free: 99,
+        };
+        let mut created = false;
+        let mut heartbeat = None;
+        while !created || heartbeat.is_none() {
+            let message = tokio::time::timeout(Duration::from_secs(5), message_rx.recv())
+                .await
+                .expect("message timeout")
+                .expect("message channel");
+            match message {
+                NodeMessage::CommandResult {
+                    command_id: 1,
+                    result,
+                } => {
+                    assert_eq!(result, CommandOutcome::Ok);
+                    created = true;
+                }
+                NodeMessage::Heartbeat { capacity } if capacity == reduced => {
+                    heartbeat = Some(capacity);
+                }
+                _ => {}
+            }
+        }
+        shutdown.cancel();
+        wait_run_ok(handle).await;
+    }
+
+    #[tokio::test]
+    async fn hello_after_reconnect_reports_reduced_capacity() {
+        let computer_id = ComputerId::new();
+        let (hello_tx, mut hello_rx) = mpsc::unbounded_channel::<NodeMessage>();
+        let app = test_app(move |mut socket, index| {
+            let hello_tx = hello_tx.clone();
+            async move {
+                let hello = recv_node(&mut socket).await;
+                let _ = hello_tx.send(hello);
+                send_control(
+                    &mut socket,
+                    ControlMessage::Welcome {
+                        node_id: NodeId::new(),
+                        secret: None,
+                        heartbeat_secs: 60,
+                        lease_secs: 120,
+                    },
+                )
+                .await;
+                if index == 0 {
+                    send_control(
+                        &mut socket,
+                        ControlMessage::Command {
+                            command_id: 1,
+                            command: Command::CreateComputer {
+                                computer_id,
+                                spec: test_spec(),
+                            },
+                        },
+                    )
+                    .await;
+                    loop {
+                        match socket.recv().await {
+                            Some(Ok(WsMessage::Text(text))) => {
+                                if let Ok(NodeMessage::CommandResult {
+                                    command_id: 1,
+                                    result: CommandOutcome::Ok,
+                                }) = serde_json::from_str::<NodeMessage>(text.as_str())
+                                {
+                                    return;
+                                }
+                            }
+                            Some(Ok(_)) => {}
+                            Some(Err(_)) | None => return,
+                        }
+                    }
+                }
+                keep_alive(&mut socket).await;
+            }
+        });
+        let server = serve(app).await;
+        let shutdown = CancellationToken::new();
+        let handle = tokio::spawn(run(
+            test_config(
+                server.url.clone(),
+                temp_identity_path("hello-capacity"),
+                Some("join".to_owned()),
+            ),
+            test_backend(),
+            shutdown.clone(),
+        ));
+
+        let first = tokio::time::timeout(Duration::from_secs(5), hello_rx.recv())
+            .await
+            .expect("first hello timeout")
+            .expect("hello channel");
+        match first {
+            NodeMessage::Hello { capacity, .. } => assert_eq!(capacity, test_capacity()),
+            other => panic!("expected hello, got {other:?}"),
+        }
+        let second = tokio::time::timeout(Duration::from_secs(6), hello_rx.recv())
+            .await
+            .expect("second hello timeout")
+            .expect("hello channel");
+        match second {
+            NodeMessage::Hello { capacity, .. } => assert_eq!(
+                capacity,
+                Capacity {
+                    vcpus_total: 4,
+                    vcpus_free: 3,
+                    memory_mib_total: 8192,
+                    memory_mib_free: 7680,
+                    disk_gib_total: 100,
+                    disk_gib_free: 99,
+                }
+            ),
+            other => panic!("expected hello, got {other:?}"),
+        }
+
         shutdown.cancel();
         wait_run_ok(handle).await;
     }
