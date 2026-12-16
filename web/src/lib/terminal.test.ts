@@ -7,6 +7,7 @@ import {
   parseServerMessage,
   shouldReturnToSignIn,
   terminalSocketUrl,
+  terminalTheme,
 } from './terminal'
 
 describe('terminalSocketUrl', () => {
@@ -74,6 +75,22 @@ describe('terminal client message encoding', () => {
       cols: 100,
       rows: 30,
     })
+  })
+})
+
+describe('terminal theme', () => {
+  it('follows the mode and uses the accent for the cursor and selection', () => {
+    const dark = terminalTheme(true, '#6c9bd1', '#06121f')
+    const light = terminalTheme(false, '#6c9bd1', '#06121f')
+    expect(dark.background).toBe('#0d0b0a')
+    expect(dark.foreground).toBe('#f3efec')
+    expect(light.background).toBe('#fdfcfb')
+    expect(light.foreground).toBe('#1d1a18')
+    expect(dark.cursor).toBe('#6c9bd1')
+    expect(light.cursor).toBe('#6c9bd1')
+    expect(dark.cursorAccent).toBe('#06121f')
+    expect(dark.selectionBackground).toBe('#6c9bd159')
+    expect(light.green).toBe('#3f7d4a')
   })
 })
 

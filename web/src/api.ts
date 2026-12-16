@@ -1,12 +1,15 @@
 import type {
   ComputerResponse,
+  CreateComputerRequest,
   CreateProviderRequest,
   CreateSessionRequest,
+  InboxResponse,
   LoginRequest,
   LoginResponse,
   Project,
   PromptResponse,
   Provider,
+  SessionEventsResponse,
   SessionResponse,
   SetupStatus,
   StopMode,
@@ -129,6 +132,28 @@ export function listSessions(
   )
 }
 
+export function getInbox(
+  apiKey: string,
+  slug: string,
+): Promise<InboxResponse> {
+  return request<InboxResponse>(
+    apiKey,
+    `/v1/projects/${encodeURIComponent(slug)}/inbox`,
+  )
+}
+
+export function dismissInbox(
+  apiKey: string,
+  sessionId: string,
+  uptoSeq: number,
+): Promise<void> {
+  return request<void>(
+    apiKey,
+    `/v1/sessions/${encodeURIComponent(sessionId)}/inbox/dismiss`,
+    { method: 'POST', body: JSON.stringify({ upto_seq: uptoSeq }) },
+  )
+}
+
 export function getSession(
   apiKey: string,
   sessionId: string,
@@ -194,6 +219,19 @@ export function listComputers(
   )
 }
 
+export function createComputer(
+  apiKey: string,
+  slug: string,
+  body: CreateComputerRequest,
+): Promise<ComputerResponse> {
+  return request<ComputerResponse>(
+    apiKey,
+    `/v1/projects/${encodeURIComponent(slug)}/computers`,
+    { method: 'POST', body: JSON.stringify(body) },
+  )
+}
+
+
 export function getComputer(
   apiKey: string,
   computerId: string,
@@ -203,6 +241,18 @@ export function getComputer(
     `/v1/computers/${encodeURIComponent(computerId)}`,
   )
 }
+
+export function listSessionEvents(
+  apiKey: string,
+  sessionId: string,
+  limit = 1000,
+): Promise<SessionEventsResponse> {
+  return request<SessionEventsResponse>(
+    apiKey,
+    `/v1/sessions/${encodeURIComponent(sessionId)}/events?limit=${limit}`,
+  )
+}
+
 
 export function stopComputer(
   apiKey: string,

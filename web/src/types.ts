@@ -55,6 +55,23 @@ export interface SessionResponse {
   created_at: string
 }
 
+export type InboxKind = 'approval' | 'failed' | 'done'
+
+export interface InboxItem {
+  kind: InboxKind
+  session_id: string
+  title: string
+  summary: string
+  seq: number
+  ts: string
+  approval_id?: string
+}
+
+export interface InboxResponse {
+  blocking: number
+  items: InboxItem[]
+}
+
 export interface CreateSessionRequest {
   model: string
   prompt?: string
@@ -73,6 +90,14 @@ export interface Resources {
   disk_gib: number
 }
 
+export type EgressDefault = 'allow' | 'deny'
+
+export interface EgressPolicy {
+  default: EgressDefault
+  allow_hosts: string[]
+  deny_hosts: string[]
+}
+
 export interface ComputerResponse {
   id: string
   project_id: string
@@ -81,9 +106,23 @@ export interface ComputerResponse {
   reason?: string
   persistent: boolean
   resources: Resources
+  image: string | null
+  image_digest: string | null
+  egress: EgressPolicy
+  ttl_secs: number | null
   node_id: string | null
   created_at: string
   started_at: string | null
+}
+
+export interface CreateComputerRequest {
+  name?: string
+  image?: string
+  resources?: Partial<Resources>
+  persistent?: boolean
+  ttl_secs?: number
+  env?: Record<string, string>
+  egress?: EgressPolicy
 }
 
 export type StopMode = 'pause' | 'suspend' | 'shutdown' | 'kill'
@@ -131,6 +170,11 @@ interface SessionEventBase {
   seq: number
   run_id: string | null
   ts: string
+}
+
+export interface SessionEventsResponse {
+  events: SessionEvent[]
+  last_seq: number
 }
 
 export type SessionEvent = SessionEventBase &

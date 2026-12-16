@@ -180,9 +180,12 @@ function SessionView({ slug, sessionId }: { slug: string; sessionId: string }) {
   const canPrompt = status === 'idle' && !terminal && !active
 
   useEffect(() => {
-    if (!followRef.current) return
+    const fromInbox =
+      typeof window !== 'undefined' && window.location.hash === '#end'
+    if (!followRef.current && !fromInbox) return
     const element = scrollRef.current
     if (!element) return
+    if (fromInbox) followRef.current = true
     element.scrollTop = element.scrollHeight
   }, [chat.entries])
 

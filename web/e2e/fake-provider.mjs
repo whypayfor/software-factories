@@ -142,7 +142,7 @@ function streamText(res, text, delayMs = 0) {
   sendPiece(0)
 }
 
-function streamToolCall(res, name, args) {
+function streamToolCall(res, name, args, callId = 'call_e2e_shell') {
   const id = 'chatcmpl-e2e'
   const created = Math.floor(Date.now() / 1000)
   sseChunk(res, {
@@ -158,7 +158,7 @@ function streamToolCall(res, name, args) {
           tool_calls: [
             {
               index: 0,
-              id: 'call_e2e_shell',
+              id: callId,
               type: 'function',
               function: { name, arguments: JSON.stringify(args) },
             },
@@ -219,6 +219,7 @@ const server = http.createServer((req, res) => {
     const messages = Array.isArray(body.messages) ? body.messages : []
     const prompt = lastUserText(messages)
     const titleRequest = isTitleRequest(messages)
+    const wantsApproval = !titleRequest && prompt.includes('read-env')
     const wantsShell = !titleRequest && prompt.includes('run-shell')
     const wantsSlow = !titleRequest && prompt.includes('slow-response')
     const stream = body.stream !== false
@@ -227,14 +228,27 @@ const server = http.createServer((req, res) => {
       : wantsSlow
         ? 'Slow response from the fake provider. '.repeat(8)
         : 'Hello from the fake provider.'
+    if (!titleRequest) {
+      const replyMatch = /reply:\s*([^\n]+)/.exec(prompt)
+      if (replyMatch && replyMatch[1]) replyText = replyMatch[1].trim()
+    }
     let toolCall = null
-    if (wantsShell && !hasToolResult(messages)) {
+    if (wantsApproval && !hasToolResult(messages)) {
+      toolCall = {
+        name: 'read',
+        args: { path: '.env' },
+        id: 'call_e2e_read_env',
+      }
+    } else if (wantsApproval) {
+      replyText = 'The environment file is ready.'
+    } else if (wantsShell && !hasToolResult(messages)) {
       toolCall = {
         name: pickShellTool(body),
         args: {
           command: shellCommandFor(prompt),
           description: 'Run an end-to-end shell command',
         },
+        id: 'call_e2e_shell',
       }
     } else if (wantsShell) {
       replyText = 'The shell command finished.'
@@ -247,7 +261,7 @@ const server = http.createServer((req, res) => {
             content: null,
             tool_calls: [
               {
-                id: 'call_e2e_shell',
+                id: toolCall.id ?? 'call_e2e_shell',
                 type: 'function',
                 function: {
                   name: toolCall.name,
@@ -283,7 +297,7 @@ const server = http.createServer((req, res) => {
       connection: 'keep-alive',
     })
     if (toolCall) {
-      streamToolCall(res, toolCall.name, toolCall.args)
+      streamToolCall(res, toolCall.name, toolCall.args, toolCall.id)
     } else if (wantsSlow) {
       streamText(res, replyText, 200)
     } else {
