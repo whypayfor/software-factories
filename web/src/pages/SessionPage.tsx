@@ -1,7 +1,15 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link, useParams } from '@tanstack/react-router'
-import { useCallback, useState, type FormEvent } from 'react'
-import ReactMarkdown from 'react-markdown'
+import {
+  useCallback,
+  useEffect,
+  useReducer,
+  useRef,
+  useState,
+  type FormEvent,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type PointerEvent as ReactPointerEvent,
+} from 'react'
 import {
   cancelSession,
   decideApproval,
@@ -9,26 +17,23 @@ import {
   sendPrompt,
 } from '../api'
 import { useAuth } from '../auth'
-import { Badge } from '../components/ui/badge'
-import { Button, buttonVariants } from '../components/ui/button'
-import { Card, CardContent, CardHeader, CardTitle } from '../components/ui/card'
+import { ChatTranscript } from '../components/ChatTranscript'
+import { Dither } from '../components/Dither'
+import { WorkspacePanel } from '../components/WorkspacePanel'
+import { Button } from '../components/ui/button'
 import { Textarea } from '../components/ui/textarea'
 import { useSessionStream } from '../hooks/useSessionStream'
-import {
-  formatDateTime,
-  sessionStatusLabel,
-  sessionStatusVariant,
-  toolStatusVariant,
-} from '../lib/format'
+import { chatReducer, initialChatState } from '../lib/chatTranscript'
+import { sessionStatusLabel } from '../lib/format'
 import { formatCost } from '../lib/money'
-import {
-  applyEvent,
-  initialTranscript,
-  type TranscriptItem,
-  type TranscriptState,
-} from '../lib/transcript'
-import { cn } from '../lib/utils'
 import type { SessionEvent, SessionStatus } from '../types'
+
+const THINKING_STORAGE_KEY = 'sf.chat.showThinking'
+const PANEL_STORAGE_KEY = 'sf.chat.panelOpen'
+const DEFAULT_PANEL_WIDTH = 420
+const MIN_PANEL_WIDTH = 280
+const MAX_PANEL_WIDTH = 720
+const MIN_CONVERSATION_WIDTH = 320
 
 function isActiveStatus(status: SessionStatus | undefined): boolean {
   return (
@@ -40,200 +45,38 @@ function isTerminalStatus(status: SessionStatus | undefined): boolean {
   return status === 'completed' || status === 'cancelled' || status === 'failed'
 }
 
-interface TranscriptItemProps {
-  item: TranscriptItem
-  decidingApproval: string | null
-  decidedApprovals: Record<string, boolean>
-  onDecide: (approvalId: string, allowed: boolean) => void
+function readStoredBoolean(key: string, fallback: boolean): boolean {
+  try {
+    const value = window.localStorage.getItem(key)
+    if (value === 'true') return true
+    if (value === 'false') return false
+  } catch {
+    return fallback
+  }
+  return fallback
 }
 
-function TranscriptItemView({
-  item,
-  decidingApproval,
-  decidedApprovals,
-  onDecide,
-}: TranscriptItemProps) {
-  switch (item.kind) {
-    case 'message': {
-      if (item.channel === 'thought') {
-        return (
-          <details
-            key={item.id}
-            className="rounded-md border bg-muted/30 px-3 py-2 text-sm"
-          >
-            <summary className="cursor-pointer text-xs font-medium text-muted-foreground">
-              Thought{item.streaming ? ' (streaming)' : ''}
-            </summary>
-            <div className="markdown mt-2 text-muted-foreground">
-              <ReactMarkdown>{item.text}</ReactMarkdown>
-            </div>
-          </details>
-        )
-      }
-      if (item.role === 'user') {
-        return (
-          <div
-            key={item.id}
-            className="rounded-lg border bg-muted/50 p-3 text-sm"
-          >
-            <div className="mb-1 text-xs font-medium text-muted-foreground">
-              You
-            </div>
-            <div className="whitespace-pre-wrap break-words">{item.text}</div>
-          </div>
-        )
-      }
-      return (
-        <div key={item.id} className="rounded-lg border bg-card p-3 text-sm">
-          <div className="mb-1 text-xs font-medium text-muted-foreground">
-            Assistant{item.streaming ? ' · streaming' : ''}
-          </div>
-          <div className="markdown">
-            <ReactMarkdown>{item.text}</ReactMarkdown>
-          </div>
-        </div>
-      )
-    }
-    case 'tool_call':
-      return (
-        <Card key={item.id}>
-          <CardHeader className="p-3 pb-2">
-            <div className="flex flex-wrap items-center gap-2">
-              <Badge variant="outline">{item.toolKind}</Badge>
-              <span
-                className="min-w-0 flex-1 truncate text-sm font-medium"
-                title={item.title}
-              >
-                {item.title}
-              </span>
-              <Badge variant={toolStatusVariant(item.status)}>
-                {item.status.replace(/_/g, ' ')}
-              </Badge>
-            </div>
-          </CardHeader>
-          {item.output || item.outputBlob ? (
-            <CardContent className="p-3 pt-0">
-              {item.output ? (
-                <pre className="max-h-64 overflow-auto rounded bg-muted p-2 text-xs whitespace-pre-wrap break-words">
-                  {item.output}
-                </pre>
-              ) : null}
-              {item.outputBlob ? (
-                <p className="mt-1 text-xs text-muted-foreground">
-                  Full output: {item.outputBlob}
-                </p>
-              ) : null}
-            </CardContent>
-          ) : null}
-        </Card>
-      )
-    case 'plan':
-      return (
-        <Card key={item.id}>
-          <CardHeader className="p-3 pb-2">
-            <CardTitle className="text-sm">Plan</CardTitle>
-          </CardHeader>
-          <CardContent className="p-3 pt-0">
-            <ul className="space-y-1 text-sm">
-              {item.entries.map((entry, index) => (
-                <li key={`${item.id}-${index}`} className="flex items-start gap-2">
-                  <Badge
-                    variant={
-                      entry.status === 'completed'
-                        ? 'success'
-                        : entry.status === 'in_progress'
-                          ? 'warning'
-                          : 'outline'
-                    }
-                  >
-                    {entry.status.replace(/_/g, ' ')}
-                  </Badge>
-                  <span
-                    className={cn(
-                      entry.status === 'completed' &&
-                        'text-muted-foreground line-through',
-                    )}
-                  >
-                    {entry.content}
-                  </span>
-                </li>
-              ))}
-            </ul>
-          </CardContent>
-        </Card>
-      )
-    case 'notice':
-      return (
-        <div
-          key={item.id}
-          className={cn(
-            'rounded-md border px-3 py-2 text-sm',
-            item.tone === 'error' &&
-              'border-destructive/30 bg-destructive/10 text-destructive',
-            item.tone === 'warning' &&
-              'border-warn/30 bg-warn/10 text-warn',
-            item.tone === 'info' && 'bg-muted/50 text-muted-foreground',
-          )}
-        >
-          {item.text}
-        </div>
-      )
-    case 'usage':
-      return (
-        <p key={item.id} className="text-xs text-muted-foreground">
-          Model <span className="font-medium text-foreground">{item.model}</span>{' '}
-          · {item.usage.input_tokens} in ({item.usage.cached_input_tokens}{' '}
-          cached) / {item.usage.output_tokens} out ·{' '}
-          {formatCost(item.usage.cost_micros)}
-        </p>
-      )
-    case 'approval': {
-      const decided = decidedApprovals[item.approvalId]
-      return (
-        <Card
-          key={item.id}
-          className={cn(
-            item.resolved === null && 'border-warn/40',
-          )}
-        >
-          <CardContent className="space-y-2 p-3">
-            <p className="text-sm font-medium">{item.summary}</p>
-            <p className="text-xs text-muted-foreground">
-              Approval {item.approvalId}
-            </p>
-            {item.resolved ? (
-              <p className="text-xs text-muted-foreground">
-                {item.resolved.allowed ? 'Allowed' : 'Denied'} by{' '}
-                {item.resolved.decidedBy.id}
-              </p>
-            ) : decided !== undefined ? (
-              <p className="text-xs text-muted-foreground">
-                {decided ? 'Approved' : 'Denied'} (waiting for the agent)
-              </p>
-            ) : (
-              <div className="flex flex-wrap gap-2">
-                <Button
-                  size="sm"
-                  disabled={decidingApproval === item.approvalId}
-                  onClick={() => onDecide(item.approvalId, true)}
-                >
-                  Approve
-                </Button>
-                <Button
-                  size="sm"
-                  variant="destructive"
-                  disabled={decidingApproval === item.approvalId}
-                  onClick={() => onDecide(item.approvalId, false)}
-                >
-                  Deny
-                </Button>
-              </div>
-            )}
-          </CardContent>
-        </Card>
-      )
-    }
+function writeStoredBoolean(key: string, value: boolean): void {
+  try {
+    window.localStorage.setItem(key, value ? 'true' : 'false')
+  } catch {
+    return
   }
+}
+
+function defaultPanelOpen(): boolean {
+  return typeof window === 'undefined' ? true : window.innerWidth >= 1024
+}
+
+function readPanelOpen(): boolean {
+  try {
+    const value = window.localStorage.getItem(PANEL_STORAGE_KEY)
+    if (value === 'true') return true
+    if (value === 'false') return false
+  } catch {
+    return defaultPanelOpen()
+  }
+  return defaultPanelOpen()
 }
 
 export function SessionPage() {
@@ -250,13 +93,26 @@ function SessionView({ slug, sessionId }: { slug: string; sessionId: string }) {
   const { apiKey } = useAuth()
   const queryClient = useQueryClient()
 
-  const [transcript, setTranscript] = useState<TranscriptState>(initialTranscript)
+  const [chat, dispatch] = useReducer(chatReducer, null, () =>
+    initialChatState(readStoredBoolean(THINKING_STORAGE_KEY, false)),
+  )
   const [promptText, setPromptText] = useState('')
   const [actionError, setActionError] = useState<string | null>(null)
   const [decidingApproval, setDecidingApproval] = useState<string | null>(null)
   const [decidedApprovals, setDecidedApprovals] = useState<
     Record<string, boolean>
   >({})
+  const [panelOpen, setPanelOpen] = useState(readPanelOpen)
+  const [panelWidth, setPanelWidth] = useState(DEFAULT_PANEL_WIDTH)
+  const scrollRef = useRef<HTMLDivElement | null>(null)
+  const layoutRef = useRef<HTMLDivElement | null>(null)
+  const followRef = useRef(true)
+  const resizeRef = useRef<{
+    pointerId: number
+    right: number
+    max: number
+  } | null>(null)
+  const [atBottom, setAtBottom] = useState(true)
 
   const sessionQuery = useQuery({
     queryKey: ['session', apiKey, sessionId],
@@ -267,7 +123,7 @@ function SessionView({ slug, sessionId }: { slug: string; sessionId: string }) {
 
   const handleEvent = useCallback(
     (event: SessionEvent) => {
-      setTranscript((state) => applyEvent(state, event))
+      dispatch({ type: 'event', event })
       if (
         event.type === 'session.ended' ||
         event.type === 'run.completed' ||
@@ -318,16 +174,101 @@ function SessionView({ slug, sessionId }: { slug: string; sessionId: string }) {
   })
 
   const session = sessionQuery.data
-  const status = transcript.status ?? session?.status
+  const status = chat.transcript.status ?? session?.status
   const active = isActiveStatus(status)
   const terminal = isTerminalStatus(status)
   const canPrompt = status === 'idle' && !terminal && !active
 
+  useEffect(() => {
+    if (!followRef.current) return
+    const element = scrollRef.current
+    if (!element) return
+    element.scrollTop = element.scrollHeight
+  }, [chat.entries])
+
+  function handleScroll() {
+    const element = scrollRef.current
+    if (!element) return
+    const nearBottom =
+      element.scrollHeight - element.scrollTop - element.clientHeight < 32
+    followRef.current = nearBottom
+    setAtBottom(nearBottom)
+  }
+
+  function jumpToLatest() {
+    const element = scrollRef.current
+    if (!element) return
+    followRef.current = true
+    setAtBottom(true)
+    element.scrollTop = element.scrollHeight
+  }
+
+  function toggleThinking() {
+    const next = !chat.showThinking
+    dispatch({ type: 'set-thinking', show: next })
+    writeStoredBoolean(THINKING_STORAGE_KEY, next)
+  }
+
+  function setPanelOpenState(open: boolean) {
+    setPanelOpen(open)
+    writeStoredBoolean(PANEL_STORAGE_KEY, open)
+  }
+
+  function submitPrompt() {
+    const text = promptText.trim()
+    if (!text || !canPrompt) return
+    promptMutation.mutate(text)
+  }
+
   function handlePromptSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    const text = promptText.trim()
-    if (!text) return
-    promptMutation.mutate(text)
+    submitPrompt()
+  }
+
+  function handlePromptKeyDown(event: ReactKeyboardEvent<HTMLTextAreaElement>) {
+    if (
+      event.key === 'Enter' &&
+      !event.shiftKey &&
+      !event.nativeEvent.isComposing
+    ) {
+      event.preventDefault()
+      submitPrompt()
+    }
+  }
+
+  function handleResizePointerDown(event: ReactPointerEvent<HTMLDivElement>) {
+    if (window.innerWidth < 1024) return
+    const rect = layoutRef.current?.getBoundingClientRect()
+    if (!rect) return
+    event.preventDefault()
+    event.currentTarget.setPointerCapture(event.pointerId)
+    const max = Math.max(
+      MIN_PANEL_WIDTH,
+      Math.min(MAX_PANEL_WIDTH, rect.width - MIN_CONVERSATION_WIDTH),
+    )
+    resizeRef.current = {
+      pointerId: event.pointerId,
+      right: rect.right,
+      max,
+    }
+  }
+
+  function handleResizePointerMove(event: ReactPointerEvent<HTMLDivElement>) {
+    const resize = resizeRef.current
+    if (!resize || resize.pointerId !== event.pointerId) return
+    const next = resize.right - event.clientX
+    setPanelWidth(
+      Math.max(MIN_PANEL_WIDTH, Math.min(resize.max, next)),
+    )
+  }
+
+  function handleResizePointerUp(event: ReactPointerEvent<HTMLDivElement>) {
+    const resize = resizeRef.current
+    if (!resize || resize.pointerId !== event.pointerId) return
+    resizeRef.current = null
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+      event.currentTarget.releasePointerCapture(event.pointerId)
+    }
   }
 
   async function handleDecide(approvalId: string, allowed: boolean) {
@@ -349,138 +290,210 @@ function SessionView({ slug, sessionId }: { slug: string; sessionId: string }) {
     }
   }
 
+  const promptPlaceholder = active
+    ? 'The agent is working...'
+    : terminal
+      ? 'Chat ended'
+      : 'Message the agent...'
+
   return (
-    <div className="space-y-4">
-      <div className="flex flex-wrap items-start gap-2">
-        <div className="min-w-0 flex-1">
-          <div className="flex flex-wrap items-center gap-2">
+    <div className="flex h-[calc(100dvh-4rem)] min-h-0 w-full flex-col overflow-hidden bg-bg text-fg md:h-dvh">
+      <header className="flex flex-none flex-wrap items-center gap-x-3 gap-y-2 border-b border-line px-4 py-2.5 sm:px-5">
+        <div className="min-w-0 flex-1 basis-full sm:basis-0">
+          <div className="flex min-w-0 items-center gap-2">
             <Link
               to="/p/$slug/chats"
               params={{ slug }}
-              className="text-xs text-muted-foreground underline-offset-2 hover:underline"
+              className="shrink-0 text-[11px] text-mut underline-offset-2 hover:text-fg hover:underline"
             >
               Chats
             </Link>
+            <h1 className="min-w-0 truncate text-[15px] font-medium tracking-[-0.03em]">
+              {session?.title || 'Chat'}
+            </h1>
           </div>
-          <h1 className="mt-1 break-words text-lg font-semibold">
-            {session?.title || 'Chat'}
-          </h1>
-          <p className="mt-1 break-all font-mono text-xs text-muted-foreground">
-            {sessionId}
-          </p>
+          <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[10.5px] text-mut">
+            {status ? (
+              <span className="inline-flex items-center gap-1.5">
+                {active ? (
+                  <Dither
+                    kind="dot"
+                    value={0.85}
+                    className="size-2.5 shrink-0 animate-pulse rounded-full"
+                  />
+                ) : null}
+                {sessionStatusLabel(status)}
+              </span>
+            ) : null}
+            {session?.model ? (
+              <span className="break-all">{session.model}</span>
+            ) : null}
+            <span>{formatCost(chat.transcript.totalCostMicros)}</span>
+            {stream.error ? (
+              <span className="text-warn">Reconnecting: {stream.error}</span>
+            ) : stream.connected ? (
+              <span>Live</span>
+            ) : null}
+          </div>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          {session?.computer_id ? (
-            <Link
-              to="/p/$slug/computers/$computerId/terminal"
-              params={{ slug, computerId: session.computer_id }}
-              className={cn(buttonVariants({ variant: 'outline', size: 'sm' }))}
+          <Button
+            size="sm"
+            variant="outline"
+            aria-pressed={chat.showThinking}
+            onClick={toggleThinking}
+          >
+            {chat.showThinking ? 'Hide thinking' : 'Show thinking'}
+          </Button>
+          <Button
+            size="sm"
+            variant="outline"
+            aria-expanded={panelOpen}
+            aria-controls="workspace-panel"
+            onClick={() => setPanelOpenState(!panelOpen)}
+          >
+            {panelOpen ? 'Hide panel' : 'Show panel'}
+          </Button>
+          {active ? (
+            <Button
+              size="sm"
+              variant="destructive"
+              disabled={cancelMutation.isPending}
+              onClick={() => cancelMutation.mutate()}
             >
-              Terminal
-            </Link>
-          ) : null}
-          {status ? (
-            <Badge variant={sessionStatusVariant(status)}>
-              {sessionStatusLabel(status)}
-            </Badge>
-          ) : null}
-          <Badge variant="outline">{formatCost(transcript.totalCostMicros)}</Badge>
-        </div>
-      </div>
-
-      {session ? (
-        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
-          <span className="break-all">{session.model}</span>
-          <span>{session.agent}</span>
-          <span>Created {formatDateTime(session.created_at)}</span>
-          {stream.error ? (
-            <span className="text-warn">
-              Reconnecting: {stream.error}
-            </span>
-          ) : stream.connected ? (
-            <span>Live</span>
+              {cancelMutation.isPending ? 'Cancelling...' : 'Cancel'}
+            </Button>
           ) : null}
         </div>
-      ) : null}
+      </header>
 
       {sessionQuery.isError ? (
-        <p className="text-sm text-destructive" role="alert">
+        <p
+          className="flex-none border-b border-line px-4 py-2 text-[12px] text-bad"
+          role="alert"
+        >
           {sessionQuery.error instanceof Error
             ? sessionQuery.error.message
             : 'failed to load chat'}
         </p>
       ) : null}
 
-      <section className="space-y-3">
-        {transcript.items.length === 0 ? (
-          <p className="text-sm text-muted-foreground">No events yet.</p>
-        ) : (
-          transcript.items.map((item) => (
-            <TranscriptItemView
-              key={item.id}
-              item={item}
-              decidingApproval={decidingApproval}
-              decidedApprovals={decidedApprovals}
-              onDecide={(approvalId, allowed) => {
-                void handleDecide(approvalId, allowed)
-              }}
-            />
-          ))
-        )}
-      </section>
-
-      <form
-        onSubmit={handlePromptSubmit}
-        className="sticky bottom-16 space-y-2 rounded-[6px] border border-line bg-bg/95 p-3 backdrop-blur md:bottom-0"
-      >
-        <Textarea
-          value={promptText}
-          onChange={(event) => setPromptText(event.target.value)}
-          disabled={!canPrompt || promptMutation.isPending}
-          rows={2}
-          placeholder={
-            active
-              ? 'The agent is working...'
-              : terminal
-                ? 'Chat ended'
-                : 'Send a prompt...'
-          }
-          aria-label="Prompt"
-        />
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="min-w-0 text-xs text-muted-foreground">
-            {actionError ? (
-              <span className="text-destructive" role="alert">
-                {actionError}
-              </span>
-            ) : active ? (
-              'A run is active.'
-            ) : terminal ? (
-              'This chat has ended.'
-            ) : (
-              'Send a prompt to start a run.'
-            )}
+      <div ref={layoutRef} className="flex min-h-0 flex-1">
+        <section
+          aria-label="Conversation"
+          className="flex min-w-0 flex-1 flex-col"
+        >
+          <div className="relative flex min-h-0 flex-1 flex-col">
+            <div
+              ref={scrollRef}
+              onScroll={handleScroll}
+              className="min-h-0 flex-1 overflow-y-auto"
+            >
+              <div className="mx-auto w-full max-w-[720px] px-4 py-5 sm:px-6">
+                <ChatTranscript
+                  entries={chat.entries}
+                  expandedGroups={chat.expandedGroups}
+                  expandedCalls={chat.expandedCalls}
+                  decidingApproval={decidingApproval}
+                  decidedApprovals={decidedApprovals}
+                  onToggleGroup={(id) =>
+                    dispatch({ type: 'toggle-group', id })
+                  }
+                  onToggleCall={(id) => dispatch({ type: 'toggle-call', id })}
+                  onDecide={(approvalId, allowed) => {
+                    void handleDecide(approvalId, allowed)
+                  }}
+                />
+              </div>
+            </div>
+            {!atBottom && chat.entries.length > 0 ? (
+              <div className="pointer-events-none absolute inset-x-0 bottom-3 flex justify-center px-4">
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className="pointer-events-auto bg-bg"
+                  onClick={jumpToLatest}
+                >
+                  Jump to latest
+                </Button>
+              </div>
+            ) : null}
           </div>
-          {active ? (
-            <Button
-              variant="destructive"
-              size="sm"
-              disabled={cancelMutation.isPending}
-              onClick={() => cancelMutation.mutate()}
-            >
-              {cancelMutation.isPending ? 'Cancelling...' : 'Cancel'}
-            </Button>
-          ) : (
-            <Button
-              type="submit"
-              size="sm"
-              disabled={!canPrompt || !promptText.trim() || promptMutation.isPending}
-            >
-              {promptMutation.isPending ? 'Sending...' : 'Send'}
-            </Button>
-          )}
-        </div>
-      </form>
+
+          <form
+            onSubmit={handlePromptSubmit}
+            className="flex-none border-t border-line bg-bg px-4 py-3 sm:px-6"
+          >
+            <div className="mx-auto w-full max-w-[720px] space-y-2">
+              <Textarea
+                value={promptText}
+                onChange={(event) => setPromptText(event.target.value)}
+                onKeyDown={handlePromptKeyDown}
+                disabled={!canPrompt || promptMutation.isPending}
+                rows={2}
+                placeholder={promptPlaceholder}
+                aria-label="Prompt"
+                className="min-h-[60px] resize-none bg-panel"
+              />
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="min-w-0 text-[11px] text-mut">
+                  {actionError ? (
+                    <span className="text-bad" role="alert">
+                      {actionError}
+                    </span>
+                  ) : active ? (
+                    'The agent is working. Cancel it or wait for it to finish.'
+                  ) : terminal ? (
+                    'This chat has ended.'
+                  ) : (
+                    'Enter sends · Shift+Enter adds a new line'
+                  )}
+                </div>
+                {active ? (
+                  <Button
+                    variant="destructive"
+                    size="sm"
+                    disabled={cancelMutation.isPending}
+                    onClick={() => cancelMutation.mutate()}
+                  >
+                    {cancelMutation.isPending ? 'Cancelling...' : 'Cancel'}
+                  </Button>
+                ) : (
+                  <Button
+                    type="submit"
+                    size="sm"
+                    disabled={
+                      !canPrompt || !promptText.trim() || promptMutation.isPending
+                    }
+                  >
+                    {promptMutation.isPending ? 'Sending...' : 'Send'}
+                  </Button>
+                )}
+              </div>
+            </div>
+          </form>
+        </section>
+
+        {panelOpen ? (
+          <>
+            <div
+              role="separator"
+              aria-orientation="vertical"
+              aria-label="Resize workspace panel"
+              onPointerDown={handleResizePointerDown}
+              onPointerMove={handleResizePointerMove}
+              onPointerUp={handleResizePointerUp}
+              onPointerCancel={handleResizePointerUp}
+              className="hidden w-1 shrink-0 cursor-col-resize touch-none bg-transparent transition-colors hover:bg-line lg:block"
+            />
+            <WorkspacePanel
+              width={panelWidth}
+              computerId={session?.computer_id ?? null}
+              onClose={() => setPanelOpenState(false)}
+            />
+          </>
+        ) : null}
+      </div>
     </div>
   )
 }

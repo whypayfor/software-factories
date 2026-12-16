@@ -1,5 +1,5 @@
 import { useQuery } from '@tanstack/react-query'
-import { Link, useNavigate } from '@tanstack/react-router'
+import { Link, useNavigate, useRouterState } from '@tanstack/react-router'
 import { useMemo, useState, type ReactNode } from 'react'
 import { listProjects, listSessions } from '../api'
 import { useAuth } from '../auth'
@@ -13,6 +13,10 @@ interface AppShellProps {
 export function AppShell({ slug, children }: AppShellProps) {
   const { apiKey, orgName, signOut } = useAuth()
   const navigate = useNavigate()
+  const pathname = useRouterState({
+    select: (state) => state.location.pathname,
+  })
+  const isChatPage = /^\/p\/[^/]+\/sessions\/[^/]+$/.test(pathname)
   const [accountOpen, setAccountOpen] = useState(false)
 
   const projectsQuery = useQuery({
@@ -211,9 +215,13 @@ export function AppShell({ slug, children }: AppShellProps) {
       </aside>
 
       <main className="min-w-0 flex-1 pb-16 md:pb-0">
-        <div className="mx-auto w-full max-w-5xl px-3 py-4 sm:px-4 sm:py-6">
-          {children}
-        </div>
+        {isChatPage ? (
+          children
+        ) : (
+          <div className="mx-auto w-full max-w-5xl px-3 py-4 sm:px-4 sm:py-6">
+            {children}
+          </div>
+        )}
       </main>
 
       <nav

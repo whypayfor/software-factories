@@ -96,11 +96,30 @@ function usageChunk() {
   }
 }
 
-function streamText(res, text) {
+function streamText(res, text, delayMs = 0) {
   const id = 'chatcmpl-e2e'
   const created = Math.floor(Date.now() / 1000)
   const pieces = text.match(/.{1,12}/gs) ?? [text]
-  pieces.forEach((piece, index) => {
+  let timer = null
+  res.on('close', () => {
+    if (timer !== null) clearTimeout(timer)
+  })
+  const sendPiece = (index) => {
+    if (res.destroyed || res.writableEnded) return
+    if (index >= pieces.length) {
+      sseChunk(res, {
+        id,
+        object: 'chat.completion.chunk',
+        created,
+        model: 'fake-model',
+        choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
+      })
+      sseChunk(res, usageChunk())
+      res.write('data: [DONE]\n\n')
+      res.end()
+      return
+    }
+    const piece = pieces[index]
     sseChunk(res, {
       id,
       object: 'chat.completion.chunk',
@@ -114,17 +133,13 @@ function streamText(res, text) {
         },
       ],
     })
-  })
-  sseChunk(res, {
-    id,
-    object: 'chat.completion.chunk',
-    created,
-    model: 'fake-model',
-    choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
-  })
-  sseChunk(res, usageChunk())
-  res.write('data: [DONE]\n\n')
-  res.end()
+    if (delayMs > 0) {
+      timer = setTimeout(() => sendPiece(index + 1), delayMs)
+    } else {
+      sendPiece(index + 1)
+    }
+  }
+  sendPiece(0)
 }
 
 function streamToolCall(res, name, args) {
@@ -205,10 +220,13 @@ const server = http.createServer((req, res) => {
     const prompt = lastUserText(messages)
     const titleRequest = isTitleRequest(messages)
     const wantsShell = !titleRequest && prompt.includes('run-shell')
+    const wantsSlow = !titleRequest && prompt.includes('slow-response')
     const stream = body.stream !== false
     let replyText = titleRequest
       ? 'E2E test session'
-      : 'Hello from the fake provider.'
+      : wantsSlow
+        ? 'Slow response from the fake provider. '.repeat(8)
+        : 'Hello from the fake provider.'
     let toolCall = null
     if (wantsShell && !hasToolResult(messages)) {
       toolCall = {
@@ -266,6 +284,8 @@ const server = http.createServer((req, res) => {
     })
     if (toolCall) {
       streamToolCall(res, toolCall.name, toolCall.args)
+    } else if (wantsSlow) {
+      streamText(res, replyText, 200)
     } else {
       streamText(res, replyText)
     }
