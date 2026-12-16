@@ -17,6 +17,9 @@ path = "src/lib.rs"
 name = "sf"
 path = "src/main.rs"
 
+[features]
+embed-web = ["sf-server/embed-web"]
+
 [lints]
 workspace = true
 

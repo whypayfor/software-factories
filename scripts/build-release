@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# Builds the release binaries with the web UI embedded:
+#   target/release/sf
+#   target/release/sf-node
+# Run inside `nix develop` (needs pnpm, node and cargo).
+set -euo pipefail
+
+root="$(cd "$(dirname "$0")/.." && pwd)"
+
+echo "building web UI"
+(
+  cd "$root/web"
+  pnpm install --frozen-lockfile
+  pnpm build
+)
+
+echo "building release binaries"
+cargo build --release --manifest-path "$root/Cargo.toml" \
+  -p sf-cli --features embed-web -p sf-node
+
+echo "binaries:"
+echo "  $root/target/release/sf"
+echo "  $root/target/release/sf-node"
