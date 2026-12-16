@@ -6,7 +6,7 @@ use futures::StreamExt;
 use serde::Serialize;
 use sf_core::{
     authz::Principal,
-    compute::StopMode,
+    compute::{EgressDefault, StopMode},
     ids::{ApprovalId, ComputerId, SessionId},
     session::{EventBody, SessionStatus, StopReason},
 };
@@ -478,6 +478,28 @@ fn print_computer(computer: &ComputerResponse, out: &mut impl Write) -> Result<(
         "resources: {} vcpus, {} MiB memory, {} GiB disk",
         computer.resources.vcpus, computer.resources.memory_mib, computer.resources.disk_gib
     )?;
+    writeln!(out, "image: {}", computer.image.as_deref().unwrap_or("-"))?;
+    if let Some(digest) = &computer.image_digest {
+        writeln!(out, "image digest: {digest}")?;
+    }
+    let egress_default = match computer.egress.default {
+        EgressDefault::Allow => "allow",
+        EgressDefault::Deny => "deny",
+    };
+    writeln!(out, "egress default: {egress_default}")?;
+    if !computer.egress.allow_hosts.is_empty() {
+        writeln!(
+            out,
+            "allow hosts: {}",
+            computer.egress.allow_hosts.join(", ")
+        )?;
+    }
+    if !computer.egress.deny_hosts.is_empty() {
+        writeln!(out, "deny hosts: {}", computer.egress.deny_hosts.join(", "))?;
+    }
+    if let Some(ttl_secs) = computer.ttl_secs {
+        writeln!(out, "ttl: {ttl_secs}s")?;
+    }
     writeln!(
         out,
         "node: {}",
@@ -523,7 +545,7 @@ mod tests {
     use serde::Serialize;
     use serde_json::{Value, json};
     use sf_core::{
-        compute::StopMode,
+        compute::{EgressDefault, EgressPolicy, StopMode},
         ids::{ApprovalId, ComputerId, OrgId, ProjectId, RunId, SessionId, UserId},
         session::{
             Channel, EventBody, PlanEntry, Role, SessionEvent, StopReason, TokenUsage, ToolKind,
@@ -676,6 +698,10 @@ mod tests {
             "state": state,
             "persistent": false,
             "resources": {"vcpus": 2, "memory_mib": 1024, "disk_gib": 10},
+            "image": "sf/dev",
+            "image_digest": null,
+            "egress": {"default": "deny", "allow_hosts": [], "deny_hosts": []},
+            "ttl_secs": 3600,
             "node_id": null,
             "created_at": "2026-01-01T00:00:00Z",
             "started_at": null,
@@ -1475,6 +1501,17 @@ mod tests {
                     disk_gib: Some(10),
                 }),
                 persistent: Some(true),
+                image: Some("ghcr.io/acme/dev:1".to_owned()),
+                egress: Some(EgressPolicy {
+                    default: EgressDefault::Allow,
+                    allow_hosts: vec!["example.com".to_owned()],
+                    deny_hosts: vec!["evil.example".to_owned()],
+                }),
+                env: Some(std::collections::BTreeMap::from([(
+                    "FOO".to_owned(),
+                    "bar".to_owned(),
+                )])),
+                ttl_secs: Some(7200),
             },
             &mut out,
         )
@@ -1506,6 +1543,14 @@ mod tests {
                 "name": "dev",
                 "resources": {"vcpus": 2, "memory_mib": 1024, "disk_gib": 10},
                 "persistent": true,
+                "image": "ghcr.io/acme/dev:1",
+                "egress": {
+                    "default": "allow",
+                    "allow_hosts": ["example.com"],
+                    "deny_hosts": ["evil.example"],
+                },
+                "env": {"FOO": "bar"},
+                "ttl_secs": 7200,
             })
         );
         assert_eq!(requests[3].method, "POST");
@@ -1550,6 +1595,10 @@ mod tests {
                 name: None,
                 resources: None,
                 persistent: None,
+                image: None,
+                egress: None,
+                env: None,
+                ttl_secs: None,
             },
             &mut out,
         )
@@ -1570,6 +1619,10 @@ mod tests {
                     disk_gib: None,
                 }),
                 persistent: Some(true),
+                image: None,
+                egress: None,
+                env: None,
+                ttl_secs: None,
             },
             &mut out,
         )

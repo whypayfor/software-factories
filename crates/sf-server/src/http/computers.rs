@@ -11,8 +11,8 @@ use serde::{Deserialize, Serialize};
 use sf_core::{
     authz::Permission,
     compute::{
-        BootSource, ComputerSpec, ComputerState, EgressPolicy, IsolationLevel, Resources,
-        Retention, StopMode,
+        BootSource, ComputerSpec, ComputerState, EgressDefault, EgressPolicy, IsolationLevel,
+        Resources, Retention, StopMode,
     },
     ids::{ComputerId, NodeId, ProjectId},
 };
@@ -24,12 +24,32 @@ use super::{AppState, auth::Auth, error::ApiError};
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 const LIST_LIMIT: u32 = 100;
+const DEFAULT_IMAGE: &str = "sf/dev";
+const DEFAULT_TTL_SECS: u64 = 3600;
+const MIN_TTL_SECS: u64 = 60;
+const MAX_TTL_SECS: u64 = 43_200;
+const MAX_EGRESS_HOSTS: usize = 256;
+const MAX_ENV_ENTRIES: usize = 64;
+const MAX_ENV_BYTES: usize = 32 * 1024;
 
 #[derive(Deserialize)]
 pub(super) struct CreateComputerRequest {
     name: Option<String>,
     resources: Option<ResourcesRequest>,
     persistent: Option<bool>,
+    image: Option<String>,
+    egress: Option<EgressRequest>,
+    env: Option<BTreeMap<String, String>>,
+    ttl_secs: Option<u64>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct EgressRequest {
+    default: EgressDefault,
+    #[serde(default)]
+    allow_hosts: Vec<String>,
+    #[serde(default)]
+    deny_hosts: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -54,6 +74,10 @@ pub(super) struct ComputerResponse {
     reason: Option<String>,
     persistent: bool,
     resources: Resources,
+    image: Option<String>,
+    image_digest: Option<String>,
+    egress: EgressPolicy,
+    ttl_secs: Option<u64>,
     node_id: Option<NodeId>,
     #[serde(with = "time::serde::rfc3339")]
     created_at: OffsetDateTime,
@@ -73,6 +97,17 @@ impl ComputerResponse {
             ComputerState::Destroyed => ("destroyed", None),
             ComputerState::Failed { reason } => ("failed", Some(reason.clone())),
         };
+        let (image, image_digest) = match &row.spec.boot {
+            BootSource::Oci { reference, digest } => (
+                Some(reference.clone()),
+                (!digest.is_empty()).then(|| digest.clone()),
+            ),
+            BootSource::Snapshot { .. } => (None, None),
+        };
+        let ttl_secs = match row.spec.retention {
+            Retention::Ephemeral { ttl_secs } => Some(ttl_secs),
+            Retention::Persistent { .. } => None,
+        };
         Self {
             id: row.id,
             project_id: row.project_id,
@@ -81,6 +116,10 @@ impl ComputerResponse {
             reason,
             persistent: row.persistent,
             resources: row.spec.resources,
+            image,
+            image_digest,
+            egress: row.spec.egress,
+            ttl_secs,
             node_id: row.node_id,
             created_at: row.created_at,
             started_at: row.started_at,
@@ -163,6 +202,245 @@ fn validate_resources(resources: Option<ResourcesRequest>) -> Result<Resources, 
     })
 }
 
+fn validate_image(image: Option<String>) -> Result<(String, String), ApiError> {
+    let Some(image) = image else {
+        return Ok((DEFAULT_IMAGE.to_owned(), String::new()));
+    };
+    let (reference, digest) = match image.split_once('@') {
+        Some((reference, digest)) => {
+            if !is_valid_digest(digest) {
+                return Err(ApiError::BadRequest(
+                    "image digest must be sha256 followed by 64 hex characters".to_owned(),
+                ));
+            }
+            (reference, digest.to_owned())
+        }
+        None => (image.as_str(), String::new()),
+    };
+    if !is_valid_image_reference(reference) {
+        return Err(ApiError::BadRequest(format!(
+            "invalid image reference: {reference}"
+        )));
+    }
+    Ok((reference.to_owned(), digest))
+}
+
+fn is_valid_digest(digest: &str) -> bool {
+    let Some(hex) = digest.strip_prefix("sha256:") else {
+        return false;
+    };
+    hex.len() == 64 && hex.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn is_valid_image_reference(reference: &str) -> bool {
+    if reference.is_empty() || reference.len() > 512 {
+        return false;
+    }
+    let (name, tag) = match reference.rfind(':') {
+        Some(colon) if reference.rfind('/').is_none_or(|slash| colon > slash) => {
+            (&reference[..colon], Some(&reference[colon + 1..]))
+        }
+        _ => (reference, None),
+    };
+    if let Some(tag) = tag
+        && !is_valid_tag(tag)
+    {
+        return false;
+    }
+    if name.is_empty() {
+        return false;
+    }
+    let components: Vec<&str> = name.split('/').collect();
+    if components.is_empty() || components.iter().any(|component| component.is_empty()) {
+        return false;
+    }
+    let first = components[0];
+    if first.contains('.') || first.contains(':') || first == "localhost" {
+        if !is_valid_registry(first) {
+            return false;
+        }
+        if components.len() < 2 {
+            return false;
+        }
+        components[1..]
+            .iter()
+            .all(|component| is_valid_repo_component(component))
+    } else {
+        components
+            .iter()
+            .all(|component| is_valid_repo_component(component))
+    }
+}
+
+fn is_valid_registry(registry: &str) -> bool {
+    let host = match registry.rsplit_once(':') {
+        Some((host, port)) => {
+            if port.is_empty()
+                || !port.bytes().all(|byte| byte.is_ascii_digit())
+                || port.parse::<u16>().is_err()
+            {
+                return false;
+            }
+            host
+        }
+        None => registry,
+    };
+    !host.is_empty()
+        && host.len() <= 253
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        })
+}
+
+fn is_valid_repo_component(component: &str) -> bool {
+    let Some(first) = component.bytes().next() else {
+        return false;
+    };
+    if !first.is_ascii_lowercase() && !first.is_ascii_digit() {
+        return false;
+    }
+    let mut previous_separator = false;
+    for byte in component.bytes() {
+        if byte.is_ascii_lowercase() || byte.is_ascii_digit() {
+            previous_separator = false;
+        } else if matches!(byte, b'.' | b'_' | b'-') {
+            if previous_separator {
+                return false;
+            }
+            previous_separator = true;
+        } else {
+            return false;
+        }
+    }
+    !previous_separator
+}
+
+fn is_valid_tag(tag: &str) -> bool {
+    let Some(first) = tag.bytes().next() else {
+        return false;
+    };
+    tag.len() <= 128
+        && (first.is_ascii_alphanumeric() || first == b'_')
+        && tag
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'))
+}
+
+fn validate_egress(
+    egress: Option<EgressRequest>,
+    default: EgressDefault,
+) -> Result<EgressPolicy, ApiError> {
+    let Some(egress) = egress else {
+        return Ok(EgressPolicy {
+            default,
+            allow_hosts: Vec::new(),
+            deny_hosts: Vec::new(),
+        });
+    };
+    validate_hosts("allow_hosts", &egress.allow_hosts)?;
+    validate_hosts("deny_hosts", &egress.deny_hosts)?;
+    Ok(EgressPolicy {
+        default: egress.default,
+        allow_hosts: egress.allow_hosts,
+        deny_hosts: egress.deny_hosts,
+    })
+}
+
+fn validate_hosts(field: &str, hosts: &[String]) -> Result<(), ApiError> {
+    if hosts.len() > MAX_EGRESS_HOSTS {
+        return Err(ApiError::BadRequest(format!(
+            "{field} must have at most {MAX_EGRESS_HOSTS} entries"
+        )));
+    }
+    for host in hosts {
+        if !is_valid_egress_host(host) {
+            return Err(ApiError::BadRequest(format!(
+                "invalid host in {field}: {host}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn is_valid_egress_host(host: &str) -> bool {
+    let hostname = host.strip_prefix("*.").unwrap_or(host);
+    if hostname.is_empty() || hostname.len() > 253 {
+        return false;
+    }
+    if hostname.parse::<std::net::IpAddr>().is_ok() {
+        return false;
+    }
+    hostname.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    })
+}
+
+fn validate_env(
+    env: Option<BTreeMap<String, String>>,
+) -> Result<BTreeMap<String, String>, ApiError> {
+    let Some(env) = env else {
+        return Ok(BTreeMap::new());
+    };
+    if env.len() > MAX_ENV_ENTRIES {
+        return Err(ApiError::BadRequest(format!(
+            "env must have at most {MAX_ENV_ENTRIES} entries"
+        )));
+    }
+    let mut total_bytes = 0usize;
+    for (name, value) in &env {
+        if !is_valid_env_name(name) {
+            return Err(ApiError::BadRequest(format!(
+                "invalid environment variable name: {name}"
+            )));
+        }
+        if name.starts_with("SF_") {
+            return Err(ApiError::BadRequest(format!(
+                "environment variable names may not start with SF_: {name}"
+            )));
+        }
+        total_bytes = total_bytes
+            .saturating_add(name.len())
+            .saturating_add(value.len());
+    }
+    if total_bytes > MAX_ENV_BYTES {
+        return Err(ApiError::BadRequest(format!(
+            "env exceeds {MAX_ENV_BYTES} bytes"
+        )));
+    }
+    Ok(env)
+}
+
+fn is_valid_env_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == b'_')
+        && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
+fn validate_ttl(ttl_secs: Option<u64>) -> Result<u64, ApiError> {
+    let ttl_secs = ttl_secs.unwrap_or(DEFAULT_TTL_SECS);
+    if !(MIN_TTL_SECS..=MAX_TTL_SECS).contains(&ttl_secs) {
+        return Err(ApiError::BadRequest(format!(
+            "ttl_secs must be between {MIN_TTL_SECS} and {MAX_TTL_SECS}"
+        )));
+    }
+    Ok(ttl_secs)
+}
+
 /// Creates a pending computer in the project's default pool.
 pub(super) async fn create(
     State(state): State<AppState>,
@@ -175,6 +453,10 @@ pub(super) async fn create(
     let Json(request) =
         payload.map_err(|_| ApiError::BadRequest("invalid request body".to_owned()))?;
     let resources = validate_resources(request.resources)?;
+    let (image_reference, image_digest) = validate_image(request.image)?;
+    let egress = validate_egress(request.egress, state.default_egress)?;
+    let env = validate_env(request.env)?;
+    let ttl_secs = validate_ttl(request.ttl_secs)?;
     let org = auth.0.org.ok_or(ApiError::NotFound)?;
     let pool_id = state
         .pools
@@ -187,21 +469,17 @@ pub(super) async fn create(
             idle_suspend_secs: 1800,
         }
     } else {
-        Retention::Ephemeral { ttl_secs: 3600 }
+        Retention::Ephemeral { ttl_secs }
     };
     let spec = ComputerSpec {
         boot: BootSource::Oci {
-            reference: "sf/dev".to_owned(),
-            digest: String::new(),
+            reference: image_reference,
+            digest: image_digest,
         },
         resources,
         retention,
-        egress: EgressPolicy {
-            default: state.default_egress,
-            allow_hosts: Vec::new(),
-            deny_hosts: Vec::new(),
-        },
-        env: BTreeMap::new(),
+        egress,
+        env,
         min_isolation: IsolationLevel::MicroVm,
         arch: None,
         node_selector: BTreeMap::new(),
@@ -366,7 +644,7 @@ pub(super) async fn delete(
 
 #[cfg(test)]
 mod tests {
-    use std::{sync::Arc, time::Duration};
+    use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
     use crate::{
         control::{
@@ -835,6 +1113,300 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn create_computer_stores_and_echoes_image_egress_env_and_ttl() {
+        let Some(env) = test_env().await else { return };
+        let _pool = create_pool(&env).await;
+        let digest = format!("sha256:{}", "a".repeat(64));
+        let image = format!("ghcr.io/acme/dev:1.2@{digest}");
+        let body = json!({
+            "image": image,
+            "egress": {
+                "default": "allow",
+                "allow_hosts": ["example.com", "*.github.com"],
+                "deny_hosts": ["evil.example"],
+            },
+            "env": {"FOO": "bar", "WITH_EQUALS": "x=y"},
+            "ttl_secs": 7200,
+        });
+        let (status, created) = send_json(
+            &env.state,
+            "POST",
+            "/v1/projects/web/computers",
+            Some(&env.owner_key),
+            Some(&body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "response was {created}");
+        assert_eq!(created["image"], "ghcr.io/acme/dev:1.2");
+        assert_eq!(created["image_digest"], digest);
+        assert_eq!(
+            created["egress"],
+            json!({
+                "default": "allow",
+                "allow_hosts": ["example.com", "*.github.com"],
+                "deny_hosts": ["evil.example"],
+            })
+        );
+        assert_eq!(created["ttl_secs"], 7200);
+
+        let id: ComputerId = created["id"]
+            .as_str()
+            .expect("id is string")
+            .parse()
+            .expect("id parses");
+        let stored = env
+            .state
+            .computers
+            .get(id)
+            .await
+            .expect("gets computer")
+            .expect("computer exists");
+        assert_eq!(
+            stored.spec.boot,
+            BootSource::Oci {
+                reference: "ghcr.io/acme/dev:1.2".to_owned(),
+                digest: digest.clone(),
+            }
+        );
+        assert_eq!(
+            stored.spec.egress,
+            EgressPolicy {
+                default: EgressDefault::Allow,
+                allow_hosts: vec!["example.com".to_owned(), "*.github.com".to_owned()],
+                deny_hosts: vec!["evil.example".to_owned()],
+            }
+        );
+        assert_eq!(
+            stored.spec.env,
+            BTreeMap::from([
+                ("FOO".to_owned(), "bar".to_owned()),
+                ("WITH_EQUALS".to_owned(), "x=y".to_owned()),
+            ])
+        );
+        assert_eq!(
+            stored.spec.retention,
+            Retention::Ephemeral { ttl_secs: 7200 }
+        );
+
+        let (status, fetched) = send_json(
+            &env.state,
+            "GET",
+            &format!("/v1/computers/{id}"),
+            Some(&env.owner_key),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(fetched["image"], "ghcr.io/acme/dev:1.2");
+        assert_eq!(fetched["image_digest"], digest);
+        assert_eq!(fetched["ttl_secs"], 7200);
+
+        let (status, tagged) = send_json(
+            &env.state,
+            "POST",
+            "/v1/projects/web/computers",
+            Some(&env.owner_key),
+            Some(&json!({"image": "localhost:5000/acme/dev:latest"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "response was {tagged}");
+        assert_eq!(tagged["image"], "localhost:5000/acme/dev:latest");
+        assert!(tagged["image_digest"].is_null());
+        assert_eq!(tagged["ttl_secs"], 3600);
+        let tagged_id: ComputerId = tagged["id"]
+            .as_str()
+            .expect("id is string")
+            .parse()
+            .expect("id parses");
+        let tagged_stored = env
+            .state
+            .computers
+            .get(tagged_id)
+            .await
+            .expect("gets computer")
+            .expect("computer exists");
+        assert_eq!(
+            tagged_stored.spec.boot,
+            BootSource::Oci {
+                reference: "localhost:5000/acme/dev:latest".to_owned(),
+                digest: String::new(),
+            }
+        );
+
+        let (status, defaulted) = send_json(
+            &env.state,
+            "POST",
+            "/v1/projects/web/computers",
+            Some(&env.owner_key),
+            Some(&json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "response was {defaulted}");
+        assert_eq!(defaulted["image"], "sf/dev");
+        assert!(defaulted["image_digest"].is_null());
+        assert_eq!(
+            defaulted["egress"],
+            json!({
+                "default": "deny",
+                "allow_hosts": [],
+                "deny_hosts": [],
+            })
+        );
+        assert_eq!(defaulted["ttl_secs"], 3600);
+    }
+
+    #[tokio::test]
+    async fn create_computer_rejects_invalid_image_references() {
+        let Some(env) = test_env().await else { return };
+        let _pool = create_pool(&env).await;
+        let invalid = [
+            "".to_owned(),
+            "https://ghcr.io/acme/dev".to_owned(),
+            "ghcr.io/acme/dev@sha256:abc".to_owned(),
+            format!("ghcr.io/acme/dev@sha512:{}", "a".repeat(64)),
+            "ghcr.io/acme/dev:".to_owned(),
+            "ghcr.io//dev".to_owned(),
+            "UPPER/repo".to_owned(),
+            "ghcr.io/acme/dev@sha256:".to_owned(),
+            format!("ghcr.io/acme/dev@sha256:{}", "a".repeat(63)),
+            "ghcr.io:bad/acme".to_owned(),
+            "ghcr.io".to_owned(),
+            "bad tag".to_owned(),
+        ];
+        for image in invalid {
+            let (status, response) = send_json(
+                &env.state,
+                "POST",
+                "/v1/projects/web/computers",
+                Some(&env.owner_key),
+                Some(&json!({"image": image})),
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "image {image:?} gave {response}"
+            );
+            assert_eq!(response["error"]["code"], "bad_request");
+        }
+    }
+
+    #[tokio::test]
+    async fn create_computer_rejects_invalid_egress_hosts() {
+        let Some(env) = test_env().await else { return };
+        let _pool = create_pool(&env).await;
+        let too_many: Vec<String> = (0..257).map(|index| format!("h{index}.example")).collect();
+        let bodies = [
+            json!({"egress": {"default": "deny", "allow_hosts": too_many}}),
+            json!({"egress": {"default": "deny", "deny_hosts": too_many}}),
+            json!({"egress": {"default": "deny", "allow_hosts": ["http://example.com"]}}),
+            json!({"egress": {"default": "deny", "allow_hosts": ["bad host"]}}),
+            json!({"egress": {"default": "deny", "allow_hosts": ["*."]}}),
+            json!({"egress": {"default": "deny", "allow_hosts": ["*"]}}),
+            json!({"egress": {"default": "deny", "allow_hosts": ["foo.*"]}}),
+            json!({"egress": {"default": "deny", "allow_hosts": ["10.0.0.1"]}}),
+            json!({"egress": {"default": "deny", "allow_hosts": ["example.com:443"]}}),
+            json!({"egress": {"default": "deny", "allow_hosts": ["-bad.example"]}}),
+            json!({"egress": {"default": "deny", "allow_hosts": ["bad-.example"]}}),
+            json!({"egress": {"default": "deny", "allow_hosts": ["a..b"]}}),
+            json!({"egress": {"default": "deny", "allow_hosts": [""]}}),
+            json!({"egress": {"allow_hosts": ["example.com"]}}),
+        ];
+        for body in bodies {
+            let (status, response) = send_json(
+                &env.state,
+                "POST",
+                "/v1/projects/web/computers",
+                Some(&env.owner_key),
+                Some(&body),
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "body {body} gave {response}"
+            );
+            assert_eq!(response["error"]["code"], "bad_request");
+        }
+    }
+
+    #[tokio::test]
+    async fn create_computer_rejects_invalid_env() {
+        let Some(env) = test_env().await else { return };
+        let _pool = create_pool(&env).await;
+        let too_many: serde_json::Map<String, Value> = (0..65)
+            .map(|index| (format!("VAR_{index}"), json!("value")))
+            .collect();
+        let bodies = [
+            json!({"env": too_many}),
+            json!({"env": {"1BAD": "x"}}),
+            json!({"env": {"BAD-NAME": "x"}}),
+            json!({"env": {"": "x"}}),
+            json!({"env": {"A B": "x"}}),
+            json!({"env": {"lower-case": "x"}}),
+            json!({"env": {"SF_SECRET": "x"}}),
+            json!({"env": {"BIG": "x".repeat(32 * 1024)}}),
+            json!({"env": {"A": 1}}),
+        ];
+        for body in bodies {
+            let (status, response) = send_json(
+                &env.state,
+                "POST",
+                "/v1/projects/web/computers",
+                Some(&env.owner_key),
+                Some(&body),
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "body {body} gave {response}"
+            );
+            assert_eq!(response["error"]["code"], "bad_request");
+        }
+
+        let (status, created) = send_json(
+            &env.state,
+            "POST",
+            "/v1/projects/web/computers",
+            Some(&env.owner_key),
+            Some(&json!({"env": {"A": "x".repeat(32 * 1024 - 1)}})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "response was {created}");
+    }
+
+    #[tokio::test]
+    async fn create_computer_validates_ttl_bounds() {
+        let Some(env) = test_env().await else { return };
+        let _pool = create_pool(&env).await;
+        for ttl in [0, 59, 43_201] {
+            let (status, response) = send_json(
+                &env.state,
+                "POST",
+                "/v1/projects/web/computers",
+                Some(&env.owner_key),
+                Some(&json!({"ttl_secs": ttl})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "ttl {ttl} gave {response}");
+            assert_eq!(response["error"]["code"], "bad_request");
+        }
+        for ttl in [60, 43_200] {
+            let (status, created) = send_json(
+                &env.state,
+                "POST",
+                "/v1/projects/web/computers",
+                Some(&env.owner_key),
+                Some(&json!({"ttl_secs": ttl})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED, "ttl {ttl} gave {created}");
+            assert_eq!(created["ttl_secs"], ttl);
+        }
     }
 
     #[tokio::test]

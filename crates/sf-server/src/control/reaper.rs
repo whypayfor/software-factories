@@ -403,4 +403,46 @@ mod tests {
 
         node.stop().await.expect("node stops");
     }
+
+    #[tokio::test]
+    async fn reaper_honours_custom_ttl() {
+        let Some(db) = test_db().await else { return };
+        let env = ReaperEnv::start(db).await;
+        let (org, project, user) = fixtures(&env.db).await;
+        let mut spec = test_spec();
+        spec.retention = Retention::Ephemeral { ttl_secs: 120 };
+        let computer = create_computer(&env.db, env.pool, org, project, user, spec).await;
+
+        let created = time::OffsetDateTime::now_utc() - time::Duration::seconds(60);
+        sqlx::query("UPDATE computers SET created_at = $2 WHERE id = $1")
+            .bind(computer.id.as_uuid())
+            .bind(created)
+            .execute(env.db.pool())
+            .await
+            .expect("sets created_at");
+        assert_eq!(env.reaper().run_once().await.expect("reaps"), 0);
+        let row = env
+            .computers
+            .get(computer.id)
+            .await
+            .expect("gets computer")
+            .expect("computer exists");
+        assert_eq!(row.state, ComputerState::Pending);
+
+        let expired = time::OffsetDateTime::now_utc() - time::Duration::seconds(121);
+        sqlx::query("UPDATE computers SET created_at = $2 WHERE id = $1")
+            .bind(computer.id.as_uuid())
+            .bind(expired)
+            .execute(env.db.pool())
+            .await
+            .expect("sets created_at");
+        assert_eq!(env.reaper().run_once().await.expect("reaps"), 1);
+        let row = env
+            .computers
+            .get(computer.id)
+            .await
+            .expect("gets computer")
+            .expect("computer exists");
+        assert_eq!(row.state, ComputerState::Destroyed);
+    }
 }
