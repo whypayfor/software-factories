@@ -163,6 +163,32 @@ test.describe('web UI end to end', () => {
     throw new Error(`computer ${computerId} did not become running`)
   }
 
+  async function deleteComputer(
+    request: APIRequestContext,
+    computerId: string,
+  ): Promise<void> {
+    const cfg = stack()
+    const response = await request.delete(
+      `${cfg.baseURL}/v1/computers/${computerId}`,
+      { headers: { Authorization: `Bearer ${cfg.apiKey}` } },
+    )
+    expect(response.status(), await response.text()).toBe(204)
+  }
+
+  async function destroySessionComputer(
+    request: APIRequestContext,
+    sessionId: string,
+  ): Promise<void> {
+    const cfg = stack()
+    const response = await request.get(
+      `${cfg.baseURL}/v1/sessions/${sessionId}`,
+      { headers: { Authorization: `Bearer ${cfg.apiKey}` } },
+    )
+    if (!response.ok()) return
+    const session = (await response.json()) as { computer_id: string | null }
+    if (session.computer_id) await deleteComputer(request, session.computer_id)
+  }
+
   async function expectNoHorizontalScroll(page: Page): Promise<void> {
     const overflow = await page.evaluate(() => ({
       document: document.documentElement.scrollWidth,
@@ -309,24 +335,90 @@ test.describe('web UI end to end', () => {
     await expect(row.getByText(/^(idle|completed)$/)).toBeVisible()
   })
 
-  test('a shell tool call shows its output', async ({ page, request }) => {
+  test('a shell tool call folds into a group and expands to its output', async ({
+    page,
+    request,
+  }) => {
     await ensureProvider(request)
     await signInWithApiKey(page)
     const prompt = 'run-shell: echo e2e-shell-42'
     await createSessionFromComposer(page, prompt)
 
-    await expect(
-      page.getByRole('main').getByText(prompt, { exact: true }),
-    ).toBeVisible()
-    await expect(
-      page.getByRole('main').getByText('echo e2e-shell-42').first(),
-    ).toBeVisible()
+    await expect(page.getByRole('main').getByText(prompt, { exact: true })).toBeVisible()
+    const group = page.getByRole('button', { name: /Ran 1 command/ })
+    await expect(group).toBeVisible()
+    await group.click()
+
+    const commandRow = page.getByRole('button', { name: /echo e2e-shell-42/ })
+    await expect(commandRow).toBeVisible()
+    await commandRow.click()
+
     const output = page.locator('pre').filter({ hasText: 'e2e-shell-42' })
     await expect(output).toBeVisible()
     await expect(output).toHaveText(/^e2e-shell-42\s*$/)
     await expect(
       page.getByText('The shell command finished.', { exact: true }),
     ).toBeVisible()
+  })
+
+  test('workspace terminal tab runs a command in the chat computer', async ({
+    page,
+    request,
+  }) => {
+    const cfg = stack()
+    await signInWithApiKey(page)
+    const prompt = 'run-shell: echo e2e-terminal-42'
+    await createSessionFromComposer(page, prompt)
+    await expect(
+      page.getByText('The shell command finished.', { exact: true }),
+    ).toBeVisible()
+
+    const sessionId = /\/sessions\/([^/]+)$/.exec(page.url())?.[1]
+    expect(sessionId).toBeTruthy()
+    const sessionResponse = await request.get(
+      `${cfg.baseURL}/v1/sessions/${sessionId}`,
+      { headers: { Authorization: `Bearer ${cfg.apiKey}` } },
+    )
+    expect(sessionResponse.status(), await sessionResponse.text()).toBe(200)
+    const session = (await sessionResponse.json()) as {
+      computer_id: string | null
+    }
+    expect(session.computer_id).toBeTruthy()
+    const computerId = session.computer_id
+    if (!computerId) throw new Error('session has no computer')
+    await waitForComputerRunning(request, computerId)
+
+    const showPanel = page.getByRole('button', { name: 'Show panel' })
+    if (await showPanel.isVisible()) await showPanel.click()
+    const panel = page.getByRole('complementary', { name: 'Workspace panel' })
+    await expect(panel).toBeVisible()
+    await panel.getByRole('tab', { name: 'Terminal' }).click()
+
+    const rows = panel.locator('.xterm-rows')
+    await expect(rows).toBeVisible()
+    await expect(rows).toContainText(/[$#]/, { timeout: 30_000 })
+    await panel.locator('.xterm-screen').click()
+    await page.keyboard.type('echo e2e-$((6*7))')
+    await page.keyboard.press('Enter')
+    await expect(rows).toContainText('e2e-42', { timeout: 30_000 })
+    await deleteComputer(request, computerId)
+  })
+
+  test('cancel stops an active run', async ({ page, request }) => {
+    await ensureProvider(request)
+    await signInWithApiKey(page)
+    await createSessionFromComposer(page, 'slow-response please keep streaming')
+    const sessionId = /\/sessions\/([^/]+)$/.exec(page.url())?.[1]
+
+    await expect(
+      page.getByRole('main').getByText(/Slow response from the fake provider/),
+    ).toBeVisible()
+    await page.getByRole('button', { name: 'Cancel' }).last().click()
+    await expect(
+      page.getByRole('main').getByText('Run cancelled', { exact: true }),
+    ).toBeVisible()
+    await expect(page.getByRole('button', { name: 'Cancel' })).toHaveCount(0)
+    if (sessionId) await destroySessionComputer(request, sessionId)
   })
 
   test('a session over its spend cap ends with the budget exhausted notice', async ({

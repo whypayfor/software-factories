@@ -18,6 +18,8 @@ export interface MessageItem {
   channel: Channel
   text: string
   streaming: boolean
+  runId: string | null
+  ts: string
 }
 
 export interface ToolCallItem {
@@ -29,12 +31,16 @@ export interface ToolCallItem {
   status: ToolStatus
   output: string | null
   outputBlob: string | null
+  runId: string | null
+  startedAt: string
+  updatedAt: string
 }
 
 export interface PlanItem {
   kind: 'plan'
   id: string
   entries: PlanEntry[]
+  runId: string | null
 }
 
 export interface NoticeItem {
@@ -42,6 +48,7 @@ export interface NoticeItem {
   id: string
   tone: 'info' | 'error' | 'warning'
   text: string
+  runId: string | null
 }
 
 export interface UsageItem {
@@ -49,6 +56,8 @@ export interface UsageItem {
   id: string
   model: string
   usage: TokenUsage
+  runId: string | null
+  ts: string
 }
 
 export interface ApprovalItem {
@@ -60,6 +69,7 @@ export interface ApprovalItem {
     allowed: boolean
     decidedBy: Principal
   } | null
+  runId: string | null
 }
 
 export type TranscriptItem =
@@ -75,36 +85,49 @@ export interface TranscriptState {
   items: TranscriptItem[]
   totalCostMicros: number
   status: SessionStatus | null
+  activeRunId: string | null
 }
 
 export function initialTranscript(): TranscriptState {
-  return { lastSeq: 0, items: [], totalCostMicros: 0, status: null }
-}
-
-function stopReasonNotice(stopReason: StopReason): NoticeItem['tone'] {
-  return stopReason === 'budget_exhausted' ? 'warning' : 'info'
-}
-
-function stopReasonText(stopReason: StopReason): string {
-  switch (stopReason) {
-    case 'budget_exhausted':
-      return 'Budget exhausted'
-    case 'cancelled':
-      return 'Run cancelled'
-    case 'max_tokens':
-      return 'Run completed (max tokens)'
-    case 'max_turn_requests':
-      return 'Run completed (max turn requests)'
-    case 'refusal':
-      return 'Run completed (model refused)'
-    case 'end_turn':
-      return 'Run completed'
+  return {
+    lastSeq: 0,
+    items: [],
+    totalCostMicros: 0,
+    status: null,
+    activeRunId: null,
   }
+}
+
+function runCompletedNotice(
+  stopReason: StopReason,
+): Pick<NoticeItem, 'tone' | 'text'> | null {
+  switch (stopReason) {
+    case 'end_turn':
+      return null
+    case 'budget_exhausted':
+      return { tone: 'warning', text: 'Budget exhausted' }
+    case 'cancelled':
+      return { tone: 'info', text: 'Run cancelled' }
+    case 'max_tokens':
+      return { tone: 'info', text: 'Run stopped: max tokens reached' }
+    case 'max_turn_requests':
+      return { tone: 'info', text: 'Run stopped: max turn requests reached' }
+    case 'refusal':
+      return { tone: 'info', text: 'Run stopped: model refused' }
+  }
+}
+
+function sessionEndedText(status: SessionStatus, reason: string | null): string {
+  const label = status.replace(/_/g, ' ')
+  return reason
+    ? `Session ended (${label}): ${reason}`
+    : `Session ended (${label})`
 }
 
 function applyDelta(state: TranscriptState, event: SessionEvent): TranscriptState {
   if (event.type !== 'message.delta') return state
   const { role, channel, text } = event.payload
+  const runId = event.run_id ?? state.activeRunId
   const index = state.items.findIndex(
     (item) =>
       item.kind === 'message' &&
@@ -124,6 +147,8 @@ function applyDelta(state: TranscriptState, event: SessionEvent): TranscriptStat
           channel,
           text,
           streaming: true,
+          runId,
+          ts: event.ts,
         },
       ],
     }
@@ -147,7 +172,15 @@ export function applyEvent(
     return state
   }
 
-  const next: TranscriptState = { ...state, lastSeq: event.seq }
+  const runId = event.run_id ?? state.activeRunId
+  const next: TranscriptState = {
+    ...state,
+    lastSeq: event.seq,
+    activeRunId:
+      event.type === 'session.ended'
+        ? null
+        : (event.run_id ?? state.activeRunId),
+  }
 
   switch (event.type) {
     case 'message.completed': {
@@ -168,6 +201,8 @@ export function applyEvent(
         channel,
         text,
         streaming: false,
+        runId,
+        ts: event.ts,
       })
       return { ...next, items }
     }
@@ -191,6 +226,9 @@ export function applyEvent(
               status: payload.status,
               output: payload.output,
               outputBlob: payload.output_blob,
+              runId,
+              startedAt: event.ts,
+              updatedAt: event.ts,
             },
           ],
         }
@@ -205,6 +243,8 @@ export function applyEvent(
           status: payload.status,
           output: payload.output ?? existing.output,
           outputBlob: payload.output_blob ?? existing.outputBlob,
+          runId: existing.runId ?? runId,
+          updatedAt: event.ts,
         }
       }
       return { ...next, items }
@@ -218,11 +258,13 @@ export function applyEvent(
             kind: 'plan',
             id: `plan-${event.seq}`,
             entries: event.payload.entries,
+            runId,
           },
         ],
       }
     case 'run.completed': {
-      const stopReason = event.payload.stop_reason
+      const notice = runCompletedNotice(event.payload.stop_reason)
+      if (!notice) return next
       return {
         ...next,
         items: [
@@ -230,8 +272,9 @@ export function applyEvent(
           {
             kind: 'notice',
             id: `notice-${event.seq}`,
-            tone: stopReasonNotice(stopReason),
-            text: stopReasonText(stopReason),
+            tone: notice.tone,
+            text: notice.text,
+            runId,
           },
         ],
       }
@@ -246,6 +289,7 @@ export function applyEvent(
             id: `notice-${event.seq}`,
             tone: 'error',
             text: `Run failed: ${event.payload.error}`,
+            runId,
           },
         ],
       }
@@ -261,6 +305,8 @@ export function applyEvent(
             id: `usage-${event.seq}`,
             model,
             usage,
+            runId,
+            ts: event.ts,
           },
         ],
       }
@@ -276,6 +322,7 @@ export function applyEvent(
             approvalId: event.payload.approval_id,
             summary: event.payload.summary,
             resolved: null,
+            runId,
           },
         ],
       }
@@ -297,6 +344,7 @@ export function applyEvent(
               approvalId: payload.approval_id,
               summary: 'Approval request',
               resolved: { allowed: payload.allowed, decidedBy: payload.decided_by },
+              runId,
             },
           ],
         }
@@ -312,7 +360,23 @@ export function applyEvent(
       return { ...next, items }
     }
     case 'session.ended':
-      return { ...next, status: event.payload.status }
+      return {
+        ...next,
+        status: event.payload.status,
+        items: [
+          ...next.items,
+          {
+            kind: 'notice',
+            id: `notice-${event.seq}`,
+            tone: 'info',
+            text: sessionEndedText(
+              event.payload.status,
+              event.payload.reason,
+            ),
+            runId: null,
+          },
+        ],
+      }
     default:
       return next
   }

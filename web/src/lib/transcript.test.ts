@@ -62,6 +62,8 @@ describe('transcript reducer', () => {
         channel: 'text',
         text: 'Hello',
         streaming: true,
+        runId: null,
+        ts: '2026-01-01T00:00:00Z',
       },
     ])
 
@@ -74,6 +76,8 @@ describe('transcript reducer', () => {
         channel: 'text',
         text: 'Hello world',
         streaming: false,
+        runId: null,
+        ts: '2026-01-01T00:00:00Z',
       },
     ])
     expect(done.lastSeq).toBe(2)
@@ -144,7 +148,49 @@ describe('transcript reducer', () => {
         id: 'notice-1',
         tone: 'warning',
         text: 'Budget exhausted',
+        runId: null,
       },
     ])
+  })
+
+  it('omits a notice when a run ends normally', () => {
+    const state = applyEvent(initialTranscript(), {
+      ...base(1),
+      type: 'run.completed',
+      payload: { stop_reason: 'end_turn' },
+    })
+    expect(state.items).toEqual([])
+  })
+
+  it('adds distinct notices for failed runs and ended sessions', () => {
+    const state = applyEvents(initialTranscript(), [
+      {
+        ...base(1),
+        type: 'run.failed',
+        payload: { error: 'boom' },
+      },
+      {
+        ...base(2),
+        type: 'session.ended',
+        payload: { status: 'failed', reason: 'crashed' },
+      },
+    ])
+    expect(state.items).toEqual([
+      {
+        kind: 'notice',
+        id: 'notice-1',
+        tone: 'error',
+        text: 'Run failed: boom',
+        runId: null,
+      },
+      {
+        kind: 'notice',
+        id: 'notice-2',
+        tone: 'info',
+        text: 'Session ended (failed): crashed',
+        runId: null,
+      },
+    ])
+    expect(state.status).toBe('failed')
   })
 })

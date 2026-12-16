@@ -194,6 +194,16 @@ export function listComputers(
   )
 }
 
+export function getComputer(
+  apiKey: string,
+  computerId: string,
+): Promise<ComputerResponse> {
+  return request<ComputerResponse>(
+    apiKey,
+    `/v1/computers/${encodeURIComponent(computerId)}`,
+  )
+}
+
 export function stopComputer(
   apiKey: string,
   computerId: string,
