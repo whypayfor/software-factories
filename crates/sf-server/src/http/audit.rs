@@ -1769,6 +1769,533 @@ mod tests {
                     ),
                 )
             }
+            AuditAction::MemberInvited => {
+                let (status, invite) = send_json(
+                    &env.env.state,
+                    "POST",
+                    "/v1/invites",
+                    Some(&env.env.owner_key),
+                    Some(&json!({"email": "audit-invited@example.com", "role": "viewer"})),
+                )
+                .await;
+                assert_eq!(status, StatusCode::CREATED, "response was {invite}");
+                let invite_id = invite["id"].as_str().expect("invite id").to_owned();
+                (
+                    db,
+                    expected(
+                        AuditActor::User(owner),
+                        invite_id,
+                        vec!["email", "role"],
+                        Some("api_key"),
+                        Some(org),
+                    ),
+                )
+            }
+            AuditAction::MemberInviteRevoked => {
+                let (status, invite) = send_json(
+                    &env.env.state,
+                    "POST",
+                    "/v1/invites",
+                    Some(&env.env.owner_key),
+                    Some(&json!({"email": "audit-revoked@example.com", "role": "member"})),
+                )
+                .await;
+                assert_eq!(status, StatusCode::CREATED, "response was {invite}");
+                let invite_id = invite["id"].as_str().expect("invite id").to_owned();
+                let response = request(
+                    &env.env.state,
+                    "DELETE",
+                    &format!("/v1/invites/{invite_id}"),
+                    Some(&env.env.owner_key),
+                    None,
+                    &[],
+                )
+                .await;
+                assert_eq!(response.status(), StatusCode::NO_CONTENT);
+                (
+                    db,
+                    expected(
+                        AuditActor::User(owner),
+                        invite_id,
+                        vec![],
+                        Some("api_key"),
+                        Some(org),
+                    ),
+                )
+            }
+            AuditAction::MemberJoined => {
+                let (status, invite) = send_json(
+                    &env.env.state,
+                    "POST",
+                    "/v1/invites",
+                    Some(&env.env.owner_key),
+                    Some(&json!({"email": "audit-joined@example.com", "role": "member"})),
+                )
+                .await;
+                assert_eq!(status, StatusCode::CREATED, "response was {invite}");
+                let token = invite["token"].as_str().expect("invite token");
+                let (status, accepted) = send_json(
+                    &env.env.state,
+                    "POST",
+                    "/v1/invites/accept",
+                    None,
+                    Some(&json!({
+                        "token": token,
+                        "display_name": "Audit Joined",
+                        "password": PASSWORD,
+                    })),
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK, "response was {accepted}");
+                let user_id = accepted["user"]["id"].as_str().expect("user id").to_owned();
+                let actor_id = user_id.parse::<UserId>().expect("user id parses");
+                (
+                    db,
+                    expected(
+                        AuditActor::User(actor_id),
+                        user_id,
+                        vec!["invite", "role"],
+                        None,
+                        Some(org),
+                    ),
+                )
+            }
+            AuditAction::MemberRoleChanged => {
+                let (status, body) = send_json(
+                    &env.env.state,
+                    "PATCH",
+                    &format!("/v1/members/{}", env.env.member_user),
+                    Some(&env.env.owner_key),
+                    Some(&json!({"role": "admin"})),
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK, "response was {body}");
+                (
+                    db,
+                    expected(
+                        AuditActor::User(owner),
+                        env.env.member_user.to_string(),
+                        vec!["previous", "role"],
+                        Some("api_key"),
+                        Some(org),
+                    ),
+                )
+            }
+            AuditAction::MemberRemoved => {
+                let response = request(
+                    &env.env.state,
+                    "DELETE",
+                    &format!("/v1/members/{}", env.env.viewer_user),
+                    Some(&env.env.owner_key),
+                    None,
+                    &[],
+                )
+                .await;
+                assert_eq!(response.status(), StatusCode::NO_CONTENT);
+                (
+                    db,
+                    expected(
+                        AuditActor::User(owner),
+                        env.env.viewer_user.to_string(),
+                        vec![],
+                        Some("api_key"),
+                        Some(org),
+                    ),
+                )
+            }
+            AuditAction::TeamCreated => {
+                let (status, team) = send_json(
+                    &env.env.state,
+                    "POST",
+                    "/v1/teams",
+                    Some(&env.env.owner_key),
+                    Some(&json!({"name": "audit-team-create"})),
+                )
+                .await;
+                assert_eq!(status, StatusCode::CREATED, "response was {team}");
+                let team_id = team["id"].as_str().expect("team id").to_owned();
+                (
+                    db,
+                    expected(
+                        AuditActor::User(owner),
+                        team_id,
+                        vec!["name"],
+                        Some("api_key"),
+                        Some(org),
+                    ),
+                )
+            }
+            AuditAction::TeamRenamed => {
+                let (status, team) = send_json(
+                    &env.env.state,
+                    "POST",
+                    "/v1/teams",
+                    Some(&env.env.owner_key),
+                    Some(&json!({"name": "audit-team-rename"})),
+                )
+                .await;
+                assert_eq!(status, StatusCode::CREATED, "response was {team}");
+                let team_id = team["id"].as_str().expect("team id").to_owned();
+                let (status, renamed) = send_json(
+                    &env.env.state,
+                    "PATCH",
+                    &format!("/v1/teams/{team_id}"),
+                    Some(&env.env.owner_key),
+                    Some(&json!({"name": "audit-team-rename-2"})),
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK, "response was {renamed}");
+                (
+                    db,
+                    expected(
+                        AuditActor::User(owner),
+                        team_id,
+                        vec!["name"],
+                        Some("api_key"),
+                        Some(org),
+                    ),
+                )
+            }
+            AuditAction::TeamDeleted => {
+                let (status, team) = send_json(
+                    &env.env.state,
+                    "POST",
+                    "/v1/teams",
+                    Some(&env.env.owner_key),
+                    Some(&json!({"name": "audit-team-delete"})),
+                )
+                .await;
+                assert_eq!(status, StatusCode::CREATED, "response was {team}");
+                let team_id = team["id"].as_str().expect("team id").to_owned();
+                let response = request(
+                    &env.env.state,
+                    "DELETE",
+                    &format!("/v1/teams/{team_id}"),
+                    Some(&env.env.owner_key),
+                    None,
+                    &[],
+                )
+                .await;
+                assert_eq!(response.status(), StatusCode::NO_CONTENT);
+                (
+                    db,
+                    expected(
+                        AuditActor::User(owner),
+                        team_id,
+                        vec![],
+                        Some("api_key"),
+                        Some(org),
+                    ),
+                )
+            }
+            AuditAction::TeamMemberAdded => {
+                let (status, team) = send_json(
+                    &env.env.state,
+                    "POST",
+                    "/v1/teams",
+                    Some(&env.env.owner_key),
+                    Some(&json!({"name": "audit-team-add"})),
+                )
+                .await;
+                assert_eq!(status, StatusCode::CREATED, "response was {team}");
+                let team_id = team["id"].as_str().expect("team id").to_owned();
+                let response = request(
+                    &env.env.state,
+                    "PUT",
+                    &format!("/v1/teams/{team_id}/members/{}", env.env.member_user),
+                    Some(&env.env.owner_key),
+                    None,
+                    &[],
+                )
+                .await;
+                assert_eq!(response.status(), StatusCode::NO_CONTENT);
+                (
+                    db,
+                    expected(
+                        AuditActor::User(owner),
+                        team_id,
+                        vec!["user"],
+                        Some("api_key"),
+                        Some(org),
+                    ),
+                )
+            }
+            AuditAction::TeamMemberRemoved => {
+                let (status, team) = send_json(
+                    &env.env.state,
+                    "POST",
+                    "/v1/teams",
+                    Some(&env.env.owner_key),
+                    Some(&json!({"name": "audit-team-remove"})),
+                )
+                .await;
+                assert_eq!(status, StatusCode::CREATED, "response was {team}");
+                let team_id = team["id"].as_str().expect("team id").to_owned();
+                let response = request(
+                    &env.env.state,
+                    "PUT",
+                    &format!("/v1/teams/{team_id}/members/{}", env.env.member_user),
+                    Some(&env.env.owner_key),
+                    None,
+                    &[],
+                )
+                .await;
+                assert_eq!(response.status(), StatusCode::NO_CONTENT);
+                let response = request(
+                    &env.env.state,
+                    "DELETE",
+                    &format!("/v1/teams/{team_id}/members/{}", env.env.member_user),
+                    Some(&env.env.owner_key),
+                    None,
+                    &[],
+                )
+                .await;
+                assert_eq!(response.status(), StatusCode::NO_CONTENT);
+                (
+                    db,
+                    expected(
+                        AuditActor::User(owner),
+                        team_id,
+                        vec!["user"],
+                        Some("api_key"),
+                        Some(org),
+                    ),
+                )
+            }
+            AuditAction::RoleBindingSet => {
+                let (status, binding) = send_json(
+                    &env.env.state,
+                    "PUT",
+                    "/v1/role-bindings",
+                    Some(&env.env.owner_key),
+                    Some(&json!({
+                        "subject": {"kind": "user", "id": env.env.member_user.to_string()},
+                        "scope": {"kind": "project", "id": env.env.project.to_string()},
+                        "role": "viewer",
+                    })),
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK, "response was {binding}");
+                let binding_id = binding["id"].as_str().expect("binding id").to_owned();
+                (
+                    db,
+                    expected(
+                        AuditActor::User(owner),
+                        binding_id,
+                        vec!["role", "scope", "subject"],
+                        Some("api_key"),
+                        Some(org),
+                    ),
+                )
+            }
+            AuditAction::RoleBindingRemoved => {
+                let (status, binding) = send_json(
+                    &env.env.state,
+                    "PUT",
+                    "/v1/role-bindings",
+                    Some(&env.env.owner_key),
+                    Some(&json!({
+                        "subject": {"kind": "user", "id": env.env.member_user.to_string()},
+                        "scope": {"kind": "project", "id": env.env.project.to_string()},
+                        "role": "viewer",
+                    })),
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK, "response was {binding}");
+                let binding_id = binding["id"].as_str().expect("binding id").to_owned();
+                let (status, body) = send_json(
+                    &env.env.state,
+                    "DELETE",
+                    "/v1/role-bindings",
+                    Some(&env.env.owner_key),
+                    Some(&json!({
+                        "subject": {"kind": "user", "id": env.env.member_user.to_string()},
+                        "scope": {"kind": "project", "id": env.env.project.to_string()},
+                        "role": "viewer",
+                    })),
+                )
+                .await;
+                assert_eq!(status, StatusCode::NO_CONTENT, "response was {body}");
+                (
+                    db,
+                    expected(
+                        AuditActor::User(owner),
+                        binding_id,
+                        vec!["role", "scope", "subject"],
+                        Some("api_key"),
+                        Some(org),
+                    ),
+                )
+            }
+            AuditAction::ServiceAccountCreated => {
+                let (status, account) = send_json(
+                    &env.env.state,
+                    "POST",
+                    "/v1/service-accounts",
+                    Some(&env.env.owner_key),
+                    Some(&json!({"name": "audit-bot-create"})),
+                )
+                .await;
+                assert_eq!(status, StatusCode::CREATED, "response was {account}");
+                let account_id = account["id"].as_str().expect("account id").to_owned();
+                (
+                    db,
+                    expected(
+                        AuditActor::User(owner),
+                        account_id,
+                        vec!["name"],
+                        Some("api_key"),
+                        Some(org),
+                    ),
+                )
+            }
+            AuditAction::ServiceAccountUpdated => {
+                let (status, account) = send_json(
+                    &env.env.state,
+                    "POST",
+                    "/v1/service-accounts",
+                    Some(&env.env.owner_key),
+                    Some(&json!({"name": "audit-bot-update"})),
+                )
+                .await;
+                assert_eq!(status, StatusCode::CREATED, "response was {account}");
+                let account_id = account["id"].as_str().expect("account id").to_owned();
+                let (status, updated) = send_json(
+                    &env.env.state,
+                    "PATCH",
+                    &format!("/v1/service-accounts/{account_id}"),
+                    Some(&env.env.owner_key),
+                    Some(&json!({"name": "audit-bot-update-2"})),
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK, "response was {updated}");
+                (
+                    db,
+                    expected(
+                        AuditActor::User(owner),
+                        account_id,
+                        vec!["name"],
+                        Some("api_key"),
+                        Some(org),
+                    ),
+                )
+            }
+            AuditAction::ServiceAccountDeleted => {
+                let (status, account) = send_json(
+                    &env.env.state,
+                    "POST",
+                    "/v1/service-accounts",
+                    Some(&env.env.owner_key),
+                    Some(&json!({"name": "audit-bot-delete"})),
+                )
+                .await;
+                assert_eq!(status, StatusCode::CREATED, "response was {account}");
+                let account_id = account["id"].as_str().expect("account id").to_owned();
+                let response = request(
+                    &env.env.state,
+                    "DELETE",
+                    &format!("/v1/service-accounts/{account_id}"),
+                    Some(&env.env.owner_key),
+                    None,
+                    &[],
+                )
+                .await;
+                assert_eq!(response.status(), StatusCode::NO_CONTENT);
+                (
+                    db,
+                    expected(
+                        AuditActor::User(owner),
+                        account_id,
+                        vec![],
+                        Some("api_key"),
+                        Some(org),
+                    ),
+                )
+            }
+            AuditAction::ProjectCreated => {
+                let (status, project) = send_json(
+                    &env.env.state,
+                    "POST",
+                    "/v1/projects",
+                    Some(&env.env.owner_key),
+                    Some(&json!({"slug": "audit-project", "name": "Audit Project"})),
+                )
+                .await;
+                assert_eq!(status, StatusCode::CREATED, "response was {project}");
+                let project_id = project["id"].as_str().expect("project id").to_owned();
+                (
+                    db,
+                    expected(
+                        AuditActor::User(owner),
+                        project_id,
+                        vec!["slug", "name"],
+                        Some("api_key"),
+                        Some(org),
+                    ),
+                )
+            }
+            AuditAction::ProjectRenamed => {
+                let (status, project) = send_json(
+                    &env.env.state,
+                    "POST",
+                    "/v1/projects",
+                    Some(&env.env.owner_key),
+                    Some(&json!({"slug": "audit-rename", "name": "Audit Rename"})),
+                )
+                .await;
+                assert_eq!(status, StatusCode::CREATED, "response was {project}");
+                let project_id = project["id"].as_str().expect("project id").to_owned();
+                let (status, renamed) = send_json(
+                    &env.env.state,
+                    "PATCH",
+                    "/v1/projects/audit-rename",
+                    Some(&env.env.owner_key),
+                    Some(&json!({"name": "Audit Rename 2"})),
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK, "response was {renamed}");
+                (
+                    db,
+                    expected(
+                        AuditActor::User(owner),
+                        project_id,
+                        vec!["slug", "name"],
+                        Some("api_key"),
+                        Some(org),
+                    ),
+                )
+            }
+            AuditAction::ProjectArchived => {
+                let (status, project) = send_json(
+                    &env.env.state,
+                    "POST",
+                    "/v1/projects",
+                    Some(&env.env.owner_key),
+                    Some(&json!({"slug": "audit-archive", "name": "Audit Archive"})),
+                )
+                .await;
+                assert_eq!(status, StatusCode::CREATED, "response was {project}");
+                let project_id = project["id"].as_str().expect("project id").to_owned();
+                let (status, archived) = send_json(
+                    &env.env.state,
+                    "POST",
+                    "/v1/projects/audit-archive/archive",
+                    Some(&env.env.owner_key),
+                    None,
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK, "response was {archived}");
+                (
+                    db,
+                    expected(
+                        AuditActor::User(owner),
+                        project_id,
+                        vec!["slug"],
+                        Some("api_key"),
+                        Some(org),
+                    ),
+                )
+            }
         }
     }
 

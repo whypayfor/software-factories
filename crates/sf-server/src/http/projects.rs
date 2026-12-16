@@ -6,9 +6,8 @@ use axum::{
     http::StatusCode,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 use sf_core::{authz::Permission, ids::ProjectId};
-use sf_db::{AuditEntry, Project};
+use sf_db::{AuditAction, AuditActor, Project};
 use time::OffsetDateTime;
 
 use super::{AppState, auth::Auth, error::ApiError};
@@ -77,23 +76,25 @@ pub(super) async fn create(
     auth: Auth,
     payload: Result<Json<CreateProjectRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<ProjectResponse>), ApiError> {
-    auth.require(Permission::ProjectsCreate, None)?;
     let org = auth.0.org.ok_or(ApiError::NotFound)?;
+    auth.require_audited(
+        &state,
+        Permission::ProjectsCreate,
+        AuditAction::ProjectCreated,
+        &org.to_string(),
+    )
+    .await?;
     let Json(request) =
         payload.map_err(|_| ApiError::BadRequest("invalid request body".to_owned()))?;
     let project = state
         .org_store()
-        .create_project(org, &request.slug, &request.name)
-        .await?;
-    state
-        .audit_log()
-        .record(AuditEntry {
-            org_id: org,
-            actor: auth.0.principal,
-            action: "project.created",
-            target: project.id.to_string(),
-            detail: json!({"slug": project.slug, "name": project.name}),
-        })
+        .create_project_audited(
+            org,
+            AuditActor::from_principal(auth.0.principal),
+            &request.slug,
+            &request.name,
+            &auth.audit_context(None, None),
+        )
         .await?;
     Ok((StatusCode::CREATED, Json(ProjectResponse::from(project))))
 }
@@ -105,23 +106,25 @@ pub(super) async fn update(
     Path(slug): Path<String>,
     payload: Result<Json<RenameProjectRequest>, JsonRejection>,
 ) -> Result<Json<ProjectResponse>, ApiError> {
-    auth.require(Permission::ProjectsManage, None)?;
     let org = auth.0.org.ok_or(ApiError::NotFound)?;
+    auth.require_audited(
+        &state,
+        Permission::ProjectsManage,
+        AuditAction::ProjectRenamed,
+        &slug,
+    )
+    .await?;
     let Json(request) =
         payload.map_err(|_| ApiError::BadRequest("invalid request body".to_owned()))?;
     let project = state
         .org_store()
-        .rename_project(org, &slug, &request.name)
-        .await?;
-    state
-        .audit_log()
-        .record(AuditEntry {
-            org_id: org,
-            actor: auth.0.principal,
-            action: "project.renamed",
-            target: project.id.to_string(),
-            detail: json!({"slug": project.slug, "name": project.name}),
-        })
+        .rename_project_audited(
+            org,
+            AuditActor::from_principal(auth.0.principal),
+            &slug,
+            &request.name,
+            &auth.audit_context(None, None),
+        )
         .await?;
     Ok(Json(ProjectResponse::from(project)))
 }
@@ -132,21 +135,23 @@ pub(super) async fn archive(
     auth: Auth,
     Path(slug): Path<String>,
 ) -> Result<Json<ProjectResponse>, ApiError> {
-    auth.require(Permission::ProjectsManage, None)?;
     let org = auth.0.org.ok_or(ApiError::NotFound)?;
-    let result = state.org_store().archive_project(org, &slug).await?;
-    if result.changed {
-        state
-            .audit_log()
-            .record(AuditEntry {
-                org_id: org,
-                actor: auth.0.principal,
-                action: "project.archived",
-                target: result.project.id.to_string(),
-                detail: json!({"slug": result.project.slug}),
-            })
-            .await?;
-    }
+    auth.require_audited(
+        &state,
+        Permission::ProjectsManage,
+        AuditAction::ProjectArchived,
+        &slug,
+    )
+    .await?;
+    let result = state
+        .org_store()
+        .archive_project_audited(
+            org,
+            AuditActor::from_principal(auth.0.principal),
+            &slug,
+            &auth.audit_context(None, None),
+        )
+        .await?;
     Ok(Json(ProjectResponse::from(result.project)))
 }
 #[cfg(test)]

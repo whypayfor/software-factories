@@ -290,6 +290,8 @@ pub struct AuditFilters {
     pub limit: Option<u32>,
     /// Pagination cursor.
     pub cursor: Option<String>,
+}
+
 /// A team reference returned by member and invite endpoints.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TeamRefResponse {

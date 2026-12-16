@@ -4,6 +4,7 @@
 use std::{fmt, str::FromStr};
 
 use rand::{TryRng, rngs::SysRng};
+use serde_json::{Value, json};
 use sf_core::{
     authz::{BuiltinRole, Permission, Principal},
     ids::{ApiKeyId, OrgId, ProjectId, ServiceAccountId, TeamId, UserId},
@@ -15,7 +16,8 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::{
-    api_keys::ApiKeys,
+    api_keys::insert_api_key,
+    audit::{AuditAction, AuditActor, AuditContext, AuditLog},
     passwords::{MIN_PASSWORD_LEN, hash_password, verify_password},
     pool::{Db, store_error},
     tenancy::{Project, role_as_str, role_from_str},
@@ -591,6 +593,19 @@ impl OrgStore {
         user: UserId,
         role: BuiltinRole,
     ) -> Result<RoleChange, OrgError> {
+        self.set_member_role_audited(org, actor, user, role, &AuditContext::default())
+            .await
+    }
+
+    /// Sets the direct org-scope role for `user` and records the change.
+    pub async fn set_member_role_audited(
+        &self,
+        org: OrgId,
+        actor: Actor,
+        user: UserId,
+        role: BuiltinRole,
+        context: &AuditContext,
+    ) -> Result<RoleChange, OrgError> {
         let mut tx = self.db.pool().begin().await.store()?;
         lock_org(&mut tx, org).await?;
         ensure_member(&mut tx, org, user).await?;
@@ -608,6 +623,20 @@ impl OrgStore {
         }
         upsert_role_binding(&mut tx, org, None, BindingSubject::User(user), role).await?;
         ensure_org_has_owner(&mut tx, org).await?;
+        AuditLog::new(self.db.clone())
+            .record(
+                &mut tx,
+                Some(org),
+                AuditActor::from_principal(actor.principal),
+                AuditAction::MemberRoleChanged,
+                &user.to_string(),
+                json!({
+                    "previous": previous,
+                    "role": role,
+                }),
+                context,
+            )
+            .await?;
         tx.commit().await.store()?;
         Ok(RoleChange {
             previous,
@@ -621,6 +650,18 @@ impl OrgStore {
         org: OrgId,
         actor: Actor,
         user: UserId,
+    ) -> Result<(), OrgError> {
+        self.remove_member_audited(org, actor, user, &AuditContext::default())
+            .await
+    }
+
+    /// Removes `user` from `org` and records the removal.
+    pub async fn remove_member_audited(
+        &self,
+        org: OrgId,
+        actor: Actor,
+        user: UserId,
+        context: &AuditContext,
     ) -> Result<(), OrgError> {
         let mut tx = self.db.pool().begin().await.store()?;
         lock_org(&mut tx, org).await?;
@@ -670,6 +711,17 @@ impl OrgStore {
         .await
         .store()?;
         ensure_org_has_owner(&mut tx, org).await?;
+        AuditLog::new(self.db.clone())
+            .record(
+                &mut tx,
+                Some(org),
+                AuditActor::from_principal(actor.principal),
+                AuditAction::MemberRemoved,
+                &user.to_string(),
+                json!({}),
+                context,
+            )
+            .await?;
         tx.commit().await.store()?;
         Ok(())
     }
@@ -682,6 +734,20 @@ impl OrgStore {
         email: &str,
         role: BuiltinRole,
         team_ids: &[TeamId],
+    ) -> Result<CreatedInvite, OrgError> {
+        self.create_invite_audited(org, actor, email, role, team_ids, &AuditContext::default())
+            .await
+    }
+
+    /// Creates a pending invite and records it.
+    pub async fn create_invite_audited(
+        &self,
+        org: OrgId,
+        actor: Actor,
+        email: &str,
+        role: BuiltinRole,
+        team_ids: &[TeamId],
+        context: &AuditContext,
     ) -> Result<CreatedInvite, OrgError> {
         let email = email.trim();
         if email.is_empty() || !email.contains('@') || email.len() > MAX_EMAIL_LEN {
@@ -745,6 +811,20 @@ impl OrgStore {
             .store()?;
         }
         let teams = team_refs(&mut tx, org, &unique_teams).await?;
+        AuditLog::new(self.db.clone())
+            .record(
+                &mut tx,
+                Some(org),
+                AuditActor::from_principal(actor.principal),
+                AuditAction::MemberInvited,
+                &id.to_string(),
+                json!({
+                    "email": email,
+                    "role": role,
+                }),
+                context,
+            )
+            .await?;
         tx.commit().await.store()?;
         Ok(CreatedInvite {
             invite: InviteRecord {
@@ -816,6 +896,19 @@ impl OrgStore {
 
     /// Revokes a pending invite.
     pub async fn revoke_invite(&self, org: OrgId, invite: InviteId) -> Result<(), OrgError> {
+        self.revoke_invite_audited(org, AuditActor::System, invite, &AuditContext::default())
+            .await
+    }
+
+    /// Revokes a pending invite and records who revoked it.
+    pub async fn revoke_invite_audited(
+        &self,
+        org: OrgId,
+        actor: AuditActor,
+        invite: InviteId,
+        context: &AuditContext,
+    ) -> Result<(), OrgError> {
+        let mut tx = self.db.pool().begin().await.store()?;
         let result = sqlx::query(
             "UPDATE invites
              SET revoked_at = now()
@@ -826,12 +919,24 @@ impl OrgStore {
         )
         .bind(invite.as_uuid())
         .bind(org.as_uuid())
-        .execute(self.db.pool())
+        .execute(&mut *tx)
         .await
         .store()?;
         if result.rows_affected() == 0 {
             return Err(OrgError::NotFound);
         }
+        AuditLog::new(self.db.clone())
+            .record(
+                &mut tx,
+                Some(org),
+                actor,
+                AuditAction::MemberInviteRevoked,
+                &invite.to_string(),
+                json!({}),
+                context,
+            )
+            .await?;
+        tx.commit().await.store()?;
         Ok(())
     }
 
@@ -842,6 +947,25 @@ impl OrgStore {
         display_name: Option<&str>,
         password: Option<&str>,
         signed_in_user: Option<UserId>,
+    ) -> Result<AcceptedInvite, OrgError> {
+        self.accept_invite_audited(
+            token,
+            display_name,
+            password,
+            signed_in_user,
+            &AuditContext::default(),
+        )
+        .await
+    }
+
+    /// Accepts a single-use invite and records the new membership.
+    pub async fn accept_invite_audited(
+        &self,
+        token: &str,
+        display_name: Option<&str>,
+        password: Option<&str>,
+        signed_in_user: Option<UserId>,
+        context: &AuditContext,
     ) -> Result<AcceptedInvite, OrgError> {
         let mut tx = self.db.pool().begin().await.store()?;
         let row = sqlx::query(
@@ -974,6 +1098,20 @@ impl OrgStore {
             .await
             .store()?;
         let teams = team_refs(&mut tx, org, &team_ids).await?;
+        AuditLog::new(self.db.clone())
+            .record(
+                &mut tx,
+                Some(org),
+                AuditActor::User(user_id),
+                AuditAction::MemberJoined,
+                &user_id.to_string(),
+                json!({
+                    "invite": invite_id.to_string(),
+                    "role": role,
+                }),
+                context,
+            )
+            .await?;
         tx.commit().await.store()?;
         Ok(AcceptedInvite {
             invite_id,
@@ -1030,8 +1168,21 @@ impl OrgStore {
 
     /// Creates a team in `org`.
     pub async fn create_team(&self, org: OrgId, name: &str) -> Result<TeamRecord, OrgError> {
+        self.create_team_audited(org, AuditActor::System, name, &AuditContext::default())
+            .await
+    }
+
+    /// Creates a team and records it.
+    pub async fn create_team_audited(
+        &self,
+        org: OrgId,
+        actor: AuditActor,
+        name: &str,
+        context: &AuditContext,
+    ) -> Result<TeamRecord, OrgError> {
         let name = validate_name(name, "team name")?;
         let id = TeamId::new();
+        let mut tx = self.db.pool().begin().await.store()?;
         let row = sqlx::query(
             "INSERT INTO teams (id, org_id, name)
              VALUES ($1, $2, $3)
@@ -1040,12 +1191,25 @@ impl OrgStore {
         .bind(id.as_uuid())
         .bind(org.as_uuid())
         .bind(name)
-        .fetch_one(self.db.pool())
+        .fetch_one(&mut *tx)
         .await
         .store()?;
+        let team_name: String = row.try_get("name").store()?;
+        AuditLog::new(self.db.clone())
+            .record(
+                &mut tx,
+                Some(org),
+                actor,
+                AuditAction::TeamCreated,
+                &id.to_string(),
+                json!({"name": team_name}),
+                context,
+            )
+            .await?;
+        tx.commit().await.store()?;
         Ok(TeamRecord {
             id,
-            name: row.try_get("name").store()?,
+            name: team_name,
             created_at: row.try_get("created_at").store()?,
             members: Vec::new(),
         })
@@ -1058,7 +1222,27 @@ impl OrgStore {
         team: TeamId,
         name: &str,
     ) -> Result<TeamRecord, OrgError> {
+        self.rename_team_audited(
+            org,
+            AuditActor::System,
+            team,
+            name,
+            &AuditContext::default(),
+        )
+        .await
+    }
+
+    /// Renames a team and records the change.
+    pub async fn rename_team_audited(
+        &self,
+        org: OrgId,
+        actor: AuditActor,
+        team: TeamId,
+        name: &str,
+        context: &AuditContext,
+    ) -> Result<TeamRecord, OrgError> {
         let name = validate_name(name, "team name")?;
+        let mut tx = self.db.pool().begin().await.store()?;
         let row = sqlx::query(
             "UPDATE teams
              SET name = $3
@@ -1068,10 +1252,23 @@ impl OrgStore {
         .bind(team.as_uuid())
         .bind(org.as_uuid())
         .bind(name)
-        .fetch_optional(self.db.pool())
+        .fetch_optional(&mut *tx)
         .await
         .store()?
         .ok_or(OrgError::NotFound)?;
+        let team_name: String = row.try_get("name").store()?;
+        AuditLog::new(self.db.clone())
+            .record(
+                &mut tx,
+                Some(org),
+                actor,
+                AuditAction::TeamRenamed,
+                &team.to_string(),
+                json!({"name": team_name}),
+                context,
+            )
+            .await?;
+        tx.commit().await.store()?;
         self.team_from_row(&row).await
     }
 
@@ -1081,6 +1278,18 @@ impl OrgStore {
         org: OrgId,
         actor: Actor,
         team: TeamId,
+    ) -> Result<(), OrgError> {
+        self.delete_team_audited(org, actor, team, &AuditContext::default())
+            .await
+    }
+
+    /// Deletes a team and records the deletion.
+    pub async fn delete_team_audited(
+        &self,
+        org: OrgId,
+        actor: Actor,
+        team: TeamId,
+        context: &AuditContext,
     ) -> Result<(), OrgError> {
         let mut tx = self.db.pool().begin().await.store()?;
         lock_org(&mut tx, org).await?;
@@ -1096,6 +1305,17 @@ impl OrgStore {
             .await
             .store()?;
         ensure_org_has_owner(&mut tx, org).await?;
+        AuditLog::new(self.db.clone())
+            .record(
+                &mut tx,
+                Some(org),
+                AuditActor::from_principal(actor.principal),
+                AuditAction::TeamDeleted,
+                &team.to_string(),
+                json!({}),
+                context,
+            )
+            .await?;
         tx.commit().await.store()?;
         Ok(())
     }
@@ -1107,6 +1327,19 @@ impl OrgStore {
         actor: Actor,
         team: TeamId,
         user: UserId,
+    ) -> Result<bool, OrgError> {
+        self.add_team_member_audited(org, actor, team, user, &AuditContext::default())
+            .await
+    }
+
+    /// Adds a user to a team and records the membership.
+    pub async fn add_team_member_audited(
+        &self,
+        org: OrgId,
+        actor: Actor,
+        team: TeamId,
+        user: UserId,
+        context: &AuditContext,
     ) -> Result<bool, OrgError> {
         let mut tx = self.db.pool().begin().await.store()?;
         lock_org(&mut tx, org).await?;
@@ -1141,8 +1374,22 @@ impl OrgStore {
         .execute(&mut *tx)
         .await
         .store()?;
+        let inserted = result.rows_affected() > 0;
+        if inserted {
+            AuditLog::new(self.db.clone())
+                .record(
+                    &mut tx,
+                    Some(org),
+                    AuditActor::from_principal(actor.principal),
+                    AuditAction::TeamMemberAdded,
+                    &team.to_string(),
+                    json!({"user": user.to_string()}),
+                    context,
+                )
+                .await?;
+        }
         tx.commit().await.store()?;
-        Ok(result.rows_affected() > 0)
+        Ok(inserted)
     }
 
     /// Removes a user from a team.
@@ -1152,6 +1399,19 @@ impl OrgStore {
         actor: Actor,
         team: TeamId,
         user: UserId,
+    ) -> Result<(), OrgError> {
+        self.remove_team_member_audited(org, actor, team, user, &AuditContext::default())
+            .await
+    }
+
+    /// Removes a user from a team and records the change.
+    pub async fn remove_team_member_audited(
+        &self,
+        org: OrgId,
+        actor: Actor,
+        team: TeamId,
+        user: UserId,
+        context: &AuditContext,
     ) -> Result<(), OrgError> {
         let mut tx = self.db.pool().begin().await.store()?;
         lock_org(&mut tx, org).await?;
@@ -1177,6 +1437,17 @@ impl OrgStore {
             return Err(OrgError::NotFound);
         }
         ensure_org_has_owner(&mut tx, org).await?;
+        AuditLog::new(self.db.clone())
+            .record(
+                &mut tx,
+                Some(org),
+                AuditActor::from_principal(actor.principal),
+                AuditAction::TeamMemberRemoved,
+                &team.to_string(),
+                json!({"user": user.to_string()}),
+                context,
+            )
+            .await?;
         tx.commit().await.store()?;
         Ok(())
     }
@@ -1223,6 +1494,20 @@ impl OrgStore {
         scope: BindingScope,
         role: BuiltinRole,
     ) -> Result<RoleBindingRecord, OrgError> {
+        self.set_role_binding_audited(org, actor, subject, scope, role, &AuditContext::default())
+            .await
+    }
+
+    /// Creates or updates a role binding and records it.
+    pub async fn set_role_binding_audited(
+        &self,
+        org: OrgId,
+        actor: Actor,
+        subject: BindingSubject,
+        scope: BindingScope,
+        role: BuiltinRole,
+        context: &AuditContext,
+    ) -> Result<RoleBindingRecord, OrgError> {
         let mut tx = self.db.pool().begin().await.store()?;
         lock_org(&mut tx, org).await?;
         let project = validate_binding_scope(&mut tx, org, scope).await?;
@@ -1248,6 +1533,21 @@ impl OrgStore {
         if project.is_none() {
             ensure_org_has_owner(&mut tx, org).await?;
         }
+        AuditLog::new(self.db.clone())
+            .record(
+                &mut tx,
+                Some(org),
+                AuditActor::from_principal(actor.principal),
+                AuditAction::RoleBindingSet,
+                &record.id.to_string(),
+                json!({
+                    "subject": subject_detail(record.subject),
+                    "scope": scope_detail(org, record.scope),
+                    "role": record.role,
+                }),
+                context,
+            )
+            .await?;
         tx.commit().await.store()?;
         Ok(record)
     }
@@ -1260,6 +1560,20 @@ impl OrgStore {
         subject: BindingSubject,
         scope: BindingScope,
         role: Option<BuiltinRole>,
+    ) -> Result<RoleBindingRecord, OrgError> {
+        self.remove_role_binding_audited(org, actor, subject, scope, role, &AuditContext::default())
+            .await
+    }
+
+    /// Deletes a role binding and records the removal.
+    pub async fn remove_role_binding_audited(
+        &self,
+        org: OrgId,
+        actor: Actor,
+        subject: BindingSubject,
+        scope: BindingScope,
+        role: Option<BuiltinRole>,
+        context: &AuditContext,
     ) -> Result<RoleBindingRecord, OrgError> {
         let mut tx = self.db.pool().begin().await.store()?;
         lock_org(&mut tx, org).await?;
@@ -1292,6 +1606,21 @@ impl OrgStore {
         if project.is_none() {
             ensure_org_has_owner(&mut tx, org).await?;
         }
+        AuditLog::new(self.db.clone())
+            .record(
+                &mut tx,
+                Some(org),
+                AuditActor::from_principal(actor.principal),
+                AuditAction::RoleBindingRemoved,
+                &existing.id.to_string(),
+                json!({
+                    "subject": subject_detail(existing.subject),
+                    "scope": scope_detail(org, existing.scope),
+                    "role": existing.role,
+                }),
+                context,
+            )
+            .await?;
         tx.commit().await.store()?;
         Ok(existing)
     }
@@ -1348,9 +1677,29 @@ impl OrgStore {
         slug: &str,
         name: &str,
     ) -> Result<Project, OrgError> {
+        self.create_project_audited(
+            org,
+            AuditActor::System,
+            slug,
+            name,
+            &AuditContext::default(),
+        )
+        .await
+    }
+
+    /// Creates a project and records it.
+    pub async fn create_project_audited(
+        &self,
+        org: OrgId,
+        actor: AuditActor,
+        slug: &str,
+        name: &str,
+        context: &AuditContext,
+    ) -> Result<Project, OrgError> {
         validate_slug(slug)?;
         let name = validate_name(name, "project name")?;
         let id = ProjectId::new();
+        let mut tx = self.db.pool().begin().await.store()?;
         let row = sqlx::query(
             "INSERT INTO projects (id, org_id, slug, name)
              VALUES ($1, $2, $3, $4)
@@ -1360,10 +1709,23 @@ impl OrgStore {
         .bind(org.as_uuid())
         .bind(slug)
         .bind(name)
-        .fetch_one(self.db.pool())
+        .fetch_one(&mut *tx)
         .await
         .map_err(map_slug_error)?;
-        project_from_row(&row)
+        let project = project_from_row(&row)?;
+        AuditLog::new(self.db.clone())
+            .record(
+                &mut tx,
+                Some(org),
+                actor,
+                AuditAction::ProjectCreated,
+                &project.id.to_string(),
+                json!({"slug": project.slug, "name": project.name}),
+                context,
+            )
+            .await?;
+        tx.commit().await.store()?;
+        Ok(project)
     }
 
     /// Renames a project in `org`.
@@ -1373,7 +1735,27 @@ impl OrgStore {
         slug: &str,
         name: &str,
     ) -> Result<Project, OrgError> {
+        self.rename_project_audited(
+            org,
+            AuditActor::System,
+            slug,
+            name,
+            &AuditContext::default(),
+        )
+        .await
+    }
+
+    /// Renames a project and records the change.
+    pub async fn rename_project_audited(
+        &self,
+        org: OrgId,
+        actor: AuditActor,
+        slug: &str,
+        name: &str,
+        context: &AuditContext,
+    ) -> Result<Project, OrgError> {
         let name = validate_name(name, "project name")?;
+        let mut tx = self.db.pool().begin().await.store()?;
         let row = sqlx::query(
             "UPDATE projects
              SET name = $3
@@ -1383,15 +1765,41 @@ impl OrgStore {
         .bind(org.as_uuid())
         .bind(slug)
         .bind(name)
-        .fetch_optional(self.db.pool())
+        .fetch_optional(&mut *tx)
         .await
         .store()?
         .ok_or(OrgError::NotFound)?;
-        project_from_row(&row)
+        let project = project_from_row(&row)?;
+        AuditLog::new(self.db.clone())
+            .record(
+                &mut tx,
+                Some(org),
+                actor,
+                AuditAction::ProjectRenamed,
+                &project.id.to_string(),
+                json!({"slug": project.slug, "name": project.name}),
+                context,
+            )
+            .await?;
+        tx.commit().await.store()?;
+        Ok(project)
     }
 
     /// Archives a project in `org`.
     pub async fn archive_project(&self, org: OrgId, slug: &str) -> Result<ArchiveResult, OrgError> {
+        self.archive_project_audited(org, AuditActor::System, slug, &AuditContext::default())
+            .await
+    }
+
+    /// Archives a project and records the change when it happens.
+    pub async fn archive_project_audited(
+        &self,
+        org: OrgId,
+        actor: AuditActor,
+        slug: &str,
+        context: &AuditContext,
+    ) -> Result<ArchiveResult, OrgError> {
+        let mut tx = self.db.pool().begin().await.store()?;
         let updated = sqlx::query(
             "UPDATE projects
              SET archived_at = now()
@@ -1400,12 +1808,25 @@ impl OrgStore {
         )
         .bind(org.as_uuid())
         .bind(slug)
-        .fetch_optional(self.db.pool())
+        .fetch_optional(&mut *tx)
         .await
         .store()?;
         if let Some(row) = updated {
+            let project = project_from_row(&row)?;
+            AuditLog::new(self.db.clone())
+                .record(
+                    &mut tx,
+                    Some(org),
+                    actor,
+                    AuditAction::ProjectArchived,
+                    &project.id.to_string(),
+                    json!({"slug": project.slug}),
+                    context,
+                )
+                .await?;
+            tx.commit().await.store()?;
             return Ok(ArchiveResult {
-                project: project_from_row(&row)?,
+                project,
                 changed: true,
             });
         }
@@ -1416,12 +1837,14 @@ impl OrgStore {
         )
         .bind(org.as_uuid())
         .bind(slug)
-        .fetch_optional(self.db.pool())
+        .fetch_optional(&mut *tx)
         .await
         .store()?
         .ok_or(OrgError::NotFound)?;
+        let project = project_from_row(&row)?;
+        tx.commit().await.store()?;
         Ok(ArchiveResult {
-            project: project_from_row(&row)?,
+            project,
             changed: false,
         })
     }
@@ -1450,8 +1873,21 @@ impl OrgStore {
         org: OrgId,
         name: &str,
     ) -> Result<ServiceAccountRecord, OrgError> {
+        self.create_service_account_audited(org, AuditActor::System, name, &AuditContext::default())
+            .await
+    }
+
+    /// Creates a service account and records it.
+    pub async fn create_service_account_audited(
+        &self,
+        org: OrgId,
+        actor: AuditActor,
+        name: &str,
+        context: &AuditContext,
+    ) -> Result<ServiceAccountRecord, OrgError> {
         let name = validate_name(name, "service account name")?;
         let id = ServiceAccountId::new();
+        let mut tx = self.db.pool().begin().await.store()?;
         let row = sqlx::query(
             "INSERT INTO service_accounts (id, org_id, name)
              VALUES ($1, $2, $3)
@@ -1460,10 +1896,23 @@ impl OrgStore {
         .bind(id.as_uuid())
         .bind(org.as_uuid())
         .bind(name)
-        .fetch_one(self.db.pool())
+        .fetch_one(&mut *tx)
         .await
         .store()?;
-        service_account_from_row(&row)
+        let account = service_account_from_row(&row)?;
+        AuditLog::new(self.db.clone())
+            .record(
+                &mut tx,
+                Some(org),
+                actor,
+                AuditAction::ServiceAccountCreated,
+                &account.id.to_string(),
+                json!({"name": account.name}),
+                context,
+            )
+            .await?;
+        tx.commit().await.store()?;
+        Ok(account)
     }
 
     /// Renames a service account in `org`.
@@ -1473,7 +1922,27 @@ impl OrgStore {
         id: ServiceAccountId,
         name: &str,
     ) -> Result<ServiceAccountRecord, OrgError> {
+        self.rename_service_account_audited(
+            org,
+            AuditActor::System,
+            id,
+            name,
+            &AuditContext::default(),
+        )
+        .await
+    }
+
+    /// Renames a service account and records the change.
+    pub async fn rename_service_account_audited(
+        &self,
+        org: OrgId,
+        actor: AuditActor,
+        id: ServiceAccountId,
+        name: &str,
+        context: &AuditContext,
+    ) -> Result<ServiceAccountRecord, OrgError> {
         let name = validate_name(name, "service account name")?;
+        let mut tx = self.db.pool().begin().await.store()?;
         let row = sqlx::query(
             "UPDATE service_accounts
              SET name = $3
@@ -1483,11 +1952,24 @@ impl OrgStore {
         .bind(id.as_uuid())
         .bind(org.as_uuid())
         .bind(name)
-        .fetch_optional(self.db.pool())
+        .fetch_optional(&mut *tx)
         .await
         .store()?
         .ok_or(OrgError::NotFound)?;
-        service_account_from_row(&row)
+        let account = service_account_from_row(&row)?;
+        AuditLog::new(self.db.clone())
+            .record(
+                &mut tx,
+                Some(org),
+                actor,
+                AuditAction::ServiceAccountUpdated,
+                &account.id.to_string(),
+                json!({"name": account.name}),
+                context,
+            )
+            .await?;
+        tx.commit().await.store()?;
+        Ok(account)
     }
 
     /// Deletes a service account in `org`.
@@ -1496,18 +1978,43 @@ impl OrgStore {
         org: OrgId,
         id: ServiceAccountId,
     ) -> Result<(), OrgError> {
+        self.delete_service_account_audited(org, AuditActor::System, id, &AuditContext::default())
+            .await
+    }
+
+    /// Deletes a service account and records the deletion.
+    pub async fn delete_service_account_audited(
+        &self,
+        org: OrgId,
+        actor: AuditActor,
+        id: ServiceAccountId,
+        context: &AuditContext,
+    ) -> Result<(), OrgError> {
+        let mut tx = self.db.pool().begin().await.store()?;
         let result = sqlx::query(
             "DELETE FROM service_accounts
              WHERE id = $1 AND org_id = $2",
         )
         .bind(id.as_uuid())
         .bind(org.as_uuid())
-        .execute(self.db.pool())
+        .execute(&mut *tx)
         .await
         .store()?;
         if result.rows_affected() == 0 {
             return Err(OrgError::NotFound);
         }
+        AuditLog::new(self.db.clone())
+            .record(
+                &mut tx,
+                Some(org),
+                actor,
+                AuditAction::ServiceAccountDeleted,
+                &id.to_string(),
+                json!({}),
+                context,
+            )
+            .await?;
+        tx.commit().await.store()?;
         Ok(())
     }
 
@@ -1543,30 +2050,71 @@ impl OrgStore {
         scopes: Option<Vec<Permission>>,
         expires_at: Option<OffsetDateTime>,
     ) -> Result<CreatedApiKey, OrgError> {
+        self.create_service_account_key_audited(
+            org,
+            AuditActor::System,
+            account,
+            name,
+            scopes,
+            expires_at,
+            &AuditContext::default(),
+        )
+        .await
+    }
+
+    /// Creates an API key for a service account and records it.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_service_account_key_audited(
+        &self,
+        org: OrgId,
+        actor: AuditActor,
+        account: ServiceAccountId,
+        name: &str,
+        scopes: Option<Vec<Permission>>,
+        expires_at: Option<OffsetDateTime>,
+        context: &AuditContext,
+    ) -> Result<CreatedApiKey, OrgError> {
         let name = validate_name(name, "key name")?;
-        ensure_service_account(&self.db, org, account).await?;
-        let keys = ApiKeys::new(self.db.clone());
-        let (id, key) = keys
-            .create(
-                org,
-                Principal::ServiceAccount(account),
-                name,
-                scopes,
-                expires_at,
-            )
-            .await?;
+        let mut tx = self.db.pool().begin().await.store()?;
+        ensure_service_account_in_tx(&mut tx, org, account).await?;
+        let created = insert_api_key(
+            &mut tx,
+            org,
+            Principal::ServiceAccount(account),
+            name,
+            scopes,
+            expires_at,
+        )
+        .await?;
         let row = sqlx::query(
             "SELECT id, name, prefix, scopes, expires_at, last_used_at, created_at
              FROM api_keys
              WHERE id = $1",
         )
-        .bind(id.as_uuid())
-        .fetch_one(self.db.pool())
+        .bind(created.id.as_uuid())
+        .fetch_one(&mut *tx)
         .await
         .store()?;
+        let record = api_key_from_row(&row)?;
+        AuditLog::new(self.db.clone())
+            .record(
+                &mut tx,
+                Some(org),
+                actor,
+                AuditAction::ServiceAccountUpdated,
+                &account.to_string(),
+                json!({
+                    "change": "api_key.created",
+                    "api_key": created.id.to_string(),
+                    "name": record.name,
+                }),
+                context,
+            )
+            .await?;
+        tx.commit().await.store()?;
         Ok(CreatedApiKey {
-            record: api_key_from_row(&row)?,
-            key,
+            record,
+            key: created.key,
         })
     }
 
@@ -1577,7 +2125,27 @@ impl OrgStore {
         account: ServiceAccountId,
         key: ApiKeyId,
     ) -> Result<(), OrgError> {
-        ensure_service_account(&self.db, org, account).await?;
+        self.revoke_service_account_key_audited(
+            org,
+            AuditActor::System,
+            account,
+            key,
+            &AuditContext::default(),
+        )
+        .await
+    }
+
+    /// Revokes a service account API key and records the change.
+    pub async fn revoke_service_account_key_audited(
+        &self,
+        org: OrgId,
+        actor: AuditActor,
+        account: ServiceAccountId,
+        key: ApiKeyId,
+        context: &AuditContext,
+    ) -> Result<(), OrgError> {
+        let mut tx = self.db.pool().begin().await.store()?;
+        ensure_service_account_in_tx(&mut tx, org, account).await?;
         let result = sqlx::query(
             "UPDATE api_keys
              SET revoked_at = now()
@@ -1589,13 +2157,45 @@ impl OrgStore {
         .bind(key.as_uuid())
         .bind(org.as_uuid())
         .bind(account.as_uuid())
-        .execute(self.db.pool())
+        .execute(&mut *tx)
         .await
         .store()?;
         if result.rows_affected() == 0 {
             return Err(OrgError::NotFound);
         }
+        AuditLog::new(self.db.clone())
+            .record(
+                &mut tx,
+                Some(org),
+                actor,
+                AuditAction::ServiceAccountUpdated,
+                &account.to_string(),
+                json!({
+                    "change": "api_key.revoked",
+                    "api_key": key.to_string(),
+                }),
+                context,
+            )
+            .await?;
+        tx.commit().await.store()?;
         Ok(())
+    }
+}
+
+fn subject_detail(subject: BindingSubject) -> Value {
+    match subject {
+        BindingSubject::User(id) => json!({"kind": "user", "id": id.to_string()}),
+        BindingSubject::Team(id) => json!({"kind": "team", "id": id.to_string()}),
+        BindingSubject::ServiceAccount(id) => {
+            json!({"kind": "service_account", "id": id.to_string()})
+        }
+    }
+}
+
+fn scope_detail(org: OrgId, scope: BindingScope) -> Value {
+    match scope {
+        BindingScope::Org => json!({"kind": "org", "id": org.to_string()}),
+        BindingScope::Project(id) => json!({"kind": "project", "id": id.to_string()}),
     }
 }
 
@@ -1939,6 +2539,27 @@ async fn ensure_service_account(
     .bind(account.as_uuid())
     .bind(org.as_uuid())
     .fetch_one(db.pool())
+    .await
+    .store()?;
+    if !exists {
+        return Err(OrgError::NotFound);
+    }
+    Ok(())
+}
+
+async fn ensure_service_account_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    org: OrgId,
+    account: ServiceAccountId,
+) -> Result<(), OrgError> {
+    let exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT 1 FROM service_accounts WHERE id = $1 AND org_id = $2
+         )",
+    )
+    .bind(account.as_uuid())
+    .bind(org.as_uuid())
+    .fetch_one(&mut **tx)
     .await
     .store()?;
     if !exists {

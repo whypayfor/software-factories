@@ -79,11 +79,6 @@ impl AppState {
     pub(crate) fn org_store(&self) -> sf_db::OrgStore {
         sf_db::OrgStore::new(self.db.clone())
     }
-
-    /// Creates the temporary audit writer backed by this state's db.
-    pub(crate) fn audit_log(&self) -> sf_db::AuditLog {
-        sf_db::AuditLog::new(self.db.clone())
-    }
 }
 
 /// Builds the HTTP API router.

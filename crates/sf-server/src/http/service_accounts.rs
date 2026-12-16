@@ -6,12 +6,11 @@ use axum::{
     http::StatusCode,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 use sf_core::{
     authz::Permission,
     ids::{ApiKeyId, ServiceAccountId},
 };
-use sf_db::{ApiKeyRecord, AuditEntry, ServiceAccountRecord};
+use sf_db::{ApiKeyRecord, AuditAction, AuditActor, ServiceAccountRecord};
 use time::OffsetDateTime;
 
 use super::{AppState, auth::Auth, error::ApiError};
@@ -112,23 +111,24 @@ pub(super) async fn create(
     auth: Auth,
     payload: Result<Json<ServiceAccountNameRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<ServiceAccountResponse>), ApiError> {
-    auth.require(Permission::ServiceAccountsManage, None)?;
     let org = auth.0.org.ok_or(ApiError::NotFound)?;
+    auth.require_audited(
+        &state,
+        Permission::ServiceAccountsManage,
+        AuditAction::ServiceAccountCreated,
+        &org.to_string(),
+    )
+    .await?;
     let Json(request) =
         payload.map_err(|_| ApiError::BadRequest("invalid request body".to_owned()))?;
     let account = state
         .org_store()
-        .create_service_account(org, &request.name)
-        .await?;
-    state
-        .audit_log()
-        .record(AuditEntry {
-            org_id: org,
-            actor: auth.0.principal,
-            action: "service_account.created",
-            target: account.id.to_string(),
-            detail: json!({"name": account.name}),
-        })
+        .create_service_account_audited(
+            org,
+            AuditActor::from_principal(auth.0.principal),
+            &request.name,
+            &auth.audit_context(None, None),
+        )
         .await?;
     Ok((
         StatusCode::CREATED,
@@ -143,24 +143,26 @@ pub(super) async fn update(
     Path(raw_id): Path<String>,
     payload: Result<Json<ServiceAccountNameRequest>, JsonRejection>,
 ) -> Result<Json<ServiceAccountResponse>, ApiError> {
-    auth.require(Permission::ServiceAccountsManage, None)?;
     let org = auth.0.org.ok_or(ApiError::NotFound)?;
+    auth.require_audited(
+        &state,
+        Permission::ServiceAccountsManage,
+        AuditAction::ServiceAccountUpdated,
+        &raw_id,
+    )
+    .await?;
     let id = parse_account(&raw_id)?;
     let Json(request) =
         payload.map_err(|_| ApiError::BadRequest("invalid request body".to_owned()))?;
     let account = state
         .org_store()
-        .rename_service_account(org, id, &request.name)
-        .await?;
-    state
-        .audit_log()
-        .record(AuditEntry {
-            org_id: org,
-            actor: auth.0.principal,
-            action: "service_account.updated",
-            target: account.id.to_string(),
-            detail: json!({"name": account.name}),
-        })
+        .rename_service_account_audited(
+            org,
+            AuditActor::from_principal(auth.0.principal),
+            id,
+            &request.name,
+            &auth.audit_context(None, None),
+        )
         .await?;
     Ok(Json(ServiceAccountResponse::from(account)))
 }
@@ -171,19 +173,23 @@ pub(super) async fn delete(
     auth: Auth,
     Path(raw_id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
-    auth.require(Permission::ServiceAccountsManage, None)?;
     let org = auth.0.org.ok_or(ApiError::NotFound)?;
+    auth.require_audited(
+        &state,
+        Permission::ServiceAccountsManage,
+        AuditAction::ServiceAccountDeleted,
+        &raw_id,
+    )
+    .await?;
     let id = parse_account(&raw_id)?;
-    state.org_store().delete_service_account(org, id).await?;
     state
-        .audit_log()
-        .record(AuditEntry {
-            org_id: org,
-            actor: auth.0.principal,
-            action: "service_account.deleted",
-            target: id.to_string(),
-            detail: json!({}),
-        })
+        .org_store()
+        .delete_service_account_audited(
+            org,
+            AuditActor::from_principal(auth.0.principal),
+            id,
+            &auth.audit_context(None, None),
+        )
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -214,29 +220,28 @@ pub(super) async fn create_key(
     Path(raw_id): Path<String>,
     payload: Result<Json<CreateApiKeyRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<ApiKeyResponse>), ApiError> {
-    auth.require(Permission::ApiKeysManageAll, None)?;
     let org = auth.0.org.ok_or(ApiError::NotFound)?;
+    auth.require_audited(
+        &state,
+        Permission::ApiKeysManageAll,
+        AuditAction::ServiceAccountUpdated,
+        &raw_id,
+    )
+    .await?;
     let id = parse_account(&raw_id)?;
     let Json(request) =
         payload.map_err(|_| ApiError::BadRequest("invalid request body".to_owned()))?;
     let created = state
         .org_store()
-        .create_service_account_key(org, id, &request.name, request.scopes, request.expires_at)
-        .await?;
-    let key_id = created.record.id;
-    state
-        .audit_log()
-        .record(AuditEntry {
-            org_id: org,
-            actor: auth.0.principal,
-            action: "service_account.updated",
-            target: id.to_string(),
-            detail: json!({
-                "change": "api_key.created",
-                "api_key": key_id.to_string(),
-                "name": created.record.name,
-            }),
-        })
+        .create_service_account_key_audited(
+            org,
+            AuditActor::from_principal(auth.0.principal),
+            id,
+            &request.name,
+            request.scopes,
+            request.expires_at,
+            &auth.audit_context(None, None),
+        )
         .await?;
     let mut response = ApiKeyResponse::from_record(created.record);
     response.key = Some(created.key);
@@ -249,28 +254,27 @@ pub(super) async fn revoke_key(
     auth: Auth,
     Path((raw_account, raw_key)): Path<(String, String)>,
 ) -> Result<StatusCode, ApiError> {
-    auth.require(Permission::ApiKeysManageAll, None)?;
     let org = auth.0.org.ok_or(ApiError::NotFound)?;
+    auth.require_audited(
+        &state,
+        Permission::ApiKeysManageAll,
+        AuditAction::ServiceAccountUpdated,
+        &raw_account,
+    )
+    .await?;
     let account = parse_account(&raw_account)?;
     let key = raw_key
         .parse::<ApiKeyId>()
         .map_err(|_| ApiError::BadRequest("invalid api key id".to_owned()))?;
     state
         .org_store()
-        .revoke_service_account_key(org, account, key)
-        .await?;
-    state
-        .audit_log()
-        .record(AuditEntry {
-            org_id: org,
-            actor: auth.0.principal,
-            action: "service_account.updated",
-            target: account.to_string(),
-            detail: json!({
-                "change": "api_key.revoked",
-                "api_key": key.to_string(),
-            }),
-        })
+        .revoke_service_account_key_audited(
+            org,
+            AuditActor::from_principal(auth.0.principal),
+            account,
+            key,
+            &auth.audit_context(None, None),
+        )
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }

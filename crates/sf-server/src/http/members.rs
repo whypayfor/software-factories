@@ -6,12 +6,11 @@ use axum::{
     http::StatusCode,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 use sf_core::{
     authz::{BuiltinRole, Permission},
     ids::{ProjectId, TeamId, UserId},
 };
-use sf_db::{AccessSource, AuditEntry, MemberRecord, TeamRef};
+use sf_db::{AccessSource, AuditAction, MemberRecord, TeamRef};
 use time::OffsetDateTime;
 
 use super::{AppState, auth::Auth, error::ApiError};
@@ -132,32 +131,26 @@ pub(super) async fn update(
     Path(raw_user): Path<String>,
     payload: Result<Json<UpdateMemberRequest>, JsonRejection>,
 ) -> Result<Json<MemberResponse>, ApiError> {
-    auth.require(Permission::MembersManage, None)?;
     let org = auth.0.org.ok_or(ApiError::NotFound)?;
+    auth.require_audited(
+        &state,
+        Permission::MembersManage,
+        AuditAction::MemberRoleChanged,
+        &raw_user,
+    )
+    .await?;
     let user = parse_user(&raw_user)?;
     let Json(request) =
         payload.map_err(|_| ApiError::BadRequest("invalid request body".to_owned()))?;
-    let change = state
+    state
         .org_store()
-        .set_member_role(
+        .set_member_role_audited(
             org,
             sf_db::Actor::new(auth.0.principal, auth.0.instance_admin),
             user,
             request.role,
+            &auth.audit_context(None, None),
         )
-        .await?;
-    state
-        .audit_log()
-        .record(AuditEntry {
-            org_id: org,
-            actor: auth.0.principal,
-            action: "member.role_changed",
-            target: user.to_string(),
-            detail: json!({
-                "previous": change.previous,
-                "role": change.role,
-            }),
-        })
         .await?;
     let member = state.org_store().get_member(org, user).await?;
     Ok(Json(MemberResponse::from(member)))
@@ -169,26 +162,23 @@ pub(super) async fn delete(
     auth: Auth,
     Path(raw_user): Path<String>,
 ) -> Result<StatusCode, ApiError> {
-    auth.require(Permission::MembersManage, None)?;
     let org = auth.0.org.ok_or(ApiError::NotFound)?;
+    auth.require_audited(
+        &state,
+        Permission::MembersManage,
+        AuditAction::MemberRemoved,
+        &raw_user,
+    )
+    .await?;
     let user = parse_user(&raw_user)?;
     state
         .org_store()
-        .remove_member(
+        .remove_member_audited(
             org,
             sf_db::Actor::new(auth.0.principal, auth.0.instance_admin),
             user,
+            &auth.audit_context(None, None),
         )
-        .await?;
-    state
-        .audit_log()
-        .record(AuditEntry {
-            org_id: org,
-            actor: auth.0.principal,
-            action: "member.removed",
-            target: user.to_string(),
-            detail: json!({}),
-        })
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }

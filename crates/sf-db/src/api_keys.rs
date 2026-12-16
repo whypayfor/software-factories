@@ -9,7 +9,7 @@ use sf_core::{
     store::{StoreError, StoreResult},
 };
 use sha2::{Digest, Sha256};
-use sqlx::Row;
+use sqlx::{Postgres, Row, Transaction};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -89,20 +89,6 @@ impl ApiKeys {
         actor: AuditActor,
         context: &AuditContext,
     ) -> StoreResult<(ApiKeyId, String)> {
-        let prefix = generate_hex(6)?;
-        let secret = generate_hex(20)?;
-        let hash = secret_hash(&secret);
-        let id = ApiKeyId::new();
-        let (user_id, service_account_id) = match owner {
-            Principal::User(id) => (Some(id.as_uuid()), None),
-            Principal::ServiceAccount(id) => (None, Some(id.as_uuid())),
-        };
-        let scope_strings = scopes.map(|permissions| {
-            permissions
-                .into_iter()
-                .map(|permission| permission.as_str().to_owned())
-                .collect::<Vec<_>>()
-        });
         let owner_kind = match owner {
             Principal::User(_) => "user",
             Principal::ServiceAccount(_) => "service_account",
@@ -111,46 +97,29 @@ impl ApiKeys {
             Principal::User(id) => id.to_string(),
             Principal::ServiceAccount(id) => id.to_string(),
         };
+        let mut tx = self.db.pool().begin().await.store()?;
+        let created = insert_api_key(&mut tx, org, owner, name, scopes, expires_at).await?;
         let detail = serde_json::json!({
             "name": name,
             "owner_kind": owner_kind,
             "owner_id": owner_id,
-            "scopes": scope_strings.clone(),
+            "scopes": created.scope_strings,
             "expires_at": expires_at.map(|at| at.unix_timestamp()),
         });
-
-        let mut tx = self.db.pool().begin().await.store()?;
-        sqlx::query(
-            "INSERT INTO api_keys
-             (id, org_id, user_id, service_account_id, name, prefix, secret_sha256, scopes, expires_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
-        )
-        .bind(id.as_uuid())
-        .bind(org.as_uuid())
-        .bind(user_id)
-        .bind(service_account_id)
-        .bind(name)
-        .bind(&prefix)
-        .bind(hash)
-        .bind(&scope_strings)
-        .bind(expires_at)
-        .execute(&mut *tx)
-        .await
-        .store()?;
         AuditLog::new(self.db.clone())
             .record(
                 &mut tx,
                 Some(org),
                 actor,
                 AuditAction::ApiKeyCreated,
-                &id.to_string(),
+                &created.id.to_string(),
                 detail,
                 context,
             )
             .await?;
         tx.commit().await.store()?;
 
-        Ok((id, format!("{KEY_PREFIX}{prefix}_{secret}")))
+        Ok((created.id, created.key))
     }
 
     /// Revokes the API key with `id`.
@@ -303,6 +272,63 @@ impl ApiKeys {
             key_id,
         )))
     }
+}
+
+/// A newly inserted API key before its audit event is written.
+pub(crate) struct NewApiKey {
+    /// Key id.
+    pub id: ApiKeyId,
+    /// Full key string returned only once.
+    pub key: String,
+    /// Stored permission scopes.
+    pub scope_strings: Option<Vec<String>>,
+}
+
+/// Inserts an API key row inside `tx` without writing an audit event.
+pub(crate) async fn insert_api_key(
+    tx: &mut Transaction<'_, Postgres>,
+    org: OrgId,
+    owner: Principal,
+    name: &str,
+    scopes: Option<Vec<Permission>>,
+    expires_at: Option<OffsetDateTime>,
+) -> StoreResult<NewApiKey> {
+    let prefix = generate_hex(6)?;
+    let secret = generate_hex(20)?;
+    let hash = secret_hash(&secret);
+    let id = ApiKeyId::new();
+    let (user_id, service_account_id) = match owner {
+        Principal::User(id) => (Some(id.as_uuid()), None),
+        Principal::ServiceAccount(id) => (None, Some(id.as_uuid())),
+    };
+    let scope_strings = scopes.map(|permissions| {
+        permissions
+            .into_iter()
+            .map(|permission| permission.as_str().to_owned())
+            .collect::<Vec<_>>()
+    });
+    sqlx::query(
+        "INSERT INTO api_keys
+         (id, org_id, user_id, service_account_id, name, prefix, secret_sha256, scopes, expires_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+    )
+    .bind(id.as_uuid())
+    .bind(org.as_uuid())
+    .bind(user_id)
+    .bind(service_account_id)
+    .bind(name)
+    .bind(&prefix)
+    .bind(hash)
+    .bind(&scope_strings)
+    .bind(expires_at)
+    .execute(&mut **tx)
+    .await
+    .store()?;
+    Ok(NewApiKey {
+        id,
+        key: format!("{KEY_PREFIX}{prefix}_{secret}"),
+        scope_strings,
+    })
 }
 
 /// Resolves the role bindings for `principal` in `org_id` to an auth context.

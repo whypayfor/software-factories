@@ -6,12 +6,11 @@ use axum::{
     http::StatusCode,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 use sf_core::{
     authz::{BuiltinRole, Permission},
     ids::{OrgId, ProjectId, ServiceAccountId, TeamId, UserId},
 };
-use sf_db::{AuditEntry, BindingScope, BindingSubject, RoleBindingRecord, TeamRecord};
+use sf_db::{AuditAction, AuditActor, BindingScope, BindingSubject, RoleBindingRecord, TeamRecord};
 use time::OffsetDateTime;
 
 use super::{AppState, auth::Auth, error::ApiError};
@@ -157,20 +156,24 @@ pub(super) async fn create_team(
     auth: Auth,
     payload: Result<Json<TeamNameRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<TeamResponse>), ApiError> {
-    auth.require(Permission::MembersManage, None)?;
     let org = auth.0.org.ok_or(ApiError::NotFound)?;
+    auth.require_audited(
+        &state,
+        Permission::MembersManage,
+        AuditAction::TeamCreated,
+        &org.to_string(),
+    )
+    .await?;
     let Json(request) =
         payload.map_err(|_| ApiError::BadRequest("invalid request body".to_owned()))?;
-    let team = state.org_store().create_team(org, &request.name).await?;
-    state
-        .audit_log()
-        .record(AuditEntry {
-            org_id: org,
-            actor: auth.0.principal,
-            action: "team.created",
-            target: team.id.to_string(),
-            detail: json!({"name": team.name}),
-        })
+    let team = state
+        .org_store()
+        .create_team_audited(
+            org,
+            AuditActor::from_principal(auth.0.principal),
+            &request.name,
+            &auth.audit_context(None, None),
+        )
         .await?;
     Ok((StatusCode::CREATED, Json(TeamResponse::from(team))))
 }
@@ -182,24 +185,26 @@ pub(super) async fn rename_team(
     Path(raw_team): Path<String>,
     payload: Result<Json<TeamNameRequest>, JsonRejection>,
 ) -> Result<Json<TeamResponse>, ApiError> {
-    auth.require(Permission::MembersManage, None)?;
     let org = auth.0.org.ok_or(ApiError::NotFound)?;
+    auth.require_audited(
+        &state,
+        Permission::MembersManage,
+        AuditAction::TeamRenamed,
+        &raw_team,
+    )
+    .await?;
     let team_id = parse_team(&raw_team)?;
     let Json(request) =
         payload.map_err(|_| ApiError::BadRequest("invalid request body".to_owned()))?;
     let team = state
         .org_store()
-        .rename_team(org, team_id, &request.name)
-        .await?;
-    state
-        .audit_log()
-        .record(AuditEntry {
-            org_id: org,
-            actor: auth.0.principal,
-            action: "team.renamed",
-            target: team.id.to_string(),
-            detail: json!({"name": team.name}),
-        })
+        .rename_team_audited(
+            org,
+            AuditActor::from_principal(auth.0.principal),
+            team_id,
+            &request.name,
+            &auth.audit_context(None, None),
+        )
         .await?;
     Ok(Json(TeamResponse::from(team)))
 }
@@ -210,26 +215,23 @@ pub(super) async fn delete_team(
     auth: Auth,
     Path(raw_team): Path<String>,
 ) -> Result<StatusCode, ApiError> {
-    auth.require(Permission::MembersManage, None)?;
     let org = auth.0.org.ok_or(ApiError::NotFound)?;
+    auth.require_audited(
+        &state,
+        Permission::MembersManage,
+        AuditAction::TeamDeleted,
+        &raw_team,
+    )
+    .await?;
     let team_id = parse_team(&raw_team)?;
     state
         .org_store()
-        .delete_team(
+        .delete_team_audited(
             org,
             sf_db::Actor::new(auth.0.principal, auth.0.instance_admin),
             team_id,
+            &auth.audit_context(None, None),
         )
-        .await?;
-    state
-        .audit_log()
-        .record(AuditEntry {
-            org_id: org,
-            actor: auth.0.principal,
-            action: "team.deleted",
-            target: team_id.to_string(),
-            detail: json!({}),
-        })
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -240,31 +242,26 @@ pub(super) async fn add_team_member(
     auth: Auth,
     Path((raw_team, raw_user)): Path<(String, String)>,
 ) -> Result<StatusCode, ApiError> {
-    auth.require(Permission::MembersManage, None)?;
     let org = auth.0.org.ok_or(ApiError::NotFound)?;
+    auth.require_audited(
+        &state,
+        Permission::MembersManage,
+        AuditAction::TeamMemberAdded,
+        &raw_team,
+    )
+    .await?;
     let team_id = parse_team(&raw_team)?;
     let user = parse_user(&raw_user)?;
-    let inserted = state
+    state
         .org_store()
-        .add_team_member(
+        .add_team_member_audited(
             org,
             sf_db::Actor::new(auth.0.principal, auth.0.instance_admin),
             team_id,
             user,
+            &auth.audit_context(None, None),
         )
         .await?;
-    if inserted {
-        state
-            .audit_log()
-            .record(AuditEntry {
-                org_id: org,
-                actor: auth.0.principal,
-                action: "team.member_added",
-                target: team_id.to_string(),
-                detail: json!({"user": user}),
-            })
-            .await?;
-    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -274,28 +271,25 @@ pub(super) async fn remove_team_member(
     auth: Auth,
     Path((raw_team, raw_user)): Path<(String, String)>,
 ) -> Result<StatusCode, ApiError> {
-    auth.require(Permission::MembersManage, None)?;
     let org = auth.0.org.ok_or(ApiError::NotFound)?;
+    auth.require_audited(
+        &state,
+        Permission::MembersManage,
+        AuditAction::TeamMemberRemoved,
+        &raw_team,
+    )
+    .await?;
     let team_id = parse_team(&raw_team)?;
     let user = parse_user(&raw_user)?;
     state
         .org_store()
-        .remove_team_member(
+        .remove_team_member_audited(
             org,
             sf_db::Actor::new(auth.0.principal, auth.0.instance_admin),
             team_id,
             user,
+            &auth.audit_context(None, None),
         )
-        .await?;
-    state
-        .audit_log()
-        .record(AuditEntry {
-            org_id: org,
-            actor: auth.0.principal,
-            action: "team.member_removed",
-            target: team_id.to_string(),
-            detail: json!({"user": user}),
-        })
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -339,35 +333,28 @@ pub(super) async fn set_binding(
     auth: Auth,
     payload: Result<Json<BindingRequest>, JsonRejection>,
 ) -> Result<Json<RoleBindingResponse>, ApiError> {
-    auth.require(Permission::MembersManage, None)?;
     let org = auth.0.org.ok_or(ApiError::NotFound)?;
+    auth.require_audited(
+        &state,
+        Permission::MembersManage,
+        AuditAction::RoleBindingSet,
+        &org.to_string(),
+    )
+    .await?;
     let Json(request) =
         payload.map_err(|_| ApiError::BadRequest("invalid request body".to_owned()))?;
-    let subject = BindingSubject::from(request.subject.clone());
-    let scope = request.scope.clone().into_db(org)?;
+    let subject = BindingSubject::from(request.subject);
+    let scope = request.scope.into_db(org)?;
     let record = state
         .org_store()
-        .set_role_binding(
+        .set_role_binding_audited(
             org,
             sf_db::Actor::new(auth.0.principal, auth.0.instance_admin),
             subject,
             scope,
             request.role,
+            &auth.audit_context(None, None),
         )
-        .await?;
-    state
-        .audit_log()
-        .record(AuditEntry {
-            org_id: org,
-            actor: auth.0.principal,
-            action: "role_binding.set",
-            target: record.id.to_string(),
-            detail: json!({
-                "subject": request.subject,
-                "scope": request.scope,
-                "role": request.role,
-            }),
-        })
         .await?;
     Ok(Json(RoleBindingResponse::from_record(org, record)))
 }
@@ -378,35 +365,28 @@ pub(super) async fn remove_binding(
     auth: Auth,
     payload: Result<Json<BindingRequest>, JsonRejection>,
 ) -> Result<StatusCode, ApiError> {
-    auth.require(Permission::MembersManage, None)?;
     let org = auth.0.org.ok_or(ApiError::NotFound)?;
+    auth.require_audited(
+        &state,
+        Permission::MembersManage,
+        AuditAction::RoleBindingRemoved,
+        &org.to_string(),
+    )
+    .await?;
     let Json(request) =
         payload.map_err(|_| ApiError::BadRequest("invalid request body".to_owned()))?;
-    let subject = BindingSubject::from(request.subject.clone());
-    let scope = request.scope.clone().into_db(org)?;
-    let record = state
+    let subject = BindingSubject::from(request.subject);
+    let scope = request.scope.into_db(org)?;
+    state
         .org_store()
-        .remove_role_binding(
+        .remove_role_binding_audited(
             org,
             sf_db::Actor::new(auth.0.principal, auth.0.instance_admin),
             subject,
             scope,
             Some(request.role),
+            &auth.audit_context(None, None),
         )
-        .await?;
-    state
-        .audit_log()
-        .record(AuditEntry {
-            org_id: org,
-            actor: auth.0.principal,
-            action: "role_binding.removed",
-            target: record.id.to_string(),
-            detail: json!({
-                "subject": request.subject,
-                "scope": request.scope,
-                "role": request.role,
-            }),
-        })
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }

@@ -6,17 +6,16 @@ use axum::{
     http::{HeaderMap, StatusCode, header},
 };
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 use sf_core::{
     authz::{BuiltinRole, Permission, Principal},
     ids::{OrgId, TeamId, UserId},
 };
-use sf_db::{AuditEntry, CreatedInvite, InviteId, InviteRecord};
+use sf_db::{AuditAction, AuditActor, CreatedInvite, InviteId, InviteRecord};
 use time::OffsetDateTime;
 
 use super::{
     AppState,
-    auth::{Auth, bearer_token},
+    auth::{Auth, RequestMeta, bearer_token},
     error::ApiError,
     members::TeamRefResponse,
 };
@@ -110,32 +109,26 @@ pub(super) async fn create(
     headers: HeaderMap,
     payload: Result<Json<CreateInviteRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<CreatedInviteResponse>), ApiError> {
-    auth.require(Permission::MembersManage, None)?;
     let org = auth.0.org.ok_or(ApiError::NotFound)?;
+    auth.require_audited(
+        &state,
+        Permission::MembersManage,
+        AuditAction::MemberInvited,
+        &org.to_string(),
+    )
+    .await?;
     let Json(request) =
         payload.map_err(|_| ApiError::BadRequest("invalid request body".to_owned()))?;
     let created = state
         .org_store()
-        .create_invite(
+        .create_invite_audited(
             org,
             sf_db::Actor::new(auth.0.principal, auth.0.instance_admin),
             &request.email,
             request.role,
             &request.teams,
+            &auth.audit_context(None, None),
         )
-        .await?;
-    state
-        .audit_log()
-        .record(AuditEntry {
-            org_id: org,
-            actor: auth.0.principal,
-            action: "member.invited",
-            target: created.invite.id.to_string(),
-            detail: json!({
-                "email": created.invite.email,
-                "role": created.invite.role,
-            }),
-        })
         .await?;
     let mut response = CreatedInviteResponse::from(created);
     response.accept_url = accept_url(&headers, &response.token);
@@ -165,21 +158,25 @@ pub(super) async fn revoke(
     auth: Auth,
     Path(raw_id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
-    auth.require(Permission::MembersManage, None)?;
     let org = auth.0.org.ok_or(ApiError::NotFound)?;
+    auth.require_audited(
+        &state,
+        Permission::MembersManage,
+        AuditAction::MemberInviteRevoked,
+        &raw_id,
+    )
+    .await?;
     let invite = raw_id
         .parse::<InviteId>()
         .map_err(|_| ApiError::BadRequest("invalid invite id".to_owned()))?;
-    state.org_store().revoke_invite(org, invite).await?;
     state
-        .audit_log()
-        .record(AuditEntry {
-            org_id: org,
-            actor: auth.0.principal,
-            action: "member.invite_revoked",
-            target: invite.to_string(),
-            detail: json!({}),
-        })
+        .org_store()
+        .revoke_invite_audited(
+            org,
+            AuditActor::from_principal(auth.0.principal),
+            invite,
+            &auth.audit_context(None, None),
+        )
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -187,18 +184,23 @@ pub(super) async fn revoke(
 /// Accepts a single-use invite and applies its role and teams.
 pub(super) async fn accept(
     State(state): State<AppState>,
+    meta: RequestMeta,
     headers: HeaderMap,
     payload: Result<Json<AcceptInviteRequest>, JsonRejection>,
 ) -> Result<Json<AcceptedInviteResponse>, ApiError> {
     let Json(request) =
         payload.map_err(|_| ApiError::BadRequest("invalid request body".to_owned()))?;
+    let mut audit_context = meta.audit_context();
     let signed_in_user = if headers.contains_key(header::AUTHORIZATION) {
         let token = bearer_token(&headers)?;
         match state.authenticator.authenticate(token).await? {
-            Some(context) => match context.principal {
-                Principal::User(id) => Some(id),
-                Principal::ServiceAccount(_) => None,
-            },
+            Some(authenticated) => {
+                audit_context.credential = authenticated.credential;
+                match authenticated.context.principal {
+                    Principal::User(id) => Some(id),
+                    Principal::ServiceAccount(_) => None,
+                }
+            }
             None => return Err(ApiError::Unauthorized),
         }
     } else {
@@ -206,25 +208,13 @@ pub(super) async fn accept(
     };
     let accepted = state
         .org_store()
-        .accept_invite(
+        .accept_invite_audited(
             &request.token,
             request.display_name.as_deref(),
             request.password.as_deref(),
             signed_in_user,
+            &audit_context,
         )
-        .await?;
-    state
-        .audit_log()
-        .record(AuditEntry {
-            org_id: accepted.org_id,
-            actor: Principal::User(accepted.user),
-            action: "member.joined",
-            target: accepted.user.to_string(),
-            detail: json!({
-                "invite": accepted.invite_id.to_string(),
-                "role": accepted.role,
-            }),
-        })
         .await?;
     Ok(Json(AcceptedInviteResponse {
         user: AcceptedUser {

@@ -443,7 +443,15 @@ async fn owner_guards_reject_admin_changes_and_self_promotion() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(audit_count(&env, "member.role_changed").await, 2);
+    assert_eq!(audit_count(&env, "member.role_changed").await, 3);
+    let denied: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_events
+         WHERE action = 'member.role_changed' AND detail->>'outcome' = 'denied'",
+    )
+    .fetch_one(env.db.pool())
+    .await
+    .expect("counts denied role changes");
+    assert_eq!(denied, 1);
 }
 
 #[tokio::test]
@@ -1631,7 +1639,15 @@ async fn removing_member_revokes_keys_and_tokens_but_keeps_sessions_and_audit() 
     assert_eq!(status, StatusCode::OK, "response was {body}");
     assert_eq!(body["id"], session.id.to_string());
     let actions = audit_actions(&env, env.org).await;
-    assert_eq!(actions, vec!["member.removed"]);
+    assert_eq!(
+        actions
+            .iter()
+            .filter(|action| *action == "member.removed")
+            .count(),
+        1
+    );
+    assert!(actions.iter().any(|action| action == "session.created"));
+    assert!(actions.iter().any(|action| action == "api_key.created"));
 }
 
 #[tokio::test]
