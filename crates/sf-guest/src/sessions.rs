@@ -2,6 +2,7 @@
 
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
+    path::Path,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
@@ -18,7 +19,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::{
     acp::{AcpClient, AcpConnection, AcpError, AgentIncoming},
-    config::{ImageDefaults, RunUser},
+    config::{COMPUTER_ENV_PATH, ImageDefaults, RunUser, load_computer_env, merge_env},
     launch::{agent_command, rewrite_gateway_url},
     server::{Outbox, WeakOutbox},
 };
@@ -201,13 +202,30 @@ impl SessionHost {
 
     pub(crate) fn prepare_exec(
         &self,
-        mut env: BTreeMap<String, String>,
+        env: BTreeMap<String, String>,
         cwd: Option<String>,
     ) -> (BTreeMap<String, String>, Option<String>, Option<RunUser>) {
-        self.apply_egress_proxy_env(&mut env);
-        self.defaults.fill_env(&mut env);
+        let computer = self.computer_env();
+        let proxy = self.proxy_env();
+        let env = merge_env(&self.defaults.env, &computer, &proxy, &env);
         let cwd = cwd.or_else(|| self.defaults.working_dir.clone());
         (env, cwd, self.defaults.user)
+    }
+
+    fn computer_env(&self) -> BTreeMap<String, String> {
+        match load_computer_env(Path::new(COMPUTER_ENV_PATH)) {
+            Ok(env) => env,
+            Err(error) => {
+                tracing::warn!(error = %error, "failed to load computer environment");
+                BTreeMap::new()
+            }
+        }
+    }
+
+    fn proxy_env(&self) -> BTreeMap<String, String> {
+        let mut env = BTreeMap::new();
+        self.apply_egress_proxy_env(&mut env);
+        env
     }
 
     /// Adds the egress proxy environment variables to `env` for names not
@@ -318,8 +336,10 @@ impl SessionHost {
             command.program = program.clone();
             command.args = args.to_vec();
         }
-        self.apply_egress_proxy_env(&mut command.env);
-        self.defaults.fill_env(&mut command.env);
+        let request_env = std::mem::take(&mut command.env);
+        let computer = self.computer_env();
+        let proxy = self.proxy_env();
+        command.env = merge_env(&self.defaults.env, &computer, &proxy, &request_env);
         let cwd = if request.cwd.is_empty() {
             self.defaults
                 .working_dir

@@ -2,6 +2,45 @@ use std::{collections::BTreeMap, path::Path};
 
 use serde::{Deserialize, Serialize};
 
+pub(crate) const COMPUTER_ENV_PATH: &str = "/run/sf/computer-env.json";
+
+/// Loads the computer's environment variables from `path`.
+pub(crate) fn load_computer_env(path: &Path) -> Result<BTreeMap<String, String>, String> {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(error) => return Err(format!("failed to read {}: {error}", path.display())),
+    };
+    serde_json::from_str(&raw).map_err(|error| format!("invalid computer environment: {error}"))
+}
+
+/// Merges environment layers from lowest to highest precedence: image, computer,
+/// proxy and request.
+pub(crate) fn merge_env(
+    image: &BTreeMap<String, String>,
+    computer: &BTreeMap<String, String>,
+    proxy: &BTreeMap<String, String>,
+    request: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    let mut env = image.clone();
+    env.extend(
+        computer
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone())),
+    );
+    env.extend(
+        proxy
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone())),
+    );
+    env.extend(
+        request
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone())),
+    );
+    env
+}
+
 /// Resolved user and group ids for guest processes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RunUser {
@@ -233,5 +272,87 @@ mod tests {
     fn missing_image_config_yields_empty_defaults() {
         let defaults = load_defaults(Path::new("/nonexistent/sf-image.json")).expect("load");
         assert_eq!(defaults, ImageDefaults::default());
+    }
+
+    fn map(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn merge_env_orders_image_computer_proxy_and_request() {
+        let image = map(&[
+            ("PATH", "/image/bin"),
+            ("LANG", "C.UTF-8"),
+            ("IMAGE_ONLY", "image"),
+        ]);
+        let computer = map(&[
+            ("PATH", "/computer/bin"),
+            ("GREETING", "hola"),
+            ("COMPUTER_ONLY", "computer"),
+            ("HTTP_PROXY", "http://computer-proxy:1"),
+            ("NO_PROXY", "computer.invalid"),
+        ]);
+        let proxy = map(&[
+            ("HTTP_PROXY", "http://127.0.0.1:3128"),
+            ("NO_PROXY", "127.0.0.1,localhost"),
+        ]);
+        let request = map(&[
+            ("GREETING", "adios"),
+            ("REQUEST_ONLY", "request"),
+            ("HTTPS_PROXY", "http://request-proxy:9000"),
+        ]);
+
+        assert_eq!(
+            merge_env(&image, &computer, &proxy, &request),
+            map(&[
+                ("PATH", "/computer/bin"),
+                ("LANG", "C.UTF-8"),
+                ("IMAGE_ONLY", "image"),
+                ("GREETING", "adios"),
+                ("COMPUTER_ONLY", "computer"),
+                ("HTTP_PROXY", "http://127.0.0.1:3128"),
+                ("NO_PROXY", "127.0.0.1,localhost"),
+                ("REQUEST_ONLY", "request"),
+                ("HTTPS_PROXY", "http://request-proxy:9000"),
+            ])
+        );
+    }
+
+    #[test]
+    fn merge_env_keeps_proxy_over_computer_without_request_override() {
+        let image = map(&[("HTTP_PROXY", "http://image-proxy:1")]);
+        let computer = map(&[
+            ("HTTP_PROXY", "http://computer-proxy:1"),
+            ("GREETING", "hola"),
+        ]);
+        let proxy = map(&[("HTTP_PROXY", "http://127.0.0.1:3128")]);
+        let request = BTreeMap::new();
+
+        assert_eq!(
+            merge_env(&image, &computer, &proxy, &request),
+            map(&[
+                ("HTTP_PROXY", "http://127.0.0.1:3128"),
+                ("GREETING", "hola"),
+            ])
+        );
+    }
+
+    #[test]
+    fn load_computer_env_reads_json_map_and_defaults_when_missing() {
+        assert_eq!(
+            load_computer_env(Path::new("/nonexistent/computer-env.json")).expect("missing"),
+            BTreeMap::new()
+        );
+        let path =
+            std::env::temp_dir().join(format!("sf-guest-computer-env-{}.json", std::process::id()));
+        std::fs::write(&path, r#"{"GREETING":"hola","PATH_EXTRA":"x"}"#).expect("write env");
+        assert_eq!(
+            load_computer_env(&path).expect("load env"),
+            map(&[("GREETING", "hola"), ("PATH_EXTRA", "x")])
+        );
+        let _ = std::fs::remove_file(path);
     }
 }

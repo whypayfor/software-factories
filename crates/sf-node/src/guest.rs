@@ -28,6 +28,17 @@ use tokio_util::sync::CancellationToken;
 const LINK_CHANNEL_CAPACITY: usize = 256;
 const STREAM_CHANNEL_CAPACITY: usize = 256;
 const INITIAL_STREAM_ID: u32 = 2;
+const COMPUTER_ENV_PATH: &str = "/run/sf/computer-env.json";
+const PROXY_ENV_VARS: [&str; 8] = [
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+    "NO_PROXY",
+    "no_proxy",
+];
 
 type NodeSink = GuestLinkSink<Box<dyn ComputeGuestStream>, GuestRequest>;
 type NodeStream = GuestLinkStream<Box<dyn ComputeGuestStream>, GuestResponse>;
@@ -162,6 +173,7 @@ pub struct GuestConnections {
     backend: Arc<dyn ComputeBackend>,
     updates: mpsc::Sender<GuestUpdate>,
     slots: Mutex<HashMap<ComputerId, Arc<ComputerSlot>>>,
+    environments: Mutex<HashMap<ComputerId, BTreeMap<String, String>>>,
 }
 
 struct ComputerSlot {
@@ -196,6 +208,7 @@ struct LinkInner {
     cancel: CancellationToken,
     state: Mutex<LinkStreams>,
     updates: mpsc::Sender<GuestUpdate>,
+    env_written: AtomicBool,
 }
 
 impl LinkInner {
@@ -322,7 +335,31 @@ impl GuestConnections {
             backend,
             updates,
             slots: Mutex::new(HashMap::new()),
+            environments: Mutex::new(HashMap::new()),
         }
+    }
+
+    pub(crate) fn set_environment(&self, computer_id: ComputerId, env: BTreeMap<String, String>) {
+        self.environments
+            .lock()
+            .expect("guest environments mutex poisoned")
+            .insert(computer_id, env);
+    }
+
+    pub(crate) fn remove_environment(&self, computer_id: ComputerId) {
+        self.environments
+            .lock()
+            .expect("guest environments mutex poisoned")
+            .remove(&computer_id);
+    }
+
+    fn environment(&self, computer_id: ComputerId) -> BTreeMap<String, String> {
+        self.environments
+            .lock()
+            .expect("guest environments mutex poisoned")
+            .get(&computer_id)
+            .cloned()
+            .unwrap_or_default()
     }
 
     /// Opens an exec stream on `computer_id`.
@@ -335,10 +372,11 @@ impl GuestConnections {
     ) -> Result<GuestStream, GuestError> {
         let link = self.link(computer_id).await?;
         let (handle, events) = link.allocate_stream(pty.is_none())?;
+        let env = process_env(&self.environment(computer_id));
         let request = GuestRequest::Exec {
             stream_id: handle.stream_id(),
             argv,
-            env: BTreeMap::new(),
+            env,
             cwd,
             pty,
         };
@@ -375,7 +413,29 @@ impl GuestConnections {
         request: GuestRequest,
     ) -> Result<(), GuestError> {
         let link = self.link(computer_id).await?;
+        if matches!(request, GuestRequest::SessionStart { .. }) {
+            self.write_computer_env(&link, computer_id).await?;
+        }
         link.send_request(request).await
+    }
+
+    async fn write_computer_env(
+        &self,
+        link: &Link,
+        computer_id: ComputerId,
+    ) -> Result<(), GuestError> {
+        let env = self.environment(computer_id);
+        if env.is_empty() {
+            return Ok(());
+        }
+        if link.inner.env_written.swap(true, Ordering::AcqRel) {
+            return Ok(());
+        }
+        let result = write_computer_env(link, &env).await;
+        if result.is_err() {
+            link.inner.env_written.store(false, Ordering::Release);
+        }
+        result
     }
 
     /// Drops the guest link for `computer_id`, closing all its streams.
@@ -477,6 +537,7 @@ impl GuestConnections {
                 streams: HashMap::new(),
             }),
             updates: self.updates.clone(),
+            env_written: AtomicBool::new(false),
         });
         let writer_inner = Arc::clone(&inner);
         let writer = tokio::spawn(async move {
@@ -699,6 +760,55 @@ async fn reader_task(inner: Arc<LinkInner>, mut stream: NodeStream) {
             }
         }
     }
+}
+
+fn process_env(env: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    env.iter()
+        .filter(|(key, _)| !PROXY_ENV_VARS.contains(&key.as_str()))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect()
+}
+
+async fn write_computer_env(link: &Link, env: &BTreeMap<String, String>) -> Result<(), GuestError> {
+    let bytes = serde_json::to_vec(env)
+        .map_err(|error| GuestError::Protocol(format!("failed to encode computer env: {error}")))?;
+    let (handle, mut events) = link.allocate_stream(false)?;
+    let request = GuestRequest::WriteFile {
+        stream_id: handle.stream_id(),
+        path: COMPUTER_ENV_PATH.to_owned(),
+        mode: 0o600,
+    };
+    if let Err(error) = handle.send_request(request).await {
+        handle.forget();
+        return Err(error);
+    }
+    if let Err(error) = handle.send_data(Bytes::from(bytes)).await {
+        handle.forget();
+        return Err(error);
+    }
+    if let Err(error) = handle.send_data(Bytes::new()).await {
+        handle.forget();
+        return Err(error);
+    }
+    let result = loop {
+        match events.recv().await {
+            Some(StreamEvent::Data(data)) if data.is_empty() => break Ok(()),
+            Some(StreamEvent::Data(_)) => {}
+            Some(StreamEvent::Error(message)) => break Err(GuestError::Protocol(message)),
+            Some(StreamEvent::Exited { .. }) => {
+                break Err(GuestError::Protocol(
+                    "guest exited while writing computer environment".to_owned(),
+                ));
+            }
+            None => {
+                break Err(GuestError::Closed(
+                    "guest link closed while writing computer environment".to_owned(),
+                ));
+            }
+        }
+    };
+    handle.forget();
+    result
 }
 
 fn take_stream_pair(inner: &LinkInner, stream_id: u32) -> Option<mpsc::Sender<StreamEvent>> {
@@ -955,6 +1065,89 @@ mod tests {
                 .expect("second id timeout")
                 .expect("second id");
             assert_eq!((first_id, second_id), (2, 4));
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[tokio::test]
+    async fn exec_tunnel_carries_computer_environment_without_proxy_overrides() {
+        tokio::time::timeout(TEST_TIMEOUT, async {
+            let (env_tx, mut env_rx) = mpsc::unbounded_channel();
+            let backend = guest_backend(move |_id, stream| {
+                let env_tx = env_tx.clone();
+                tokio::spawn(async move {
+                    let mut guest = GuestSide::new(stream);
+                    loop {
+                        match guest.recv().await {
+                            Ok(Some(Incoming::Message(GuestRequest::Hello { .. }))) => {
+                                guest
+                                    .send(&GuestResponse::Hello {
+                                        protocol_version: PROTOCOL_VERSION,
+                                        agent_version: "test".to_owned(),
+                                    })
+                                    .await
+                                    .expect("send hello");
+                            }
+                            Ok(Some(Incoming::Message(GuestRequest::Exec {
+                                stream_id,
+                                env,
+                                ..
+                            }))) => {
+                                let _ = env_tx.send(env);
+                                guest
+                                    .send(&GuestResponse::Exited { stream_id, code: 0 })
+                                    .await
+                                    .expect("send exited");
+                            }
+                            Ok(Some(_)) => {}
+                            Ok(None) | Err(_) => break,
+                        }
+                    }
+                });
+            });
+            let (updates_tx, _updates_rx) = mpsc::channel(8);
+            let guests = Arc::new(GuestConnections::new(backend.clone(), updates_tx));
+            let dispatcher = Dispatcher::new(backend.clone(), Arc::clone(&guests));
+            let managed = ComputerId::new();
+            let mut managed_spec = spec();
+            managed_spec.env = BTreeMap::from([
+                ("GREETING".to_owned(), "hola".to_owned()),
+                ("PATH_EXTRA".to_owned(), "x".to_owned()),
+                (
+                    "HTTP_PROXY".to_owned(),
+                    "http://computer-proxy:1".to_owned(),
+                ),
+            ]);
+            assert_eq!(
+                dispatcher
+                    .handle(
+                        1,
+                        Command::CreateComputer {
+                            computer_id: managed,
+                            spec: managed_spec,
+                        },
+                    )
+                    .await,
+                CommandOutcome::Ok
+            );
+            let mut stream = guests
+                .exec(managed, vec!["true".into()], None, None)
+                .await
+                .expect("exec");
+            assert_eq!(stream.recv().await, Some(StreamEvent::Exited { code: 0 }));
+            stream.forget();
+            let env = tokio::time::timeout(Duration::from_secs(5), env_rx.recv())
+                .await
+                .expect("env timeout")
+                .expect("env channel");
+            assert_eq!(
+                env,
+                BTreeMap::from([
+                    ("GREETING".to_owned(), "hola".to_owned()),
+                    ("PATH_EXTRA".to_owned(), "x".to_owned()),
+                ])
+            );
         })
         .await
         .expect("test timed out");

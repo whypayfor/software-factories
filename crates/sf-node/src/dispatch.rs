@@ -1,11 +1,12 @@
 //! Dispatch of node commands to a compute backend.
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 
+use serde::{Deserialize, Serialize};
 use sf_compute::{BackendError, ComputeBackend};
 use sf_core::{
     compute::Resources,
@@ -44,7 +45,20 @@ struct CapacityTracker {
     vcpus_total: u32,
     memory_mib_total: u64,
     disk_gib_total: u64,
-    held: Mutex<HashMap<ComputerId, Resources>>,
+    held: Mutex<HashMap<ComputerId, HeldComputer>>,
+}
+
+struct HeldComputer {
+    resources: Resources,
+    env: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct InventoryEntry {
+    computer_id: ComputerId,
+    resources: Resources,
+    #[serde(default)]
+    env: BTreeMap<String, String>,
 }
 
 impl CapacityTracker {
@@ -57,12 +71,12 @@ impl CapacityTracker {
         }
     }
 
-    fn reserve(&self, id: ComputerId, resources: Resources) -> bool {
+    fn reserve(&self, id: ComputerId, resources: Resources, env: BTreeMap<String, String>) -> bool {
         let mut held = self.held.lock().expect("capacity mutex poisoned");
         if held.contains_key(&id) {
             return false;
         }
-        held.insert(id, resources);
+        held.insert(id, HeldComputer { resources, env });
         true
     }
 
@@ -78,7 +92,8 @@ impl CapacityTracker {
         let mut vcpus_used = 0_u32;
         let mut memory_mib_used = 0_u64;
         let mut disk_gib_used = 0_u64;
-        for resources in held.values() {
+        for computer in held.values() {
+            let resources = computer.resources;
             vcpus_used = vcpus_used.saturating_add(u32::from(resources.vcpus));
             memory_mib_used = memory_mib_used.saturating_add(u64::from(resources.memory_mib));
             disk_gib_used = disk_gib_used.saturating_add(u64::from(resources.disk_gib));
@@ -94,20 +109,20 @@ impl CapacityTracker {
     }
 }
 
-fn load_inventory(capacity: &CapacityTracker, path: &Path) {
+fn load_inventory(capacity: &CapacityTracker, path: &Path) -> Vec<InventoryEntry> {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
         Err(error) => {
             tracing::warn!(
                 path = %path.display(),
                 error = %error,
                 "failed to read saved computer inventory"
             );
-            return;
+            return Vec::new();
         }
     };
-    let entries: Vec<(ComputerId, Resources)> = match serde_json::from_slice(&bytes) {
+    let entries: Vec<InventoryEntry> = match serde_json::from_slice(&bytes) {
         Ok(entries) => entries,
         Err(error) => {
             tracing::warn!(
@@ -115,13 +130,20 @@ fn load_inventory(capacity: &CapacityTracker, path: &Path) {
                 error = %error,
                 "failed to parse saved computer inventory"
             );
-            return;
+            return Vec::new();
         }
     };
     let mut held = capacity.held.lock().expect("capacity mutex poisoned");
-    for (id, resources) in entries {
-        held.insert(id, resources);
+    for entry in &entries {
+        held.insert(
+            entry.computer_id,
+            HeldComputer {
+                resources: entry.resources,
+                env: entry.env.clone(),
+            },
+        );
     }
+    entries
 }
 
 impl Dispatcher {
@@ -159,7 +181,9 @@ impl Dispatcher {
     ) -> Self {
         let capacity = CapacityTracker::new(capacity);
         if let Some(path) = &inventory_path {
-            load_inventory(&capacity, path);
+            for entry in load_inventory(&capacity, path) {
+                guests.set_environment(entry.computer_id, entry.env);
+            }
         }
         Self {
             backend,
@@ -204,6 +228,7 @@ impl Dispatcher {
         if !stale.is_empty() {
             for computer_id in stale {
                 self.capacity.release(computer_id);
+                self.guests.remove_environment(computer_id);
             }
             self.persist_inventory();
         }
@@ -215,11 +240,15 @@ impl Dispatcher {
             return;
         };
         let held = self.capacity.held.lock().expect("capacity mutex poisoned");
-        let mut entries: Vec<(ComputerId, Resources)> = held
+        let mut entries: Vec<InventoryEntry> = held
             .iter()
-            .map(|(id, resources)| (*id, *resources))
+            .map(|(id, computer)| InventoryEntry {
+                computer_id: *id,
+                resources: computer.resources,
+                env: computer.env.clone(),
+            })
             .collect();
-        entries.sort_by_key(|(id, _)| *id);
+        entries.sort_by_key(|entry| entry.computer_id);
         let bytes = match serde_json::to_vec(&entries) {
             Ok(bytes) => bytes,
             Err(error) => {
@@ -334,7 +363,10 @@ impl Dispatcher {
     async fn execute(&self, command: Command) -> CommandOutcome {
         match command {
             Command::CreateComputer { computer_id, spec } => {
-                let reserved = self.capacity.reserve(computer_id, spec.resources);
+                let env = spec.env.clone();
+                let reserved = self
+                    .capacity
+                    .reserve(computer_id, spec.resources, env.clone());
                 if reserved {
                     self.persist_inventory();
                 }
@@ -342,6 +374,7 @@ impl Dispatcher {
                 if let Err(error) = self.backend.create(computer_id, spec).await {
                     if reserved {
                         self.capacity.release(computer_id);
+                        self.guests.remove_environment(computer_id);
                         self.persist_inventory();
                     }
                     return error_outcome(error);
@@ -349,6 +382,9 @@ impl Dispatcher {
                 match self.backend.start(computer_id).await {
                     Ok(()) => {
                         self.egress_policies.insert(computer_id, egress);
+                        if reserved {
+                            self.guests.set_environment(computer_id, env);
+                        }
                         CommandOutcome::Ok
                     }
                     Err(error) => {
@@ -356,6 +392,7 @@ impl Dispatcher {
                             Ok(()) => {
                                 if reserved {
                                     self.capacity.release(computer_id);
+                                    self.guests.remove_environment(computer_id);
                                     self.persist_inventory();
                                 }
                             }
@@ -385,6 +422,7 @@ impl Dispatcher {
                 let outcome = unit_outcome(self.backend.destroy(computer_id).await);
                 if matches!(outcome, CommandOutcome::Ok) {
                     self.capacity.release(computer_id);
+                    self.guests.remove_environment(computer_id);
                     self.persist_inventory();
                     self.egress_policies.remove(computer_id);
                     self.guests.close(computer_id).await;
@@ -555,7 +593,7 @@ mod tests {
     use tokio::sync::mpsc;
 
     use super::*;
-    use crate::guest::GuestConnections;
+    use crate::guest::{GuestConnections, StreamEvent};
 
     fn spec() -> ComputerSpec {
         ComputerSpec {
@@ -1206,6 +1244,114 @@ mod tests {
                     },
                 ]
             );
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[tokio::test]
+    async fn persisted_computer_environment_survives_node_restart() {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let (env_tx, mut env_rx) = mpsc::unbounded_channel();
+            let fake = Arc::new(FakeBackend::new(
+                FakeBackend::default_capabilities(),
+                Arc::new(move |_id, stream| {
+                    let env_tx = env_tx.clone();
+                    tokio::spawn(async move {
+                        let mut guest = GuestSide::new(stream);
+                        loop {
+                            match guest.recv().await {
+                                Ok(Some(Incoming::Message(GuestRequest::Hello { .. }))) => {
+                                    guest
+                                        .send(&GuestResponse::Hello {
+                                            protocol_version: PROTOCOL_VERSION,
+                                            agent_version: "test".to_owned(),
+                                        })
+                                        .await
+                                        .expect("send hello");
+                                }
+                                Ok(Some(Incoming::Message(GuestRequest::Exec {
+                                    stream_id,
+                                    env,
+                                    ..
+                                }))) => {
+                                    let _ = env_tx.send(env);
+                                    guest
+                                        .send(&GuestResponse::Exited { stream_id, code: 0 })
+                                        .await
+                                        .expect("send exited");
+                                }
+                                Ok(Some(_)) => {}
+                                Ok(None) | Err(_) => break,
+                            }
+                        }
+                    });
+                }),
+            ));
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |duration| duration.as_nanos());
+            let inventory = std::env::temp_dir().join(format!(
+                "sf-node-inventory-{}-{nanos}.json",
+                std::process::id()
+            ));
+            let computer_id = ComputerId::new();
+            {
+                let (updates_tx, mut updates_rx) = mpsc::channel(16);
+                tokio::spawn(async move { while updates_rx.recv().await.is_some() {} });
+                let guests = Arc::new(GuestConnections::new(fake.clone(), updates_tx));
+                let dispatcher = Dispatcher::with_capacity_and_inventory(
+                    fake.clone(),
+                    guests,
+                    test_capacity(),
+                    Some(inventory.clone()),
+                );
+                let mut request = spec();
+                request.env = BTreeMap::from([
+                    ("GREETING".to_owned(), "hola".to_owned()),
+                    ("PATH_EXTRA".to_owned(), "x".to_owned()),
+                ]);
+                assert_eq!(
+                    dispatcher
+                        .handle(
+                            1,
+                            Command::CreateComputer {
+                                computer_id,
+                                spec: request,
+                            },
+                        )
+                        .await,
+                    CommandOutcome::Ok
+                );
+            }
+
+            let (updates_tx, mut updates_rx) = mpsc::channel(16);
+            tokio::spawn(async move { while updates_rx.recv().await.is_some() {} });
+            let guests = Arc::new(GuestConnections::new(fake.clone(), updates_tx));
+            let _dispatcher = Dispatcher::with_capacity_and_inventory(
+                fake.clone(),
+                guests.clone(),
+                test_capacity(),
+                Some(inventory.clone()),
+            );
+            let mut stream = guests
+                .exec(computer_id, vec!["true".into()], None, None)
+                .await
+                .expect("exec");
+            assert_eq!(stream.recv().await, Some(StreamEvent::Exited { code: 0 }));
+            stream.forget();
+            let env = tokio::time::timeout(Duration::from_secs(5), env_rx.recv())
+                .await
+                .expect("env timeout")
+                .expect("env channel");
+            assert_eq!(
+                env,
+                BTreeMap::from([
+                    ("GREETING".to_owned(), "hola".to_owned()),
+                    ("PATH_EXTRA".to_owned(), "x".to_owned()),
+                ])
+            );
+            let _ = std::fs::remove_file(inventory);
         })
         .await
         .expect("test timed out");
