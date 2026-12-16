@@ -11,6 +11,7 @@ export default defineConfig({
       '/v1': {
         target: sfUrl,
         changeOrigin: true,
+        ws: true,
       },
     },
   },

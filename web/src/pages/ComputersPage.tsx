@@ -1,5 +1,5 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { useParams } from '@tanstack/react-router'
+import { Link, useParams } from '@tanstack/react-router'
 import { useState } from 'react'
 import {
   deleteComputer,
@@ -9,9 +9,10 @@ import {
 } from '../api'
 import { useAuth } from '../auth'
 import { Badge } from '../components/ui/badge'
-import { Button } from '../components/ui/button'
+import { Button, buttonVariants } from '../components/ui/button'
 import { Card, CardContent } from '../components/ui/card'
 import { computerStateVariant } from '../lib/format'
+import { cn } from '../lib/utils'
 
 export function ComputersPage() {
   const params = useParams({ strict: false }) as { slug?: string }
@@ -104,6 +105,17 @@ export function ComputersPage() {
                   <p className="text-sm text-destructive">{computer.reason}</p>
                 ) : null}
                 <div className="flex flex-wrap gap-2">
+                  {computer.state === 'running' ? (
+                    <Link
+                      to="/p/$slug/computers/$computerId/terminal"
+                      params={{ slug, computerId: computer.id }}
+                      className={cn(
+                        buttonVariants({ variant: 'outline', size: 'sm' }),
+                      )}
+                    >
+                      Terminal
+                    </Link>
+                  ) : null}
                   <Button
                     size="sm"
                     variant="outline"

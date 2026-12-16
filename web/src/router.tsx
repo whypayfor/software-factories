@@ -11,6 +11,7 @@ import { ProjectIndexRedirect, ProjectLayout } from './pages/ProjectLayout'
 import { SessionPage } from './pages/SessionPage'
 import { SessionsPage } from './pages/SessionsPage'
 import { SignInPage } from './pages/SignInPage'
+import { TerminalPage } from './pages/TerminalPage'
 
 function AuthGate() {
   const { apiKey } = useAuth()
@@ -58,6 +59,12 @@ const computersRoute = createRoute({
   component: ComputersPage,
 })
 
+const terminalRoute = createRoute({
+  getParentRoute: () => projectRoute,
+  path: '/computers/$computerId/terminal',
+  component: TerminalPage,
+})
+
 const routeTree = rootRoute.addChildren([
   indexRoute,
   projectRoute.addChildren([
@@ -65,6 +72,7 @@ const routeTree = rootRoute.addChildren([
     sessionsRoute,
     sessionRoute,
     computersRoute,
+    terminalRoute,
   ]),
 ])
 

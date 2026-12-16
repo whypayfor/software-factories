@@ -10,7 +10,7 @@ import {
 } from '../api'
 import { useAuth } from '../auth'
 import { Badge } from '../components/ui/badge'
-import { Button } from '../components/ui/button'
+import { Button, buttonVariants } from '../components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '../components/ui/card'
 import { Textarea } from '../components/ui/textarea'
 import { useSessionStream } from '../hooks/useSessionStream'
@@ -370,6 +370,15 @@ function SessionView({ slug, sessionId }: { slug: string; sessionId: string }) {
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
+          {session?.computer_id ? (
+            <Link
+              to="/p/$slug/computers/$computerId/terminal"
+              params={{ slug, computerId: session.computer_id }}
+              className={cn(buttonVariants({ variant: 'outline', size: 'sm' }))}
+            >
+              Terminal
+            </Link>
+          ) : null}
           {status ? (
             <Badge variant={sessionStatusVariant(status)}>
               {sessionStatusLabel(status)}
