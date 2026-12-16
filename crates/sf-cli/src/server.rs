@@ -4,7 +4,7 @@ use std::{net::SocketAddr, path::PathBuf, time::Duration};
 
 use anyhow::{Context, bail};
 use clap::{Args, Subcommand, ValueEnum};
-use sf_core::compute::IsolationLevel;
+use sf_core::compute::{EgressDefault, IsolationLevel};
 use sf_db::{Db, ModelPriceRow, ProviderKind, Providers, SecretKey, Tenancy};
 use sf_server::app::{self, ServerConfig};
 use tokio_util::sync::CancellationToken;
@@ -16,6 +16,8 @@ pub enum ServerCommand {
     Run(RunArgs),
     /// First-run setup: create the admin, an org, a project, an API key and a node join token
     Bootstrap(BootstrapArgs),
+    /// Issue a one-time node join token
+    CreateJoinToken(CreateJoinTokenArgs),
     /// Store a model provider credential, encrypted
     AddProvider(AddProviderArgs),
     /// Set the price of a model, used to turn token counts into cost
@@ -60,6 +62,9 @@ pub struct RunArgs {
     /// Weakest isolation a session's computer may have
     #[arg(long, env = "SF_MIN_ISOLATION", value_enum, default_value = "micro-vm")]
     min_isolation: Isolation,
+    /// Default outbound network policy for new computers
+    #[arg(long, env = "SF_DEFAULT_EGRESS", value_enum, default_value = "allow")]
+    default_egress: DefaultEgress,
     /// Directory containing the built web UI to serve
     #[arg(long, env = "SF_WEB_DIR")]
     web_dir: Option<PathBuf>,
@@ -86,6 +91,24 @@ impl From<Isolation> for IsolationLevel {
     }
 }
 
+/// Default egress policies accepted on the command line.
+#[derive(Clone, Copy, ValueEnum)]
+pub enum DefaultEgress {
+    /// Allow outbound traffic unless a host is denied
+    Allow,
+    /// Deny outbound traffic unless a host is allowed
+    Deny,
+}
+
+impl From<DefaultEgress> for EgressDefault {
+    fn from(value: DefaultEgress) -> Self {
+        match value {
+            DefaultEgress::Allow => Self::Allow,
+            DefaultEgress::Deny => Self::Deny,
+        }
+    }
+}
+
 /// Arguments of `sf server bootstrap`.
 #[derive(Args)]
 pub struct BootstrapArgs {
@@ -100,6 +123,22 @@ pub struct BootstrapArgs {
     /// Slug of the first project
     #[arg(long, default_value = "default")]
     project: String,
+}
+
+/// Arguments of `sf server create-join-token`.
+#[derive(Args)]
+pub struct CreateJoinTokenArgs {
+    #[command(flatten)]
+    database: DatabaseArgs,
+    /// Name of the pool nodes join
+    #[arg(long, default_value = "default")]
+    pool: String,
+    /// Slug of the org that owns the pool; omit for an instance pool
+    #[arg(long)]
+    org: Option<String>,
+    /// Hours until the token expires
+    #[arg(long, default_value_t = 24)]
+    ttl_hours: u32,
 }
 
 /// Provider kinds accepted on the command line.
@@ -238,6 +277,7 @@ pub async fn run(command: ServerCommand) -> anyhow::Result<()> {
                 lease_secs: 30,
                 node_loss_grace: Duration::from_secs(60),
                 default_min_isolation: args.min_isolation.into(),
+                default_egress: args.default_egress.into(),
                 workspace_dir: "/workspace".to_owned(),
                 web_dir: args.web_dir,
             };
@@ -265,6 +305,15 @@ pub async fn run(command: ServerCommand) -> anyhow::Result<()> {
             println!("join token: {}", output.join_token);
             println!();
             println!("These two secrets are shown once. The join token expires in 24 hours.");
+            Ok(())
+        }
+        ServerCommand::CreateJoinToken(args) => {
+            let db = connect(&args.database).await?;
+            let ttl = time::Duration::hours(i64::from(args.ttl_hours));
+            let token = app::create_join_token(&db, &args.pool, args.org.as_deref(), ttl)
+                .await
+                .context("failed to create join token")?;
+            println!("join token: {token}");
             Ok(())
         }
         ServerCommand::AddProvider(args) => {

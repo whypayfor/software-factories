@@ -5,7 +5,10 @@ use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use serde::Deserialize;
 use sf_core::{
     authz::Principal,
-    compute::{BootSource, ComputerSpec, ComputerState, IsolationLevel, Resources, Retention},
+    compute::{
+        BootSource, ComputerSpec, ComputerState, EgressDefault, EgressPolicy, IsolationLevel,
+        Resources, Retention,
+    },
     ids::{ApprovalId, NodeId, OrgId, ProjectId, RunId, SessionId, UserId},
     policy::Policy,
     session::{EventBody, NewSessionEvent, Session, SessionStatus},
@@ -41,6 +44,8 @@ pub struct OrchestratorConfig {
     pub token_ttl: time::Duration,
     /// Working directory for the agent inside its computer.
     pub workspace_dir: String,
+    /// Default egress policy for new computers.
+    pub default_egress: EgressDefault,
 }
 
 /// Fields needed to create and start a session.
@@ -166,7 +171,15 @@ impl SessionOrchestrator {
             },
             resources: request.resources,
             retention: Retention::Ephemeral { ttl_secs: 3600 },
-            egress: request.policy.egress.clone().unwrap_or_default(),
+            egress: request
+                .policy
+                .egress
+                .clone()
+                .unwrap_or_else(|| EgressPolicy {
+                    default: self.config.default_egress,
+                    allow_hosts: Vec::new(),
+                    deny_hosts: Vec::new(),
+                }),
             env: BTreeMap::new(),
             min_isolation: request
                 .policy
@@ -692,7 +705,7 @@ mod tests {
     use sf_compute::{ComputeBackend, fake::FakeBackend};
     use sf_core::{
         authz::Principal,
-        compute::{ComputerState, IsolationLevel, Resources, Retention},
+        compute::{ComputerState, EgressDefault, IsolationLevel, Resources, Retention},
         ids::{ApprovalId, NodeId, OrgId, ProjectId, SessionId, UserId},
         memory::MemoryEventBus,
         policy::Policy,
@@ -822,6 +835,7 @@ mod tests {
                     gateway_url: GATEWAY_URL.to_owned(),
                     token_ttl: time::Duration::minutes(5),
                     workspace_dir: std::env::temp_dir().to_string_lossy().into_owned(),
+                    default_egress: EgressDefault::Deny,
                 },
             );
             let scheduler =

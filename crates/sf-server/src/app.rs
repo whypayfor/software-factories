@@ -5,12 +5,12 @@ use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 use axum::Router;
 use sf_core::{
     authz::Principal,
-    compute::IsolationLevel,
+    compute::{EgressDefault, IsolationLevel},
     store::{BlobStore, EventBus, EventStore, JobQueue, StoreError, UsageLedger},
 };
 use sf_db::{
     ApiKeys, Computers, Db, DbError, FsBlobStore, PgEventBus, PgEventStore, PgJobQueue,
-    PgUsageLedger, Providers, SecretKey, Sessions, Tenancy,
+    PgUsageLedger, Providers, SecretKey, Sessions, Tenancy, find_pool,
 };
 use sf_gateway::{
     proxy::{GatewayState, router as gateway_router},
@@ -51,6 +51,8 @@ pub struct ServerConfig {
     pub node_loss_grace: Duration,
     /// Minimum isolation required by new sessions.
     pub default_min_isolation: IsolationLevel,
+    /// Default egress policy for new computers.
+    pub default_egress: EgressDefault,
     /// Directory inside a computer where agents start. `/workspace` in the
     /// guest image.
     pub workspace_dir: String,
@@ -91,6 +93,12 @@ pub enum AppError {
     /// The instance has already been bootstrapped.
     #[error("already bootstrapped")]
     AlreadyBootstrapped,
+    /// No pool with the requested name exists.
+    #[error("no pool named {0}")]
+    PoolNotFound(String),
+    /// No org with the requested slug exists.
+    #[error("no org with slug {0}")]
+    OrgNotFound(String),
 }
 
 /// A fully assembled control-plane server.
@@ -207,6 +215,7 @@ pub async fn build(config: ServerConfig) -> Result<Server, AppError> {
             gateway_url,
             token_ttl: time::Duration::hours(1),
             workspace_dir: config.workspace_dir.clone(),
+            default_egress: config.default_egress,
         },
     ));
     let gateway_backend: Arc<dyn GatewayBackend> = Arc::new(PgGatewayBackend::new(
@@ -234,6 +243,7 @@ pub async fn build(config: ServerConfig) -> Result<Server, AppError> {
         hub: hub.clone(),
         orchestrator: Arc::clone(&orchestrator),
         default_min_isolation: config.default_min_isolation,
+        default_egress: config.default_egress,
     };
     let router = api_router(state)
         .merge(node_router(hub))
@@ -291,6 +301,38 @@ pub async fn bootstrap(
     })
 }
 
+/// Issues a one-time join token for the named pool, scoped to `org_slug` when
+/// given or to an instance-level pool otherwise.
+pub async fn create_join_token(
+    db: &Db,
+    pool: &str,
+    org_slug: Option<&str>,
+    ttl: time::Duration,
+) -> Result<String, AppError> {
+    let org_id = match org_slug {
+        Some(slug) => Some(
+            Tenancy::new(db.clone())
+                .get_org_by_slug(slug)
+                .await?
+                .ok_or_else(|| AppError::OrgNotFound(slug.to_owned()))?
+                .id,
+        ),
+        None => None,
+    };
+    let pool_id = find_pool(db, org_id, pool).await?.ok_or_else(|| {
+        let target = match org_slug {
+            Some(slug) => format!("{pool} in org {slug}"),
+            None => pool.to_owned(),
+        };
+        AppError::PoolNotFound(target)
+    })?;
+    let registry = PgNodeRegistry::new(db.clone());
+    registry
+        .create_join_token(pool_id, ttl)
+        .await
+        .map_err(AppError::from)
+}
+
 #[cfg(test)]
 mod tests {
     use std::{
@@ -306,13 +348,13 @@ mod tests {
     use sf_compute::{ComputeBackend, fake::FakeBackend};
     use sf_core::{
         authz::Principal,
-        compute::IsolationLevel,
+        compute::{Arch, BackendCapabilities, EgressDefault, EgressPolicy, IsolationLevel},
         ids::{ComputerId, SessionId},
         policy::Policy,
     };
     use sf_db::{
-        Db, ModelPriceRow, NewSession, ProviderKind, Providers, SecretKey, Sessions, Tenancy,
-        test_db,
+        Computers, Db, ModelPriceRow, NewSession, ProviderKind, Providers, SecretKey, Sessions,
+        Tenancy, test_db,
     };
     use sf_gateway::token::TokenSigner;
     use sf_guest::SessionHost;
@@ -322,7 +364,11 @@ mod tests {
     use tokio::{net::TcpListener, task::JoinHandle};
     use tokio_util::sync::CancellationToken;
 
-    use super::{AppError, ServerConfig, bootstrap, build};
+    use super::{AppError, ServerConfig, bootstrap, build, create_join_token};
+    use crate::{
+        nodes::{NodeHello, NodeRegistry},
+        pg::PgNodeRegistry,
+    };
 
     const SECRET_HEX: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     const WAIT_TIMEOUT: Duration = Duration::from_secs(20);
@@ -390,6 +436,15 @@ mod tests {
             isolation: IsolationLevel,
             web_dir: Option<PathBuf>,
         ) -> Self {
+            Self::start_with_egress(db, isolation, web_dir, EgressDefault::Allow).await
+        }
+
+        async fn start_with_egress(
+            db: &Db,
+            isolation: IsolationLevel,
+            web_dir: Option<PathBuf>,
+            default_egress: EgressDefault,
+        ) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0")
                 .await
                 .expect("binds test listener");
@@ -404,6 +459,7 @@ mod tests {
                 lease_secs: 5,
                 node_loss_grace: Duration::from_millis(200),
                 default_min_isolation: isolation,
+                default_egress,
                 // The fake backend runs the guest server on this host.
                 workspace_dir: std::env::temp_dir().to_string_lossy().into_owned(),
                 web_dir,
@@ -1014,6 +1070,7 @@ mod tests {
             lease_secs: 5,
             node_loss_grace: Duration::from_millis(200),
             default_min_isolation: IsolationLevel::MicroVm,
+            default_egress: EgressDefault::Deny,
             workspace_dir: "/workspace".to_owned(),
             web_dir: None,
         };
@@ -1023,5 +1080,126 @@ mod tests {
         };
         assert!(matches!(error, AppError::InvalidSecretKey));
         assert!(error.to_string().contains("secret_key_hex"));
+    }
+
+    #[tokio::test]
+    async fn session_and_computer_specs_use_configured_default_egress() {
+        let Some(db) = test_db().await else { return };
+        let boot = bootstrap(&db, "admin@example.com", "acme", "web")
+            .await
+            .expect("bootstraps");
+        let client = reqwest::Client::new();
+        for default in [EgressDefault::Allow, EgressDefault::Deny] {
+            let server =
+                RunningServer::start_with_egress(&db, IsolationLevel::MicroVm, None, default).await;
+            let base = format!("http://{}", server.addr);
+            let expected = EgressPolicy {
+                default,
+                allow_hosts: Vec::new(),
+                deny_hosts: Vec::new(),
+            };
+
+            let response = client
+                .post(format!("{base}/v1/projects/{}/sessions", boot.project_slug))
+                .bearer_auth(&boot.api_key)
+                .json(&json!({"model": "test/model"}))
+                .send()
+                .await
+                .expect("create session request succeeds");
+            assert_eq!(response.status().as_u16(), 201);
+            let session: Value = response.json().await.expect("session response is json");
+            let computer_id: ComputerId = session["computer_id"]
+                .as_str()
+                .expect("computer id is string")
+                .parse()
+                .expect("computer id parses");
+            let computer = Computers::new(db.clone())
+                .get(computer_id)
+                .await
+                .expect("gets session computer")
+                .expect("session computer exists");
+            assert_eq!(computer.spec.egress, expected);
+
+            let response = client
+                .post(format!(
+                    "{base}/v1/projects/{}/computers",
+                    boot.project_slug
+                ))
+                .bearer_auth(&boot.api_key)
+                .json(&json!({
+                    "resources": {"vcpus": 1, "memory_mib": 512, "disk_gib": 1},
+                }))
+                .send()
+                .await
+                .expect("create computer request succeeds");
+            assert_eq!(response.status().as_u16(), 201);
+            let created: Value = response.json().await.expect("computer response is json");
+            let computer_id: ComputerId = created["id"]
+                .as_str()
+                .expect("computer id is string")
+                .parse()
+                .expect("computer id parses");
+            let computer = Computers::new(db.clone())
+                .get(computer_id)
+                .await
+                .expect("gets computer")
+                .expect("computer exists");
+            assert_eq!(computer.spec.egress, expected);
+
+            server.stop().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn created_join_token_registers_a_node_once_and_rejects_reuse() {
+        let Some(db) = test_db().await else { return };
+        bootstrap(&db, "admin@example.com", "acme", "web")
+            .await
+            .expect("bootstraps");
+        let token = create_join_token(&db, "default", None, time::Duration::hours(24))
+            .await
+            .expect("creates join token");
+        let hello = NodeHello {
+            agent_version: "1.0.0".to_owned(),
+            capabilities: BackendCapabilities {
+                backend: "fake".to_owned(),
+                isolation: IsolationLevel::MicroVm,
+                arch: Arch::X86_64,
+                disk_snapshot: true,
+                memory_snapshot: true,
+                pause: true,
+                fork: false,
+                docker_in_guest: false,
+            },
+            capacity: Capacity {
+                vcpus_total: 4,
+                vcpus_free: 4,
+                memory_mib_total: 8192,
+                memory_mib_free: 8192,
+                disk_gib_total: 100,
+                disk_gib_free: 100,
+            },
+            labels: BTreeMap::new(),
+        };
+        let registry = PgNodeRegistry::new(db.clone());
+        let registered = registry
+            .redeem_join_token(&token, [7_u8; 32], &hello)
+            .await
+            .expect("redeem runs")
+            .expect("token registers a node");
+        assert_eq!(registered.agent_version, "1.0.0");
+        let reused = registry
+            .redeem_join_token(&token, [8_u8; 32], &hello)
+            .await
+            .expect("redeem runs");
+        assert_eq!(reused, None);
+        assert_eq!(registry.list().await.expect("lists nodes").len(), 1);
+
+        let error = create_join_token(&db, "missing", None, time::Duration::hours(24))
+            .await
+            .expect_err("unknown pool is rejected");
+        assert!(matches!(error, AppError::PoolNotFound(_)));
+        assert!(error.to_string().contains("pool"));
+        assert!(error.to_string().contains("missing"));
     }
 }
