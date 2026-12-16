@@ -11,7 +11,7 @@ use sf_core::{
     authz::{AuthContext, Permission},
     ids::ProjectId,
 };
-use sf_db::{AuditContext, AuditCredential};
+use sf_db::{AuditAction, AuditActor, AuditContext, AuditCredential};
 
 use super::{AppState, error::ApiError};
 
@@ -135,6 +135,30 @@ impl Auth {
         } else {
             Err(ApiError::Forbidden)
         }
+    }
+
+    /// Checks an org-scoped permission and records a denial with `action`.
+    pub async fn require_audited(
+        &self,
+        state: &AppState,
+        permission: Permission,
+        action: AuditAction,
+        target: &str,
+    ) -> Result<(), ApiError> {
+        if self.0.can(permission, None) {
+            return Ok(());
+        }
+        crate::audit::record_denied(
+            &state.audit,
+            self.0.org,
+            AuditActor::from_principal(self.0.principal),
+            action,
+            target,
+            &self.audit_context(None, None),
+            permission.as_str(),
+        )
+        .await?;
+        Err(ApiError::Forbidden)
     }
 
     /// Returns the audit context with session and computer links added.

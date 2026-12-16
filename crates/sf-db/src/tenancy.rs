@@ -6,6 +6,7 @@ use sf_core::{
     store::{StoreError, StoreResult},
 };
 use sqlx::{Row, postgres::PgRow};
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::{
@@ -77,6 +78,8 @@ pub struct Project {
     pub slug: String,
     /// Display name.
     pub name: String,
+    /// When the project was archived, if it has been.
+    pub archived_at: Option<OffsetDateTime>,
 }
 
 /// The rows created by the first-run bootstrap.
@@ -321,7 +324,7 @@ impl Tenancy {
         let row = sqlx::query(
             "INSERT INTO projects (id, org_id, slug, name)
              VALUES ($1, $2, $3, $4)
-             RETURNING id, org_id, slug, name",
+             RETURNING id, org_id, slug, name, archived_at",
         )
         .bind(id.as_uuid())
         .bind(org.as_uuid())
@@ -340,7 +343,7 @@ impl Tenancy {
         slug: &str,
     ) -> StoreResult<Option<Project>> {
         let row = sqlx::query(
-            "SELECT id, org_id, slug, name
+            "SELECT id, org_id, slug, name, archived_at
              FROM projects
              WHERE org_id = $1 AND slug = $2",
         )
@@ -352,10 +355,25 @@ impl Tenancy {
         row.as_ref().map(project_from_row).transpose()
     }
 
+    /// Returns the project in `org` with `id`, if it exists.
+    pub async fn get_project(&self, org: OrgId, id: ProjectId) -> StoreResult<Option<Project>> {
+        let row = sqlx::query(
+            "SELECT id, org_id, slug, name, archived_at
+             FROM projects
+             WHERE org_id = $1 AND id = $2",
+        )
+        .bind(org.as_uuid())
+        .bind(id.as_uuid())
+        .fetch_optional(self.db.pool())
+        .await
+        .store()?;
+        row.as_ref().map(project_from_row).transpose()
+    }
+
     /// Lists the projects in `org`, ordered by slug.
     pub async fn list_projects(&self, org: OrgId) -> StoreResult<Vec<Project>> {
         let rows = sqlx::query(
-            "SELECT id, org_id, slug, name
+            "SELECT id, org_id, slug, name, archived_at
              FROM projects
              WHERE org_id = $1
              ORDER BY slug ASC",
@@ -455,7 +473,7 @@ impl Tenancy {
         let project_row = sqlx::query(
             "INSERT INTO projects (id, org_id, slug, name)
              VALUES ($1, $2, $3, $4)
-             RETURNING id, org_id, slug, name",
+             RETURNING id, org_id, slug, name, archived_at",
         )
         .bind(project_id.as_uuid())
         .bind(org.id.as_uuid())
@@ -525,6 +543,7 @@ fn project_from_row(row: &PgRow) -> StoreResult<Project> {
         org_id: OrgId::from_uuid(row.try_get::<Uuid, _>("org_id").store()?),
         slug: row.try_get("slug").store()?,
         name: row.try_get("name").store()?,
+        archived_at: row.try_get("archived_at").store()?,
     })
 }
 

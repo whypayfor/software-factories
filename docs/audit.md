@@ -93,5 +93,23 @@ sf audit export [same filters]
 | `instance.bootstrapped` | org id | `admin_email`, `org`, `project`. Never the API key or join token. |
 | `audit.read` | org id | `filters`, `count`. |
 | `audit.exported` | org id | `filters`, `format` (`jsonl`). |
+| `member.invited` | invite id | `email`, `role`. Never the invite token. |
+| `member.invite_revoked` | invite id | none. |
+| `member.joined` | user id | `invite`, `role`. |
+| `member.role_changed` | user id | `previous`, `role`. |
+| `member.removed` | user id | none. |
+| `team.created` | team id | `name`. |
+| `team.renamed` | team id | `name`. |
+| `team.deleted` | team id | none. |
+| `team.member_added` | team id | `user`. |
+| `team.member_removed` | team id | `user`. |
+| `role_binding.set` | role binding id | `subject` (`kind`, `id`), `scope` (`kind`, `id`), `role`. |
+| `role_binding.removed` | role binding id | `subject` (`kind`, `id`), `scope` (`kind`, `id`), `role`. |
+| `service_account.created` | service account id | `name`. |
+| `service_account.updated` | service account id | `name`, or `change` (`api_key.created` or `api_key.revoked`) with `api_key` and, on creation, `name`. Never the key. |
+| `service_account.deleted` | service account id | none. |
+| `project.created` | project id | `slug`, `name`. |
+| `project.renamed` | project id | `slug`, `name`. |
+| `project.archived` | project id | `slug`. |
 
 Permission refusals on audited routes record the same action with `detail.outcome = "denied"` and `detail.reason`. `provider.tested` failures and failed sign-ins record `outcome = "failed"`. `sf server` commands that change state (`bootstrap`, `create-join-token`, `add-provider`, `set-price`, `grant-credit`, `set-password`) record with actor `cli` and credential `cli`.

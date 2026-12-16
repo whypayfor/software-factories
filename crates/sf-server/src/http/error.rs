@@ -133,3 +133,15 @@ impl From<StoreError> for ApiError {
         }
     }
 }
+
+impl From<sf_db::OrgError> for ApiError {
+    fn from(error: sf_db::OrgError) -> Self {
+        match error {
+            sf_db::OrgError::NotFound => Self::NotFound,
+            sf_db::OrgError::Conflict(message) => Self::Conflict(message),
+            sf_db::OrgError::BadRequest(message) => Self::BadRequest(message),
+            sf_db::OrgError::Forbidden => Self::Forbidden,
+            sf_db::OrgError::Store(error) => Self::from(error),
+        }
+    }
+}

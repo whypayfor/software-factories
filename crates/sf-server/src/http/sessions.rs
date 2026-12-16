@@ -363,6 +363,9 @@ pub(super) async fn create(
     payload: Result<Json<CreateSessionRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<SessionResponse>), ApiError> {
     let project = resolve_project(&state, &auth, &project_slug).await?;
+    if project.archived_at.is_some() {
+        return Err(ApiError::Conflict("project is archived".to_owned()));
+    }
     if !auth.0.can(Permission::SessionsCreate, Some(project.id)) {
         crate::audit::record_denied(
             &state.audit,

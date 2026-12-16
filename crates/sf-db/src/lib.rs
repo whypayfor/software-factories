@@ -18,6 +18,8 @@ pub mod inbox;
 pub mod job_queue;
 /// Postgres-backed login tokens and email/password sign-in.
 pub mod login_tokens;
+/// Organisation management repository.
+pub mod org;
 /// Argon2id password hashing and verification.
 pub mod passwords;
 /// Postgres connection pool, errors and migrations.
@@ -47,6 +49,12 @@ pub use event_store::PgEventStore;
 pub use inbox::{InboxItem, InboxKind, InboxListing};
 pub use job_queue::PgJobQueue;
 pub use login_tokens::{LoginOutcome, LoginSession, LoginTokens};
+pub use org::{
+    AcceptedInvite, AccessSource, Actor, ApiKeyRecord, ArchiveResult, BindingScope, BindingSubject,
+    CreatedApiKey, CreatedInvite, EffectiveAccess, InviteId, InviteRecord, MemberRecord, OrgError,
+    OrgStore, ProjectAccess, RoleBindingId, RoleBindingRecord, RoleChange, ServiceAccountRecord,
+    TeamRecord, TeamRef,
+};
 pub use passwords::{MIN_PASSWORD_LEN, PasswordError, hash_password, verify_password};
 pub use pool::{Db, DbError};
 pub use pools::{find_pool, has_online_node_for_org};

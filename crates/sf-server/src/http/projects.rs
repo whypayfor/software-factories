@@ -1,8 +1,14 @@
 //! Project HTTP handlers.
 
-use axum::{Json, extract::State};
-use serde::Serialize;
+use axum::{
+    Json,
+    extract::{Path, State, rejection::JsonRejection},
+    http::StatusCode,
+};
+use serde::{Deserialize, Serialize};
 use sf_core::{authz::Permission, ids::ProjectId};
+use sf_db::{AuditAction, AuditActor, Project};
+use time::OffsetDateTime;
 
 use super::{AppState, auth::Auth, error::ApiError};
 
@@ -11,6 +17,22 @@ pub(super) struct ProjectResponse {
     id: ProjectId,
     slug: String,
     name: String,
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        with = "time::serde::rfc3339::option"
+    )]
+    archived_at: Option<OffsetDateTime>,
+}
+
+impl From<Project> for ProjectResponse {
+    fn from(project: Project) -> Self {
+        Self {
+            id: project.id,
+            slug: project.slug,
+            name: project.name,
+            archived_at: project.archived_at,
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -18,7 +40,18 @@ pub(super) struct ProjectsResponse {
     projects: Vec<ProjectResponse>,
 }
 
-/// Lists projects in the caller's org the caller may view sessions in.
+#[derive(Deserialize)]
+pub(super) struct CreateProjectRequest {
+    slug: String,
+    name: String,
+}
+
+#[derive(Deserialize)]
+pub(super) struct RenameProjectRequest {
+    name: String,
+}
+
+/// Lists active projects in the caller's org the caller may view sessions in.
 pub(super) async fn list(
     State(state): State<AppState>,
     auth: Auth,
@@ -27,19 +60,100 @@ pub(super) async fn list(
     let projects = state.tenancy.list_projects(org).await?;
     let projects = projects
         .into_iter()
+        .filter(|project| project.archived_at.is_none())
         .filter(|project| {
             auth.0.can(Permission::SessionsViewOwn, Some(project.id))
                 || auth.0.can(Permission::SessionsViewAll, Some(project.id))
         })
-        .map(|project| ProjectResponse {
-            id: project.id,
-            slug: project.slug,
-            name: project.name,
-        })
+        .map(ProjectResponse::from)
         .collect();
     Ok(Json(ProjectsResponse { projects }))
 }
 
+/// Creates a project in the caller's org.
+pub(super) async fn create(
+    State(state): State<AppState>,
+    auth: Auth,
+    payload: Result<Json<CreateProjectRequest>, JsonRejection>,
+) -> Result<(StatusCode, Json<ProjectResponse>), ApiError> {
+    let org = auth.0.org.ok_or(ApiError::NotFound)?;
+    auth.require_audited(
+        &state,
+        Permission::ProjectsCreate,
+        AuditAction::ProjectCreated,
+        &org.to_string(),
+    )
+    .await?;
+    let Json(request) =
+        payload.map_err(|_| ApiError::BadRequest("invalid request body".to_owned()))?;
+    let project = state
+        .org_store()
+        .create_project_audited(
+            org,
+            AuditActor::from_principal(auth.0.principal),
+            &request.slug,
+            &request.name,
+            &auth.audit_context(None, None),
+        )
+        .await?;
+    Ok((StatusCode::CREATED, Json(ProjectResponse::from(project))))
+}
+
+/// Renames a project in the caller's org.
+pub(super) async fn update(
+    State(state): State<AppState>,
+    auth: Auth,
+    Path(slug): Path<String>,
+    payload: Result<Json<RenameProjectRequest>, JsonRejection>,
+) -> Result<Json<ProjectResponse>, ApiError> {
+    let org = auth.0.org.ok_or(ApiError::NotFound)?;
+    auth.require_audited(
+        &state,
+        Permission::ProjectsManage,
+        AuditAction::ProjectRenamed,
+        &slug,
+    )
+    .await?;
+    let Json(request) =
+        payload.map_err(|_| ApiError::BadRequest("invalid request body".to_owned()))?;
+    let project = state
+        .org_store()
+        .rename_project_audited(
+            org,
+            AuditActor::from_principal(auth.0.principal),
+            &slug,
+            &request.name,
+            &auth.audit_context(None, None),
+        )
+        .await?;
+    Ok(Json(ProjectResponse::from(project)))
+}
+
+/// Archives a project in the caller's org.
+pub(super) async fn archive(
+    State(state): State<AppState>,
+    auth: Auth,
+    Path(slug): Path<String>,
+) -> Result<Json<ProjectResponse>, ApiError> {
+    let org = auth.0.org.ok_or(ApiError::NotFound)?;
+    auth.require_audited(
+        &state,
+        Permission::ProjectsManage,
+        AuditAction::ProjectArchived,
+        &slug,
+    )
+    .await?;
+    let result = state
+        .org_store()
+        .archive_project_audited(
+            org,
+            AuditActor::from_principal(auth.0.principal),
+            &slug,
+            &auth.audit_context(None, None),
+        )
+        .await?;
+    Ok(Json(ProjectResponse::from(result.project)))
+}
 #[cfg(test)]
 mod tests {
     use axum::http::StatusCode;

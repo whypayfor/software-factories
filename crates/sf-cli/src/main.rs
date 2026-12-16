@@ -16,8 +16,9 @@ use sf_cli::{
     render,
 };
 use sf_core::{
+    authz::BuiltinRole,
     compute::{EgressDefault, EgressPolicy, StopMode},
-    ids::{ApprovalId, ComputerId, SessionId},
+    ids::{ApprovalId, ComputerId, SessionId, TeamId, UserId},
 };
 
 #[derive(Parser)]
@@ -70,6 +71,21 @@ enum Command {
         #[command(subcommand)]
         command: AuditCommand,
     },
+    /// Manage organisation members
+    Members {
+        #[command(subcommand)]
+        command: MembersCommand,
+    },
+    /// Manage organisation teams
+    Teams {
+        #[command(subcommand)]
+        command: TeamsCommand,
+    },
+    /// Manage organisation projects
+    Projects {
+        #[command(subcommand)]
+        command: ProjectsCommand,
+    },
 }
 
 #[derive(Args, Clone, Default)]
@@ -118,6 +134,117 @@ enum AuditCommand {
         #[command(flatten)]
         filters: AuditFilterArgs,
     },
+}
+
+#[derive(Subcommand)]
+enum MembersCommand {
+    /// List members of the organisation
+    List {
+        /// Print raw JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Invite an email address to the organisation
+    Invite {
+        /// Email address to invite
+        email: String,
+        /// Role to grant on acceptance
+        #[arg(long, value_enum, default_value_t = RoleArg::Member)]
+        role: RoleArg,
+        /// Team id to add the member to; repeatable
+        #[arg(long = "team")]
+        teams: Vec<TeamId>,
+    },
+    /// Remove a member from the organisation
+    Remove {
+        /// User id
+        user: UserId,
+    },
+    /// Change a member's organisation role
+    SetRole {
+        /// User id
+        user: UserId,
+        /// New organisation role
+        #[arg(long, value_enum)]
+        role: RoleArg,
+    },
+}
+
+#[derive(Subcommand)]
+enum TeamsCommand {
+    /// List teams in the organisation
+    List {
+        /// Print raw JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Create a team
+    Create {
+        /// Team name
+        name: String,
+    },
+    /// Rename a team
+    Rename {
+        /// Team id
+        id: TeamId,
+        /// New team name
+        name: String,
+    },
+    /// Delete a team
+    Delete {
+        /// Team id
+        id: TeamId,
+    },
+    /// Add a user to a team
+    AddMember {
+        /// Team id
+        team: TeamId,
+        /// User id
+        user: UserId,
+    },
+    /// Remove a user from a team
+    RemoveMember {
+        /// Team id
+        team: TeamId,
+        /// User id
+        user: UserId,
+    },
+}
+
+#[derive(Subcommand)]
+enum ProjectsCommand {
+    /// Create a project
+    Create {
+        /// Project slug
+        slug: String,
+        /// Display name; defaults to the slug
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Archive a project
+    Archive {
+        /// Project slug
+        slug: String,
+    },
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum RoleArg {
+    Owner,
+    Admin,
+    Member,
+    Viewer,
+}
+
+impl From<RoleArg> for BuiltinRole {
+    fn from(role: RoleArg) -> Self {
+        match role {
+            RoleArg::Owner => Self::Owner,
+            RoleArg::Admin => Self::Admin,
+            RoleArg::Member => Self::Member,
+            RoleArg::Viewer => Self::Viewer,
+        }
+    }
 }
 
 #[derive(Args)]
@@ -547,6 +674,61 @@ async fn run() -> Result<i32, CommandError> {
             }
             AuditCommand::Export { filters } => {
                 commands::audit_export(&client, &audit_filters(filters), &mut stdout).await?;
+                Ok(0)
+            }
+        },
+        Command::Members { command } => match command {
+            MembersCommand::List { json } => {
+                commands::members_list(&client, json, &mut stdout).await?;
+                Ok(0)
+            }
+            MembersCommand::Invite { email, role, teams } => {
+                commands::members_invite(&client, &email, role.into(), &teams, &mut stdout).await?;
+                Ok(0)
+            }
+            MembersCommand::Remove { user } => {
+                commands::members_remove(&client, user).await?;
+                Ok(0)
+            }
+            MembersCommand::SetRole { user, role } => {
+                commands::members_set_role(&client, user, role.into(), &mut stdout).await?;
+                Ok(0)
+            }
+        },
+        Command::Teams { command } => match command {
+            TeamsCommand::List { json } => {
+                commands::teams_list(&client, json, &mut stdout).await?;
+                Ok(0)
+            }
+            TeamsCommand::Create { name } => {
+                commands::teams_create(&client, &name, &mut stdout).await?;
+                Ok(0)
+            }
+            TeamsCommand::Rename { id, name } => {
+                commands::teams_rename(&client, id, &name, &mut stdout).await?;
+                Ok(0)
+            }
+            TeamsCommand::Delete { id } => {
+                commands::teams_delete(&client, id).await?;
+                Ok(0)
+            }
+            TeamsCommand::AddMember { team, user } => {
+                commands::teams_add_member(&client, team, user).await?;
+                Ok(0)
+            }
+            TeamsCommand::RemoveMember { team, user } => {
+                commands::teams_remove_member(&client, team, user).await?;
+                Ok(0)
+            }
+        },
+        Command::Projects { command } => match command {
+            ProjectsCommand::Create { slug, name } => {
+                let name = name.unwrap_or_else(|| slug.clone());
+                commands::projects_create(&client, &slug, &name, &mut stdout).await?;
+                Ok(0)
+            }
+            ProjectsCommand::Archive { slug } => {
+                commands::projects_archive(&client, &slug, &mut stdout).await?;
                 Ok(0)
             }
         },

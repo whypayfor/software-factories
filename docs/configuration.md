@@ -108,6 +108,33 @@ Exit codes: 0 when the run completes with `end_turn`; 2 for other stop reasons (
 
 See [audit.md](audit.md) for the event shape and every recorded action.
 
+### `sf members`
+
+| Command | Arguments and flags | Description |
+|---|---|---|
+| `sf members list` | `--json` | List members of the caller's organisation with their org role, teams and last active time. |
+| `sf members invite <EMAIL>` | `--role <ROLE>` (default `member`; values `owner`, `admin`, `member`, `viewer`), `--team <TEAM_ID>` (repeatable) | Create a single-use invite valid for seven days and print its token and accept URL. |
+| `sf members remove <USER>` | — | Remove a member from the organisation, revoking their keys and login tokens for that org. |
+| `sf members set-role <USER>` | `--role <ROLE>` (required) | Change a member's organisation role. |
+
+### `sf teams`
+
+| Command | Arguments and flags | Description |
+|---|---|---|
+| `sf teams list` | `--json` | List teams in the caller's organisation. |
+| `sf teams create <NAME>` | — | Create a team. |
+| `sf teams rename <ID> <NAME>` | — | Rename a team. |
+| `sf teams delete <ID>` | — | Delete a team. |
+| `sf teams add-member <TEAM_ID> <USER_ID>` | — | Add a user to a team. |
+| `sf teams remove-member <TEAM_ID> <USER_ID>` | — | Remove a user from a team. |
+
+### `sf projects`
+
+| Command | Arguments and flags | Description |
+|---|---|---|
+| `sf projects create <SLUG>` | `--name <NAME>` (defaults to the slug) | Create a project in the caller's organisation. |
+| `sf projects archive <SLUG>` | — | Archive a project. Archived projects are hidden from lists and accept no new sessions or computers. |
+
 ## `sf server`
 
 `sf server` subcommands run and set up the control plane. They do not need client configuration; the global client flags are accepted but ignored. `RUST_LOG` controls the tracing filter and defaults to `info`.

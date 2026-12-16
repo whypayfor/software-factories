@@ -2,14 +2,14 @@
 
 use axum::{
     Json, Router,
-    routing::{get, post},
+    routing::{get, post, put},
 };
 use serde::Serialize;
 use sf_core::{authz::Principal, ids::OrgId};
 
 use super::{
-    AppState, audit, auth::Auth, computers, error::ApiError, exec, files, inbox, login, models,
-    projects, providers, sessions, setup,
+    AppState, audit, auth::Auth, computers, error::ApiError, exec, files, inbox, invites, login,
+    members, models, projects, providers, service_accounts, sessions, setup, teams,
 };
 
 /// Builds the API router.
@@ -32,7 +32,52 @@ pub(super) fn router(state: AppState) -> Router {
             axum::routing::patch(providers::update).delete(providers::delete),
         )
         .route("/v1/providers/{id}/test", post(providers::test))
-        .route("/v1/projects", get(projects::list))
+        .route("/v1/members", get(members::list))
+        .route(
+            "/v1/members/{user}",
+            axum::routing::patch(members::update).delete(members::delete),
+        )
+        .route("/v1/members/{user}/access", get(members::access))
+        .route("/v1/invites", get(invites::list).post(invites::create))
+        .route("/v1/invites/accept", post(invites::accept))
+        .route("/v1/invites/{id}", axum::routing::delete(invites::revoke))
+        .route("/v1/teams", get(teams::list_teams).post(teams::create_team))
+        .route(
+            "/v1/teams/{id}",
+            axum::routing::patch(teams::rename_team).delete(teams::delete_team),
+        )
+        .route(
+            "/v1/teams/{id}/members/{user}",
+            put(teams::add_team_member).delete(teams::remove_team_member),
+        )
+        .route(
+            "/v1/role-bindings",
+            get(teams::list_bindings)
+                .put(teams::set_binding)
+                .delete(teams::remove_binding),
+        )
+        .route(
+            "/v1/service-accounts",
+            get(service_accounts::list).post(service_accounts::create),
+        )
+        .route(
+            "/v1/service-accounts/{id}",
+            axum::routing::patch(service_accounts::update).delete(service_accounts::delete),
+        )
+        .route(
+            "/v1/service-accounts/{id}/api-keys",
+            get(service_accounts::list_keys).post(service_accounts::create_key),
+        )
+        .route(
+            "/v1/service-accounts/{id}/api-keys/{key}",
+            axum::routing::delete(service_accounts::revoke_key),
+        )
+        .route("/v1/projects", get(projects::list).post(projects::create))
+        .route(
+            "/v1/projects/{slug}",
+            axum::routing::patch(projects::update),
+        )
+        .route("/v1/projects/{slug}/archive", post(projects::archive))
         .route(
             "/v1/projects/{project}/computers",
             get(computers::list).post(computers::create),

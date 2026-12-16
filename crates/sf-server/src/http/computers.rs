@@ -472,6 +472,9 @@ pub(super) async fn create(
     payload: Result<Json<CreateComputerRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<ComputerResponse>), ApiError> {
     let project = resolve_project(&state, &auth, &project_slug).await?;
+    if project.archived_at.is_some() {
+        return Err(ApiError::Conflict("project is archived".to_owned()));
+    }
     let target = project.id.to_string();
     require_manage(
         &state,

@@ -13,9 +13,9 @@ use futures::{Stream, StreamExt};
 use reqwest::Response;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sf_core::{
-    authz::Principal,
+    authz::{BuiltinRole, Principal},
     compute::{EgressPolicy, Resources, StopMode},
-    ids::{ApprovalId, ComputerId, NodeId, OrgId, ProjectId, RunId, SessionId},
+    ids::{ApprovalId, ComputerId, NodeId, OrgId, ProjectId, RunId, SessionId, TeamId, UserId},
     session::{EventBody, SessionEvent, SessionStatus},
 };
 use time::OffsetDateTime;
@@ -292,6 +292,98 @@ pub struct AuditFilters {
     pub cursor: Option<String>,
 }
 
+/// A team reference returned by member and invite endpoints.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TeamRefResponse {
+    /// Team id.
+    pub id: TeamId,
+    /// Team name.
+    pub name: String,
+}
+
+/// Member JSON returned by `GET /v1/members`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemberResponse {
+    /// User id.
+    pub user: UserId,
+    /// Email address.
+    pub email: String,
+    /// Display name.
+    pub display_name: String,
+    /// Organisation role, if any.
+    pub org_role: Option<BuiltinRole>,
+    /// Teams in this org.
+    pub teams: Vec<TeamRefResponse>,
+    /// Last active time.
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub last_active: Option<OffsetDateTime>,
+    /// Membership status.
+    pub status: String,
+}
+
+/// Invite JSON returned by `POST /v1/invites`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InviteResponse {
+    /// Invite id.
+    pub id: String,
+    /// Invited email.
+    pub email: String,
+    /// Role applied on acceptance.
+    pub role: BuiltinRole,
+    /// Teams joined on acceptance.
+    pub teams: Vec<TeamRefResponse>,
+    /// Creation time.
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+    /// Expiry time.
+    #[serde(with = "time::serde::rfc3339")]
+    pub expires_at: OffsetDateTime,
+    /// Single-use token, returned only on creation.
+    #[serde(default)]
+    pub token: Option<String>,
+    /// Accept URL, returned only on creation.
+    #[serde(default)]
+    pub accept_url: Option<String>,
+}
+
+/// Team JSON returned by team endpoints.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TeamResponse {
+    /// Team id.
+    pub id: TeamId,
+    /// Team name.
+    pub name: String,
+    /// Creation time.
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+    /// Member user ids.
+    pub members: Vec<UserId>,
+}
+
+/// Project JSON returned by project management endpoints.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectResponse {
+    /// Project id.
+    pub id: ProjectId,
+    /// Project slug.
+    pub slug: String,
+    /// Project name.
+    pub name: String,
+    /// Archive time, when archived.
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub archived_at: Option<OffsetDateTime>,
+}
+
+#[derive(Deserialize)]
+struct MembersEnvelope {
+    members: Vec<MemberResponse>,
+}
+
+#[derive(Deserialize)]
+struct TeamsEnvelope {
+    teams: Vec<TeamResponse>,
+}
+
 /// One item yielded by [`Client::stream_events`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum StreamItem {
@@ -378,6 +470,14 @@ impl Client {
 
     fn post(&self, path: &str) -> reqwest::RequestBuilder {
         self.http.post(self.url(path)).bearer_auth(&self.api_key)
+    }
+
+    fn put(&self, path: &str) -> reqwest::RequestBuilder {
+        self.http.put(self.url(path)).bearer_auth(&self.api_key)
+    }
+
+    fn patch(&self, path: &str) -> reqwest::RequestBuilder {
+        self.http.patch(self.url(path)).bearer_auth(&self.api_key)
     }
 
     fn delete(&self, path: &str) -> reqwest::RequestBuilder {
@@ -692,6 +792,145 @@ impl Client {
         }
         out.flush()?;
         Ok(())
+    }
+
+    /// Lists members of the caller's org.
+    pub async fn list_members(&self) -> Result<Vec<MemberResponse>, ClientError> {
+        let response = self.get("/v1/members").send().await?;
+        let envelope: MembersEnvelope = Self::decode(response).await?;
+        Ok(envelope.members)
+    }
+
+    /// Invites an email address to the caller's org.
+    pub async fn invite_member(
+        &self,
+        email: &str,
+        role: BuiltinRole,
+        teams: &[TeamId],
+    ) -> Result<InviteResponse, ClientError> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            email: &'a str,
+            role: BuiltinRole,
+            teams: &'a [TeamId],
+        }
+        let response = self
+            .post("/v1/invites")
+            .json(&Body { email, role, teams })
+            .send()
+            .await?;
+        Self::decode(response).await
+    }
+
+    /// Removes a member from the caller's org.
+    pub async fn remove_member(&self, user: UserId) -> Result<(), ClientError> {
+        let response = self.delete(&format!("/v1/members/{user}")).send().await?;
+        check_status(response).await?;
+        Ok(())
+    }
+
+    /// Changes a member's organisation role.
+    pub async fn set_member_role(
+        &self,
+        user: UserId,
+        role: BuiltinRole,
+    ) -> Result<MemberResponse, ClientError> {
+        #[derive(Serialize)]
+        struct Body {
+            role: BuiltinRole,
+        }
+        let response = self
+            .patch(&format!("/v1/members/{user}"))
+            .json(&Body { role })
+            .send()
+            .await?;
+        Self::decode(response).await
+    }
+
+    /// Lists teams in the caller's org.
+    pub async fn list_teams(&self) -> Result<Vec<TeamResponse>, ClientError> {
+        let response = self.get("/v1/teams").send().await?;
+        let envelope: TeamsEnvelope = Self::decode(response).await?;
+        Ok(envelope.teams)
+    }
+
+    /// Creates a team in the caller's org.
+    pub async fn create_team(&self, name: &str) -> Result<TeamResponse, ClientError> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            name: &'a str,
+        }
+        let response = self.post("/v1/teams").json(&Body { name }).send().await?;
+        Self::decode(response).await
+    }
+
+    /// Renames a team in the caller's org.
+    pub async fn rename_team(&self, team: TeamId, name: &str) -> Result<TeamResponse, ClientError> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            name: &'a str,
+        }
+        let response = self
+            .patch(&format!("/v1/teams/{team}"))
+            .json(&Body { name })
+            .send()
+            .await?;
+        Self::decode(response).await
+    }
+
+    /// Deletes a team in the caller's org.
+    pub async fn delete_team(&self, team: TeamId) -> Result<(), ClientError> {
+        let response = self.delete(&format!("/v1/teams/{team}")).send().await?;
+        check_status(response).await?;
+        Ok(())
+    }
+
+    /// Adds a user to a team.
+    pub async fn add_team_member(&self, team: TeamId, user: UserId) -> Result<(), ClientError> {
+        let response = self
+            .put(&format!("/v1/teams/{team}/members/{user}"))
+            .send()
+            .await?;
+        check_status(response).await?;
+        Ok(())
+    }
+
+    /// Removes a user from a team.
+    pub async fn remove_team_member(&self, team: TeamId, user: UserId) -> Result<(), ClientError> {
+        let response = self
+            .delete(&format!("/v1/teams/{team}/members/{user}"))
+            .send()
+            .await?;
+        check_status(response).await?;
+        Ok(())
+    }
+
+    /// Creates a project in the caller's org.
+    pub async fn create_project(
+        &self,
+        slug: &str,
+        name: &str,
+    ) -> Result<ProjectResponse, ClientError> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            slug: &'a str,
+            name: &'a str,
+        }
+        let response = self
+            .post("/v1/projects")
+            .json(&Body { slug, name })
+            .send()
+            .await?;
+        Self::decode(response).await
+    }
+
+    /// Archives a project in the caller's org.
+    pub async fn archive_project(&self, slug: &str) -> Result<ProjectResponse, ClientError> {
+        let response = self
+            .post(&format!("/v1/projects/{slug}/archive"))
+            .send()
+            .await?;
+        Self::decode(response).await
     }
 
     /// Streams session events, reconnecting on drops until `session.ended`.

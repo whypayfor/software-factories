@@ -85,6 +85,42 @@ pub enum AuditAction {
     AuditRead,
     /// The audit log was exported.
     AuditExported,
+    /// An email address was invited to the organisation.
+    MemberInvited,
+    /// A pending invite was revoked.
+    MemberInviteRevoked,
+    /// An invite was accepted and a user joined the organisation.
+    MemberJoined,
+    /// A member's organisation role was changed.
+    MemberRoleChanged,
+    /// A member was removed from the organisation.
+    MemberRemoved,
+    /// A team was created.
+    TeamCreated,
+    /// A team was renamed.
+    TeamRenamed,
+    /// A team was deleted.
+    TeamDeleted,
+    /// A user was added to a team.
+    TeamMemberAdded,
+    /// A user was removed from a team.
+    TeamMemberRemoved,
+    /// A role binding was set.
+    RoleBindingSet,
+    /// A role binding was removed.
+    RoleBindingRemoved,
+    /// A service account was created.
+    ServiceAccountCreated,
+    /// A service account was updated.
+    ServiceAccountUpdated,
+    /// A service account was deleted.
+    ServiceAccountDeleted,
+    /// A project was created.
+    ProjectCreated,
+    /// A project was renamed.
+    ProjectRenamed,
+    /// A project was archived.
+    ProjectArchived,
 }
 
 impl AuditAction {
@@ -125,6 +161,24 @@ impl AuditAction {
         Self::InstanceBootstrapped,
         Self::AuditRead,
         Self::AuditExported,
+        Self::MemberInvited,
+        Self::MemberInviteRevoked,
+        Self::MemberJoined,
+        Self::MemberRoleChanged,
+        Self::MemberRemoved,
+        Self::TeamCreated,
+        Self::TeamRenamed,
+        Self::TeamDeleted,
+        Self::TeamMemberAdded,
+        Self::TeamMemberRemoved,
+        Self::RoleBindingSet,
+        Self::RoleBindingRemoved,
+        Self::ServiceAccountCreated,
+        Self::ServiceAccountUpdated,
+        Self::ServiceAccountDeleted,
+        Self::ProjectCreated,
+        Self::ProjectRenamed,
+        Self::ProjectArchived,
     ];
 
     /// The stored `area.verb` string.
@@ -166,6 +220,24 @@ impl AuditAction {
             Self::InstanceBootstrapped => "instance.bootstrapped",
             Self::AuditRead => "audit.read",
             Self::AuditExported => "audit.exported",
+            Self::MemberInvited => "member.invited",
+            Self::MemberInviteRevoked => "member.invite_revoked",
+            Self::MemberJoined => "member.joined",
+            Self::MemberRoleChanged => "member.role_changed",
+            Self::MemberRemoved => "member.removed",
+            Self::TeamCreated => "team.created",
+            Self::TeamRenamed => "team.renamed",
+            Self::TeamDeleted => "team.deleted",
+            Self::TeamMemberAdded => "team.member_added",
+            Self::TeamMemberRemoved => "team.member_removed",
+            Self::RoleBindingSet => "role_binding.set",
+            Self::RoleBindingRemoved => "role_binding.removed",
+            Self::ServiceAccountCreated => "service_account.created",
+            Self::ServiceAccountUpdated => "service_account.updated",
+            Self::ServiceAccountDeleted => "service_account.deleted",
+            Self::ProjectCreated => "project.created",
+            Self::ProjectRenamed => "project.renamed",
+            Self::ProjectArchived => "project.archived",
         }
     }
 }
