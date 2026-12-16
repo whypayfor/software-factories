@@ -38,7 +38,7 @@ export function MorePage() {
             onChange={(event) => {
               const nextSlug = event.target.value
               void navigate({
-                to: '/p/$slug/sessions',
+                to: '/p/$slug',
                 params: { slug: nextSlug },
               })
             }}

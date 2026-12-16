@@ -201,3 +201,60 @@ export type SessionEvent = SessionEventBase &
         }
       }
   )
+
+export interface SetupStatus {
+  provider_configured: boolean
+  node_online: boolean
+  can_manage: boolean
+}
+
+export type ProviderKind =
+  | 'anthropic'
+  | 'openai'
+  | 'openai-compatible'
+  | 'bedrock'
+
+export type CreatableProviderKind = Exclude<ProviderKind, 'bedrock'>
+
+export interface ModelPrice {
+  model: string
+  input: number
+  cached_input: number
+  output: number
+}
+
+export interface ModelPriceInput {
+  model: string
+  input: number
+  cached_input?: number
+  output: number
+}
+
+export interface Provider {
+  id: string
+  name: string
+  kind: ProviderKind
+  base_url: string | null
+  enabled: boolean
+  created_at: string
+  models: ModelPrice[]
+}
+
+export interface CreateProviderRequest {
+  name: string
+  kind: CreatableProviderKind
+  base_url?: string | null
+  api_key: string
+  models: ModelPriceInput[]
+}
+
+export interface UpdateProviderRequest {
+  enabled?: boolean
+  api_key?: string
+  models?: ModelPriceInput[]
+}
+
+export interface TestProviderResponse {
+  ok: boolean
+  message: string
+}

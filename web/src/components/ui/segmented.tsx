@@ -4,6 +4,8 @@ import { cn } from '../../lib/utils'
 export interface SegmentedOption<T extends string> {
   value: T
   label: ReactNode
+  disabled?: boolean
+  title?: string
 }
 
 interface SegmentedControlProps<T extends string> {
@@ -37,9 +39,11 @@ export function SegmentedControl<T extends string>({
             key={option.value}
             type="button"
             aria-pressed={selected}
+            disabled={option.disabled}
+            title={option.title}
             onClick={() => onChange(option.value)}
             className={cn(
-              'px-2.5 py-1 transition-colors outline-none focus-visible:ring-1 focus-visible:ring-acc',
+              'px-2.5 py-1 transition-colors outline-none focus-visible:ring-1 focus-visible:ring-acc disabled:cursor-not-allowed disabled:opacity-50',
               selected
                 ? 'bg-fg text-bg'
                 : 'bg-transparent text-mut hover:text-fg',

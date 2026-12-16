@@ -5,14 +5,16 @@ import {
   Outlet,
 } from '@tanstack/react-router'
 import { useAuth } from './auth'
+import { ChatsPage } from './pages/ChatsPage'
 import { ComingSoonPage } from './pages/ComingSoonPage'
 import { ComputersPage } from './pages/ComputersPage'
+import { HomePage } from './pages/HomePage'
 import { HomeRedirect } from './pages/HomeRedirect'
 import { InboxPage } from './pages/InboxPage'
 import { MorePage } from './pages/MorePage'
-import { ProjectIndexRedirect, ProjectLayout } from './pages/ProjectLayout'
+import { ProjectLayout } from './pages/ProjectLayout'
+import { ProvidersPage } from './pages/ProvidersPage'
 import { SessionPage } from './pages/SessionPage'
-import { SessionsPage } from './pages/SessionsPage'
 import { SettingsPage } from './pages/SettingsPage'
 import { SignInPage } from './pages/SignInPage'
 import { TerminalPage } from './pages/TerminalPage'
@@ -42,13 +44,13 @@ const projectRoute = createRoute({
 const projectIndexRoute = createRoute({
   getParentRoute: () => projectRoute,
   path: '/',
-  component: ProjectIndexRedirect,
+  component: HomePage,
 })
 
-const sessionsRoute = createRoute({
+const chatsRoute = createRoute({
   getParentRoute: () => projectRoute,
-  path: '/sessions',
-  component: SessionsPage,
+  path: '/chats',
+  component: ChatsPage,
 })
 
 const sessionRoute = createRoute({
@@ -91,6 +93,12 @@ const settingsRoute = createRoute({
   component: SettingsPage,
 })
 
+const providersRoute = createRoute({
+  getParentRoute: () => projectRoute,
+  path: '/settings/providers',
+  component: ProvidersPage,
+})
+
 const moreRoute = createRoute({
   getParentRoute: () => projectRoute,
   path: '/more',
@@ -113,12 +121,13 @@ const routeTree = rootRoute.addChildren([
   indexRoute,
   projectRoute.addChildren([
     projectIndexRoute,
-    sessionsRoute,
+    chatsRoute,
     sessionRoute,
     inboxRoute,
     goalsRoute,
     minionsRoute,
     settingsRoute,
+    providersRoute,
     moreRoute,
     computersRoute,
     terminalRoute,

@@ -12,28 +12,94 @@ function stack(): StackConfig {
 test.describe('web UI end to end', () => {
   test.skip(skip !== null, skip ?? 'end-to-end stack is unavailable')
 
+  function authHeaders(): Record<string, string> {
+    return { Authorization: `Bearer ${stack().apiKey}` }
+  }
+
   async function signInWithApiKey(page: Page): Promise<void> {
     const cfg = stack()
     await page.goto(cfg.baseURL)
     await page.getByRole('button', { name: 'Use an API key instead' }).click()
     await page.getByLabel('API key').fill(cfg.apiKey)
     await page.getByRole('button', { name: 'Sign in' }).click()
-    await expect(page).toHaveURL(/\/p\/default\/sessions$/)
-    await expect(page.getByRole('heading', { name: 'Chats' })).toBeVisible()
+    await expect(page).toHaveURL(/\/p\/default$/)
+    await expect(
+      page.getByRole('heading', { name: 'What should we work on?' }),
+    ).toBeVisible()
   }
 
-  async function createSessionFromList(
+  async function waitForSetupNode(request: APIRequestContext): Promise<void> {
+    const cfg = stack()
+    const deadline = Date.now() + 60_000
+    while (Date.now() < deadline) {
+      const response = await request.get(`${cfg.baseURL}/v1/setup`, {
+        headers: authHeaders(),
+      })
+      if (response.ok()) {
+        const body = (await response.json()) as { node_online: boolean }
+        if (body.node_online) return
+      }
+      await new Promise((resolve) => setTimeout(resolve, 500))
+    }
+    throw new Error('the e2e node did not become online')
+  }
+
+  async function ensureProvider(request: APIRequestContext): Promise<void> {
+    const cfg = stack()
+    const listed = await request.get(`${cfg.baseURL}/v1/providers`, {
+      headers: authHeaders(),
+    })
+    expect(listed.status(), await listed.text()).toBe(200)
+    const body = (await listed.json()) as {
+      providers: Array<{ id: string; enabled: boolean }>
+    }
+    if (body.providers.some((provider) => provider.enabled)) return
+    const disabled = body.providers[0]
+    if (disabled) {
+      const patched = await request.patch(
+        `${cfg.baseURL}/v1/providers/${disabled.id}`,
+        { headers: authHeaders(), data: { enabled: true } },
+      )
+      expect(patched.status(), await patched.text()).toBe(200)
+      return
+    }
+    const created = await request.post(`${cfg.baseURL}/v1/providers`, {
+      headers: authHeaders(),
+      data: {
+        name: 'fake',
+        kind: 'openai-compatible',
+        base_url: `${cfg.fakeURL}/v1`,
+        api_key: 'fake-key-not-real',
+        models: [
+          {
+            model: 'fake-model',
+            input: 1000,
+            cached_input: 0,
+            output: 1000,
+          },
+        ],
+      },
+    })
+    expect(created.status(), await created.text()).toBe(201)
+  }
+
+  async function createSessionFromComposer(
     page: Page,
     prompt: string,
     spendCap?: string,
   ): Promise<void> {
     const cfg = stack()
-    await page.getByLabel('Model').fill(cfg.model)
-    if (spendCap !== undefined) {
-      await page.getByLabel('Spend cap in dollars (optional)').fill(spendCap)
-    }
+    await expect(page.getByRole('button', { name: 'Model' })).toContainText(
+      cfg.model,
+    )
     await page.getByLabel('Prompt').fill(prompt)
-    await page.getByRole('button', { name: 'New chat' }).click()
+    if (spendCap !== undefined) {
+      await page.getByRole('button', { name: /Options/ }).click()
+      await page
+        .getByLabel('Spend cap in dollars (optional)')
+        .fill(spendCap)
+    }
+    await page.getByRole('button', { name: 'Send' }).click()
     await expect(page).toHaveURL(/\/p\/default\/sessions\/ses_/)
   }
 
@@ -45,7 +111,7 @@ test.describe('web UI end to end', () => {
     const response = await request.post(
       `${cfg.baseURL}/v1/projects/default/sessions`,
       {
-        headers: { Authorization: `Bearer ${cfg.apiKey}` },
+        headers: authHeaders(),
         data: body,
       },
     )
@@ -62,7 +128,7 @@ test.describe('web UI end to end', () => {
     while (Date.now() < deadline) {
       const response = await request.get(
         `${cfg.baseURL}/v1/sessions/${sessionId}/events`,
-        { headers: { Authorization: `Bearer ${cfg.apiKey}` } },
+        { headers: authHeaders() },
       )
       if (response.ok()) {
         const body = (await response.json()) as {
@@ -86,7 +152,7 @@ test.describe('web UI end to end', () => {
     while (Date.now() < deadline) {
       const response = await request.get(
         `${cfg.baseURL}/v1/computers/${computerId}`,
-        { headers: { Authorization: `Bearer ${cfg.apiKey}` } },
+        { headers: authHeaders() },
       )
       if (response.ok()) {
         const body = (await response.json()) as { state: string }
@@ -121,11 +187,15 @@ test.describe('web UI end to end', () => {
 
     await page.getByLabel('Password').fill(cfg.password)
     await page.getByRole('button', { name: 'Sign in' }).click()
-    await expect(page).toHaveURL(/\/p\/default\/sessions$/)
-    await expect(page.getByRole('heading', { name: 'Chats' })).toBeVisible()
+    await expect(page).toHaveURL(/\/p\/default$/)
+    await expect(
+      page.getByRole('heading', { name: 'What should we work on?' }),
+    ).toBeVisible()
 
     await page.reload()
-    await expect(page.getByRole('heading', { name: 'Chats' })).toBeVisible()
+    await expect(
+      page.getByRole('heading', { name: 'What should we work on?' }),
+    ).toBeVisible()
     await expect(page.getByRole('button', { name: 'Account menu' })).toBeVisible()
 
     await page.getByRole('button', { name: 'Account menu' }).click()
@@ -138,39 +208,119 @@ test.describe('web UI end to end', () => {
     await signInWithApiKey(page)
   })
 
+  test('fresh stack checklist adds a provider and starts a chat from the composer', async ({
+    page,
+    request,
+  }) => {
+    const cfg = stack()
+    await waitForSetupNode(request)
+    const listed = await request.get(`${cfg.baseURL}/v1/providers`, {
+      headers: authHeaders(),
+    })
+    expect(listed.status(), await listed.text()).toBe(200)
+    const body = (await listed.json()) as {
+      providers: Array<{ id: string }>
+    }
+    for (const provider of body.providers) {
+      const deleted = await request.delete(
+        `${cfg.baseURL}/v1/providers/${provider.id}`,
+        { headers: authHeaders() },
+      )
+      expect(deleted.status()).toBe(204)
+    }
+
+    await signInWithApiKey(page)
+    await expect(page.getByText('Finish setting up')).toBeVisible()
+    await expect(page.getByText('Connect a model provider')).toBeVisible()
+    await expect(page.getByText('Attach a node')).toBeVisible()
+
+    await page.getByRole('link', { name: 'Connect' }).click()
+    await expect(page).toHaveURL(/\/p\/default\/settings\/providers$/)
+    await page.getByRole('button', { name: 'Add provider' }).click()
+    await page.getByLabel('Name').fill('fake')
+    await page.getByLabel('Kind').selectOption('openai-compatible')
+    await page.getByLabel('Base URL').fill(`${cfg.fakeURL}/v1`)
+    await page.getByLabel('API key').fill('fake-key-not-real')
+    await page.getByLabel('Model', { exact: true }).fill('fake-model')
+    await page.getByLabel('Input price', { exact: true }).fill('1000')
+    await page.getByLabel('Cached input price').fill('0')
+    await page.getByLabel('Output price').fill('1000')
+    await page.getByRole('button', { name: 'Save provider' }).click()
+    await expect(page.getByText('fake-model', { exact: true })).toBeVisible()
+
+    await page.getByRole('button', { name: 'Test connection' }).click()
+    await expect(
+      page.getByText('provider responded successfully', { exact: true }),
+    ).toBeVisible()
+
+    await page
+      .getByRole('complementary', { name: 'Sidebar' })
+      .getByRole('link', { name: 'New chat' })
+      .click()
+    await expect(page).toHaveURL(/\/p\/default$/)
+    await expect(page.getByText('Finish setting up')).toHaveCount(0)
+    await expect(page.getByRole('button', { name: 'Model' })).toContainText(
+      cfg.model,
+    )
+    await createSessionFromComposer(
+      page,
+      'Say hello from the composer checklist test',
+    )
+    await expect(
+      page.getByRole('main').getByText('Hello from the fake provider.', {
+        exact: true,
+      }),
+    ).toBeVisible()
+  })
+
   test('new chat streams a reply and shows a cost line', async ({
     page,
+    request,
   }) => {
+    await ensureProvider(request)
     await signInWithApiKey(page)
     const prompt = 'Say hello for the e2e plain reply test'
-    await createSessionFromList(page, prompt)
+    await createSessionFromComposer(page, prompt)
 
-    await expect(page.getByRole('main').getByText(prompt, { exact: true })).toBeVisible()
     await expect(
-      page.getByRole('main').getByText('Hello from the fake provider.', { exact: true }),
+      page.getByRole('main').getByText(prompt, { exact: true }),
     ).toBeVisible()
-    const usageLine = page.getByRole('main').getByText(/Model fake\/fake-model/).first()
+    await expect(
+      page
+        .getByRole('main')
+        .getByText('Hello from the fake provider.', { exact: true }),
+    ).toBeVisible()
+    const usageLine = page
+      .getByRole('main')
+      .getByText(/Model fake\/fake-model/)
+      .first()
     await expect(usageLine).toBeVisible()
     await expect(usageLine).toContainText(/\$[0-9]+\.[0-9]{2}/)
     await expect(usageLine).not.toContainText('$0.00')
 
     await page
       .getByRole('complementary', { name: 'Sidebar' })
-      .getByRole('link', { name: 'New chat' })
+      .getByRole('link', { name: 'Chats' })
       .click()
-    await expect(page).toHaveURL(/\/p\/default\/sessions$/)
+    await expect(page).toHaveURL(/\/p\/default\/chats$/)
+    await expect(page.getByRole('heading', { name: 'Chats' })).toBeVisible()
     const row = page.getByRole('main').locator('a', { hasText: prompt })
     await expect(row).toBeVisible()
     await expect(row.getByText(/^(idle|completed)$/)).toBeVisible()
   })
 
-  test('a shell tool call shows its output', async ({ page }) => {
+  test('a shell tool call shows its output', async ({ page, request }) => {
+    await ensureProvider(request)
     await signInWithApiKey(page)
     const prompt = 'run-shell: echo e2e-shell-42'
-    await createSessionFromList(page, prompt)
+    await createSessionFromComposer(page, prompt)
 
-    await expect(page.getByRole('main').getByText(prompt, { exact: true })).toBeVisible()
-    await expect(page.getByRole('main').getByText('echo e2e-shell-42').first()).toBeVisible()
+    await expect(
+      page.getByRole('main').getByText(prompt, { exact: true }),
+    ).toBeVisible()
+    await expect(
+      page.getByRole('main').getByText('echo e2e-shell-42').first(),
+    ).toBeVisible()
     const output = page.locator('pre').filter({ hasText: 'e2e-shell-42' })
     await expect(output).toBeVisible()
     await expect(output).toHaveText(/^e2e-shell-42\s*$/)
@@ -181,13 +331,19 @@ test.describe('web UI end to end', () => {
 
   test('a session over its spend cap ends with the budget exhausted notice', async ({
     page,
+    request,
   }) => {
+    await ensureProvider(request)
     await signInWithApiKey(page)
     const prompt = 'run-shell: echo budget-check'
-    await createSessionFromList(page, prompt, '0.01')
+    await createSessionFromComposer(page, prompt, '0.01')
 
-    await expect(page.getByRole('main').getByText(prompt, { exact: true })).toBeVisible()
-    await expect(page.getByRole('main').getByText('Budget exhausted', { exact: true })).toBeVisible()
+    await expect(
+      page.getByRole('main').getByText(prompt, { exact: true }),
+    ).toBeVisible()
+    await expect(
+      page.getByRole('main').getByText('Budget exhausted', { exact: true }),
+    ).toBeVisible()
   })
 
   test('computers page manages a persistent computer and its terminal', async ({
@@ -198,7 +354,7 @@ test.describe('web UI end to end', () => {
     const created = await request.post(
       `${cfg.baseURL}/v1/projects/default/computers`,
       {
-        headers: { Authorization: `Bearer ${cfg.apiKey}` },
+        headers: authHeaders(),
         data: {
           name: 'e2e-persistent-computer',
           resources: { vcpus: 2, memory_mib: 1024, disk_gib: 10 },
@@ -211,12 +367,17 @@ test.describe('web UI end to end', () => {
     await waitForComputerRunning(request, computer.id)
 
     await signInWithApiKey(page)
-    await page.getByRole('complementary', { name: 'Sidebar' }).getByRole('link', { name: 'Computers' }).click()
+    await page
+      .getByRole('complementary', { name: 'Sidebar' })
+      .getByRole('link', { name: 'Computers' })
+      .click()
     await expect(page).toHaveURL(/\/p\/default\/computers$/)
 
-    const card = page.getByRole('main').locator('div', { hasText: computer.id }).filter({
-      has: page.getByRole('button', { name: 'Stop' }),
-    }).last()
+    const card = page
+      .getByRole('main')
+      .locator('div', { hasText: computer.id })
+      .filter({ has: page.getByRole('button', { name: 'Stop' }) })
+      .last()
     await expect(card).toBeVisible()
     await expect(card.getByText('running', { exact: true })).toBeVisible()
     await expect(card.getByText('Persistent', { exact: true })).toBeVisible()
@@ -250,6 +411,7 @@ test.describe('web UI end to end', () => {
     request,
   }) => {
     const cfg = stack()
+    await ensureProvider(request)
     const prompt = `narrow-layout-${'x'.repeat(200)} say hello`
     const session = await apiSession(request, {
       model: cfg.model,
@@ -262,9 +424,14 @@ test.describe('web UI end to end', () => {
     await expectNoHorizontalScroll(page)
 
     await page.goto(`${cfg.baseURL}/p/default/sessions/${session.id}`)
-    await expect(page.getByRole('main').getByText('Hello from the fake provider.', { exact: true })).toBeVisible()
+    await expect(
+      page
+        .getByRole('main')
+        .getByText('Hello from the fake provider.', { exact: true }),
+    ).toBeVisible()
     await expectNoHorizontalScroll(page)
   })
+
   function parseRgb(value: string): [number, number, number] {
     const match = value.match(/rgba?\(([^)]+)\)/)
     if (!match) throw new Error(`unexpected colour: ${value}`)
@@ -358,5 +525,4 @@ test.describe('web UI end to end', () => {
       ).toBeVisible()
     }
   })
-
 })

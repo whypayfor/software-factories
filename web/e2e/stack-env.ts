@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from 'node:fs'
 
-const stackDir = '/tmp/sfn-e2e'
+const stackDir = process.env.SF_E2E_DIR ?? '/tmp/sfn-e2e'
 const skipFile = `${stackDir}/skip`
 const envFile = `${stackDir}/stack.env`
 

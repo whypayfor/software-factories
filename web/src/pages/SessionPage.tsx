@@ -355,7 +355,7 @@ function SessionView({ slug, sessionId }: { slug: string; sessionId: string }) {
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-2">
             <Link
-              to="/p/$slug/sessions"
+              to="/p/$slug/chats"
               params={{ slug }}
               className="text-xs text-muted-foreground underline-offset-2 hover:underline"
             >
