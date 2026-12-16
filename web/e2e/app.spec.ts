@@ -17,6 +17,59 @@ test.describe('web UI end to end', () => {
     return { Authorization: `Bearer ${stack().apiKey}` }
   }
 
+  async function deleteSecretsNamed(
+    request: APIRequestContext,
+    owner: 'me' | 'org',
+    name: string,
+  ): Promise<void> {
+    const cfg = stack()
+    const listed = await request.get(
+      `${cfg.baseURL}/v1/secrets?owner=${owner}`,
+      { headers: authHeaders() },
+    )
+    if (!listed.ok()) return
+    const body = (await listed.json()) as {
+      secrets: Array<{ id: string; name: string }>
+    }
+    for (const secret of body.secrets.filter((item) => item.name === name)) {
+      await request.delete(`${cfg.baseURL}/v1/secrets/${secret.id}`, {
+        headers: authHeaders(),
+      })
+    }
+  }
+
+  async function deleteOwnApiKeysNamed(
+    request: APIRequestContext,
+    name: string,
+  ): Promise<void> {
+    const cfg = stack()
+    const listed = await request.get(`${cfg.baseURL}/v1/api-keys`, {
+      headers: authHeaders(),
+    })
+    if (!listed.ok()) return
+    const body = (await listed.json()) as {
+      api_keys: Array<{ id: string; name: string }>
+    }
+    for (const key of body.api_keys.filter((item) => item.name === name)) {
+      await request.delete(`${cfg.baseURL}/v1/api-keys/${key.id}`, {
+        headers: authHeaders(),
+      })
+    }
+  }
+
+  async function pageLeaksValue(page: Page, value: string): Promise<boolean> {
+    return page.evaluate((needle) => {
+      if (document.documentElement.outerHTML.includes(needle)) return true
+      return Array.from(
+        document.querySelectorAll('input, textarea'),
+      ).some((element) =>
+        (element as HTMLInputElement | HTMLTextAreaElement).value.includes(
+          needle,
+        ),
+      )
+    }, value)
+  }
+
   async function signInWithApiKey(page: Page): Promise<void> {
     const cfg = stack()
     await page.goto(cfg.baseURL)
@@ -1308,9 +1361,17 @@ test.describe('web UI end to end', () => {
     await expect(
       page.getByRole('heading', { name: 'API keys' }),
     ).toBeVisible()
-    await expect(page.getByText(/no API for listing/)).toBeVisible()
+    await expect(
+      page.getByRole('button', { name: 'New API key' }),
+    ).toBeVisible()
 
-    for (const name of ['Minions', 'Secrets', 'Nodes']) {
+    await nav.getByRole('link', { name: 'Secrets', exact: true }).click()
+    await expect(
+      page.getByRole('heading', { name: 'Secrets', exact: true }),
+    ).toBeVisible()
+    await expect(page.getByText(/Secrets never enter a computer/)).toBeVisible()
+
+    for (const name of ['Minions', 'Nodes']) {
       await nav.getByRole('link', { name, exact: true }).click()
       await expect(
         page.getByRole('heading', { name, exact: true }),
@@ -1673,6 +1734,281 @@ test.describe('web UI end to end', () => {
     await expect(
       page.getByRole('link', { name: 'Appearance', exact: true }),
     ).toBeVisible()
+  })
+
+  test('secrets personal create, edit and delete never show the value', async ({
+    page,
+    request,
+  }) => {
+    const cfg = stack()
+    const stamp = Date.now()
+    const name = `E2E_PERSONAL_${stamp}`
+    const marker = `MARKER-e2e-personal-secret-${stamp}`
+    const updatedHost = `updated${stamp}.example.com`
+    try {
+      await signInWithApiKey(page)
+      await page.goto(`${cfg.baseURL}/p/default/settings/secrets`)
+      await expect(
+        page.getByRole('heading', { name: 'Secrets', exact: true }),
+      ).toBeVisible()
+      await expect(page.getByText(/Secrets never enter a computer/)).toBeVisible()
+
+      await page.getByRole('button', { name: 'New secret' }).click()
+      await page.getByLabel('Name', { exact: true }).fill(name)
+      await page.getByLabel('Value', { exact: true }).fill(marker)
+      await page.getByLabel('Hosts', { exact: true }).fill('api.example.com')
+      await page.getByRole('button', { name: 'Create secret' }).click()
+
+      const card = page.getByRole('group', { name: `Secret ${name}` })
+      await expect(card).toBeVisible()
+      await expect(card.getByText('api.example.com', { exact: true })).toBeVisible()
+      await expect(card.getByText('Bearer', { exact: true })).toBeVisible()
+      await expect(card.getByText('never', { exact: true })).toBeVisible()
+      await expect(page.getByLabel('Value', { exact: true })).toHaveCount(0)
+      expect(await pageLeaksValue(page, marker)).toBe(false)
+
+      const listed = await request.get(
+        `${cfg.baseURL}/v1/secrets?owner=me`,
+        { headers: authHeaders() },
+      )
+      expect(listed.status(), await listed.text()).toBe(200)
+      const listText = await listed.text()
+      expect(listText).toContain(name)
+      expect(listText).not.toContain(marker)
+
+      await card.getByRole('button', { name: 'Edit' }).click()
+      await expect(page.getByLabel('Name', { exact: true })).toBeDisabled()
+      await expect(page.getByLabel('Value', { exact: true })).toHaveValue('')
+      await expect(
+        page.getByText('Leave empty to keep the current value.'),
+      ).toBeVisible()
+      await page.getByLabel('Hosts', { exact: true }).fill(updatedHost)
+      await page.getByRole('button', { name: 'Header' }).click()
+      await page.getByLabel('Header name').fill('x-api-key')
+      await page.getByLabel('Prefix (optional)').fill('Token ')
+      await page.getByRole('button', { name: 'Save changes' }).click()
+
+      await expect(card.getByText(updatedHost, { exact: true })).toBeVisible()
+      await expect(
+        card.getByText('Header x-api-key with prefix "Token "', {
+          exact: true,
+        }),
+      ).toBeVisible()
+      expect(await pageLeaksValue(page, marker)).toBe(false)
+      const listedAfterEdit = await request.get(
+        `${cfg.baseURL}/v1/secrets?owner=me`,
+        { headers: authHeaders() },
+      )
+      const editText = await listedAfterEdit.text()
+      expect(editText).toContain(updatedHost)
+      expect(editText).not.toContain(marker)
+
+      await card.getByRole('button', { name: 'Delete' }).click()
+      const dialog = page.getByRole('dialog', { name: 'Delete secret?' })
+      await expect(dialog).toContainText(name)
+      await dialog.getByRole('button', { name: 'Delete secret' }).click()
+      await expect(card).toHaveCount(0)
+      const listedAfterDelete = await request.get(
+        `${cfg.baseURL}/v1/secrets?owner=me`,
+        { headers: authHeaders() },
+      )
+      expect(await listedAfterDelete.text()).not.toContain(name)
+    } finally {
+      await deleteSecretsNamed(request, 'me', name)
+    }
+  })
+
+  test('organisation secrets show for an owner and are hidden from members', async ({
+    page,
+    browser,
+    request,
+  }) => {
+    const cfg = stack()
+    const stamp = Date.now()
+    const name = `E2E_ORG_${stamp}`
+    const marker = `MARKER-e2e-org-secret-${stamp}`
+    const personalMarker = `MARKER-e2e-personal-override-${stamp}`
+    const email = `e2e-secrets-member-${stamp}@example.com`
+    const context = await browser.newContext()
+    try {
+      await signInWithApiKey(page)
+      await page.goto(`${cfg.baseURL}/p/default/settings/secrets`)
+      await page.getByRole('tab', { name: /^Organisation/ }).click()
+      await page.getByRole('button', { name: 'New secret' }).click()
+      await page.getByLabel('Name', { exact: true }).fill(name)
+      await page.getByLabel('Value', { exact: true }).fill(marker)
+      await page.getByLabel('Hosts', { exact: true }).fill('api.example.org')
+      await page.getByRole('button', { name: 'Basic auth' }).click()
+      await page.getByLabel('Username').fill('git')
+      await page.getByRole('button', { name: 'Create secret' }).click()
+
+      const orgCard = page.getByRole('group', { name: `Secret ${name}` })
+      await expect(orgCard).toBeVisible()
+      await expect(
+        orgCard.getByText('Basic auth as git', { exact: true }),
+      ).toBeVisible()
+      expect(await pageLeaksValue(page, marker)).toBe(false)
+
+      await page.getByRole('tab', { name: /^Personal/ }).click()
+      await page.getByRole('button', { name: 'New secret' }).click()
+      await page.getByLabel('Name', { exact: true }).fill(name)
+      await page.getByLabel('Value', { exact: true }).fill(personalMarker)
+      await page.getByLabel('Hosts', { exact: true }).fill('personal.example.org')
+      await page.getByRole('button', { name: 'Create secret' }).click()
+      await expect(
+        page.getByRole('group', { name: `Secret ${name}` }),
+      ).toBeVisible()
+
+      await page.getByRole('tab', { name: /^Organisation/ }).click()
+      await expect(orgCard).toBeVisible()
+      await expect(
+        orgCard.getByText('overridden by your personal secret', {
+          exact: true,
+        }),
+      ).toBeVisible()
+      const orgListed = await request.get(
+        `${cfg.baseURL}/v1/secrets?owner=org`,
+        { headers: authHeaders() },
+      )
+      expect(orgListed.status(), await orgListed.text()).toBe(200)
+      const orgListText = await orgListed.text()
+      expect(orgListText).not.toContain(marker)
+      expect(orgListText).not.toContain(personalMarker)
+
+      const invited = await request.post(`${cfg.baseURL}/v1/invites`, {
+        headers: authHeaders(),
+        data: { email, role: 'member' },
+      })
+      expect(invited.status(), await invited.text()).toBe(201)
+      const invite = (await invited.json()) as { token: string }
+      const memberPage = await context.newPage()
+      await memberPage.goto(
+        `${cfg.baseURL}/accept-invite?token=${invite.token}`,
+      )
+      await expect(
+        memberPage.getByRole('heading', { name: 'Accept invite' }),
+      ).toBeVisible()
+      await memberPage.getByLabel('Name').fill('Secret Checker')
+      await memberPage
+        .getByLabel('Password')
+        .fill('e2e-secrets-password')
+      await memberPage.getByRole('button', { name: 'Accept invite' }).click()
+      await expect(memberPage).toHaveURL(/\/p\/default$/)
+
+      await memberPage.goto(`${cfg.baseURL}/p/default/settings/secrets`)
+      await expect(
+        memberPage.getByRole('heading', { name: 'Secrets', exact: true }),
+      ).toBeVisible()
+      await expect(
+        memberPage.getByRole('tab', { name: /^Personal/ }),
+      ).toBeVisible()
+      await expect(
+        memberPage.getByRole('tab', { name: /^Organisation/ }),
+      ).toHaveCount(0)
+      await expect(
+        memberPage.getByText('No personal secrets yet.'),
+      ).toBeVisible()
+      expect(await pageLeaksValue(memberPage, marker)).toBe(false)
+    } finally {
+      await context.close()
+      const membersResponse = await request.get(
+        `${cfg.baseURL}/v1/members`,
+        { headers: authHeaders() },
+      )
+      if (membersResponse.ok()) {
+        const body = (await membersResponse.json()) as {
+          members: Array<{ user: string; email: string }>
+        }
+        const found = body.members.find((member) => member.email === email)
+        if (found) {
+          await request.delete(`${cfg.baseURL}/v1/members/${found.user}`, {
+            headers: authHeaders(),
+          })
+        }
+      }
+      await deleteSecretsNamed(request, 'org', name)
+      await deleteSecretsNamed(request, 'me', name)
+    }
+  })
+
+  test('api keys create with a one-time key and revoke', async ({
+    page,
+    request,
+  }) => {
+    const cfg = stack()
+    const stamp = Date.now()
+    const name = `e2e-key-${stamp}`
+    try {
+      await signInWithApiKey(page)
+      await page.goto(`${cfg.baseURL}/p/default/settings/api-keys`)
+      await expect(
+        page.getByRole('heading', { name: 'API keys' }),
+      ).toBeVisible()
+      const sessionCard = page
+        .getByRole('group')
+        .filter({ hasText: 'this session' })
+      await expect(sessionCard).toHaveCount(1)
+
+      await page.getByRole('button', { name: 'New API key' }).click()
+      await page.getByLabel('Key name').fill(name)
+      await page.getByRole('button', { name: 'Create key' }).click()
+      const newKeyInput = page.getByLabel('New API key')
+      await expect(newKeyInput).toBeVisible()
+      const key = await newKeyInput.inputValue()
+      expect(key).toMatch(/^sf_/)
+      await expect(
+        page.getByText(
+          'This key is shown once. Copy it now; it cannot be viewed again.',
+        ),
+      ).toBeVisible()
+
+      const card = page.getByRole('group', { name: `API key ${name}` })
+      await expect(card).toBeVisible()
+      await expect(
+        card.getByText('this session', { exact: true }),
+      ).toHaveCount(0)
+      const listed = await request.get(`${cfg.baseURL}/v1/api-keys`, {
+        headers: authHeaders(),
+      })
+      expect(listed.status(), await listed.text()).toBe(200)
+      const listText = await listed.text()
+      expect(listText).toContain(`"name":"${name}"`)
+      expect(listText).not.toContain(key)
+
+      await card.getByRole('button', { name: 'Revoke' }).click()
+      const dialog = page.getByRole('dialog', { name: 'Revoke API key?' })
+      await expect(dialog).toContainText(name)
+      await dialog.getByRole('button', { name: 'Revoke key' }).click()
+      await expect(card).toHaveCount(0)
+      const after = await request.get(`${cfg.baseURL}/v1/api-keys`, {
+        headers: authHeaders(),
+      })
+      expect(await after.text()).not.toContain(`"name":"${name}"`)
+      const whoami = await request.get(`${cfg.baseURL}/v1/whoami`, {
+        headers: { Authorization: `Bearer ${key}` },
+      })
+      expect(whoami.status()).toBe(401)
+    } finally {
+      await deleteOwnApiKeysNamed(request, name)
+    }
+  })
+
+  test('secrets and API keys pages fit a 380 px viewport', async ({ page }) => {
+    const cfg = stack()
+    await page.setViewportSize({ width: 380, height: 800 })
+    await signInWithApiKey(page)
+    await page.goto(`${cfg.baseURL}/p/default/settings/secrets`)
+    await expect(
+      page.getByRole('heading', { name: 'Secrets', exact: true }),
+    ).toBeVisible()
+    await expectNoHorizontalScroll(page)
+    await page.getByRole('button', { name: 'New secret' }).click()
+    await expectNoHorizontalScroll(page)
+    await page.goto(`${cfg.baseURL}/p/default/settings/api-keys`)
+    await expect(
+      page.getByRole('heading', { name: 'API keys' }),
+    ).toBeVisible()
+    await expectNoHorizontalScroll(page)
   })
 
 })

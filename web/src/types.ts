@@ -456,6 +456,46 @@ export interface CreateApiKeyRequest {
   expires_at?: string
 }
 
+export interface OwnApiKey extends ApiKeyRecord {
+  current: boolean
+}
+
+export interface CreateOwnApiKeyRequest {
+  name: string
+  expires_at?: string
+}
+
+export type SecretInjection =
+  | { kind: 'header'; header: string; prefix: string }
+  | { kind: 'basic_auth'; username: string }
+
+export interface SecretRecord {
+  id: string
+  org_id: string
+  owner_kind: string
+  owner_id: string
+  name: string
+  hosts: string[]
+  injection: SecretInjection
+  created_by: string
+  created_at: string
+  updated_at: string
+  last_used_at: string | null
+}
+
+export interface CreateSecretRequest {
+  name: string
+  value: string
+  hosts: string[]
+  injection: SecretInjection
+}
+
+export interface UpdateSecretRequest {
+  value?: string
+  hosts?: string[]
+  injection?: SecretInjection
+}
+
 export interface AuditActor {
   kind: string
   id: string | null

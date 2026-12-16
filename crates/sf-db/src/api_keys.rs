@@ -9,12 +9,13 @@ use sf_core::{
     store::{StoreError, StoreResult},
 };
 use sha2::{Digest, Sha256};
-use sqlx::{Postgres, Row, Transaction};
+use sqlx::{Postgres, Row, Transaction, postgres::PgRow};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::{
     audit::{AuditAction, AuditActor, AuditContext, AuditLog},
+    org::{ApiKeyRecord, CreatedApiKey},
     pool::{Db, store_error},
     tenancy::role_from_str,
 };
@@ -120,6 +121,116 @@ impl ApiKeys {
         tx.commit().await.store()?;
 
         Ok((created.id, created.key))
+    }
+
+    /// Issues a new API key owned by a user and returns its record with the key once.
+    pub async fn create_user_key_audited(
+        &self,
+        org: OrgId,
+        user: UserId,
+        name: &str,
+        expires_at: Option<OffsetDateTime>,
+        actor: AuditActor,
+        context: &AuditContext,
+    ) -> StoreResult<CreatedApiKey> {
+        let owner = Principal::User(user);
+        let mut tx = self.db.pool().begin().await.store()?;
+        let created = insert_api_key(&mut tx, org, owner, name, None, expires_at).await?;
+        let row = sqlx::query(
+            "SELECT id, name, prefix, scopes, expires_at, last_used_at, created_at
+             FROM api_keys
+             WHERE id = $1",
+        )
+        .bind(created.id.as_uuid())
+        .fetch_one(&mut *tx)
+        .await
+        .store()?;
+        let record = api_key_from_row(&row)?;
+        let detail = serde_json::json!({
+            "name": name,
+            "owner_kind": "user",
+            "owner_id": user.to_string(),
+            "scopes": created.scope_strings,
+            "expires_at": expires_at.map(|at| at.unix_timestamp()),
+        });
+        AuditLog::new(self.db.clone())
+            .record(
+                &mut tx,
+                Some(org),
+                actor,
+                AuditAction::ApiKeyCreated,
+                &created.id.to_string(),
+                detail,
+                context,
+            )
+            .await?;
+        tx.commit().await.store()?;
+        Ok(CreatedApiKey {
+            record,
+            key: created.key,
+        })
+    }
+
+    /// Lists active API keys owned by `user` in `org`.
+    pub async fn list_for_user(&self, org: OrgId, user: UserId) -> StoreResult<Vec<ApiKeyRecord>> {
+        let rows = sqlx::query(
+            "SELECT id, name, prefix, scopes, expires_at, last_used_at, created_at
+             FROM api_keys
+             WHERE org_id = $1
+               AND user_id = $2
+               AND revoked_at IS NULL
+             ORDER BY created_at DESC",
+        )
+        .bind(org.as_uuid())
+        .bind(user.as_uuid())
+        .fetch_all(self.db.pool())
+        .await
+        .store()?;
+        rows.iter().map(api_key_from_row).collect()
+    }
+
+    /// Revokes a user-owned API key and records the change.
+    pub async fn revoke_owned_audited(
+        &self,
+        org: OrgId,
+        user: UserId,
+        id: ApiKeyId,
+        actor: AuditActor,
+        context: &AuditContext,
+    ) -> StoreResult<()> {
+        let mut tx = self.db.pool().begin().await.store()?;
+        let row = sqlx::query(
+            "UPDATE api_keys
+             SET revoked_at = now()
+             WHERE id = $1
+               AND org_id = $2
+               AND user_id = $3
+               AND revoked_at IS NULL
+             RETURNING name",
+        )
+        .bind(id.as_uuid())
+        .bind(org.as_uuid())
+        .bind(user.as_uuid())
+        .fetch_optional(&mut *tx)
+        .await
+        .store()?;
+        let Some(row) = row else {
+            return Err(StoreError::NotFound);
+        };
+        let name: String = row.try_get("name").store()?;
+        AuditLog::new(self.db.clone())
+            .record(
+                &mut tx,
+                Some(org),
+                actor,
+                AuditAction::ApiKeyRevoked,
+                &id.to_string(),
+                serde_json::json!({"name": name}),
+                context,
+            )
+            .await?;
+        tx.commit().await.store()?;
+        Ok(())
     }
 
     /// Revokes the API key with `id`.
@@ -272,6 +383,18 @@ impl ApiKeys {
             key_id,
         )))
     }
+}
+
+fn api_key_from_row(row: &PgRow) -> StoreResult<ApiKeyRecord> {
+    Ok(ApiKeyRecord {
+        id: ApiKeyId::from_uuid(row.try_get::<Uuid, _>("id").store()?),
+        name: row.try_get("name").store()?,
+        prefix: row.try_get("prefix").store()?,
+        scopes: row.try_get("scopes").store()?,
+        expires_at: row.try_get("expires_at").store()?,
+        last_used_at: row.try_get("last_used_at").store()?,
+        created_at: row.try_get("created_at").store()?,
+    })
 }
 
 /// A newly inserted API key before its audit event is written.

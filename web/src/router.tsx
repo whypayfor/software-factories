@@ -23,6 +23,7 @@ import { PeoplePage } from './pages/PeoplePage'
 import { PlaceholderSettingsPage } from './pages/PlaceholderSettingsPage'
 import { ProjectLayout } from './pages/ProjectLayout'
 import { ProvidersPage } from './pages/ProvidersPage'
+import { SecretsPage } from './pages/SecretsPage'
 import { SessionPage } from './pages/SessionPage'
 import { SettingsPage } from './pages/SettingsPage'
 import { SignInPage } from './pages/SignInPage'
@@ -165,12 +166,7 @@ const minionsSettingsRoute = createRoute({
 const secretsRoute = createRoute({
   getParentRoute: () => projectRoute,
   path: '/settings/secrets',
-  component: () => (
-    <PlaceholderSettingsPage
-      title="Secrets"
-      description="Personal, organisation and minion secrets will be managed here."
-    />
-  ),
+  component: SecretsPage,
 })
 
 const nodesRoute = createRoute({

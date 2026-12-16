@@ -1,5 +1,6 @@
 //! HTTP API state, router and extractors.
 
+mod api_keys;
 mod audit;
 pub mod auth;
 mod computers;

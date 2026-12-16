@@ -65,7 +65,7 @@ export function canSeeSettingsPage(
         hasPermission(whoami, SETTINGS_PERMISSIONS.secretsManage)
       )
     case 'secrets':
-      return hasPermission(whoami, SETTINGS_PERMISSIONS.secretsManage)
+      return true
     case 'nodes':
       return (
         whoami.instance_admin ||

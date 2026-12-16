@@ -8,7 +8,9 @@ import type {
   CreateApiKeyRequest,
   CreateComputerRequest,
   CreateInviteRequest,
+  CreateOwnApiKeyRequest,
   CreateProviderRequest,
+  CreateSecretRequest,
   CreateSessionRequest,
   CreatedInvite,
   EffectiveAccess,
@@ -21,11 +23,13 @@ import type {
   Member,
   ModelInfo,
   OrgRole,
+  OwnApiKey,
   Project,
   PromptResponse,
   Provider,
   RoleBinding,
   RoleBindingRequest,
+  SecretRecord,
   ServiceAccount,
   SessionEventsResponse,
   SessionResponse,
@@ -34,6 +38,7 @@ import type {
   Team,
   TestProviderResponse,
   UpdateProviderRequest,
+  UpdateSecretRequest,
   Whoami,
 } from './types'
 
@@ -729,6 +734,77 @@ export function revokeServiceAccountKey(
   return request<void>(
     apiKey,
     `/v1/service-accounts/${encodeURIComponent(accountId)}/api-keys/${encodeURIComponent(keyId)}`,
+    { method: 'DELETE' },
+  )
+}
+
+export async function listOwnApiKeys(apiKey: string): Promise<OwnApiKey[]> {
+  const body = await request<{ api_keys: OwnApiKey[] }>(apiKey, '/v1/api-keys')
+  return body.api_keys
+}
+
+export function createOwnApiKey(
+  apiKey: string,
+  body: CreateOwnApiKeyRequest,
+): Promise<OwnApiKey> {
+  return request<OwnApiKey>(apiKey, '/v1/api-keys', {
+    method: 'POST',
+    body: JSON.stringify(body),
+  })
+}
+
+export function revokeOwnApiKey(
+  apiKey: string,
+  keyId: string,
+): Promise<void> {
+  return request<void>(
+    apiKey,
+    `/v1/api-keys/${encodeURIComponent(keyId)}`,
+    { method: 'DELETE' },
+  )
+}
+
+export async function listSecrets(
+  apiKey: string,
+  owner: 'me' | 'org',
+): Promise<SecretRecord[]> {
+  const body = await request<{ secrets: SecretRecord[] }>(
+    apiKey,
+    `/v1/secrets?owner=${owner}`,
+  )
+  return body.secrets
+}
+
+export function createSecret(
+  apiKey: string,
+  owner: 'me' | 'org',
+  body: CreateSecretRequest,
+): Promise<SecretRecord> {
+  return request<SecretRecord>(apiKey, `/v1/secrets?owner=${owner}`, {
+    method: 'POST',
+    body: JSON.stringify(body),
+  })
+}
+
+export function updateSecret(
+  apiKey: string,
+  secretId: string,
+  body: UpdateSecretRequest,
+): Promise<SecretRecord> {
+  return request<SecretRecord>(
+    apiKey,
+    `/v1/secrets/${encodeURIComponent(secretId)}`,
+    { method: 'PATCH', body: JSON.stringify(body) },
+  )
+}
+
+export function deleteSecret(
+  apiKey: string,
+  secretId: string,
+): Promise<void> {
+  return request<void>(
+    apiKey,
+    `/v1/secrets/${encodeURIComponent(secretId)}`,
     { method: 'DELETE' },
   )
 }

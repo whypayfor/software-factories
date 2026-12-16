@@ -8,9 +8,9 @@ use serde::Serialize;
 use sf_core::{authz::Principal, ids::OrgId};
 
 use super::{
-    AppState, audit, auth::Auth, computers, error::ApiError, exec, files, inbox, invites, login,
-    members, minions, models, projects, providers, secrets, service_accounts, sessions, setup,
-    teams,
+    AppState, api_keys, audit, auth::Auth, computers, error::ApiError, exec, files, inbox, invites,
+    login, members, minions, models, projects, providers, secrets, service_accounts, sessions,
+    setup, teams,
 };
 
 /// Builds the API router.
@@ -88,6 +88,8 @@ pub(super) fn router(state: AppState) -> Router {
             "/v1/minions/{id}/editors/{user}",
             put(minions::add_editor).delete(minions::remove_editor),
         )
+        .route("/v1/api-keys", get(api_keys::list).post(api_keys::create))
+        .route("/v1/api-keys/{id}", axum::routing::delete(api_keys::revoke))
         .route("/v1/projects", get(projects::list).post(projects::create))
         .route(
             "/v1/projects/{slug}",
