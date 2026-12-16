@@ -106,9 +106,9 @@ export function SessionsPage() {
     <div className="space-y-6">
       <Card>
         <CardHeader>
-          <CardTitle>New session</CardTitle>
+          <CardTitle>New chat</CardTitle>
           <CardDescription>
-            Start an agent session in this project.
+            Start an agent chat in this project.
           </CardDescription>
         </CardHeader>
         <CardContent>
@@ -151,30 +151,30 @@ export function SessionsPage() {
                 {formError ??
                   (createMutation.error instanceof Error
                     ? createMutation.error.message
-                    : 'failed to create session')}
+                    : 'failed to create chat')}
               </p>
             ) : null}
             <Button type="submit" disabled={createMutation.isPending}>
-              {createMutation.isPending ? 'Creating...' : 'New session'}
+              {createMutation.isPending ? 'Creating...' : 'New chat'}
             </Button>
           </form>
         </CardContent>
       </Card>
 
       <section className="space-y-3">
-        <h2 className="text-lg font-semibold">Sessions</h2>
+        <h2 className="text-lg font-semibold">Chats</h2>
         {sessionsQuery.isPending ? (
-          <p className="text-sm text-muted-foreground">Loading sessions...</p>
+          <p className="text-sm text-muted-foreground">Loading chats...</p>
         ) : null}
         {sessionsQuery.isError ? (
           <p className="text-sm text-destructive" role="alert">
             {sessionsQuery.error instanceof Error
               ? sessionsQuery.error.message
-              : 'failed to load sessions'}
+              : 'failed to load chats'}
           </p>
         ) : null}
         {sessionsQuery.isSuccess && sessions.length === 0 ? (
-          <p className="text-sm text-muted-foreground">No sessions yet.</p>
+          <p className="text-sm text-muted-foreground">No chats yet.</p>
         ) : null}
         <div className="space-y-2">
           {sessions.map((session) => (
@@ -182,11 +182,11 @@ export function SessionsPage() {
               key={session.id}
               to="/p/$slug/sessions/$sessionId"
               params={{ slug, sessionId: session.id }}
-              className="block rounded-lg border bg-card p-3 transition-colors hover:bg-accent/50"
+              className="block rounded-[4px] border border-line bg-panel p-3 transition-colors hover:bg-panel2"
             >
               <div className="flex flex-wrap items-center gap-2">
                 <span className="min-w-0 flex-1 truncate font-medium">
-                  {session.title || 'Untitled session'}
+                  {session.title || 'Untitled chat'}
                 </span>
                 <Badge variant={sessionStatusVariant(session.status)}>
                   {sessionStatusLabel(session.status)}

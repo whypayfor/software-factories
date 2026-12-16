@@ -171,7 +171,7 @@ function TranscriptItemView({
             item.tone === 'error' &&
               'border-destructive/30 bg-destructive/10 text-destructive',
             item.tone === 'warning' &&
-              'border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-400',
+              'border-warn/30 bg-warn/10 text-warn',
             item.tone === 'info' && 'bg-muted/50 text-muted-foreground',
           )}
         >
@@ -193,7 +193,7 @@ function TranscriptItemView({
         <Card
           key={item.id}
           className={cn(
-            item.resolved === null && 'border-amber-500/40',
+            item.resolved === null && 'border-warn/40',
           )}
         >
           <CardContent className="space-y-2 p-3">
@@ -359,11 +359,11 @@ function SessionView({ slug, sessionId }: { slug: string; sessionId: string }) {
               params={{ slug }}
               className="text-xs text-muted-foreground underline-offset-2 hover:underline"
             >
-              Sessions
+              Chats
             </Link>
           </div>
           <h1 className="mt-1 break-words text-lg font-semibold">
-            {session?.title || 'Session'}
+            {session?.title || 'Chat'}
           </h1>
           <p className="mt-1 break-all font-mono text-xs text-muted-foreground">
             {sessionId}
@@ -394,7 +394,7 @@ function SessionView({ slug, sessionId }: { slug: string; sessionId: string }) {
           <span>{session.agent}</span>
           <span>Created {formatDateTime(session.created_at)}</span>
           {stream.error ? (
-            <span className="text-amber-600 dark:text-amber-400">
+            <span className="text-warn">
               Reconnecting: {stream.error}
             </span>
           ) : stream.connected ? (
@@ -407,7 +407,7 @@ function SessionView({ slug, sessionId }: { slug: string; sessionId: string }) {
         <p className="text-sm text-destructive" role="alert">
           {sessionQuery.error instanceof Error
             ? sessionQuery.error.message
-            : 'failed to load session'}
+            : 'failed to load chat'}
         </p>
       ) : null}
 
@@ -431,7 +431,7 @@ function SessionView({ slug, sessionId }: { slug: string; sessionId: string }) {
 
       <form
         onSubmit={handlePromptSubmit}
-        className="sticky bottom-0 space-y-2 rounded-lg border bg-background/95 p-3 shadow-sm backdrop-blur"
+        className="sticky bottom-16 space-y-2 rounded-[6px] border border-line bg-bg/95 p-3 backdrop-blur md:bottom-0"
       >
         <Textarea
           value={promptText}
@@ -442,7 +442,7 @@ function SessionView({ slug, sessionId }: { slug: string; sessionId: string }) {
             active
               ? 'The agent is working...'
               : terminal
-                ? 'Session ended'
+                ? 'Chat ended'
                 : 'Send a prompt...'
           }
           aria-label="Prompt"
@@ -456,7 +456,7 @@ function SessionView({ slug, sessionId }: { slug: string; sessionId: string }) {
             ) : active ? (
               'A run is active.'
             ) : terminal ? (
-              'This session has ended.'
+              'This chat has ended.'
             ) : (
               'Send a prompt to start a run.'
             )}

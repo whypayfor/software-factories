@@ -1,6 +1,8 @@
 import { useState, type FormEvent } from 'react'
 import { ApiError, login, whoami } from '../api'
 import { useAuth } from '../auth'
+import { Dither } from '../components/Dither'
+import { Logo } from '../components/Logo'
 import { Button } from '../components/ui/button'
 import {
   Card,
@@ -84,105 +86,122 @@ export function SignInPage() {
   }
 
   return (
-    <main className="flex min-h-screen items-center justify-center p-4">
-      <Card className="w-full max-w-sm">
-        <CardHeader>
-          <CardTitle>Sign in</CardTitle>
-          <CardDescription>
-            {mode === 'password'
-              ? 'Sign in with your email and password.'
-              : 'Paste an API key for this Software Factories instance.'}
-          </CardDescription>
-        </CardHeader>
-        <CardContent>
-          {mode === 'password' ? (
-            <form onSubmit={handlePasswordSubmit} className="space-y-4">
-              <div className="space-y-2">
-                <Label htmlFor="email">Email</Label>
-                <Input
-                  id="email"
-                  type="email"
-                  autoComplete="email"
-                  value={email}
-                  onChange={(event) => setEmail(event.target.value)}
-                  placeholder="you@example.com"
-                  autoFocus
-                />
-              </div>
-              <div className="space-y-2">
-                <Label htmlFor="password">Password</Label>
-                <Input
-                  id="password"
-                  type="password"
-                  autoComplete="current-password"
-                  value={password}
-                  onChange={(event) => setPassword(event.target.value)}
-                />
-              </div>
-              {showOrg ? (
+    <main className="relative flex min-h-screen items-center justify-center overflow-hidden bg-bg p-4">
+      <Dither
+        kind="hero"
+        className="pointer-events-none absolute inset-0 h-full w-full opacity-70"
+      />
+      <div className="relative w-full max-w-sm space-y-5">
+        <div className="flex flex-col items-center gap-2 rounded-[6px] bg-bg/80 px-5 py-3 text-center backdrop-blur-[2px]">
+          <Logo size={96} className="text-[var(--acc)]" />
+          <div>
+            <div className="text-xl font-semibold tracking-[-0.04em]">
+              Factories
+            </div>
+            <p className="mt-1 text-[12px] text-mut">
+              Software factories for agent work.
+            </p>
+          </div>
+        </div>
+        <Card>
+          <CardHeader>
+            <CardTitle className="text-base">Sign in</CardTitle>
+            <CardDescription>
+              {mode === 'password'
+                ? 'Sign in with your email and password.'
+                : 'Paste an API key for this Factories instance.'}
+            </CardDescription>
+          </CardHeader>
+          <CardContent>
+            {mode === 'password' ? (
+              <form onSubmit={handlePasswordSubmit} className="space-y-4">
                 <div className="space-y-2">
-                  <Label htmlFor="org">Organisation</Label>
+                  <Label htmlFor="email">Email</Label>
                   <Input
-                    id="org"
-                    type="text"
-                    autoComplete="organization"
-                    value={org}
-                    onChange={(event) => setOrg(event.target.value)}
-                    placeholder="org-slug"
+                    id="email"
+                    type="email"
+                    autoComplete="email"
+                    value={email}
+                    onChange={(event) => setEmail(event.target.value)}
+                    placeholder="you@example.com"
+                    autoFocus
                   />
                 </div>
-              ) : null}
-              {error ? (
-                <p className="text-sm text-destructive" role="alert">
-                  {error}
-                </p>
-              ) : null}
-              <Button type="submit" className="w-full" disabled={pending}>
-                {pending ? 'Signing in...' : 'Sign in'}
-              </Button>
-              <Button
-                type="button"
-                variant="link"
-                className="w-full"
-                onClick={() => switchMode('apiKey')}
-              >
-                Use an API key instead
-              </Button>
-            </form>
-          ) : (
-            <form onSubmit={handleApiKeySubmit} className="space-y-4">
-              <div className="space-y-2">
-                <Label htmlFor="api-key">API key</Label>
-                <Input
-                  id="api-key"
-                  type="password"
-                  autoComplete="off"
-                  value={apiKey}
-                  onChange={(event) => setApiKey(event.target.value)}
-                  placeholder="sf_..."
-                  autoFocus
-                />
-              </div>
-              {error ? (
-                <p className="text-sm text-destructive" role="alert">
-                  {error}
-                </p>
-              ) : null}
-              <Button type="submit" className="w-full" disabled={pending}>
-                {pending ? 'Signing in...' : 'Sign in'}
-              </Button>
-              <Button
-                type="button"
-                variant="link"
-                className="w-full"
-                onClick={() => switchMode('password')}
-              >
-                Use email and password instead
-              </Button>
-            </form>
-          )}
-        </CardContent>
-      </Card>
+                <div className="space-y-2">
+                  <Label htmlFor="password">Password</Label>
+                  <Input
+                    id="password"
+                    type="password"
+                    autoComplete="current-password"
+                    value={password}
+                    onChange={(event) => setPassword(event.target.value)}
+                  />
+                </div>
+                {showOrg ? (
+                  <div className="space-y-2">
+                    <Label htmlFor="org">Organisation</Label>
+                    <Input
+                      id="org"
+                      type="text"
+                      autoComplete="organization"
+                      value={org}
+                      onChange={(event) => setOrg(event.target.value)}
+                      placeholder="org-slug"
+                    />
+                  </div>
+                ) : null}
+                {error ? (
+                  <p className="text-[12px] text-bad" role="alert">
+                    {error}
+                  </p>
+                ) : null}
+                <Button type="submit" className="w-full" disabled={pending}>
+                  {pending ? 'Signing in...' : 'Sign in'}
+                </Button>
+                <Button
+                  type="button"
+                  variant="link"
+                  className="w-full"
+                  onClick={() => switchMode('apiKey')}
+                >
+                  Use an API key instead
+                </Button>
+              </form>
+            ) : (
+              <form onSubmit={handleApiKeySubmit} className="space-y-4">
+                <div className="space-y-2">
+                  <Label htmlFor="api-key">API key</Label>
+                  <Input
+                    id="api-key"
+                    type="password"
+                    autoComplete="off"
+                    value={apiKey}
+                    onChange={(event) => setApiKey(event.target.value)}
+                    placeholder="sf_..."
+                    autoFocus
+                  />
+                </div>
+                {error ? (
+                  <p className="text-[12px] text-bad" role="alert">
+                    {error}
+                  </p>
+                ) : null}
+                <Button type="submit" className="w-full" disabled={pending}>
+                  {pending ? 'Signing in...' : 'Sign in'}
+                </Button>
+                <Button
+                  type="button"
+                  variant="link"
+                  className="w-full"
+                  onClick={() => switchMode('password')}
+                >
+                  Use email and password instead
+                </Button>
+              </form>
+            )}
+          </CardContent>
+        </Card>
+      </div>
     </main>
   )
 }

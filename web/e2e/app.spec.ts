@@ -19,7 +19,7 @@ test.describe('web UI end to end', () => {
     await page.getByLabel('API key').fill(cfg.apiKey)
     await page.getByRole('button', { name: 'Sign in' }).click()
     await expect(page).toHaveURL(/\/p\/default\/sessions$/)
-    await expect(page.getByRole('heading', { name: 'Sessions' })).toBeVisible()
+    await expect(page.getByRole('heading', { name: 'Chats' })).toBeVisible()
   }
 
   async function createSessionFromList(
@@ -33,7 +33,7 @@ test.describe('web UI end to end', () => {
       await page.getByLabel('Spend cap in dollars (optional)').fill(spendCap)
     }
     await page.getByLabel('Prompt').fill(prompt)
-    await page.getByRole('button', { name: 'New session' }).click()
+    await page.getByRole('button', { name: 'New chat' }).click()
     await expect(page).toHaveURL(/\/p\/default\/sessions\/ses_/)
   }
 
@@ -122,12 +122,13 @@ test.describe('web UI end to end', () => {
     await page.getByLabel('Password').fill(cfg.password)
     await page.getByRole('button', { name: 'Sign in' }).click()
     await expect(page).toHaveURL(/\/p\/default\/sessions$/)
-    await expect(page.getByRole('heading', { name: 'Sessions' })).toBeVisible()
+    await expect(page.getByRole('heading', { name: 'Chats' })).toBeVisible()
 
     await page.reload()
-    await expect(page.getByRole('heading', { name: 'Sessions' })).toBeVisible()
-    await expect(page.getByRole('button', { name: 'Sign out' })).toBeVisible()
+    await expect(page.getByRole('heading', { name: 'Chats' })).toBeVisible()
+    await expect(page.getByRole('button', { name: 'Account menu' })).toBeVisible()
 
+    await page.getByRole('button', { name: 'Account menu' }).click()
     await page.getByRole('button', { name: 'Sign out' }).click()
     await expect(page.getByRole('heading', { name: 'Sign in' })).toBeVisible()
     await expect(page.getByLabel('Email')).toBeVisible()
@@ -137,28 +138,28 @@ test.describe('web UI end to end', () => {
     await signInWithApiKey(page)
   })
 
-  test('new session streams a reply and shows a cost line', async ({
+  test('new chat streams a reply and shows a cost line', async ({
     page,
   }) => {
     await signInWithApiKey(page)
     const prompt = 'Say hello for the e2e plain reply test'
     await createSessionFromList(page, prompt)
 
-    await expect(page.getByText(prompt, { exact: true })).toBeVisible()
+    await expect(page.getByRole('main').getByText(prompt, { exact: true })).toBeVisible()
     await expect(
-      page.getByText('Hello from the fake provider.', { exact: true }),
+      page.getByRole('main').getByText('Hello from the fake provider.', { exact: true }),
     ).toBeVisible()
-    const usageLine = page.getByText(/Model fake\/fake-model/).first()
+    const usageLine = page.getByRole('main').getByText(/Model fake\/fake-model/).first()
     await expect(usageLine).toBeVisible()
     await expect(usageLine).toContainText(/\$[0-9]+\.[0-9]{2}/)
     await expect(usageLine).not.toContainText('$0.00')
 
     await page
-      .getByRole('navigation')
-      .getByRole('link', { name: 'Sessions' })
+      .getByRole('complementary', { name: 'Sidebar' })
+      .getByRole('link', { name: 'New chat' })
       .click()
     await expect(page).toHaveURL(/\/p\/default\/sessions$/)
-    const row = page.locator('a', { hasText: prompt })
+    const row = page.getByRole('main').locator('a', { hasText: prompt })
     await expect(row).toBeVisible()
     await expect(row.getByText(/^(idle|completed)$/)).toBeVisible()
   })
@@ -168,8 +169,8 @@ test.describe('web UI end to end', () => {
     const prompt = 'run-shell: echo e2e-shell-42'
     await createSessionFromList(page, prompt)
 
-    await expect(page.getByText(prompt, { exact: true })).toBeVisible()
-    await expect(page.getByText('echo e2e-shell-42').first()).toBeVisible()
+    await expect(page.getByRole('main').getByText(prompt, { exact: true })).toBeVisible()
+    await expect(page.getByRole('main').getByText('echo e2e-shell-42').first()).toBeVisible()
     const output = page.locator('pre').filter({ hasText: 'e2e-shell-42' })
     await expect(output).toBeVisible()
     await expect(output).toHaveText(/^e2e-shell-42\s*$/)
@@ -185,8 +186,8 @@ test.describe('web UI end to end', () => {
     const prompt = 'run-shell: echo budget-check'
     await createSessionFromList(page, prompt, '0.01')
 
-    await expect(page.getByText(prompt, { exact: true })).toBeVisible()
-    await expect(page.getByText('Budget exhausted', { exact: true })).toBeVisible()
+    await expect(page.getByRole('main').getByText(prompt, { exact: true })).toBeVisible()
+    await expect(page.getByRole('main').getByText('Budget exhausted', { exact: true })).toBeVisible()
   })
 
   test('computers page manages a persistent computer and its terminal', async ({
@@ -210,10 +211,10 @@ test.describe('web UI end to end', () => {
     await waitForComputerRunning(request, computer.id)
 
     await signInWithApiKey(page)
-    await page.getByRole('link', { name: 'Computers' }).click()
+    await page.getByRole('complementary', { name: 'Sidebar' }).getByRole('link', { name: 'Computers' }).click()
     await expect(page).toHaveURL(/\/p\/default\/computers$/)
 
-    const card = page.locator('div', { hasText: computer.id }).filter({
+    const card = page.getByRole('main').locator('div', { hasText: computer.id }).filter({
       has: page.getByRole('button', { name: 'Stop' }),
     }).last()
     await expect(card).toBeVisible()
@@ -261,7 +262,101 @@ test.describe('web UI end to end', () => {
     await expectNoHorizontalScroll(page)
 
     await page.goto(`${cfg.baseURL}/p/default/sessions/${session.id}`)
-    await expect(page.getByText('Hello from the fake provider.', { exact: true })).toBeVisible()
+    await expect(page.getByRole('main').getByText('Hello from the fake provider.', { exact: true })).toBeVisible()
     await expectNoHorizontalScroll(page)
   })
+  function parseRgb(value: string): [number, number, number] {
+    const match = value.match(/rgba?\(([^)]+)\)/)
+    if (!match) throw new Error(`unexpected colour: ${value}`)
+    const parts = match[1]!
+      .split(/[,\s/]+/)
+      .filter(Boolean)
+      .map(Number)
+    return [parts[0]!, parts[1]!, parts[2]!]
+  }
+
+  function relativeLuminance(value: string): number {
+    const [r, g, b] = parseRgb(value).map((channel) => {
+      const scaled = channel / 255
+      return scaled <= 0.03928
+        ? scaled / 12.92
+        : ((scaled + 0.055) / 1.055) ** 2.4
+    }) as [number, number, number]
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b
+  }
+
+  function contrastRatio(foreground: string, background: string): number {
+    const lighter = Math.max(
+      relativeLuminance(foreground),
+      relativeLuminance(background),
+    )
+    const darker = Math.min(
+      relativeLuminance(foreground),
+      relativeLuminance(background),
+    )
+    return (lighter + 0.05) / (darker + 0.05)
+  }
+
+  test('appearance tone changes the accent and persists across reload', async ({
+    page,
+  }) => {
+    await signInWithApiKey(page)
+    await page
+      .getByRole('complementary', { name: 'Sidebar' })
+      .getByRole('link', { name: 'Settings' })
+      .click()
+    await expect(page).toHaveURL(/\/p\/default\/settings$/)
+
+    const accent = () =>
+      page.evaluate(() =>
+        getComputedStyle(document.documentElement)
+          .getPropertyValue('--acc')
+          .trim(),
+      )
+    expect(await accent()).toBe('#b3262b')
+
+    await page.getByRole('button', { name: 'Steel' }).click()
+    expect(await accent()).toBe('#6c9bd1')
+    await page.reload()
+    expect(await accent()).toBe('#6c9bd1')
+    await expect(page.getByRole('button', { name: 'Steel' })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    )
+  })
+
+  test('sign-in body text has contrast in light and dark', async ({ page }) => {
+    const cfg = stack()
+    for (const scheme of ['dark', 'light'] as const) {
+      await page.emulateMedia({ colorScheme: scheme })
+      await page.goto(cfg.baseURL)
+      await expect(page.getByRole('heading', { name: 'Sign in' })).toBeVisible()
+      const styles = await page.evaluate(() => {
+        const body = getComputedStyle(document.body)
+        return { color: body.color, background: body.backgroundColor }
+      })
+      expect(
+        contrastRatio(styles.color, styles.background),
+        `${scheme} sign-in body contrast`,
+      ).toBeGreaterThanOrEqual(4.5)
+    }
+  })
+
+  test('phone layout shows bottom tabs and hides the sidebar', async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 380, height: 800 })
+    await signInWithApiKey(page)
+    await expect(
+      page.getByRole('complementary', { name: 'Sidebar' }),
+    ).toBeHidden()
+    const phoneNav = page.getByRole('navigation', { name: 'Phone navigation' })
+    await expect(phoneNav).toBeVisible()
+    for (const name of ['Chat', 'Inbox', 'Goals', 'More']) {
+      await expect(
+        phoneNav.getByRole('link', { name: new RegExp(`^${name}`) }),
+      ).toBeVisible()
+    }
+  })
+
 })
