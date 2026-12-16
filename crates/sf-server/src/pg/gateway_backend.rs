@@ -291,6 +291,16 @@ data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"choices\":[]
 data: [DONE]\n\
 \n";
 
+    const ANTHROPIC_STREAM: &str = "event: message_start\n\
+data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"claude-sonnet\",\"usage\":{\"input_tokens\":100,\"cache_creation_input_tokens\":20,\"cache_read_input_tokens\":300,\"output_tokens\":1}}}\n\
+\n\
+event: content_block_delta\n\
+data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\
+\n\
+event: message_delta\n\
+data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":50}}\n\
+\n";
+
     struct Env {
         db: Db,
         org: OrgId,
@@ -327,19 +337,23 @@ data: [DONE]\n\
         }
     }
 
-    async fn create_session(env: &Env, policy: Policy) -> Session {
+    async fn create_session_with_model(env: &Env, policy: Policy, model: &str) -> Session {
         env.sessions
             .create(NewSession {
                 org_id: env.org,
                 project_id: env.project,
                 created_by: Principal::User(env.user),
                 agent: "opencode".to_owned(),
-                model: "acme/gpt-4o-mini".to_owned(),
+                model: model.to_owned(),
                 policy,
                 title: "Test session".to_owned(),
             })
             .await
             .expect("creates session")
+    }
+
+    async fn create_session(env: &Env, policy: Policy) -> Session {
+        create_session_with_model(env, policy, "acme/gpt-4o-mini").await
     }
 
     async fn backend_with_bus(env: &Env) -> (PgGatewayBackend, Arc<PgEventBus>) {
@@ -931,6 +945,16 @@ data: [DONE]\n\
             .expect("request builds")
     }
 
+    fn anthropic_request(token: &str, body: &str) -> Request {
+        Request::builder()
+            .method("POST")
+            .uri("/gateway/anthropic/v1/messages")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("x-api-key", token)
+            .body(Body::from(body.to_owned()))
+            .expect("request builds")
+    }
+
     #[tokio::test]
     async fn proxy_passes_streamed_openai_completion_and_enforces_session_cap() {
         let Some(db) = test_db().await else { return };
@@ -1069,6 +1093,167 @@ data: [DONE]\n\
             .to_bytes();
         let error_body: Value = serde_json::from_slice(&second_bytes).expect("error body is json");
         assert_eq!(error_body["error"]["code"], "budget_exhausted");
+        assert_eq!(requests.lock().expect("requests lock").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn proxy_passes_streamed_anthropic_messages_with_stored_key_and_meters_usage() {
+        let Some(db) = test_db().await else { return };
+        let env = env_from(db).await;
+        let (base_url, requests) = spawn_upstream(MockResponse {
+            content_type: "text/event-stream",
+            body: ANTHROPIC_STREAM.as_bytes().to_vec(),
+        })
+        .await;
+        env.providers
+            .create(
+                Some(env.org),
+                "anthropic",
+                DbProviderKind::Anthropic,
+                Some(&base_url),
+                UPSTREAM_KEY,
+            )
+            .await
+            .expect("creates anthropic provider");
+        env.providers
+            .set_price(
+                DbProviderKind::Anthropic,
+                "claude-sonnet",
+                ModelPriceRow {
+                    input_micros_per_mtok: 3_000_000,
+                    cached_input_micros_per_mtok: 300_000,
+                    output_micros_per_mtok: 15_000_000,
+                },
+            )
+            .await
+            .expect("sets price");
+        let session = create_session_with_model(
+            &env,
+            Policy {
+                max_session_cost_micros: Some(1200),
+                ..Policy::default()
+            },
+            "anthropic/claude-sonnet",
+        )
+        .await;
+        let (backend, _bus) = backend_with_bus(&env).await;
+        let signer = TokenSigner::new(TOKEN_SECRET).expect("valid token secret");
+        let token = signer.mint(session.id, OffsetDateTime::now_utc() + Duration::minutes(5));
+        let state = GatewayState {
+            backend: Arc::new(backend),
+            signer: Arc::new(signer),
+            http: Default::default(),
+        };
+        let app = Router::new().nest("/gateway", gateway_router(state));
+
+        let body = r#"{"model":"anthropic/claude-sonnet","max_tokens":64,"stream":true,"messages":[{"role":"user","content":"hello"}]}"#;
+        let response = app
+            .clone()
+            .oneshot(anthropic_request(&token, body))
+            .await
+            .expect("router handles request");
+        let status = response.status();
+        let headers = response.headers().clone();
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .expect("response body collects")
+            .to_bytes();
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            headers
+                .get(header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok()),
+            Some("text/event-stream")
+        );
+        assert_eq!(bytes.as_ref(), ANTHROPIC_STREAM.as_bytes());
+
+        {
+            let recorded = requests.lock().expect("requests lock");
+            assert_eq!(recorded.len(), 1);
+            let upstream_request = &recorded[0];
+            assert_eq!(upstream_request.path, "/v1/messages");
+            assert_eq!(
+                upstream_request
+                    .headers
+                    .get("x-api-key")
+                    .and_then(|value| value.to_str().ok()),
+                Some(UPSTREAM_KEY)
+            );
+            assert_eq!(upstream_request.headers.get(header::AUTHORIZATION), None);
+            assert_eq!(
+                upstream_request
+                    .headers
+                    .get("anthropic-version")
+                    .and_then(|value| value.to_str().ok()),
+                Some("2023-06-01")
+            );
+            let sent_body: Value =
+                serde_json::from_slice(&upstream_request.body).expect("upstream body is json");
+            assert_eq!(sent_body["model"], "claude-sonnet");
+            assert_eq!(
+                sent_body["messages"],
+                serde_json::json!([{"role": "user", "content": "hello"}])
+            );
+        }
+
+        let expected_usage = TokenUsage {
+            input_tokens: 120,
+            cached_input_tokens: 300,
+            output_tokens: 50,
+            cost_micros: 1200,
+        };
+        assert_eq!(session_cost(&env.db, session.id).await, 1200);
+        let rows = sqlx::query(
+            "SELECT detail, cost_micros
+             FROM usage_records
+             WHERE session_id = $1",
+        )
+        .bind(session.id.as_uuid())
+        .fetch_all(env.db.pool())
+        .await
+        .expect("reads usage records");
+        assert_eq!(rows.len(), 1);
+        let detail: Value = rows[0].try_get("detail").expect("detail");
+        assert_eq!(
+            serde_json::from_value::<UsageKind>(detail).expect("usage kind round trips"),
+            UsageKind::Model {
+                model: "anthropic/claude-sonnet".to_owned(),
+                usage: expected_usage,
+            }
+        );
+        assert_eq!(
+            rows[0].try_get::<i64, _>("cost_micros").expect("cost"),
+            1200
+        );
+
+        let events = PgEventStore::new(env.db.clone())
+            .read(session.id, 0, 10)
+            .await
+            .expect("reads events");
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            events[0].body,
+            EventBody::ModelUsage {
+                model: "anthropic/claude-sonnet".to_owned(),
+                usage: expected_usage,
+            }
+        );
+
+        let second = app
+            .oneshot(anthropic_request(&token, body))
+            .await
+            .expect("router handles second request");
+        assert_eq!(second.status(), StatusCode::PAYMENT_REQUIRED);
+        let second_bytes = second
+            .into_body()
+            .collect()
+            .await
+            .expect("second body collects")
+            .to_bytes();
+        let error_body: Value = serde_json::from_slice(&second_bytes).expect("error body is json");
+        assert_eq!(error_body["error"]["type"], "budget_exhausted");
         assert_eq!(requests.lock().expect("requests lock").len(), 1);
     }
 }

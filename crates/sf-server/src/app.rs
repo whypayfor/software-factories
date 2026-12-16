@@ -211,6 +211,7 @@ pub async fn build(config: ServerConfig) -> Result<Server, AppError> {
     let orchestrator = Arc::new(SessionOrchestrator::new(
         Sessions::new(db.clone()),
         Computers::new(db.clone()),
+        providers.clone(),
         Arc::clone(&registry),
         hub.clone(),
         Arc::clone(&jobs),

@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 
+use sf_proto::GatewayApi;
 use url::Url;
 
 /// A program and its arguments and extra environment.
@@ -52,22 +53,34 @@ pub fn agent_command(
     model: &str,
     gateway_url: &str,
     gateway_token: &str,
+    gateway_api: GatewayApi,
 ) -> Result<AgentCommand, LaunchError> {
     if agent != "opencode" {
         return Err(LaunchError::UnknownAgent(agent.to_string()));
     }
 
     // OpenCode provider config shape: https://opencode.ai/docs/providers
-    // (custom OpenAI-compatible provider) and https://opencode.ai/docs/config
-    // (provider `settings`, including `apiKey`).
+    // (custom provider package) and https://opencode.ai/docs/config
+    // (provider `settings`, including `apiKey`). The Anthropic package
+    // appends `/messages` to `baseURL`, which already ends in `/v1`.
+    let (package, base_url) = match gateway_api {
+        GatewayApi::OpenAiChat => (
+            "@opencode/ai/providers/openai-compatible",
+            format!("{}/openai/v1", gateway_url.trim_end_matches('/')),
+        ),
+        GatewayApi::AnthropicMessages => (
+            "@opencode/ai/providers/anthropic",
+            format!("{}/anthropic/v1", gateway_url.trim_end_matches('/')),
+        ),
+    };
     let config = serde_json::json!({
         "$schema": "https://opencode.ai/config.json",
         "providers": {
             "sf": {
                 "name": "Software Factories",
-                "package": "@opencode/ai/providers/openai-compatible",
+                "package": package,
                 "settings": {
-                    "baseURL": format!("{}/openai/v1", gateway_url.trim_end_matches('/')),
+                    "baseURL": base_url,
                     "apiKey": gateway_token,
                 },
                 "models": {
@@ -110,12 +123,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn opencode_command_configures_sf_provider() {
+    fn opencode_command_configures_openai_chat_provider() {
         let command = agent_command(
             "opencode",
             "anthropic/claude-sonnet",
             "http://127.0.0.1:8080",
             "secret-token",
+            GatewayApi::OpenAiChat,
         )
         .expect("opencode command builds");
         assert_eq!(command.program, "opencode");
@@ -126,13 +140,64 @@ mod tests {
             .get("OPENCODE_CONFIG_CONTENT")
             .expect("config is set");
         let config: serde_json::Value = serde_json::from_str(raw).expect("config is json");
-        let provider = &config["providers"]["sf"];
         assert_eq!(
-            provider["settings"]["baseURL"],
-            "http://127.0.0.1:8080/openai/v1"
+            config,
+            serde_json::json!({
+                "$schema": "https://opencode.ai/config.json",
+                "providers": {
+                    "sf": {
+                        "name": "Software Factories",
+                        "package": "@opencode/ai/providers/openai-compatible",
+                        "settings": {
+                            "baseURL": "http://127.0.0.1:8080/openai/v1",
+                            "apiKey": "secret-token",
+                        },
+                        "models": {
+                            "anthropic/claude-sonnet": {},
+                        },
+                    },
+                },
+            })
         );
-        assert_eq!(provider["settings"]["apiKey"], "secret-token");
-        assert!(provider["models"].get("anthropic/claude-sonnet").is_some());
+    }
+
+    #[test]
+    fn opencode_command_configures_anthropic_messages_provider() {
+        let command = agent_command(
+            "opencode",
+            "anthropic/claude-sonnet",
+            "http://127.0.0.1:8080/gateway/",
+            "secret-token",
+            GatewayApi::AnthropicMessages,
+        )
+        .expect("opencode command builds");
+        assert_eq!(command.program, "opencode");
+        assert_eq!(command.args, vec!["acp".to_string()]);
+
+        let raw = command
+            .env
+            .get("OPENCODE_CONFIG_CONTENT")
+            .expect("config is set");
+        let config: serde_json::Value = serde_json::from_str(raw).expect("config is json");
+        assert_eq!(
+            config,
+            serde_json::json!({
+                "$schema": "https://opencode.ai/config.json",
+                "providers": {
+                    "sf": {
+                        "name": "Software Factories",
+                        "package": "@opencode/ai/providers/anthropic",
+                        "settings": {
+                            "baseURL": "http://127.0.0.1:8080/gateway/anthropic/v1",
+                            "apiKey": "secret-token",
+                        },
+                        "models": {
+                            "anthropic/claude-sonnet": {},
+                        },
+                    },
+                },
+            })
+        );
     }
 
     #[test]
@@ -160,8 +225,14 @@ mod tests {
 
     #[test]
     fn unknown_agent_is_rejected() {
-        let error = agent_command("not-an-agent", "m", "http://gw", "tok")
-            .expect_err("unknown agent must fail");
+        let error = agent_command(
+            "not-an-agent",
+            "m",
+            "http://gw",
+            "tok",
+            GatewayApi::OpenAiChat,
+        )
+        .expect_err("unknown agent must fail");
         assert!(matches!(error, LaunchError::UnknownAgent(name) if name == "not-an-agent"));
     }
 }

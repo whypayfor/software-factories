@@ -386,9 +386,17 @@ pub(crate) mod test_support {
             TokenSigner::new(b"0123456789abcdef0123456789abcdef")
                 .expect("test secret is long enough"),
         );
+        let providers = sf_db::Providers::new(
+            db.clone(),
+            sf_db::SecretKey::from_hex(
+                "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            )
+            .expect("test provider key is valid"),
+        );
         let orchestrator = Arc::new(SessionOrchestrator::new(
             Sessions::new(db.clone()),
             Computers::new(db),
+            providers,
             pools.clone(),
             hub.clone(),
             jobs,
