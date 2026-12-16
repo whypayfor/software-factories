@@ -406,6 +406,20 @@ impl GuestConnections {
         Ok(GuestStream { handle, events })
     }
 
+    /// Opens a file session stream on `computer_id`.
+    pub async fn files(&self, computer_id: ComputerId) -> Result<GuestStream, GuestError> {
+        let link = self.link(computer_id).await?;
+        let (handle, events) = link.allocate_stream(false)?;
+        let request = GuestRequest::FileSession {
+            stream_id: handle.stream_id(),
+        };
+        if let Err(error) = handle.send_request(request).await {
+            handle.forget();
+            return Err(error);
+        }
+        Ok(GuestStream { handle, events })
+    }
+
     /// Writes a session-level request to `computer_id`'s guest link.
     pub async fn send_request(
         &self,

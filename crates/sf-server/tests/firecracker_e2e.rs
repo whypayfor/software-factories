@@ -31,7 +31,7 @@ use sf_core::{
     ids::{ComputerId, NodeId, PoolId, SessionId},
     session::NewSessionEvent,
 };
-use sf_firecracker::{FirecrackerBackend, FirecrackerConfig};
+use sf_firecracker::{FirecrackerBackend, FirecrackerConfig, ImageTools};
 use sf_node::{
     egress::{EgressTarget, run_egress},
     link::{LinkConfig, LinkError, run},
@@ -39,6 +39,10 @@ use sf_node::{
 use sf_proto::{
     PROTOCOL_VERSION,
     codec::{Incoming, NodeSide},
+    files::{
+        FileKind, FileRange, FileSessionRequest, FileSessionResponse, decode_file_frame,
+        encode_file_frame,
+    },
     guest::{GuestRequest, GuestResponse},
     node::{
         Capacity, Command, CommandOutcome, ComputerReport, ControlMessage, NodeMessage,
@@ -46,8 +50,8 @@ use sf_proto::{
     },
 };
 use sf_server::nodes::{
-    HubConfig, MemoryNodeRegistry, NodeEvents, NodeHub, NodeRecord, NodeRegistry, TunnelEvent,
-    router,
+    HubConfig, MemoryNodeRegistry, NodeEvents, NodeHub, NodeRecord, NodeRegistry, Tunnel,
+    TunnelEvent, TunnelHandle, router,
 };
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
@@ -1310,6 +1314,355 @@ async fn large_exec_tunnel_matches_sha256_inside_microvm() {
             let actual = hex::encode(Sha256::digest(&data));
             assert_eq!(actual, expected, "iteration {iteration} sha256 mismatch");
         }
+
+        let outcome = env
+            .hub
+            .send_command(
+                node_id,
+                Command::DestroyComputer { computer_id },
+                COMMAND_TIMEOUT,
+            )
+            .await
+            .expect("destroy command succeeds");
+        assert_eq!(outcome, CommandOutcome::Ok);
+        wait_for_state(&env.events, computer_id, ComputerState::Destroyed).await;
+        node.stop().await.expect("node stops");
+        drop(state);
+    })
+    .await
+    .expect("test timed out");
+}
+
+async fn open_files_tunnel(
+    env: &HubEnv,
+    node_id: NodeId,
+    computer_id: ComputerId,
+) -> (Tunnel, TunnelHandle) {
+    let tunnel = env
+        .hub
+        .open_tunnel(node_id, computer_id, TunnelTarget::Files)
+        .await
+        .expect("open files tunnel");
+    let handle = tunnel.handle();
+    (tunnel, handle)
+}
+
+async fn read_file_response_frame(
+    tunnel: &mut Tunnel,
+    handle: &TunnelHandle,
+    buffer: &mut Vec<u8>,
+    delivered: &mut u64,
+) -> (FileSessionResponse, usize) {
+    loop {
+        if let Some((response, consumed)) =
+            decode_file_frame::<FileSessionResponse>(buffer).expect("decode file response")
+        {
+            return (response, consumed);
+        }
+        match tunnel.recv().await.expect("tunnel event") {
+            TunnelEvent::Data(data) => {
+                buffer.extend_from_slice(&data);
+                *delivered = delivered.saturating_add(data.len() as u64);
+                let _ = handle.ack(*delivered).await;
+            }
+            TunnelEvent::Closed { error } => {
+                panic!("file tunnel closed before response: {error:?}");
+            }
+            TunnelEvent::Exited { code } => panic!("file tunnel exited with {code}"),
+        }
+    }
+}
+
+async fn files_request(
+    env: &HubEnv,
+    node_id: NodeId,
+    computer_id: ComputerId,
+    request: &FileSessionRequest,
+    body: &[u8],
+) -> (FileSessionResponse, Vec<u8>) {
+    let (mut tunnel, handle) = open_files_tunnel(env, node_id, computer_id).await;
+    handle
+        .send(encode_file_frame(request).expect("encode file request"))
+        .await
+        .expect("send file request");
+    for chunk in body.chunks(16 * 1024) {
+        handle
+            .send(chunk.to_vec())
+            .await
+            .expect("send file body chunk");
+    }
+    handle.send(Vec::new()).await.expect("send file body eof");
+    let mut buffer = Vec::new();
+    let mut delivered = 0u64;
+    let (response, consumed) =
+        read_file_response_frame(&mut tunnel, &handle, &mut buffer, &mut delivered).await;
+    let leftover = buffer[consumed..].to_vec();
+    handle.close().await;
+    (response, leftover)
+}
+
+async fn files_read(
+    env: &HubEnv,
+    node_id: NodeId,
+    computer_id: ComputerId,
+    path: &str,
+    range: Option<FileRange>,
+) -> (u64, u64, Vec<u8>) {
+    let (mut tunnel, handle) = open_files_tunnel(env, node_id, computer_id).await;
+    let request = FileSessionRequest::Read {
+        path: path.to_owned(),
+        range,
+    };
+    handle
+        .send(encode_file_frame(&request).expect("encode read request"))
+        .await
+        .expect("send read request");
+    handle.send(Vec::new()).await.expect("send read eof");
+    let mut buffer = Vec::new();
+    let mut delivered = 0u64;
+    let (header, consumed) =
+        read_file_response_frame(&mut tunnel, &handle, &mut buffer, &mut delivered).await;
+    let FileSessionResponse::Read {
+        size,
+        mode,
+        offset,
+        length,
+    } = header
+    else {
+        panic!("expected read header, got {header:?}");
+    };
+    let mut data = buffer[consumed..].to_vec();
+    while (data.len() as u64) < length {
+        match tunnel.recv().await.expect("tunnel event") {
+            TunnelEvent::Data(chunk) => {
+                data.extend_from_slice(&chunk);
+                delivered = delivered.saturating_add(chunk.len() as u64);
+                let _ = handle.ack(delivered).await;
+            }
+            TunnelEvent::Closed { error } => {
+                panic!("file stream closed before all bytes arrived: {error:?}");
+            }
+            TunnelEvent::Exited { code } => panic!("file tunnel exited with {code}"),
+        }
+    }
+    data.truncate(usize::try_from(length).expect("length fits in usize"));
+    handle.close().await;
+    let _ = (offset, mode);
+    (size, length, data)
+}
+
+fn oci_backend(config: FirecrackerConfig) -> Option<Arc<FirecrackerBackend>> {
+    let guest_bin = config.rootfs_path.parent()?.join("sf-guest");
+    if !guest_bin.is_file() {
+        return None;
+    }
+    let tools = ImageTools {
+        guest_bin: Some(guest_bin),
+        crane_bin: None,
+        mke2fs_bin: None,
+    };
+    Some(Arc::new(
+        FirecrackerBackend::new_with_oci(config, tools).expect("create oci firecracker backend"),
+    ))
+}
+
+#[tokio::test]
+async fn files_upload_list_and_ranged_read_in_microvm() {
+    let Some(harness) = firecracker_harness() else {
+        return;
+    };
+    let FcHarness { state, config } = harness;
+    tokio::time::timeout(Duration::from_secs(300), async move {
+        let identity_path = state.path.join("identity.json");
+        let backend =
+            Arc::new(FirecrackerBackend::new(config).expect("create firecracker backend"));
+        let env = HubEnv::start().await;
+        let node = spawn_node(env.url.clone(), identity_path, backend);
+        let record = env.wait_online().await;
+        let node_id = record.node_id;
+        let computer_id = ComputerId::new();
+        let outcome = env
+            .hub
+            .send_command(
+                node_id,
+                Command::CreateComputer {
+                    computer_id,
+                    spec: spec(),
+                },
+                COMMAND_TIMEOUT,
+            )
+            .await
+            .expect("create command succeeds");
+        assert_eq!(outcome, CommandOutcome::Ok);
+        wait_for_state(&env.events, computer_id, ComputerState::Running).await;
+
+        let (listing, _) = files_request(
+            &env,
+            node_id,
+            computer_id,
+            &FileSessionRequest::List {
+                path: "/etc".to_owned(),
+            },
+            &[],
+        )
+        .await;
+        let FileSessionResponse::List { entries, .. } = listing else {
+            panic!("expected list response, got {listing:?}");
+        };
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry.name == "passwd" && entry.kind == FileKind::File),
+            "listing /etc did not contain passwd as a file"
+        );
+
+        let mut random = vec![0u8; 64 * 1024 * 1024];
+        rand::fill(&mut random);
+        let (uploaded, _) = files_request(
+            &env,
+            node_id,
+            computer_id,
+            &FileSessionRequest::Write {
+                path: "/workspace/random.bin".to_owned(),
+                mode: 0o644,
+            },
+            &random,
+        )
+        .await;
+        assert_eq!(
+            uploaded,
+            FileSessionResponse::Write {
+                size: random.len() as u64
+            }
+        );
+        let (size, length, read_back) =
+            files_read(&env, node_id, computer_id, "/workspace/random.bin", None).await;
+        assert_eq!(size, random.len() as u64);
+        assert_eq!(length, random.len() as u64);
+        assert_eq!(read_back, random);
+
+        let contents: Vec<u8> = (0..1000).map(|index| (index % 251) as u8).collect();
+        let (uploaded, _) = files_request(
+            &env,
+            node_id,
+            computer_id,
+            &FileSessionRequest::Write {
+                path: "/workspace/range.bin".to_owned(),
+                mode: 0o600,
+            },
+            &contents,
+        )
+        .await;
+        assert_eq!(
+            uploaded,
+            FileSessionResponse::Write {
+                size: contents.len() as u64
+            }
+        );
+        let (size, length, ranged) = files_read(
+            &env,
+            node_id,
+            computer_id,
+            "/workspace/range.bin",
+            Some(FileRange {
+                start: Some(100),
+                end: Some(199),
+            }),
+        )
+        .await;
+        assert_eq!(size, contents.len() as u64);
+        assert_eq!(length, 100);
+        assert_eq!(ranged, contents[100..=199]);
+
+        let outcome = env
+            .hub
+            .send_command(
+                node_id,
+                Command::DestroyComputer { computer_id },
+                COMMAND_TIMEOUT,
+            )
+            .await
+            .expect("destroy command succeeds");
+        assert_eq!(outcome, CommandOutcome::Ok);
+        wait_for_state(&env.events, computer_id, ComputerState::Destroyed).await;
+        node.stop().await.expect("node stops");
+        drop(state);
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test]
+async fn uploaded_file_in_non_root_oci_image_is_owned_by_image_user() {
+    if std::env::var("SF_TEST_FC_OCI").as_deref() != Ok("1") {
+        return;
+    }
+    let Some(harness) = firecracker_harness() else {
+        return;
+    };
+    let FcHarness { state, config } = harness;
+    let Some(backend) = oci_backend(config) else {
+        return;
+    };
+    tokio::time::timeout(Duration::from_secs(300), async move {
+        let identity_path = state.path.join("identity.json");
+        let env = HubEnv::start().await;
+        let node = spawn_node(env.url.clone(), identity_path, backend);
+        let record = env.wait_online().await;
+        let node_id = record.node_id;
+        let computer_id = ComputerId::new();
+        let mut request = spec();
+        request.boot = BootSource::Oci {
+            reference: "docker.io/curlimages/curl:8.11.1".to_owned(),
+            digest: String::new(),
+        };
+        request.resources = Resources {
+            vcpus: 1,
+            memory_mib: 512,
+            disk_gib: 2,
+        };
+        let outcome = env
+            .hub
+            .send_command(
+                node_id,
+                Command::CreateComputer {
+                    computer_id,
+                    spec: request,
+                },
+                Duration::from_secs(120),
+            )
+            .await
+            .expect("create command succeeds");
+        assert_eq!(outcome, CommandOutcome::Ok);
+        wait_for_state(&env.events, computer_id, ComputerState::Running).await;
+
+        let contents = b"owned by the image user\n";
+        let (uploaded, _) = files_request(
+            &env,
+            node_id,
+            computer_id,
+            &FileSessionRequest::Write {
+                path: "/home/curl_user/uploaded.txt".to_owned(),
+                mode: 0o644,
+            },
+            contents,
+        )
+        .await;
+        assert_eq!(
+            uploaded,
+            FileSessionResponse::Write {
+                size: contents.len() as u64
+            }
+        );
+        let (output, code) = hub_exec(
+            &env,
+            node_id,
+            computer_id,
+            &["stat", "-c", "%u", "/home/curl_user/uploaded.txt"],
+        )
+        .await;
+        assert_eq!(code, 0, "stat failed: {}", String::from_utf8_lossy(&output));
+        assert_eq!(String::from_utf8_lossy(&output).trim(), "100");
 
         let outcome = env
             .hub

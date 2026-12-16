@@ -95,6 +95,15 @@ impl Tunnels {
                     }
                 }
             }
+            TunnelTarget::Files => {
+                let stream = self.guests.files(computer_id).await;
+                match stream {
+                    Ok(stream) => self.spawn(tunnel_id, TunnelKind::Files, stream),
+                    Err(error) => {
+                        self.send_closed(tunnel_id, Some(error.to_string())).await;
+                    }
+                }
+            }
         }
     }
 
@@ -268,6 +277,7 @@ enum TunnelKind {
     Terminal,
     Exec,
     Port,
+    Files,
 }
 
 async fn close_guest_stream(tunnel_id: u64, entry: &TunnelEntry) {
@@ -284,6 +294,14 @@ async fn close_guest_stream(tunnel_id: u64, entry: &TunnelEntry) {
         TunnelKind::Port => {
             if let Err(error) = entry.handle.send_data(Bytes::new()).await {
                 tracing::warn!(tunnel_id, error = %error, "failed to close tunnel port stream");
+            }
+        }
+        TunnelKind::Files => {
+            let request = GuestRequest::CloseStream {
+                stream_id: entry.handle.stream_id(),
+            };
+            if let Err(error) = entry.handle.send_request(request).await {
+                tracing::warn!(tunnel_id, error = %error, "failed to close file session stream");
             }
         }
     }
@@ -310,7 +328,7 @@ async fn pump_tunnel(
         };
         match event {
             Some(StreamEvent::Data(data)) => {
-                if kind == TunnelKind::Port && data.is_empty() {
+                if matches!(kind, TunnelKind::Port | TunnelKind::Files) && data.is_empty() {
                     remove_tunnel(&state, tunnel_id);
                     stream.forget();
                     let _ = send_outgoing(

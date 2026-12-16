@@ -1,6 +1,11 @@
 //! Implementations of the `sf` client commands.
 
-use std::{io::Write, path::Path, time::Duration};
+use std::{
+    io::Write,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use futures::StreamExt;
 use serde::Serialize;
@@ -46,6 +51,9 @@ pub enum CommandError {
     /// An exec or shell tunnel failed.
     #[error(transparent)]
     Exec(#[from] ExecError),
+    /// A command argument was invalid.
+    #[error("{0}")]
+    InvalidArgument(String),
 }
 
 /// Options for `sf run`.
@@ -528,6 +536,85 @@ pub async fn computers_shell(
 ) -> Result<i32, CommandError> {
     let end = exec::shell(client, computer, argv, out).await?;
     map_tunnel_end(end, err)
+}
+
+enum ComputerEndpoint {
+    Local(PathBuf),
+    Computer { computer: ComputerId, path: String },
+}
+
+fn parse_endpoint(value: &str) -> Result<ComputerEndpoint, CommandError> {
+    if let Some((id, path)) = value.split_once(':')
+        && let Ok(computer) = id.parse::<ComputerId>()
+    {
+        if !path.starts_with('/') {
+            return Err(CommandError::InvalidArgument(format!(
+                "computer path must be absolute: {path}"
+            )));
+        }
+        return Ok(ComputerEndpoint::Computer {
+            computer,
+            path: path.to_owned(),
+        });
+    }
+    Ok(ComputerEndpoint::Local(PathBuf::from(value)))
+}
+
+/// Lists a directory inside a computer.
+pub async fn computers_ls(
+    client: &Client,
+    target: &str,
+    out: &mut impl Write,
+) -> Result<(), CommandError> {
+    let ComputerEndpoint::Computer { computer, path } = parse_endpoint(target)? else {
+        return Err(CommandError::InvalidArgument(format!(
+            "expected <computer id>:/abs/path: {target}"
+        )));
+    };
+    let listing = client.list_files(computer, &path).await?;
+    writeln!(out, "NAME\tKIND\tSIZE\tMODE\tMODIFIED")?;
+    for entry in listing.entries {
+        writeln!(
+            out,
+            "{}\t{}\t{}\t{:04o}\t{}",
+            entry.name, entry.kind, entry.size, entry.mode, entry.modified
+        )?;
+    }
+    Ok(())
+}
+
+/// Copies a single file between the local machine and a computer.
+pub async fn computers_cp(client: &Client, src: &str, dst: &str) -> Result<(), CommandError> {
+    match (parse_endpoint(src)?, parse_endpoint(dst)?) {
+        (ComputerEndpoint::Local(src), ComputerEndpoint::Computer { computer, path }) => {
+            let metadata = tokio::fs::metadata(&src).await?;
+            if !metadata.is_file() {
+                return Err(CommandError::InvalidArgument(format!(
+                    "source is not a regular file: {}",
+                    src.display()
+                )));
+            }
+            let mode = metadata.permissions().mode() & 0o777;
+            let file = tokio::fs::File::open(&src).await?;
+            let stream = tokio_util::io::ReaderStream::new(file);
+            client
+                .put_file(computer, &path, mode, stream, Some(metadata.len()))
+                .await?;
+            Ok(())
+        }
+        (ComputerEndpoint::Computer { computer, path }, ComputerEndpoint::Local(dst)) => {
+            client.download_file_to(computer, &path, &dst).await?;
+            Ok(())
+        }
+        (ComputerEndpoint::Local(_), ComputerEndpoint::Local(_)) => {
+            Err(CommandError::InvalidArgument(
+                "one side of cp must be <computer id>:/abs/path".to_owned(),
+            ))
+        }
+        (ComputerEndpoint::Computer { .. }, ComputerEndpoint::Computer { .. }) => Err(
+            CommandError::InvalidArgument("only one side of cp may be a computer path".to_owned()),
+        ),
+    }
 }
 
 fn map_tunnel_end(end: TunnelEnd, err: &mut impl Write) -> Result<i32, CommandError> {
@@ -1975,5 +2062,128 @@ mod tests {
             serde_json::from_slice::<Value>(&out).expect("json"),
             computer
         );
+    }
+
+    #[tokio::test]
+    async fn computers_ls_and_cp_transfer_files_and_send_expected_requests() {
+        let computer_id = ComputerId::new();
+        let (base, recorded) = start_mock(move |request| {
+            if request.method == "GET"
+                && request.path == format!("/v1/computers/{computer_id}/files")
+            {
+                MockReply::json(
+                    200,
+                    json!({
+                        "path": "/workspace",
+                        "entries": [{
+                            "name": "a.txt",
+                            "kind": "file",
+                            "size": 3,
+                            "mode": 420,
+                            "modified": "2026-01-01T00:00:00Z",
+                        }],
+                        "truncated": false,
+                    }),
+                )
+            } else if request.method == "PUT"
+                && request.path == format!("/v1/computers/{computer_id}/files/content")
+            {
+                MockReply::json(200, json!({"size": 12, "sha256": "abc"}))
+            } else if request.method == "GET"
+                && request.path == format!("/v1/computers/{computer_id}/files/content")
+            {
+                MockReply {
+                    status: 200,
+                    content_type: Some("application/octet-stream"),
+                    chunks: vec!["downloaded".to_owned()],
+                }
+            } else {
+                MockReply::empty(404)
+            }
+        })
+        .await;
+        let client = Client::new(base, "key");
+
+        let mut out = Vec::new();
+        computers_ls(&client, &format!("{computer_id}:/workspace"), &mut out)
+            .await
+            .expect("ls");
+        let text = String::from_utf8(out).expect("utf8 output");
+        assert_eq!(
+            text,
+            "NAME\tKIND\tSIZE\tMODE\tMODIFIED\na.txt\tfile\t3\t0644\t2026-01-01T00:00:00Z\n"
+        );
+
+        let dir = temp_dir("cp");
+        std::fs::create_dir_all(&dir).expect("creates temp dir");
+        let source = dir.join("source.txt");
+        std::fs::write(&source, b"hello upload").expect("writes source");
+        std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o644))
+            .expect("sets source mode");
+        let destination = dir.join("destination.txt");
+        computers_cp(
+            &client,
+            &source.to_string_lossy(),
+            &format!("{computer_id}:/workspace/remote.txt"),
+        )
+        .await
+        .expect("upload");
+        computers_cp(
+            &client,
+            &format!("{computer_id}:/workspace/remote.txt"),
+            &destination.to_string_lossy(),
+        )
+        .await
+        .expect("download");
+        assert_eq!(
+            std::fs::read(&destination).expect("reads download"),
+            b"downloaded"
+        );
+        let requests = recorded.lock().expect("recorded lock").clone();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[0].method, "GET");
+        assert_eq!(
+            requests[0].path,
+            format!("/v1/computers/{computer_id}/files")
+        );
+        assert_eq!(requests[0].query.as_deref(), Some("path=%2Fworkspace"));
+        assert_eq!(requests[1].method, "PUT");
+        assert_eq!(
+            requests[1].path,
+            format!("/v1/computers/{computer_id}/files/content")
+        );
+        assert_eq!(
+            requests[1].query.as_deref(),
+            Some("path=%2Fworkspace%2Fremote.txt&mode=0644")
+        );
+        assert_eq!(requests[1].body, "hello upload");
+        assert_eq!(requests[2].method, "GET");
+        assert_eq!(
+            requests[2].path,
+            format!("/v1/computers/{computer_id}/files/content")
+        );
+        assert_eq!(
+            requests[2].query.as_deref(),
+            Some("path=%2Fworkspace%2Fremote.txt")
+        );
+
+        let error = computers_cp(&client, "local-a", "local-b")
+            .await
+            .expect_err("two local paths are rejected");
+        assert!(error.to_string().contains("computer id"));
+        let error = computers_cp(
+            &client,
+            &format!("{computer_id}:/a"),
+            &format!("{computer_id}:/b"),
+        )
+        .await
+        .expect_err("two computer paths are rejected");
+        assert!(error.to_string().contains("one side"));
+        let mut out = Vec::new();
+        let error = computers_ls(&client, "/local/path", &mut out)
+            .await
+            .expect_err("local path is rejected");
+        assert!(error.to_string().contains("computer id"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

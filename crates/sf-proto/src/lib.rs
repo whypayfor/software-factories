@@ -9,6 +9,7 @@
 //! hello with a different major version closes the connection.
 
 pub mod codec;
+pub mod files;
 pub mod frame;
 pub mod guest;
 pub mod node;

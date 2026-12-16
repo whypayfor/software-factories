@@ -35,6 +35,12 @@ pub enum ApiError {
     /// The request is invalid.
     #[error("bad request: {0}")]
     BadRequest(String),
+    /// The request body exceeds the allowed size.
+    #[error("payload too large")]
+    PayloadTooLarge,
+    /// The requested byte range is not satisfiable.
+    #[error("range not satisfiable")]
+    RangeNotSatisfiable,
     /// An unexpected internal failure.
     #[error("internal error")]
     Internal(#[source] Box<dyn std::error::Error + Send + Sync>),
@@ -78,6 +84,16 @@ impl IntoResponse for ApiError {
             Self::NotFound => (StatusCode::NOT_FOUND, "not_found", "not found".to_owned()),
             Self::Conflict(message) => (StatusCode::CONFLICT, "conflict", message),
             Self::BadRequest(message) => (StatusCode::BAD_REQUEST, "bad_request", message),
+            Self::PayloadTooLarge => (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "payload_too_large",
+                "payload too large".to_owned(),
+            ),
+            Self::RangeNotSatisfiable => (
+                StatusCode::RANGE_NOT_SATISFIABLE,
+                "range_not_satisfiable",
+                "range not satisfiable".to_owned(),
+            ),
             Self::Internal(error) => {
                 tracing::error!(error = %error_chain(error.as_ref()), "internal error");
                 (
