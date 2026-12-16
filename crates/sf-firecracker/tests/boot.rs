@@ -65,6 +65,8 @@ fn harness() -> Option<Harness> {
         kernel_path: PathBuf::from(kernel_path),
         rootfs_path: PathBuf::from(rootfs_path),
         state_dir: state.path.clone(),
+        resize2fs_bin: None,
+        e2fsck_bin: None,
     };
     Some(Harness { state, config })
 }
@@ -78,7 +80,7 @@ fn spec() -> ComputerSpec {
         resources: Resources {
             vcpus: 2,
             memory_mib: 512,
-            disk_gib: 1,
+            disk_gib: 2,
         },
         retention: Retention::Ephemeral { ttl_secs: 60 },
         egress: EgressPolicy::default(),
@@ -253,6 +255,49 @@ async fn boots_and_runs_a_command_in_the_guest() {
         assert_eq!(stdout, b"hello from Linux\n");
         assert_eq!(stderr, b"");
         assert_eq!(code, 0);
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test]
+async fn grows_root_filesystem_to_requested_disk_size() {
+    let Some(harness) = harness() else { return };
+    let config = harness.config.clone();
+    let _state = harness.state;
+    tokio::time::timeout(TEST_TIMEOUT, async move {
+        let base_bytes = std::fs::metadata(&config.rootfs_path)
+            .expect("read base rootfs metadata")
+            .len();
+        let requested_gib = u32::try_from(base_bytes / (1024 * 1024 * 1024) + 1)
+            .expect("requested disk size fits in u32");
+        let requested_bytes = u64::from(requested_gib) * 1024 * 1024 * 1024;
+        let mut request = spec();
+        request.resources.disk_gib = requested_gib;
+
+        let backend = FirecrackerBackend::new(config).expect("create backend");
+        let id = ComputerId::new();
+        backend.create(id, request).await.expect("create");
+        backend.start(id).await.expect("start");
+
+        let mut link = connect(&backend, id).await;
+        let (stdout, stderr, code) = exec(
+            &mut link,
+            2,
+            &["sh", "-c", "df -k / | awk 'NR==2 {print $2}'"],
+        )
+        .await;
+        assert_eq!(code, 0, "df failed: {}", String::from_utf8_lossy(&stderr));
+        let reported_kib: u64 = String::from_utf8(stdout)
+            .expect("df output is utf-8")
+            .trim()
+            .parse()
+            .expect("df reports a block count");
+        let reported_bytes = reported_kib * 1024;
+        assert!(
+            reported_bytes * 10 >= requested_bytes * 9,
+            "reported root filesystem {reported_bytes} bytes is below 90% of requested {requested_bytes} bytes"
+        );
     })
     .await
     .expect("test timed out");

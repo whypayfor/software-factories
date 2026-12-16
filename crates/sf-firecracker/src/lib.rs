@@ -4,6 +4,7 @@
 pub mod api;
 
 mod backend;
+mod disk;
 mod vm;
 
 pub use backend::{FirecrackerBackend, FirecrackerConfig};

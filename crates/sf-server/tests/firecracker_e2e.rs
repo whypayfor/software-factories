@@ -89,6 +89,8 @@ fn firecracker_harness() -> Option<FcHarness> {
         kernel_path: PathBuf::from(kernel_path),
         rootfs_path: PathBuf::from(rootfs_path),
         state_dir: state.path.join("vms"),
+        resize2fs_bin: None,
+        e2fsck_bin: None,
     };
     Some(FcHarness { state, config })
 }
@@ -102,7 +104,7 @@ fn spec() -> ComputerSpec {
         resources: Resources {
             vcpus: 1,
             memory_mib: 256,
-            disk_gib: 1,
+            disk_gib: 2,
         },
         retention: Retention::Ephemeral { ttl_secs: 60 },
         egress: EgressPolicy::default(),
