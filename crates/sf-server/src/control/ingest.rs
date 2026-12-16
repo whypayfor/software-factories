@@ -423,7 +423,12 @@ impl ControlEvents {
     }
 
     /// Reconciles stored computers with the inventory reported in a node's hello.
-    pub async fn reconcile_node(&self, node: NodeId, inventory: Vec<ComputerReport>) {
+    pub async fn reconcile_node(
+        &self,
+        node: NodeId,
+        inventory: Vec<ComputerReport>,
+        expected: &[ComputerId],
+    ) {
         let reported = inventory.len();
         let inventory: HashMap<ComputerId, sf_core::compute::ComputerState> = inventory
             .into_iter()
@@ -444,7 +449,7 @@ impl ControlEvents {
             }
         };
         for row in live {
-            if inventory.contains_key(&row.id) {
+            if inventory.contains_key(&row.id) || !expected.contains(&row.id) {
                 continue;
             }
             if let Err(error) = self
@@ -563,8 +568,27 @@ impl NodeEvents for ControlEvents {
         self.apply_computer_state(node, report).await;
     }
 
-    async fn reconcile_node(&self, node: NodeId, computers: Vec<ComputerReport>) {
-        ControlEvents::reconcile_node(self, node, computers).await;
+    async fn computers_expected_on(&self, node: NodeId) -> Vec<ComputerId> {
+        match self.computers.list_live_on_node(node).await {
+            Ok(live) => live.into_iter().map(|row| row.id).collect(),
+            Err(error) => {
+                warn!(
+                    node_id = %node,
+                    error = %error,
+                    "failed to list computers before reconciliation"
+                );
+                Vec::new()
+            }
+        }
+    }
+
+    async fn reconcile_node(
+        &self,
+        node: NodeId,
+        computers: Vec<ComputerReport>,
+        expected: Vec<ComputerId>,
+    ) {
+        ControlEvents::reconcile_node(self, node, computers, &expected).await;
     }
 
     async fn session_events(
@@ -1856,6 +1880,62 @@ mod tests {
             wait_until(|| async { !self.hub.is_connected(node_id) }, WAIT_TIMEOUT).await;
             wait_until(|| async { self.hub.is_connected(node_id) }, WAIT_TIMEOUT).await;
         }
+    }
+
+    #[tokio::test]
+    async fn reconcile_leaves_a_computer_placed_after_the_node_connected() {
+        let Some(db) = test_db().await else { return };
+        let env = ReconcileEnv::start(db.clone()).await;
+        let (org, project, user) = fixtures(&db).await;
+        let running = env.spawn_node(test_backend());
+        let node_id = env.wait_node_online().await;
+        let pool = env.pool;
+        let computers = Computers::new(db.clone());
+        let sessions = Sessions::new(db.clone());
+        let events = ControlEvents::new(
+            Computers::new(db.clone()),
+            Sessions::new(db.clone()),
+            Arc::new(PgEventStore::new(db.clone())),
+            Arc::new(MemoryEventBus::default()),
+            Duration::from_secs(30),
+        );
+
+        let before = create_computer(&db, pool, org, project, user, test_spec()).await;
+        let after = create_computer(&db, pool, org, project, user, test_spec()).await;
+        for computer in [&before, &after] {
+            assert!(
+                computers
+                    .assign_node(computer.id, node_id)
+                    .await
+                    .expect("assigns node")
+            );
+            assert!(
+                computers
+                    .set_state(computer.id, &ComputerState::Running)
+                    .await
+                    .expect("sets running")
+            );
+        }
+        let session = create_session(&db, org, project, user).await;
+        assert!(
+            sessions
+                .attach_computer(session.id, after.id)
+                .await
+                .expect("attaches session")
+        );
+
+        events
+            .reconcile_node(node_id, Vec::new(), &[before.id])
+            .await;
+
+        let before_row = computers.get(before.id).await.expect("gets").expect("row");
+        assert!(matches!(before_row.state, ComputerState::Failed { .. }));
+        let after_row = computers.get(after.id).await.expect("gets").expect("row");
+        assert_eq!(after_row.state, ComputerState::Running);
+        let session_row = sessions.get(session.id).await.expect("gets").expect("row");
+        assert!(!session_row.status.is_terminal());
+
+        running.stop().await.expect("node stops");
     }
 
     #[tokio::test]

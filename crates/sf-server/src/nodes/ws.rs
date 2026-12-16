@@ -146,6 +146,7 @@ async fn handle_socket(socket: WebSocket, hub: NodeHub) {
 
     let node_id = record.node_id;
     let config = hub.config();
+    let expected = events.computers_expected_on(node_id).await;
     let (connection_id, control_rx, cancel) = hub.connect(node_id);
     let welcome = ControlMessage::Welcome {
         node_id,
@@ -174,7 +175,9 @@ async fn handle_socket(socket: WebSocket, hub: NodeHub) {
     let mut writer = tokio::spawn(run_writer(sender, control_rx, cancel.clone()));
     let reconcile_events = events.clone();
     tokio::spawn(async move {
-        reconcile_events.reconcile_node(node_id, computers).await;
+        reconcile_events
+            .reconcile_node(node_id, computers, expected)
+            .await;
     });
     let lease = Duration::from_secs(u64::from(config.lease_secs));
 
