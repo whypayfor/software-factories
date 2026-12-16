@@ -1,6 +1,6 @@
 # Quickstart
 
-This walks through a single-node install on an x86_64 Linux machine with KVM and Nix: from a fresh clone to a streamed reply from `sf run` and the web UI in a browser. The commands below use the default project, `default`, and the example provider name `anthropic`.
+This walks through a single-node install on an x86_64 Linux machine with KVM and Nix: from a fresh clone to a streamed reply from `sf run` and the web UI in a browser. The commands below use the default project, `default`, and OpenRouter as the example model provider. Any OpenAI-compatible endpoint works the same way. Providers of kind `anthropic` are stored and priced, but the default agent cannot use them yet (see the troubleshooting section).
 
 The server and node each run in the foreground, so you will need three terminals: one for `sf server run`, one for `sf-node`, and one for the `sf` client commands. In every new terminal, enter the development shell and put the built binaries on `PATH`:
 
@@ -55,12 +55,13 @@ The API key and join token are printed once. Save them; the node and client term
 Store a provider credential. The key is read from the named environment variable, not from the command line:
 
 ```sh
-export ANTHROPIC_API_KEY="sk-example"  # replace with your provider's API key
+export OPENROUTER_API_KEY="sk-example"  # replace with your provider's API key
 sf server add-provider \
-  --name anthropic \
-  --kind anthropic \
+  --name openrouter \
+  --kind openai-compatible \
+  --base-url https://openrouter.ai/api/v1 \
   --org default \
-  --api-key-env ANTHROPIC_API_KEY
+  --api-key-env OPENROUTER_API_KEY
 ```
 
 `--org default` makes this the org's own provider, so the org's credit balance is not checked. Omit `--org` to store a platform-wide provider instead; then add credit with `sf server grant-credit --org default --dollars 10`.
@@ -69,11 +70,11 @@ Set the model price used to turn token counts into cost. Use the model name the 
 
 ```sh
 sf server set-price \
-  --kind anthropic \
-  --model claude-sonnet-4-5 \
-  --input 3 \
-  --cached-input 0.3 \
-  --output 15
+  --kind openai-compatible \
+  --model deepseek/deepseek-v4.1-flash-1214 \
+  --input 0.30 \
+  --cached-input 0.006 \
+  --output 1.20
 ```
 
 Start the control plane and serve the built web UI from `web/dist`:
@@ -114,7 +115,7 @@ sf login --url http://127.0.0.1:8080 --api-key "$SF_API_KEY" --project default
 Run a prompt. `--model` takes `<provider-name>/<model>`, matching the provider name and model price set above:
 
 ```sh
-sf run --model anthropic/claude-sonnet-4-5 --max-cost 0.50 "Say hello and list the files in /workspace."
+sf run --model openrouter/deepseek/deepseek-v4.1-flash-1214 --max-cost 0.50 "Say hello and list the files in /workspace."
 ```
 
 The reply streams to standard output. The cost summary and the session id are written to standard error. `sf run` exits 0 when the run finishes normally, 2 when it ends for another reason (including `budget_exhausted`), and 130 if you press Ctrl-C twice.
@@ -122,7 +123,7 @@ The reply streams to standard output. The cost summary and the session id are wr
 Use `--keep` to leave the session open for more prompts after the run:
 
 ```sh
-sf run --keep --model anthropic/claude-sonnet-4-5 "List the files in /workspace."
+sf run --keep --model openrouter/deepseek/deepseek-v4.1-flash-1214 "List the files in /workspace."
 ```
 
 Then use the session id printed on standard error:
@@ -178,3 +179,4 @@ cd ..
 - **Guest image changes have no effect.** `sf-guest` is copied into `.sf/guest/rootfs.ext4` at image build time. After changing `crates/sf-guest`, run `scripts/build-guest-image` again and restart `sf-node`; existing computers keep using the old image, while new computers boot the rebuilt one.
 - **`budget_exhausted`.** The run stopped because the session reached its `--max-cost` cap, or because the org has no prepaid credit and no enabled model provider of its own. Raise the cap, add credit with `sf server grant-credit --org default --dollars 10`, or add an org-owned provider with `sf server add-provider --org default`. Check that the model price was set with `sf server set-price`; an unset price records zero cost.
 - **Firecracker fails with a Unix socket path error.** Shorten `--state-dir` for `sf-node`; paths under a long directory can exceed the Unix socket length limit.
+- **A provider of kind `anthropic` is refused.** The default agent is configured to call the gateway's OpenAI Chat Completions endpoint, which only forwards to providers of kind `openai` or `openai-compatible`. A provider of kind `anthropic` is rejected with a permission error. Until that is fixed, reach Anthropic models through an OpenAI-compatible endpoint such as OpenRouter.
