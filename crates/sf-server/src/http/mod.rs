@@ -3,6 +3,7 @@
 pub mod auth;
 mod computers;
 pub mod error;
+mod exec;
 pub(crate) mod login;
 mod projects;
 mod routes;

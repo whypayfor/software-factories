@@ -22,7 +22,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use super::{
-    hub::{NodeEvents, NodeHub},
+    hub::{LinkOutgoing, NodeEvents, NodeHub},
     registry::{NodeHello, NodeRegistry, sha256_bytes},
 };
 
@@ -227,13 +227,21 @@ async fn handle_socket(socket: WebSocket, hub: NodeHub) {
                     NodeMessage::SessionLive { session_id, event } => {
                         events.session_live(node_id, session_id, event).await;
                     }
-                    NodeMessage::TunnelClosed { .. } | NodeMessage::TunnelExited { .. } => {}
+                    NodeMessage::TunnelClosed { tunnel_id, error } => {
+                        hub.tunnel_closed(node_id, connection_id, tunnel_id, error);
+                    }
+                    NodeMessage::TunnelExited { tunnel_id, code } => {
+                        hub.tunnel_exited(node_id, connection_id, tunnel_id, code);
+                    }
                     NodeMessage::Hello { .. } => {
                         debug!(node_id = %node_id, "ignoring hello after registration");
                     }
                 }
             }
-            Message::Binary(_) | Message::Ping(_) | Message::Pong(_) => {}
+            Message::Binary(bytes) => {
+                hub.tunnel_binary(node_id, connection_id, bytes.as_ref());
+            }
+            Message::Ping(_) | Message::Pong(_) => {}
             Message::Close(_) => break,
         }
     }
@@ -274,7 +282,7 @@ async fn cleanup_connection(
 
 async fn run_writer(
     mut sender: SplitSink<WebSocket, Message>,
-    mut rx: mpsc::Receiver<ControlMessage>,
+    mut rx: mpsc::Receiver<LinkOutgoing>,
     cancel: CancellationToken,
 ) {
     loop {
@@ -288,14 +296,21 @@ async fn run_writer(
                     let _ = sender.send(Message::Close(None)).await;
                     break;
                 };
-                match serde_json::to_string(&message) {
-                    Ok(text) => {
-                        if sender.send(Message::text(text)).await.is_err() {
+                match message {
+                    LinkOutgoing::Message(message) => match serde_json::to_string(&message) {
+                        Ok(text) => {
+                            if sender.send(Message::text(text)).await.is_err() {
+                                break;
+                            }
+                        }
+                        Err(error) => {
+                            warn!(error = %error, "failed to serialize control message");
+                        }
+                    },
+                    LinkOutgoing::Binary(frame) => {
+                        if sender.send(Message::Binary(frame.into())).await.is_err() {
                             break;
                         }
-                    }
-                    Err(error) => {
-                        warn!(error = %error, "failed to serialize control message");
                     }
                 }
             }
