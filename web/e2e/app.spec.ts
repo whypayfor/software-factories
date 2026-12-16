@@ -87,17 +87,23 @@ test.describe('web UI end to end', () => {
     page: Page,
     prompt: string,
     spendCap?: string,
+    keepComputer = false,
   ): Promise<void> {
     const cfg = stack()
     await expect(page.getByRole('button', { name: 'Model' })).toContainText(
       cfg.model,
     )
     await page.getByLabel('Prompt').fill(prompt)
-    if (spendCap !== undefined) {
+    if (spendCap !== undefined || keepComputer) {
       await page.getByRole('button', { name: /Options/ }).click()
+    }
+    if (spendCap !== undefined) {
       await page
         .getByLabel('Spend cap in dollars (optional)')
         .fill(spendCap)
+    }
+    if (keepComputer) {
+      await page.getByLabel('Keep the computer after the run').check()
     }
     await page.getByRole('button', { name: 'Send' }).click()
     await expect(page).toHaveURL(/\/p\/default\/sessions\/ses_/)
@@ -727,7 +733,7 @@ test.describe('web UI end to end', () => {
     const cfg = stack()
     await signInWithApiKey(page)
     const prompt = 'run-shell: echo e2e-terminal-42'
-    await createSessionFromComposer(page, prompt)
+    await createSessionFromComposer(page, prompt, undefined, true)
     await expect(
       page.getByText('The shell command finished.', { exact: true }),
     ).toBeVisible()
