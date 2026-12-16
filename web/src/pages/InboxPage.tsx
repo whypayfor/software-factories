@@ -17,6 +17,7 @@ import { formatRelativeTime } from '../lib/format'
 import {
   groupInbox,
   inboxItemKey,
+  inboxItemText,
   inboxKeyAction,
   inboxQueryKey,
   isTypingTarget,
@@ -43,11 +44,6 @@ const KIND_CLASS: Record<InboxKind, string> = {
 
 function itemTitle(item: InboxItem): string {
   return item.title || 'Untitled chat'
-}
-
-function itemSummary(item: InboxItem): string {
-  if (item.summary) return item.summary
-  return item.kind === 'done' ? 'Run finished' : 'No details'
 }
 
 interface ItemActionsProps {
@@ -168,6 +164,7 @@ function DesktopSection({
           {items.map((item) => {
             const key = inboxItemKey(item)
             const selected = key === selectedKey
+            const text = inboxItemText(item)
             return (
               <li key={key} data-selected={selected ? 'true' : 'false'}>
                 <div
@@ -189,12 +186,19 @@ function DesktopSection({
                   >
                     {KIND_LABELS[item.kind]}
                   </span>
-                  <span className="min-w-0 flex-1 truncate text-[12px]">
-                    {itemSummary(item)}
+                  <span className="flex min-w-0 flex-1 items-baseline gap-1.5 text-[12px]">
+                    <span className="min-w-0 truncate">{text.primary}</span>
+                    {text.secondary ? (
+                      <span className="shrink-0 text-mut">
+                        {text.secondary}
+                      </span>
+                    ) : null}
                   </span>
-                  <span className="hidden max-w-[200px] shrink-0 truncate font-mono text-[10px] text-mut lg:block">
-                    {itemTitle(item)}
-                  </span>
+                  {text.showTitle ? (
+                    <span className="hidden max-w-[200px] shrink-0 truncate font-mono text-[10px] text-mut lg:block">
+                      {itemTitle(item)}
+                    </span>
+                  ) : null}
                   <span className="shrink-0 font-mono text-[10px] text-mut">
                     {formatRelativeTime(item.ts)}
                   </span>
@@ -252,6 +256,7 @@ function MobileSection({
           {items.map((item) => {
             const key = inboxItemKey(item)
             const selected = key === selectedKey
+            const text = inboxItemText(item)
             return (
               <div
                 key={key}
@@ -267,7 +272,7 @@ function MobileSection({
               >
                 <div className="flex items-center justify-between gap-2">
                   <span className="min-w-0 truncate font-mono text-[9px] tracking-[0.09em] text-mut uppercase">
-                    {itemTitle(item)} ·{' '}
+                    {text.showTitle ? `${itemTitle(item)} · ` : null}
                     <span className={KIND_CLASS[item.kind]}>
                       {KIND_LABELS[item.kind]}
                     </span>
@@ -276,7 +281,12 @@ function MobileSection({
                     {formatRelativeTime(item.ts)}
                   </span>
                 </div>
-                <div className="text-[12px]">{itemSummary(item)}</div>
+                <div className="flex flex-wrap items-baseline gap-x-1.5 text-[12px]">
+                  <span>{text.primary}</span>
+                  {text.secondary ? (
+                    <span className="text-mut">{text.secondary}</span>
+                  ) : null}
+                </div>
                 <ItemActions
                   item={item}
                   pending={pending}

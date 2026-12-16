@@ -226,7 +226,7 @@ const server = http.createServer((req, res) => {
     let replyText = titleRequest
       ? 'E2E test session'
       : wantsSlow
-        ? 'Slow response from the fake provider. '.repeat(8)
+        ? 'Slow response from the fake provider. '.repeat(24)
         : 'Hello from the fake provider.'
     if (!titleRequest) {
       const replyMatch = /reply:\s*([^\n]+)/.exec(prompt)
@@ -251,7 +251,9 @@ const server = http.createServer((req, res) => {
         id: 'call_e2e_shell',
       }
     } else if (wantsShell) {
-      replyText = 'The shell command finished.'
+      replyText = wantsSlow
+        ? 'Slow response from the fake provider. '.repeat(24)
+        : 'The shell command finished.'
     }
 
     if (!stream) {

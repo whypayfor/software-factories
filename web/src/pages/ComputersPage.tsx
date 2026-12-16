@@ -6,6 +6,7 @@ import {
   useMemo,
   useState,
   type FormEvent,
+  type MouseEvent,
 } from 'react'
 import {
   createComputer,
@@ -77,6 +78,40 @@ interface ComputerActionsProps {
   onDelete: () => void
 }
 
+function CopyableId({ id }: { id: string }) {
+  const [copied, setCopied] = useState(false)
+
+  useEffect(() => {
+    if (!copied) return
+    const timer = window.setTimeout(() => setCopied(false), 1200)
+    return () => window.clearTimeout(timer)
+  }, [copied])
+
+  async function handleCopy(event: MouseEvent<HTMLButtonElement>) {
+    event.stopPropagation()
+    try {
+      await navigator.clipboard.writeText(id)
+      setCopied(true)
+    } catch {
+      setCopied(false)
+    }
+  }
+
+  return (
+    <button
+      type="button"
+      title={copied ? 'Copied' : id}
+      aria-label={copied ? 'Copied computer id' : `Copy computer id ${id}`}
+      onClick={(event) => {
+        void handleCopy(event)
+      }}
+      className="block max-w-full truncate text-left font-mono text-[10.5px] text-mut transition-colors hover:text-fg"
+    >
+      {id}
+    </button>
+  )
+}
+
 function ComputerActions({
   computer,
   slug,
@@ -90,15 +125,15 @@ function ComputerActions({
       <Link
         to="/p/$slug/computers/$computerId/terminal"
         params={{ slug, computerId: computer.id }}
-        className={cn(buttonVariants({ variant: 'outline', size: 'sm' }), 'px-2')}
+        className={cn(buttonVariants({ variant: 'ghost', size: 'sm' }), 'px-1.5')}
       >
         Terminal
       </Link>
       {canStop(computer.state) ? (
         <Button
           size="sm"
-          variant="outline"
-          className="px-2"
+          variant="ghost"
+          className="px-1.5"
           disabled={busy}
           onClick={onStop}
         >
@@ -108,8 +143,8 @@ function ComputerActions({
       {canStart(computer.state) ? (
         <Button
           size="sm"
-          variant="outline"
-          className="px-2"
+          variant="ghost"
+          className="px-1.5"
           disabled={busy}
           onClick={onStart}
         >
@@ -118,8 +153,8 @@ function ComputerActions({
       ) : null}
       <Button
         size="sm"
-        variant="destructive"
-        className="px-2"
+        variant="ghost"
+        className="px-1.5 text-mut hover:text-bad"
         disabled={busy}
         onClick={onDelete}
       >
@@ -242,10 +277,23 @@ export function ComputersPage() {
   const [creating, setCreating] = useState(false)
   const [nextEnvId, setNextEnvId] = useState(1)
   const [nowMs, setNowMs] = useState(() => Date.now())
+  const [wideTable, setWideTable] = useState(
+    () =>
+      typeof window === 'undefined' ||
+      window.matchMedia('(min-width: 1100px)').matches,
+  )
 
   useEffect(() => {
     const timer = window.setInterval(() => setNowMs(Date.now()), 1000)
     return () => window.clearInterval(timer)
+  }, [])
+
+  useEffect(() => {
+    const media = window.matchMedia('(min-width: 1100px)')
+    const handleChange = () => setWideTable(media.matches)
+    handleChange()
+    media.addEventListener('change', handleChange)
+    return () => media.removeEventListener('change', handleChange)
   }, [])
 
   const computersQuery = useQuery({
@@ -770,32 +818,34 @@ export function ComputersPage() {
 
       {computers.length > 0 ? (
         <>
-          <div className="hidden overflow-x-auto rounded-[6px] border border-line bg-panel md:block">
-            <table className="w-full border-collapse text-left">
+          <div className="hidden overflow-hidden rounded-[6px] border border-line bg-panel md:block">
+            <table className="w-full table-fixed border-collapse text-left">
               <thead>
                 <tr className="border-b border-line">
-                  <th scope="col" className="w-16 px-3 py-2">
+                  <th scope="col" className="w-[72px] px-2 py-2">
                     <span className="label-mono">Details</span>
                   </th>
                   <th scope="col" className="px-2 py-2">
                     <span className="label-mono">Name</span>
                   </th>
-                  <th scope="col" className="px-2 py-2">
+                  <th scope="col" className="w-20 px-2 py-2">
                     <span className="label-mono">State</span>
                   </th>
-                  <th scope="col" className="px-2 py-2">
+                  <th scope="col" className="w-[84px] px-2 py-2">
                     <span className="label-mono">Image</span>
                   </th>
-                  <th scope="col" className="px-2 py-2">
+                  <th scope="col" className="w-[132px] px-2 py-2">
                     <span className="label-mono">Resources</span>
                   </th>
-                  <th scope="col" className="px-2 py-2">
+                  <th scope="col" className="w-[88px] px-2 py-2">
                     <span className="label-mono">Lifetime</span>
                   </th>
-                  <th scope="col" className="px-2 py-2">
-                    <span className="label-mono">Created</span>
-                  </th>
-                  <th scope="col" className="px-2 py-2">
+                  {wideTable ? (
+                    <th scope="col" className="w-[120px] px-2 py-2">
+                      <span className="label-mono">Created</span>
+                    </th>
+                  ) : null}
+                  <th scope="col" className="w-40 px-2 py-2">
                     <span className="label-mono">Actions</span>
                   </th>
                 </tr>
@@ -806,7 +856,7 @@ export function ComputersPage() {
                   return (
                     <Fragment key={computer.id}>
                       <tr className="border-b border-line align-top last:border-0">
-                        <td className="px-3 py-2.5">
+                        <td className="px-2 py-2.5">
                           <button
                             type="button"
                             aria-expanded={expanded}
@@ -819,40 +869,40 @@ export function ComputersPage() {
                             {expanded ? 'Hide' : 'Details'}
                           </button>
                         </td>
-                        <td className="max-w-56 px-2 py-2.5">
+                        <td className="min-w-0 px-2 py-2.5">
                           {computer.name ? (
                             <span className="block break-words font-medium">
                               {computer.name}
                             </span>
                           ) : null}
-                          <span className="block break-all font-mono text-[10.5px] text-mut">
-                            {computer.id}
-                          </span>
+                          <CopyableId id={computer.id} />
                         </td>
                         <td className="px-2 py-2.5 whitespace-nowrap">
                           {renderState(computer)}
                         </td>
-                        <td className="max-w-48 px-2 py-2.5 font-mono text-[11px] break-words">
+                        <td className="px-2 py-2.5 font-mono text-[11px] break-all">
                           {computer.image ?? DEFAULT_IMAGE}
                         </td>
-                        <td className="px-2 py-2.5 font-mono text-[11px] whitespace-nowrap">
+                        <td className="px-2 py-2.5 font-mono text-[11px] break-words">
                           {resourcesLabel(computer)}
                         </td>
                         <td className="px-2 py-2.5 font-mono text-[11px] whitespace-nowrap">
                           {formatComputerLifetime(computer, nowMs)}
                         </td>
-                        <td className="px-2 py-2.5 font-mono text-[10.5px] whitespace-nowrap text-mut">
-                          {formatDateTime(computer.created_at)}
-                        </td>
+                        {wideTable ? (
+                          <td className="px-2 py-2.5 font-mono text-[10.5px] break-words text-mut">
+                            {formatDateTime(computer.created_at)}
+                          </td>
+                        ) : null}
                         <td className="px-2 py-2.5">
-                          <div className="flex flex-nowrap gap-1">
+                          <div className="flex flex-nowrap gap-0.5">
                             {renderActions(computer)}
                           </div>
                         </td>
                       </tr>
                       {expanded ? (
                         <tr className="border-b border-line last:border-0">
-                          <td colSpan={8} className="px-3 pb-3">
+                          <td colSpan={wideTable ? 8 : 7} className="px-3 pb-3">
                             <ComputerDetail
                               computer={computer}
                               owner={ownerByComputer.get(computer.id)}
@@ -882,9 +932,7 @@ export function ComputersPage() {
                             {computer.name}
                           </div>
                         ) : null}
-                        <div className="break-all font-mono text-[10.5px] text-mut">
-                          {computer.id}
-                        </div>
+                        <CopyableId id={computer.id} />
                       </div>
                       {renderState(computer)}
                     </div>
@@ -905,12 +953,6 @@ export function ComputersPage() {
                         <div className="label-mono">Resources</div>
                         <div className="mt-0.5 font-mono">
                           {resourcesLabel(computer)}
-                        </div>
-                      </div>
-                      <div className="col-span-2">
-                        <div className="label-mono">Created</div>
-                        <div className="mt-0.5 font-mono text-mut">
-                          {formatDateTime(computer.created_at)}
                         </div>
                       </div>
                     </div>

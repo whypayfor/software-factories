@@ -655,6 +655,34 @@ test.describe('web UI end to end', () => {
     ).toBeVisible()
   })
 
+  test('expanding a tool group while a slow run streams keeps it expanded', async ({
+    page,
+    request,
+  }) => {
+    await ensureProvider(request)
+    await signInWithApiKey(page)
+    const prompt = `run-shell: echo e2e-scroll-click\nslow-response ${'filler '.repeat(400)}`
+    await createSessionFromComposer(page, prompt)
+    const group = page.getByRole('button', { name: /Ran 1 command/ })
+    await expect(group).toBeVisible()
+    await expect(
+      page.getByRole('main').getByText(/Slow response from the fake provider/),
+    ).toBeVisible()
+    const box = await group.boundingBox()
+    expect(box).toBeTruthy()
+    if (!box) return
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2)
+    await page.mouse.down()
+    await page.waitForTimeout(1500)
+    await page.mouse.up()
+    await expect(group).toHaveAttribute('aria-expanded', 'true')
+    await expect(
+      page.getByRole('button', { name: /echo e2e-scroll-click/ }),
+    ).toBeVisible()
+    await page.waitForTimeout(500)
+    await expect(group).toHaveAttribute('aria-expanded', 'true')
+  })
+
   test('workspace terminal tab runs a command in the chat computer', async ({
     page,
     request,
