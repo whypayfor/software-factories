@@ -453,6 +453,8 @@ mod tests {
             Self::start_with_egress(db, isolation, web_dir, EgressDefault::Allow).await
         }
 
+        /// Starts a test server whose fake backend runs the guest server on this
+        /// host, so `workspace_dir` is the host temp dir.
         async fn start_with_egress(
             db: &Db,
             isolation: IsolationLevel,
@@ -474,7 +476,6 @@ mod tests {
                 node_loss_grace: Duration::from_millis(200),
                 default_min_isolation: isolation,
                 default_egress,
-                // The fake backend runs the guest server on this host.
                 workspace_dir: std::env::temp_dir().to_string_lossy().into_owned(),
                 web_dir,
             };

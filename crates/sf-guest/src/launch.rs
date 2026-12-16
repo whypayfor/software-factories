@@ -48,6 +48,10 @@ pub fn rewrite_gateway_url(gateway_url: &str, gateway_override: &str) -> Result<
 }
 
 /// Builds the command that launches `agent` with its model pointed at the gateway.
+///
+/// The provider config follows OpenCode's custom provider shape
+/// (https://opencode.ai/docs/providers and https://opencode.ai/docs/config).
+/// The Anthropic package appends `/messages` to `baseURL`, which already ends in `/v1`.
 pub fn agent_command(
     agent: &str,
     model: &str,
@@ -59,10 +63,6 @@ pub fn agent_command(
         return Err(LaunchError::UnknownAgent(agent.to_string()));
     }
 
-    // OpenCode provider config shape: https://opencode.ai/docs/providers
-    // (custom provider package) and https://opencode.ai/docs/config
-    // (provider `settings`, including `apiKey`). The Anthropic package
-    // appends `/messages` to `baseURL`, which already ends in `/v1`.
     let (package, base_url) = match gateway_api {
         GatewayApi::OpenAiChat => (
             "@opencode/ai/providers/openai-compatible",

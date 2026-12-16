@@ -254,7 +254,6 @@ fn dollars_to_micros(dollars: f64) -> anyhow::Result<u64> {
     if micros > 9.0e15 {
         bail!("price is too large");
     }
-    // Checked above: finite, non-negative and far below u64::MAX.
     #[expect(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
@@ -271,9 +270,15 @@ fn signed_dollars_to_micros(dollars: f64) -> anyhow::Result<i64> {
     if micros.abs() > 9.0e15 {
         bail!("credit amount is too large");
     }
-    // Checked above: finite and far below i64::MAX.
     #[expect(clippy::cast_possible_truncation, reason = "range checked above")]
     Ok(micros as i64)
+}
+
+/// Builds a placeholder key for commands that do not use provider credentials.
+fn placeholder_key() -> anyhow::Result<SecretKey> {
+    SecretKey::from_hex(&"0".repeat(64))
+        .ok()
+        .context("failed to build a placeholder key")
 }
 
 /// Runs an `sf server` subcommand.
@@ -364,10 +369,7 @@ pub async fn run(command: ServerCommand) -> anyhow::Result<()> {
         }
         ServerCommand::SetPrice(args) => {
             let db = connect(&args.database).await?;
-            // Prices do not involve credentials; any valid key works here.
-            let key = SecretKey::from_hex(&"0".repeat(64))
-                .ok()
-                .context("failed to build a placeholder key")?;
+            let key = placeholder_key()?;
             Providers::new(db, key)
                 .set_price(
                     args.kind.into(),

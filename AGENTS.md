@@ -18,6 +18,7 @@ All of these must pass, from the repository root:
 ```sh
 cargo fmt --all
 cargo clippy --workspace --all-targets -- -D warnings
+cargo run -q -p sf-lint
 cargo test --workspace
 ```
 
@@ -32,6 +33,7 @@ Commit your work on your branch with a message of the form `area: what changed (
 - No `unwrap()` or `expect()` outside tests, except `expect("reason")` on something that can only fail because of a bug.
 - Ids are the typed ids from `sf_core::ids`, never bare `Uuid` or `String`. Fixed sets of values are enums, never strings.
 - Every public item has a `///` doc comment; the first line is one short sentence.
+- No ordinary comments (`//`, `/* */`, `#`, `--`); doc comments only. `sf-lint` enforces this.
 - Use `tracing` for logs, with structured fields (`tracing::info!(session_id = %id, "session started")`). Never log secrets, tokens or prompt contents.
 - Never hold a lock across an `.await`. Use bounded channels.
 - Database access uses `sqlx::query` / `sqlx::query_as` (runtime-checked), never the `query!` macros. Migrations are plain SQL files in `crates/sf-db/migrations`, named `NNNN_description.sql`, and are never edited once merged.

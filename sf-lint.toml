@@ -1,0 +1,6 @@
+[no-comments]
+exempt = [
+  "crates/sf-db/migrations/0001_init.sql",
+  "crates/sf-db/migrations/0002_session_end_when_idle.sql",
+  "crates/sf-db/migrations/0003_login_tokens.sql",
+]

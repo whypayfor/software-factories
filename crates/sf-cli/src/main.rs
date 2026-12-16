@@ -245,10 +245,10 @@ async fn main() {
     }
 }
 
+/// Runs the CLI, handling server commands before loading client configuration.
 async fn run() -> Result<i32, CommandError> {
     let cli = Cli::parse();
     let cli = match cli.command {
-        // Server commands need no client configuration.
         Command::Server { command } => {
             tracing_subscriber::fmt()
                 .with_env_filter(

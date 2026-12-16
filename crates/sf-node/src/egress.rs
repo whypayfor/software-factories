@@ -206,6 +206,8 @@ fn is_public_ipv4(address: Ipv4Addr) -> bool {
     true
 }
 
+/// Addresses that carry an IPv4 address (IPv4-compatible `::/96`, NAT64
+/// `64:ff9b::/96` and 6to4 `2002::/16`) are only as public as that address.
 fn is_public_ipv6(address: Ipv6Addr) -> bool {
     if address.is_loopback() || address.is_unspecified() || address.is_multicast() {
         return false;
@@ -223,8 +225,6 @@ fn is_public_ipv6(address: Ipv6Addr) -> bool {
     if segments[0] == 0x2001 && segments[1] == 0x0db8 {
         return false;
     }
-    // Addresses that carry an IPv4 address are only as public as that address:
-    // IPv4-compatible (::/96), NAT64 (64:ff9b::/96) and 6to4 (2002::/16).
     let embedded = if segments[..6] == [0, 0, 0, 0, 0, 0]
         || (segments[0] == 0x0064 && segments[1] == 0xff9b && segments[2..6] == [0, 0, 0, 0])
     {
@@ -841,10 +841,9 @@ mod tests {
         );
     }
 
+    /// Only checks that the connector configuration can be constructed; no local TLS server is required.
     #[test]
     fn tls_connector_builds() {
-        // A local TLS server with a self-signed certificate is not required;
-        // this only checks that the connector configuration can be constructed.
         let _connector = tls_connector().expect("tls connector builds");
     }
 
@@ -1081,6 +1080,7 @@ mod tests {
         .expect("test timed out");
     }
 
+    /// Keeps all admitted relays alive while the next dial is rejected.
     #[tokio::test]
     async fn limits_relays_per_computer() {
         tokio::time::timeout(Duration::from_secs(20), async {
@@ -1111,7 +1111,6 @@ mod tests {
                 shutdown.clone(),
             ));
 
-            // Keep all admitted relays alive while the next dial is rejected.
             let mut extra = backend.inject_dial(computer, GATEWAY_VSOCK_PORT);
             let mut buf = [0u8; 1];
             let read = tokio::time::timeout(Duration::from_secs(5), extra.read(&mut buf))

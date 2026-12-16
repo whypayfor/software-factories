@@ -19,7 +19,6 @@
             pnpm
             playwright-driver.browsers
           ];
-          # `scripts/dev-db` starts a throwaway Postgres under ./.sf/pg.
           SF_TEST_DATABASE_URL = "postgres:///sf_test?host=/tmp/sf-pg";
           PLAYWRIGHT_BROWSERS_PATH = "${pkgs.playwright-driver.browsers}";
           PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD = "1";

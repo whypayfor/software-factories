@@ -1061,13 +1061,12 @@ mod tests {
         .expect("test timed out");
     }
 
+    /// Connects to port 1, which is privileged and unused; binding and releasing
+    /// an ephemeral port is racy with tests running in parallel.
     #[tokio::test]
     async fn tcp_connect_to_refused_port_returns_stream_error() {
         tokio::time::timeout(TEST_TIMEOUT, async {
             let (mut node, server) = start_guest();
-            // Port 1 is privileged and unused. Binding an ephemeral port and
-            // releasing it is racy: a test running in parallel can be handed
-            // the same port and accept the connection.
             let port = 1;
 
             node.send(&GuestRequest::TcpConnect { stream_id: 2, port })

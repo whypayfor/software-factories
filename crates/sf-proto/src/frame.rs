@@ -108,8 +108,8 @@ impl Frame {
     }
 }
 
+/// Writes a frame length, clamping to `u32::MAX`; callers chunk stream data well below `MAX_FRAME_LEN`.
 fn put_len(dst: &mut BytesMut, len: usize) {
-    // Callers chunk stream data well below `MAX_FRAME_LEN`, which fits in u32.
     dst.put_u32(u32::try_from(len).unwrap_or(u32::MAX));
 }
 

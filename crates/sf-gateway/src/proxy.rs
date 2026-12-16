@@ -533,13 +533,13 @@ impl Stream for MeteredStream {
     }
 }
 
+/// Finishes metering on early drop; a recording task already spawned outlives the stream.
 impl Drop for MeteredStream {
     fn drop(&mut self) {
         if self.finished {
             return;
         }
         if self.recording.is_some() {
-            // Already being written by its own task, which outlives us.
             return;
         }
         if let Some(tracker) = self.tracker.take()
@@ -733,6 +733,7 @@ data: [DONE]\n\
         calls: Mutex<Vec<BackendCall>>,
         resolved_models: Mutex<Vec<String>>,
         recorded: Mutex<Vec<Recorded>>,
+        /// Sleeps after writing the row, like a real backend publishing the usage event.
         slow_record: bool,
     }
 
@@ -839,14 +840,13 @@ data: [DONE]\n\
                 usage,
             });
             if self.slow_record {
-                // Models the work a real backend still does after the ledger
-                // row is written (publishing the usage event).
                 tokio::time::sleep(std::time::Duration::from_millis(200)).await;
             }
             Ok(())
         }
     }
 
+    /// The upstream has ended and the record is in flight when the client disconnects.
     #[tokio::test]
     async fn usage_is_recorded_once_when_the_client_leaves_while_recording() {
         use crate::{
@@ -873,8 +873,6 @@ data: [DONE]\n\
 
         let first = stream.next().await.expect("body chunk").expect("ok chunk");
         assert_eq!(first, Bytes::from_static(OPENAI_STREAM.as_bytes()));
-        // The upstream has ended and the record is in flight; the client
-        // disconnects before it completes.
         let pending = tokio::time::timeout(std::time::Duration::from_millis(50), stream.next());
         assert!(pending.await.is_err(), "stream waits for the record");
         drop(stream);

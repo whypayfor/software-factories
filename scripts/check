@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+root="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$root"
+
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo run -q -p sf-lint
+cargo test --workspace
