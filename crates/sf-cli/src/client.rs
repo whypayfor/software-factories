@@ -16,11 +16,12 @@ use sf_core::{
     authz::{BuiltinRole, Principal},
     compute::{EgressPolicy, Resources, StopMode},
     ids::{
-        ApprovalId, ComputerId, NodeId, OrgId, ProjectId, RunId, SecretId, SessionId, TeamId,
-        UserId,
+        ApprovalId, ComputerId, NodeId, OrgId, ProjectId, RunId, SecretId, ServiceAccountId,
+        SessionId, TeamId, UserId,
     },
     session::{EventBody, SessionEvent, SessionStatus},
 };
+use sf_db::MinionId;
 use time::OffsetDateTime;
 use tokio::io::AsyncWriteExt;
 
@@ -58,6 +59,12 @@ pub struct SessionResponse {
     pub status: SessionStatus,
     /// Human-readable title.
     pub title: String,
+    /// Person who requested it when it runs as a minion.
+    #[serde(default)]
+    pub requested_by_user_id: Option<UserId>,
+    /// Standing instructions stored on the session.
+    #[serde(default)]
+    pub instructions: String,
     /// Creation time.
     #[serde(with = "time::serde::rfc3339")]
     pub created_at: OffsetDateTime,
@@ -67,7 +74,11 @@ pub struct SessionResponse {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CreateSessionRequest {
     /// Model as `provider/model`.
-    pub model: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Minion to run as.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub minion: Option<String>,
     /// Initial prompt, when starting a run immediately.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prompt: Option<String>,
@@ -231,6 +242,9 @@ pub struct CreateComputerRequest {
     /// Lifetime in seconds for an ephemeral computer.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ttl_secs: Option<u64>,
+    /// Minion to run as.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub minion: Option<String>,
 }
 
 /// Resource overrides for a new computer.
@@ -245,6 +259,116 @@ pub struct CreateComputerResources {
     /// Disk in GiB.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub disk_gib: Option<u32>,
+}
+
+/// A minion as returned by the API.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MinionResponse {
+    /// Minion id.
+    pub id: String,
+    /// Owning org.
+    pub org_id: OrgId,
+    /// Backing service account id.
+    pub service_account_id: ServiceAccountId,
+    /// Name.
+    pub name: String,
+    /// Description.
+    pub description: String,
+    /// Default model as `provider/model`.
+    pub default_model: Option<String>,
+    /// Standing instructions.
+    pub instructions: String,
+    /// Computer defaults.
+    pub computer: serde_json::Value,
+    /// Whether only editors and owners may change it.
+    pub locked: bool,
+    /// Whether this is the org's default minion.
+    pub is_default: bool,
+    /// Creator, when known.
+    pub created_by: Option<UserId>,
+    /// Creation time.
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+    /// Last update time.
+    #[serde(with = "time::serde::rfc3339")]
+    pub updated_at: OffsetDateTime,
+    /// Access grants.
+    pub access: Vec<MinionAccessResponse>,
+    /// Editors.
+    pub editors: Vec<MinionEditorResponse>,
+    /// Whether the caller may edit it.
+    pub can_edit: bool,
+}
+
+/// One access grant on a minion.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MinionAccessResponse {
+    /// Subject kind: `user` or `team`.
+    pub subject_kind: String,
+    /// Subject id.
+    pub subject_id: String,
+    /// Display name.
+    pub display_name: String,
+}
+
+/// One editor on a minion.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MinionEditorResponse {
+    /// Editor user id.
+    pub user: UserId,
+    /// Display name.
+    pub display_name: String,
+}
+
+/// Body for `POST /v1/minions`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CreateMinionRequest {
+    /// Name.
+    pub name: String,
+    /// Description.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Default model as `provider/model`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<String>,
+    /// Standing instructions.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
+    /// Whether only editors and owners may change it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub locked: Option<bool>,
+}
+
+/// Body for `PATCH /v1/minions/{id}`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
+pub struct UpdateMinionRequest {
+    /// New name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// New description.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// New default model, or `Some(None)` to clear it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<Option<String>>,
+    /// New instructions.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
+    /// New locked flag.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub locked: Option<bool>,
+}
+
+impl UpdateMinionRequest {
+    /// Whether no fields are set.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.name.is_none()
+            && self.description.is_none()
+            && self.default_model.is_none()
+            && self.instructions.is_none()
+            && self.locked.is_none()
+    }
 }
 
 /// One entry returned by a computer directory listing.
@@ -501,6 +625,11 @@ pub struct Client {
     http: reqwest::Client,
     base_url: String,
     api_key: String,
+}
+
+#[derive(Deserialize)]
+struct MinionsEnvelope {
+    minions: Vec<MinionResponse>,
 }
 
 impl Client {
@@ -1050,6 +1179,103 @@ impl Client {
             .send()
             .await?;
         Self::decode(response).await
+    }
+
+    /// Lists minions visible to the caller.
+    pub async fn list_minions(&self) -> Result<Vec<MinionResponse>, ClientError> {
+        let response = self.get("/v1/minions").send().await?;
+        let envelope: MinionsEnvelope = Self::decode(response).await?;
+        Ok(envelope.minions)
+    }
+
+    /// Fetches one minion.
+    pub async fn get_minion(&self, id: MinionId) -> Result<MinionResponse, ClientError> {
+        let response = self.get(&format!("/v1/minions/{id}")).send().await?;
+        Self::decode(response).await
+    }
+
+    /// Creates a minion.
+    pub async fn create_minion(
+        &self,
+        request: &CreateMinionRequest,
+    ) -> Result<MinionResponse, ClientError> {
+        let response = self.post("/v1/minions").json(request).send().await?;
+        Self::decode(response).await
+    }
+
+    /// Updates a minion.
+    pub async fn update_minion(
+        &self,
+        id: MinionId,
+        request: &UpdateMinionRequest,
+    ) -> Result<MinionResponse, ClientError> {
+        let response = self
+            .patch(&format!("/v1/minions/{id}"))
+            .json(request)
+            .send()
+            .await?;
+        Self::decode(response).await
+    }
+
+    /// Deletes a minion.
+    pub async fn delete_minion(&self, id: MinionId) -> Result<(), ClientError> {
+        let response = self.delete(&format!("/v1/minions/{id}")).send().await?;
+        check_status(response).await?;
+        Ok(())
+    }
+
+    /// Grants a user or team access to a minion.
+    pub async fn grant_minion_access(
+        &self,
+        id: MinionId,
+        kind: &str,
+        subject: &str,
+    ) -> Result<(), ClientError> {
+        let response = self
+            .put(&format!("/v1/minions/{id}/access/{kind}/{subject}"))
+            .send()
+            .await?;
+        check_status(response).await?;
+        Ok(())
+    }
+
+    /// Revokes a user or team's access to a minion.
+    pub async fn revoke_minion_access(
+        &self,
+        id: MinionId,
+        kind: &str,
+        subject: &str,
+    ) -> Result<(), ClientError> {
+        let response = self
+            .delete(&format!("/v1/minions/{id}/access/{kind}/{subject}"))
+            .send()
+            .await?;
+        check_status(response).await?;
+        Ok(())
+    }
+
+    /// Adds a minion editor.
+    pub async fn add_minion_editor(&self, id: MinionId, user: UserId) -> Result<(), ClientError> {
+        let response = self
+            .put(&format!("/v1/minions/{id}/editors/{user}"))
+            .send()
+            .await?;
+        check_status(response).await?;
+        Ok(())
+    }
+
+    /// Removes a minion editor.
+    pub async fn remove_minion_editor(
+        &self,
+        id: MinionId,
+        user: UserId,
+    ) -> Result<(), ClientError> {
+        let response = self
+            .delete(&format!("/v1/minions/{id}/editors/{user}"))
+            .send()
+            .await?;
+        check_status(response).await?;
+        Ok(())
     }
 
     /// Streams session events, reconnecting on drops until `session.ended`.

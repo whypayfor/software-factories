@@ -9,7 +9,8 @@ use sf_core::{authz::Principal, ids::OrgId};
 
 use super::{
     AppState, audit, auth::Auth, computers, error::ApiError, exec, files, inbox, invites, login,
-    members, models, projects, providers, secrets, service_accounts, sessions, setup, teams,
+    members, minions, models, projects, providers, secrets, service_accounts, sessions, setup,
+    teams,
 };
 
 /// Builds the API router.
@@ -71,6 +72,21 @@ pub(super) fn router(state: AppState) -> Router {
         .route(
             "/v1/service-accounts/{id}/api-keys/{key}",
             axum::routing::delete(service_accounts::revoke_key),
+        )
+        .route("/v1/minions", get(minions::list).post(minions::create))
+        .route(
+            "/v1/minions/{id}",
+            get(minions::get)
+                .patch(minions::update)
+                .delete(minions::delete),
+        )
+        .route(
+            "/v1/minions/{id}/access/{kind}/{subject}",
+            put(minions::grant_access).delete(minions::revoke_access),
+        )
+        .route(
+            "/v1/minions/{id}/editors/{user}",
+            put(minions::add_editor).delete(minions::remove_editor),
         )
         .route("/v1/projects", get(projects::list).post(projects::create))
         .route(

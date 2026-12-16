@@ -68,7 +68,8 @@ Creates a session, sends `<PROMPT>` and streams the result until the run ends.
 
 | Flag | Environment | Default | Description |
 |---|---|---|---|
-| `--model <MODEL>` | `SF_MODEL` | — | Model as `provider/model`. Required unless `SF_MODEL` is set. |
+| `--model <MODEL>` | `SF_MODEL` | minion default model | Model as `provider/model`. Required unless `SF_MODEL` is set or `--minion` names a minion with a default model. |
+| `--minion <ID>` | — | — | Run the session as this minion. The minion's default model is used when no model is named. |
 | `--title <TITLE>` | — | first 80 characters of the prompt, or `Untitled session` | Session title. |
 | `--detach` | — | off | Print the session id and exit without streaming. |
 | `--keep` | — | off | Keep the session open for more prompts after the run instead of ending it when idle. |
@@ -80,6 +81,7 @@ Exit codes: 0 when the run completes with `end_turn`; 2 for other stop reasons (
 
 | Command | Arguments and flags | Description |
 |---|---|---|
+| `sf sessions create` | `--model <MODEL>` (optional when `--minion` has a default), `--minion <ID>`, `--title <TITLE>`, `--prompt <TEXT>`, `--keep`, `--max-cost <USD>`, `--computer <ID>`, `--cwd <DIR>`, `--json` | Create a session without streaming it. |
 | `sf sessions list` | `--json` | List up to 100 sessions in the project, newest first. |
 | `sf sessions show <ID>` | `--json` | Show one session. |
 | `sf sessions logs <ID>` | `--follow` | Render stored events for a session; `--follow` keeps streaming new events after the stored ones. |
@@ -94,10 +96,24 @@ Exit codes: 0 when the run completes with `end_turn`; 2 for other stop reasons (
 |---|---|---|
 | `sf computers list` | `--json` | List up to 100 computers in the project, newest first. |
 | `sf computers show <ID>` | `--json` | Show one computer. |
-| `sf computers create` | `--vcpus <VCPUS>` (required), `--memory-mib <MEMORY_MIB>` (required), `--disk-gib <DISK_GIB>` (required), `--name <NAME>`, `--persistent` | Create a computer. Valid ranges: 1–64 vCPUs, 128–262144 MiB memory, 1–1024 GiB disk. Without `--persistent` the computer is ephemeral. |
+| `sf computers create` | `--vcpus <VCPUS>` (optional), `--memory-mib <MEMORY_MIB>` (optional), `--disk-gib <DISK_GIB>` (optional), `--name <NAME>`, `--persistent`, `--image <IMAGE>`, `--env <KEY=VALUE>`, `--ttl-secs <SECS>`, `--egress-default <allow|deny>`, `--allow-host <HOST>`, `--deny-host <HOST>`, `--minion <ID>` | Create a computer. Valid ranges: 1–64 vCPUs, 128–262144 MiB memory, 1–1024 GiB disk. Fields left out use the minion's computer defaults when `--minion` is given, otherwise the service defaults. Without `--persistent` the computer is ephemeral. |
 | `sf computers stop <ID>` | `--mode <MODE>` (default `shutdown`; values `pause`, `suspend`, `shutdown`, `kill`) | Stop a computer. |
 | `sf computers start <ID>` | — | Start a stopped or suspended computer. |
 | `sf computers rm <ID>` | — | Destroy a computer. |
+
+### `sf minions`
+
+Minions are non-human identities inside the organisation, each backed by a service account. `sf minions list` shows the minions the caller may use (or all minions for holders of `service_accounts.manage`).
+
+| Command | Arguments and flags | Description |
+|---|---|---|
+| `sf minions list` | `--json` | List visible minions. |
+| `sf minions show <ID>` | `--json` | Show one minion with its access list, editors and whether the caller may edit it. |
+| `sf minions create <NAME>` | `--description <TEXT>`, `--default-model <MODEL>`, `--instructions <TEXT>`, `--lock` | Create a minion and its backing service account. |
+| `sf minions update <ID>` | `--name <NAME>`, `--description <TEXT>`, `--default-model <MODEL>`, `--clear-default-model`, `--instructions <TEXT>`, `--lock`, `--unlock` | Update the named fields of a minion. |
+| `sf minions rm <ID>` | — | Delete a minion and its backing service account, revoking its keys. Refused while it has running sessions. |
+| `sf minions grant <ID>` | `--kind <user|team>`, `--subject <SUBJECT_ID>` | Grant a user or team access to a minion. |
+| `sf minions revoke <ID>` | `--kind <user|team>`, `--subject <SUBJECT_ID>` | Revoke a user or team's access to a minion. |
 
 ### `sf secrets`
 

@@ -50,6 +50,10 @@ pub struct NewSession {
     pub project_id: ProjectId,
     /// Who started the session.
     pub created_by: Principal,
+    /// The person who requested it when it runs as a minion.
+    pub requested_by: Option<UserId>,
+    /// Standing instructions stored for the session.
+    pub instructions: String,
     /// ACP agent to launch.
     pub agent: String,
     /// Model as `provider/model`.
@@ -58,6 +62,15 @@ pub struct NewSession {
     pub policy: Policy,
     /// Short human-readable title.
     pub title: String,
+}
+
+/// Extra session fields outside the core session model.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SessionExtras {
+    /// The person who requested the session when it runs as a minion.
+    pub requested_by: Option<UserId>,
+    /// Standing instructions stored for the session.
+    pub instructions: String,
 }
 
 /// A Postgres-backed repository for sessions, approvals and artifacts.
@@ -103,18 +116,19 @@ impl Sessions {
         let policy_value =
             serde_json::to_value(&new.policy).map_err(|err| StoreError::Backend(Box::new(err)))?;
         let (user_id, service_account_id) = principal_columns(new.created_by);
-        let detail = serde_json::json!({
-            "model": new.model,
-            "computer_id": null,
-            "spend_cap_micros": new.policy.max_session_cost_micros,
-            "existing_computer": existing_computer,
-        });
+        let detail = session_created_detail(
+            &new.model,
+            None,
+            &new.policy,
+            existing_computer,
+            new.requested_by,
+        );
         let mut tx = self.db.pool().begin().await.store()?;
         let row = sqlx::query(
             "INSERT INTO sessions
              (id, org_id, project_id, created_by_user_id, created_by_service_account_id,
-              agent, model, status, policy, title)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+              requested_by_user_id, instructions, agent, model, status, policy, title)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
              RETURNING created_at",
         )
         .bind(id.as_uuid())
@@ -122,6 +136,8 @@ impl Sessions {
         .bind(new.project_id.as_uuid())
         .bind(user_id)
         .bind(service_account_id)
+        .bind(new.requested_by.map(|id| id.as_uuid()))
+        .bind(&new.instructions)
         .bind(&new.agent)
         .bind(&new.model)
         .bind(session_status_as_str(SessionStatus::Starting))
@@ -194,12 +210,13 @@ impl Sessions {
         let policy_value =
             serde_json::to_value(&new.policy).map_err(|err| StoreError::Backend(Box::new(err)))?;
         let (user_id, service_account_id) = principal_columns(new.created_by);
-        let detail = serde_json::json!({
-            "model": new.model,
-            "computer_id": computer.to_string(),
-            "spend_cap_micros": new.policy.max_session_cost_micros,
-            "existing_computer": existing_computer,
-        });
+        let detail = session_created_detail(
+            &new.model,
+            Some(computer),
+            &new.policy,
+            existing_computer,
+            new.requested_by,
+        );
         let mut tx = self.db.pool().begin().await.store()?;
         let locked = sqlx::query("SELECT id FROM computers WHERE id = $1 FOR UPDATE")
             .bind(computer.as_uuid())
@@ -227,8 +244,9 @@ impl Sessions {
         let row = sqlx::query(
             "INSERT INTO sessions
              (id, org_id, project_id, computer_id, created_by_user_id,
-              created_by_service_account_id, agent, model, status, policy, title)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+              created_by_service_account_id, requested_by_user_id, instructions,
+              agent, model, status, policy, title)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
              RETURNING created_at",
         )
         .bind(id.as_uuid())
@@ -237,6 +255,8 @@ impl Sessions {
         .bind(computer.as_uuid())
         .bind(user_id)
         .bind(service_account_id)
+        .bind(new.requested_by.map(|id| id.as_uuid()))
+        .bind(&new.instructions)
         .bind(&new.agent)
         .bind(&new.model)
         .bind(session_status_as_str(SessionStatus::Starting))
@@ -290,6 +310,29 @@ impl Sessions {
         .await
         .store()?;
         row.as_ref().map(session_from_row).transpose()
+    }
+
+    /// Returns the extra fields stored for session `id`.
+    pub async fn extras(&self, id: SessionId) -> StoreResult<Option<SessionExtras>> {
+        let row = sqlx::query(
+            "SELECT requested_by_user_id, instructions
+             FROM sessions
+             WHERE id = $1",
+        )
+        .bind(id.as_uuid())
+        .fetch_optional(self.db.pool())
+        .await
+        .store()?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        Ok(Some(SessionExtras {
+            requested_by: row
+                .try_get::<Option<Uuid>, _>("requested_by_user_id")
+                .store()?
+                .map(UserId::from_uuid),
+            instructions: row.try_get("instructions").store()?,
+        }))
     }
 
     /// Lists up to `limit` sessions in `project`, newest first.
@@ -739,6 +782,25 @@ fn artifact_kind_from_str(kind: &str) -> StoreResult<ArtifactKind> {
     }
 }
 
+fn session_created_detail(
+    model: &str,
+    computer: Option<ComputerId>,
+    policy: &Policy,
+    existing_computer: bool,
+    requested_by: Option<UserId>,
+) -> serde_json::Value {
+    let mut detail = serde_json::json!({
+        "model": model,
+        "computer_id": computer.map(|id| id.to_string()),
+        "spend_cap_micros": policy.max_session_cost_micros,
+        "existing_computer": existing_computer,
+    });
+    if let Some(user) = requested_by {
+        detail["requested_by"] = serde_json::json!(user.to_string());
+    }
+    detail
+}
+
 fn session_from_row(row: &PgRow) -> StoreResult<Session> {
     let status_name: String = row.try_get("status").store()?;
     let status = session_status_from_str(&status_name)?;
@@ -837,6 +899,8 @@ mod tests {
             org_id: org,
             project_id: project,
             created_by: Principal::User(user),
+            requested_by: None,
+            instructions: String::new(),
             agent: "opencode".into(),
             model: "anthropic/claude".into(),
             policy: test_policy(),
@@ -871,6 +935,7 @@ mod tests {
                 name: None,
                 spec,
                 created_by: Principal::User(user),
+                requested_by: None,
             })
             .await
             .expect("creates computer")
@@ -939,6 +1004,8 @@ mod tests {
                 org_id: org,
                 project_id: project,
                 created_by: Principal::ServiceAccount(service_account),
+                requested_by: None,
+                instructions: String::new(),
                 agent: "opencode".into(),
                 model: "anthropic/claude".into(),
                 policy: Policy::default(),

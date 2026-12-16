@@ -2669,6 +2669,255 @@ mod tests {
                     ),
                 )
             }
+            AuditAction::MinionCreated => {
+                let (status, minion) = send_json(
+                    &env.env.state,
+                    "POST",
+                    "/v1/minions",
+                    Some(&env.env.owner_key),
+                    Some(&json!({"name": "audit-minion-create"})),
+                )
+                .await;
+                assert_eq!(status, StatusCode::CREATED, "response was {minion}");
+                let minion_id = minion["id"].as_str().expect("minion id").to_owned();
+                (
+                    db,
+                    expected(
+                        AuditActor::User(owner),
+                        minion_id,
+                        vec![
+                            "name",
+                            "description",
+                            "default_model",
+                            "computer",
+                            "locked",
+                            "service_account_id",
+                        ],
+                        Some("api_key"),
+                        Some(org),
+                    ),
+                )
+            }
+            AuditAction::MinionUpdated => {
+                let (status, minion) = send_json(
+                    &env.env.state,
+                    "POST",
+                    "/v1/minions",
+                    Some(&env.env.owner_key),
+                    Some(&json!({"name": "audit-minion-update"})),
+                )
+                .await;
+                assert_eq!(status, StatusCode::CREATED, "response was {minion}");
+                let minion_id = minion["id"].as_str().expect("minion id").to_owned();
+                let (status, updated) = send_json(
+                    &env.env.state,
+                    "PATCH",
+                    &format!("/v1/minions/{minion_id}"),
+                    Some(&env.env.owner_key),
+                    Some(&json!({"default_model": "test/model"})),
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK, "response was {updated}");
+                (
+                    db,
+                    expected(
+                        AuditActor::User(owner),
+                        minion_id,
+                        vec!["changed", "before", "after"],
+                        Some("api_key"),
+                        Some(org),
+                    ),
+                )
+            }
+            AuditAction::MinionDeleted => {
+                let (status, minion) = send_json(
+                    &env.env.state,
+                    "POST",
+                    "/v1/minions",
+                    Some(&env.env.owner_key),
+                    Some(&json!({"name": "audit-minion-delete"})),
+                )
+                .await;
+                assert_eq!(status, StatusCode::CREATED, "response was {minion}");
+                let minion_id = minion["id"].as_str().expect("minion id").to_owned();
+                let response = request(
+                    &env.env.state,
+                    "DELETE",
+                    &format!("/v1/minions/{minion_id}"),
+                    Some(&env.env.owner_key),
+                    None,
+                    &[],
+                )
+                .await;
+                assert_eq!(response.status(), StatusCode::NO_CONTENT);
+                (
+                    db,
+                    expected(
+                        AuditActor::User(owner),
+                        minion_id,
+                        vec![],
+                        Some("api_key"),
+                        Some(org),
+                    ),
+                )
+            }
+            AuditAction::MinionAccessGranted => {
+                let (status, minion) = send_json(
+                    &env.env.state,
+                    "POST",
+                    "/v1/minions",
+                    Some(&env.env.owner_key),
+                    Some(&json!({"name": "audit-minion-grant"})),
+                )
+                .await;
+                assert_eq!(status, StatusCode::CREATED, "response was {minion}");
+                let minion_id = minion["id"].as_str().expect("minion id").to_owned();
+                let response = request(
+                    &env.env.state,
+                    "PUT",
+                    &format!(
+                        "/v1/minions/{minion_id}/access/user/{}",
+                        env.env.member_user
+                    ),
+                    Some(&env.env.owner_key),
+                    None,
+                    &[],
+                )
+                .await;
+                assert_eq!(response.status(), StatusCode::NO_CONTENT);
+                (
+                    db,
+                    expected(
+                        AuditActor::User(owner),
+                        minion_id,
+                        vec!["subject_kind", "subject_id"],
+                        Some("api_key"),
+                        Some(org),
+                    ),
+                )
+            }
+            AuditAction::MinionAccessRevoked => {
+                let (status, minion) = send_json(
+                    &env.env.state,
+                    "POST",
+                    "/v1/minions",
+                    Some(&env.env.owner_key),
+                    Some(&json!({"name": "audit-minion-revoke"})),
+                )
+                .await;
+                assert_eq!(status, StatusCode::CREATED, "response was {minion}");
+                let minion_id = minion["id"].as_str().expect("minion id").to_owned();
+                let response = request(
+                    &env.env.state,
+                    "PUT",
+                    &format!(
+                        "/v1/minions/{minion_id}/access/user/{}",
+                        env.env.member_user
+                    ),
+                    Some(&env.env.owner_key),
+                    None,
+                    &[],
+                )
+                .await;
+                assert_eq!(response.status(), StatusCode::NO_CONTENT);
+                let response = request(
+                    &env.env.state,
+                    "DELETE",
+                    &format!(
+                        "/v1/minions/{minion_id}/access/user/{}",
+                        env.env.member_user
+                    ),
+                    Some(&env.env.owner_key),
+                    None,
+                    &[],
+                )
+                .await;
+                assert_eq!(response.status(), StatusCode::NO_CONTENT);
+                (
+                    db,
+                    expected(
+                        AuditActor::User(owner),
+                        minion_id,
+                        vec!["subject_kind", "subject_id"],
+                        Some("api_key"),
+                        Some(org),
+                    ),
+                )
+            }
+            AuditAction::MinionEditorAdded => {
+                let (status, minion) = send_json(
+                    &env.env.state,
+                    "POST",
+                    "/v1/minions",
+                    Some(&env.env.owner_key),
+                    Some(&json!({"name": "audit-minion-editor-add"})),
+                )
+                .await;
+                assert_eq!(status, StatusCode::CREATED, "response was {minion}");
+                let minion_id = minion["id"].as_str().expect("minion id").to_owned();
+                let response = request(
+                    &env.env.state,
+                    "PUT",
+                    &format!("/v1/minions/{minion_id}/editors/{}", env.env.member_user),
+                    Some(&env.env.owner_key),
+                    None,
+                    &[],
+                )
+                .await;
+                assert_eq!(response.status(), StatusCode::NO_CONTENT);
+                (
+                    db,
+                    expected(
+                        AuditActor::User(owner),
+                        minion_id,
+                        vec!["user"],
+                        Some("api_key"),
+                        Some(org),
+                    ),
+                )
+            }
+            AuditAction::MinionEditorRemoved => {
+                let (status, minion) = send_json(
+                    &env.env.state,
+                    "POST",
+                    "/v1/minions",
+                    Some(&env.env.owner_key),
+                    Some(&json!({"name": "audit-minion-editor-remove"})),
+                )
+                .await;
+                assert_eq!(status, StatusCode::CREATED, "response was {minion}");
+                let minion_id = minion["id"].as_str().expect("minion id").to_owned();
+                let response = request(
+                    &env.env.state,
+                    "PUT",
+                    &format!("/v1/minions/{minion_id}/editors/{}", env.env.member_user),
+                    Some(&env.env.owner_key),
+                    None,
+                    &[],
+                )
+                .await;
+                assert_eq!(response.status(), StatusCode::NO_CONTENT);
+                let response = request(
+                    &env.env.state,
+                    "DELETE",
+                    &format!("/v1/minions/{minion_id}/editors/{}", env.env.member_user),
+                    Some(&env.env.owner_key),
+                    None,
+                    &[],
+                )
+                .await;
+                assert_eq!(response.status(), StatusCode::NO_CONTENT);
+                (
+                    db,
+                    expected(
+                        AuditActor::User(owner),
+                        minion_id,
+                        vec!["user"],
+                        Some("api_key"),
+                        Some(org),
+                    ),
+                )
+            }
         }
     }
 

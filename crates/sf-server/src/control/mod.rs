@@ -113,6 +113,7 @@ pub(crate) mod test_support {
                 name: Some("dev".to_owned()),
                 spec,
                 created_by: Principal::User(user),
+                requested_by: None,
             })
             .await
             .expect("creates computer")
@@ -129,6 +130,8 @@ pub(crate) mod test_support {
                 org_id: org,
                 project_id: project,
                 created_by: Principal::User(user),
+                requested_by: None,
+                instructions: String::new(),
                 agent: "opencode".to_owned(),
                 model: "anthropic/claude".to_owned(),
                 policy: Policy::default(),

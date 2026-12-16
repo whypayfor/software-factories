@@ -18,6 +18,8 @@ pub mod inbox;
 pub mod job_queue;
 /// Postgres-backed login tokens and email/password sign-in.
 pub mod login_tokens;
+/// Postgres-backed minions and their access and editor lists.
+pub mod minions;
 /// Organisation management repository.
 pub mod org;
 /// Argon2id password hashing and verification.
@@ -51,6 +53,10 @@ pub use event_store::PgEventStore;
 pub use inbox::{InboxItem, InboxKind, InboxListing};
 pub use job_queue::PgJobQueue;
 pub use login_tokens::{LoginOutcome, LoginSession, LoginTokens};
+pub use minions::{
+    MinionAccessRecord, MinionComputer, MinionEditorRecord, MinionError, MinionId, MinionRecord,
+    MinionResources, MinionStore, MinionSubject, NewMinion, UpdateMinion,
+};
 pub use org::{
     AcceptedInvite, AccessSource, Actor, ApiKeyRecord, ArchiveResult, BindingScope, BindingSubject,
     CreatedApiKey, CreatedInvite, EffectiveAccess, InviteId, InviteRecord, MemberRecord, OrgError,
@@ -68,7 +74,7 @@ pub use secrets::{
     resolve_secret_materials, validate_secret, validate_secret_hosts, validate_secret_injection,
     validate_secret_name, validate_secret_value,
 };
-pub use sessions::{NewSession, Sessions};
+pub use sessions::{NewSession, SessionExtras, Sessions};
 pub use tenancy::{Bootstrap, Org, Project, SetPasswordError, Tenancy, User};
 pub use testing::{insert_test_node, insert_test_pool, insert_test_session, test_db};
 pub use usage_ledger::PgUsageLedger;

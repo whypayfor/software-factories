@@ -137,6 +137,20 @@ pub enum AuditAction {
     ProjectRenamed,
     /// A project was archived.
     ProjectArchived,
+    /// A minion was created.
+    MinionCreated,
+    /// A minion was updated.
+    MinionUpdated,
+    /// A minion was deleted.
+    MinionDeleted,
+    /// A minion access grant was added.
+    MinionAccessGranted,
+    /// A minion access grant was removed.
+    MinionAccessRevoked,
+    /// A minion editor was added.
+    MinionEditorAdded,
+    /// A minion editor was removed.
+    MinionEditorRemoved,
 }
 
 impl AuditAction {
@@ -203,6 +217,13 @@ impl AuditAction {
         Self::ProjectCreated,
         Self::ProjectRenamed,
         Self::ProjectArchived,
+        Self::MinionCreated,
+        Self::MinionUpdated,
+        Self::MinionDeleted,
+        Self::MinionAccessGranted,
+        Self::MinionAccessRevoked,
+        Self::MinionEditorAdded,
+        Self::MinionEditorRemoved,
     ];
 
     /// The stored `area.verb` string.
@@ -270,6 +291,13 @@ impl AuditAction {
             Self::ProjectCreated => "project.created",
             Self::ProjectRenamed => "project.renamed",
             Self::ProjectArchived => "project.archived",
+            Self::MinionCreated => "minion.created",
+            Self::MinionUpdated => "minion.updated",
+            Self::MinionDeleted => "minion.deleted",
+            Self::MinionAccessGranted => "minion.access_granted",
+            Self::MinionAccessRevoked => "minion.access_revoked",
+            Self::MinionEditorAdded => "minion.editor_added",
+            Self::MinionEditorRemoved => "minion.editor_removed",
         }
     }
 }

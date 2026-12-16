@@ -134,6 +134,17 @@ impl From<StoreError> for ApiError {
     }
 }
 
+impl From<sf_db::MinionError> for ApiError {
+    fn from(error: sf_db::MinionError) -> Self {
+        match error {
+            sf_db::MinionError::NotFound => Self::NotFound,
+            sf_db::MinionError::Conflict(message) => Self::Conflict(message),
+            sf_db::MinionError::BadRequest(message) => Self::BadRequest(message),
+            sf_db::MinionError::Store(error) => Self::from(error),
+        }
+    }
+}
+
 impl From<sf_db::OrgError> for ApiError {
     fn from(error: sf_db::OrgError) -> Self {
         match error {

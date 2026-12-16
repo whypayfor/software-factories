@@ -56,6 +56,8 @@ pub struct ComputerRow {
     pub state: ComputerState,
     /// Who created the computer.
     pub created_by: Principal,
+    /// The person who requested it when it runs as a minion.
+    pub requested_by: Option<UserId>,
     /// Creation time.
     pub created_at: OffsetDateTime,
     /// When the computer first reached `running`.
@@ -79,6 +81,8 @@ pub struct NewComputer {
     pub spec: ComputerSpec,
     /// Who created the computer.
     pub created_by: Principal,
+    /// The person who requested it when it runs as a minion.
+    pub requested_by: Option<UserId>,
 }
 
 /// A Postgres-backed repository for computers.
@@ -136,7 +140,7 @@ impl Computers {
     ) -> StoreResult<ComputerRow> {
         let id = ComputerId::new();
         let persistent = matches!(new.spec.retention, Retention::Persistent { .. });
-        let detail = computer_created_detail(&new.spec);
+        let detail = computer_created_detail(&new.spec, new.requested_by);
         let mut spec =
             serde_json::to_value(&new.spec).map_err(|err| StoreError::Backend(Box::new(err)))?;
         if session_owned && let Some(object) = spec.as_object_mut() {
@@ -147,11 +151,11 @@ impl Computers {
         let row = sqlx::query(
             "INSERT INTO computers
              (id, org_id, project_id, pool_id, name, spec, persistent, state,
-              created_by_user_id, created_by_service_account_id)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, 'pending', $8, $9)
+              created_by_user_id, created_by_service_account_id, requested_by_user_id)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, 'pending', $8, $9, $10)
              RETURNING id, org_id, project_id, pool_id, node_id, name, spec, persistent,
                        state, state_reason, created_by_user_id, created_by_service_account_id,
-                       created_at, started_at, destroyed_at",
+                       requested_by_user_id, created_at, started_at, destroyed_at",
         )
         .bind(id.as_uuid())
         .bind(new.org_id.as_uuid())
@@ -162,6 +166,7 @@ impl Computers {
         .bind(persistent)
         .bind(user_id)
         .bind(service_account_id)
+        .bind(new.requested_by.map(|id| id.as_uuid()))
         .fetch_one(&mut *tx)
         .await
         .store()?;
@@ -187,7 +192,7 @@ impl Computers {
         let row = sqlx::query(
             "SELECT id, org_id, project_id, pool_id, node_id, name, spec, persistent,
                     state, state_reason, created_by_user_id, created_by_service_account_id,
-                    created_at, started_at, destroyed_at
+                    requested_by_user_id, created_at, started_at, destroyed_at
              FROM computers
              WHERE id = $1",
         )
@@ -219,7 +224,7 @@ impl Computers {
         let rows = sqlx::query(
             "SELECT id, org_id, project_id, pool_id, node_id, name, spec, persistent,
                     state, state_reason, created_by_user_id, created_by_service_account_id,
-                    created_at, started_at, destroyed_at
+                    requested_by_user_id, created_at, started_at, destroyed_at
              FROM computers
              WHERE project_id = $1 AND state <> 'destroyed'
              ORDER BY created_at DESC, id DESC
@@ -238,7 +243,7 @@ impl Computers {
         let rows = sqlx::query(
             "SELECT id, org_id, project_id, pool_id, node_id, name, spec, persistent,
                     state, state_reason, created_by_user_id, created_by_service_account_id,
-                    created_at, started_at, destroyed_at
+                    requested_by_user_id, created_at, started_at, destroyed_at
              FROM computers
              WHERE state = 'pending'
              ORDER BY created_at ASC, id ASC
@@ -338,7 +343,7 @@ impl Computers {
         let rows = sqlx::query(
             "SELECT id, org_id, project_id, pool_id, node_id, name, spec, persistent,
                     state, state_reason, created_by_user_id, created_by_service_account_id,
-                    created_at, started_at, destroyed_at
+                    requested_by_user_id, created_at, started_at, destroyed_at
              FROM computers
              WHERE persistent = false AND state NOT IN ('destroyed', 'failed')
              ORDER BY created_at ASC, id ASC",
@@ -354,7 +359,7 @@ impl Computers {
         let rows = sqlx::query(
             "SELECT id, org_id, project_id, pool_id, node_id, name, spec, persistent,
                     state, state_reason, created_by_user_id, created_by_service_account_id,
-                    created_at, started_at, destroyed_at
+                    requested_by_user_id, created_at, started_at, destroyed_at
              FROM computers
              WHERE node_id = $1 AND state = 'running'
              ORDER BY created_at ASC, id ASC",
@@ -371,7 +376,7 @@ impl Computers {
         let rows = sqlx::query(
             "SELECT id, org_id, project_id, pool_id, node_id, name, spec, persistent,
                     state, state_reason, created_by_user_id, created_by_service_account_id,
-                    created_at, started_at, destroyed_at
+                    requested_by_user_id, created_at, started_at, destroyed_at
              FROM computers
              WHERE org_id = $1 AND state = 'running'
              ORDER BY created_at ASC, id ASC",
@@ -388,7 +393,7 @@ impl Computers {
         let rows = sqlx::query(
             "SELECT id, org_id, project_id, pool_id, node_id, name, spec, persistent,
                     state, state_reason, created_by_user_id, created_by_service_account_id,
-                    created_at, started_at, destroyed_at
+                    requested_by_user_id, created_at, started_at, destroyed_at
              FROM computers
              WHERE node_id = $1 AND state NOT IN ('destroyed', 'failed')
              ORDER BY created_at ASC, id ASC",
@@ -518,7 +523,7 @@ impl Computers {
     }
 }
 
-fn computer_created_detail(spec: &ComputerSpec) -> serde_json::Value {
+fn computer_created_detail(spec: &ComputerSpec, requested_by: Option<UserId>) -> serde_json::Value {
     let image = match &spec.boot {
         BootSource::Oci { reference, digest } => {
             if digest.is_empty() {
@@ -542,7 +547,7 @@ fn computer_created_detail(spec: &ComputerSpec) -> serde_json::Value {
         EgressDefault::Deny => "deny",
     };
     let env_names: Vec<&str> = spec.env.keys().map(String::as_str).collect();
-    serde_json::json!({
+    let mut detail = serde_json::json!({
         "image": image,
         "resources": {
             "vcpus": spec.resources.vcpus,
@@ -554,7 +559,11 @@ fn computer_created_detail(spec: &ComputerSpec) -> serde_json::Value {
         "allow_hosts_count": spec.egress.allow_hosts.len(),
         "deny_hosts_count": spec.egress.deny_hosts.len(),
         "env_names": env_names,
-    })
+    });
+    if let Some(user) = requested_by {
+        detail["requested_by"] = serde_json::json!(user.to_string());
+    }
+    detail
 }
 
 fn principal_columns(principal: Principal) -> (Option<Uuid>, Option<Uuid>) {
@@ -624,6 +633,10 @@ fn computer_from_row(row: &PgRow) -> StoreResult<ComputerRow> {
         persistent: row.try_get("persistent").store()?,
         state,
         created_by,
+        requested_by: row
+            .try_get::<Option<Uuid>, _>("requested_by_user_id")
+            .store()?
+            .map(UserId::from_uuid),
         created_at: row.try_get("created_at").store()?,
         started_at: row.try_get("started_at").store()?,
         destroyed_at: row.try_get("destroyed_at").store()?,
@@ -712,6 +725,7 @@ mod tests {
             name: Some("dev".into()),
             spec,
             created_by: Principal::User(user),
+            requested_by: None,
         }
     }
 
@@ -796,6 +810,7 @@ mod tests {
                 name: None,
                 spec: persistent_spec.clone(),
                 created_by: Principal::ServiceAccount(service_account),
+                requested_by: None,
             })
             .await
             .expect("creates persistent computer");
