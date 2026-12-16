@@ -84,6 +84,7 @@ pub(super) struct CreateSessionRequest {
     resources: Option<SessionResourcesRequest>,
     #[serde(default)]
     end_when_idle: bool,
+    max_cost_micros: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -331,6 +332,7 @@ pub(super) async fn create(
     let org = auth.0.org.ok_or(ApiError::NotFound)?;
     let policy = Policy {
         min_isolation: Some(state.default_min_isolation),
+        max_session_cost_micros: request.max_cost_micros,
         ..Policy::default()
     };
     let session = state
@@ -766,6 +768,30 @@ mod tests {
             session.policy.min_isolation,
             Some(env.state.default_min_isolation)
         );
+        assert_eq!(session.policy.max_session_cost_micros, None);
+
+        let (status, capped) = send_json(
+            &env.state,
+            "POST",
+            "/v1/projects/web/sessions",
+            Some(&env.owner_key),
+            Some(&json!({"model": "test/model", "max_cost_micros": 250_000})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "response was {capped}");
+        let capped_id: SessionId = capped["id"]
+            .as_str()
+            .expect("id is string")
+            .parse()
+            .expect("session id parses");
+        let capped_session = env
+            .state
+            .sessions
+            .get(capped_id)
+            .await
+            .expect("gets session")
+            .expect("session exists");
+        assert_eq!(capped_session.policy.max_session_cost_micros, Some(250_000));
         let computer = env
             .state
             .computers

@@ -53,6 +53,8 @@ pub struct RunOptions<'a> {
     pub detach: bool,
     /// Keep the session open for more prompts after the run.
     pub keep: bool,
+    /// Spend cap for the session, in micro-dollars.
+    pub max_cost_micros: Option<u64>,
     /// Initial prompt.
     pub prompt: &'a str,
     /// Whether to colour output.
@@ -107,6 +109,7 @@ pub async fn run(
                 prompt: Some(options.prompt.to_owned()),
                 title: options.title.map(str::to_owned),
                 end_when_idle: (!options.keep).then_some(true),
+                max_cost_micros: options.max_cost_micros,
             },
         )
         .await?;
@@ -879,6 +882,7 @@ mod tests {
                 title: Some("T"),
                 detach: false,
                 keep: false,
+                max_cost_micros: None,
                 prompt: "hi",
                 color: false,
                 verbose: false,
@@ -941,6 +945,7 @@ mod tests {
                 title: None,
                 detach: true,
                 keep: false,
+                max_cost_micros: None,
                 prompt: "p",
                 color: false,
                 verbose: false,
@@ -987,6 +992,7 @@ mod tests {
                 title: None,
                 detach: true,
                 keep: true,
+                max_cost_micros: None,
                 prompt: "p",
                 color: false,
                 verbose: false,
@@ -1066,6 +1072,7 @@ mod tests {
                 title: None,
                 detach: false,
                 keep: false,
+                max_cost_micros: None,
                 prompt: "p",
                 color: false,
                 verbose: false,
