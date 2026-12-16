@@ -2,7 +2,9 @@ import { FitAddon } from '@xterm/addon-fit'
 import { Terminal } from '@xterm/xterm'
 import '@xterm/xterm/css/xterm.css'
 import { useEffect, useRef, useState } from 'react'
+import { useAppearance } from '../appearance'
 import { useAuth } from '../auth'
+import { toneById, type Appearance } from '../lib/appearance'
 import {
   closeCodeMessage,
   encodeAuthMessage,
@@ -20,34 +22,66 @@ interface TerminalViewProps {
   computerId: string
   className?: string
   onUnavailable?: (message: string) => void
+  onReconnectChange?: (reconnect: (() => void) | null) => void
+}
+
+function resolveTerminalTheme(appearance: Appearance) {
+  const prefersDark =
+    typeof window !== 'undefined' &&
+    window.matchMedia('(prefers-color-scheme: dark)').matches
+  const dark =
+    appearance.mode === 'dark' ||
+    (appearance.mode === 'system' && prefersDark)
+  const tone = toneById(appearance.tone)
+  return terminalTheme(dark, tone.accent, tone.foreground)
 }
 
 export function TerminalView({
   computerId,
   className,
   onUnavailable,
+  onReconnectChange,
 }: TerminalViewProps) {
   const { apiKey, signOut } = useAuth()
+  const { appearance } = useAppearance()
   const containerRef = useRef<HTMLDivElement | null>(null)
+  const terminalRef = useRef<Terminal | null>(null)
   const reconnectRef = useRef<(() => void) | null>(null)
   const onUnavailableRef = useRef(onUnavailable)
+  const onReconnectChangeRef = useRef(onReconnectChange)
+  const appearanceRef = useRef(appearance)
   const [ended, setEnded] = useState(false)
 
   useEffect(() => {
     onUnavailableRef.current = onUnavailable
-  }, [onUnavailable])
+    onReconnectChangeRef.current = onReconnectChange
+  }, [onUnavailable, onReconnectChange])
+
+  useEffect(() => {
+    appearanceRef.current = appearance
+    const apply = () => {
+      if (terminalRef.current) {
+        terminalRef.current.options.theme = resolveTerminalTheme(appearance)
+      }
+    }
+    apply()
+    if (appearance.mode !== 'system') return
+    const media = window.matchMedia('(prefers-color-scheme: dark)')
+    media.addEventListener('change', apply)
+    return () => media.removeEventListener('change', apply)
+  }, [appearance])
 
   useEffect(() => {
     const container = containerRef.current
     if (!container || !apiKey || !computerId) return
 
-    const mediaQuery = window.matchMedia('(prefers-color-scheme: dark)')
     const terminal = new Terminal({
       cursorBlink: true,
       fontFamily:
         '"Geist Mono Variable", "Geist Mono", ui-monospace, SFMono-Regular, Menlo, monospace',
-      theme: terminalTheme(mediaQuery.matches),
+      theme: resolveTerminalTheme(appearanceRef.current),
     })
+    terminalRef.current = terminal
     const fitAddon = new FitAddon()
     terminal.loadAddon(fitAddon)
     terminal.open(container)
@@ -170,24 +204,21 @@ export function TerminalView({
     })
     resizeObserver.observe(container)
 
-    const applyTheme = () => {
-      terminal.options.theme = terminalTheme(mediaQuery.matches)
-    }
-    mediaQuery.addEventListener('change', applyTheme)
-
     reconnectRef.current = () => {
       if (disposed) return
       terminal.write('\r\n')
       connect()
       terminal.focus()
     }
+    onReconnectChangeRef.current?.(reconnectRef.current)
 
     connect()
 
     return () => {
       disposed = true
       reconnectRef.current = null
-      mediaQuery.removeEventListener('change', applyTheme)
+      onReconnectChangeRef.current?.(null)
+      terminalRef.current = null
       resizeObserver.disconnect()
       dataDisposable.dispose()
       resizeDisposable.dispose()
@@ -199,7 +230,7 @@ export function TerminalView({
   return (
     <div className={cn('relative h-full w-full min-h-0', className)}>
       <div ref={containerRef} className="h-full w-full overflow-hidden" />
-      {ended ? (
+      {ended && !onReconnectChange ? (
         <Button
           size="sm"
           variant="outline"

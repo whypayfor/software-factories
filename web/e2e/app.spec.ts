@@ -106,7 +106,7 @@ test.describe('web UI end to end', () => {
   async function apiSession(
     request: APIRequestContext,
     body: Record<string, unknown>,
-  ): Promise<{ id: string; status: string }> {
+  ): Promise<{ id: string; status: string; computer_id: string | null }> {
     const cfg = stack()
     const response = await request.post(
       `${cfg.baseURL}/v1/projects/default/sessions`,
@@ -116,7 +116,11 @@ test.describe('web UI end to end', () => {
       },
     )
     expect(response.status(), await response.text()).toBe(201)
-    return (await response.json()) as { id: string; status: string }
+    return (await response.json()) as {
+      id: string
+      status: string
+      computer_id: string | null
+    }
   }
 
   async function waitForRunCompleted(
@@ -726,26 +730,26 @@ test.describe('web UI end to end', () => {
       .click()
     await expect(page).toHaveURL(/\/p\/default\/computers$/)
 
-    const card = page
+    const row = page
       .getByRole('main')
-      .locator('div', { hasText: computer.id })
-      .filter({ has: page.getByRole('button', { name: 'Stop' }) })
-      .last()
-    await expect(card).toBeVisible()
-    await expect(card.getByText('running', { exact: true })).toBeVisible()
-    await expect(card.getByText('Persistent', { exact: true })).toBeVisible()
+      .getByRole('row')
+      .filter({ hasText: 'e2e-persistent-computer' })
+    await expect(row).toBeVisible()
+    await expect(row.getByText('running', { exact: true })).toBeVisible()
+    await expect(row.getByText('Persistent', { exact: true })).toBeVisible()
 
-    await card.getByRole('button', { name: 'Stop' }).click()
-    await expect(card.getByText('stopped', { exact: true })).toBeVisible({
+    await row.getByRole('button', { name: 'Stop' }).click()
+    await expect(row.getByText('stopped', { exact: true })).toBeVisible({
       timeout: 30_000,
     })
 
-    await card.getByRole('button', { name: 'Start' }).click()
-    await expect(card.getByText('running', { exact: true })).toBeVisible({
+    await row.getByRole('button', { name: 'Start' }).click()
+    await expect(row.getByText('running', { exact: true })).toBeVisible({
       timeout: 60_000,
     })
+    await waitForComputerRunning(request, computer.id)
 
-    await card.getByRole('link', { name: 'Terminal' }).click()
+    await row.getByRole('link', { name: 'Terminal' }).click()
     await expect(page).toHaveURL(
       new RegExp(`/p/default/computers/${computer.id}/terminal$`),
     )
@@ -757,6 +761,138 @@ test.describe('web UI end to end', () => {
     await page.keyboard.type('echo e2e-$((6*7))')
     await page.keyboard.press('Enter')
     await expect(rows).toContainText('e2e-42', { timeout: 30_000 })
+  })
+
+  test('create a computer from the form, use its terminal, stop, start and delete it', async ({
+    page,
+  }) => {
+    await signInWithApiKey(page)
+    await page
+      .getByRole('complementary', { name: 'Sidebar' })
+      .getByRole('link', { name: 'Computers' })
+      .click()
+    await expect(page).toHaveURL(/\/p\/default\/computers$/)
+
+    await page.getByRole('button', { name: 'New computer' }).click()
+    const name = `e2e-form-${Date.now()}`
+    await page.getByLabel('Name').fill(name)
+    await page.getByLabel('Lifetime (seconds)').fill('7200')
+    await page.getByRole('button', { name: 'Add variable' }).click()
+    await page.getByLabel('Environment variable 1 name').fill('E2E_GREETING')
+    await page.getByLabel('Environment variable 1 value').fill('e2e-env-42')
+    const createRequestPromise = page.waitForRequest(
+      (request) =>
+        request.method() === 'POST' &&
+        request.url().endsWith('/v1/projects/default/computers'),
+    )
+    await page.getByRole('button', { name: 'Create computer' }).click()
+    const createRequest = await createRequestPromise
+    const createBody = createRequest.postDataJSON() as {
+      ttl_secs?: number
+      persistent?: boolean
+      env?: Record<string, string>
+    }
+    expect(createBody.ttl_secs).toBe(7200)
+    expect(createBody.persistent).toBe(false)
+    expect(createBody.env).toEqual({ E2E_GREETING: 'e2e-env-42' })
+
+    const row = page
+      .getByRole('main')
+      .getByRole('row')
+      .filter({ hasText: name })
+    await expect(row).toBeVisible()
+    await expect(row.getByText('running', { exact: true })).toBeVisible({
+      timeout: 120_000,
+    })
+    await expect(row).toContainText(/[0-9]+h/)
+    await expect(row.getByText('Persistent', { exact: true })).toHaveCount(0)
+
+    await row.getByRole('link', { name: 'Terminal' }).click()
+    await expect(page).toHaveURL(
+      /\/p\/default\/computers\/.*\/terminal$/,
+    )
+    const terminalRows = page.locator('.xterm-rows')
+    await expect(terminalRows).toBeVisible()
+    await expect(terminalRows).toContainText(/[$#]/, { timeout: 30_000 })
+    await page.locator('.xterm-screen').click()
+    await page.keyboard.type('echo e2e-terminal-ok')
+    await page.keyboard.press('Enter')
+    await expect(terminalRows).toContainText('e2e-terminal-ok', {
+      timeout: 30_000,
+    })
+
+    await page
+      .getByRole('main')
+      .getByRole('link', { name: 'Computers' })
+      .click()
+    await expect(page).toHaveURL(/\/p\/default\/computers$/)
+    const backRow = page
+      .getByRole('main')
+      .getByRole('row')
+      .filter({ hasText: name })
+    await expect(backRow).toBeVisible()
+    await backRow.getByRole('button', { name: 'Stop' }).click()
+    await expect(backRow.getByText('stopped', { exact: true })).toBeVisible({
+      timeout: 30_000,
+    })
+    await backRow.getByRole('button', { name: 'Start' }).click()
+    await expect(backRow.getByText('running', { exact: true })).toBeVisible({
+      timeout: 60_000,
+    })
+
+    await backRow.getByRole('button', { name: 'Delete' }).click()
+    const dialog = page.getByRole('dialog')
+    await expect(dialog).toContainText(name)
+    await dialog.getByRole('button', { name: 'Delete' }).click()
+    await expect(
+      page.getByRole('main').getByRole('row').filter({ hasText: name }),
+    ).toHaveCount(0)
+  })
+
+  test('chats page lists costs and filters by status and title', async ({
+    page,
+    request,
+  }) => {
+    const cfg = stack()
+    await ensureProvider(request)
+    const prompt = `chats-page-${Date.now()} say hello`
+    const session = await apiSession(request, {
+      model: cfg.model,
+      prompt,
+    })
+    await waitForRunCompleted(request, session.id)
+
+    await signInWithApiKey(page)
+    await page
+      .getByRole('complementary', { name: 'Sidebar' })
+      .getByRole('link', { name: 'Chats', exact: true })
+      .click()
+    await expect(page).toHaveURL(/\/p\/default\/chats$/)
+    await expect(page.getByRole('heading', { name: 'Chats' })).toBeVisible()
+
+    const row = page.getByRole('main').locator('a', { hasText: prompt })
+    await expect(row).toBeVisible()
+    await expect(row).toContainText(cfg.model)
+    await expect(row).toContainText(/\$[0-9]+\.[0-9]{2}/)
+    await expect(row).not.toContainText('$0.00')
+
+    await page.getByLabel('Search by title').fill('no-such-chat-title')
+    await expect(row).toHaveCount(0)
+    await page.getByLabel('Search by title').fill(prompt)
+    await expect(row).toBeVisible()
+
+    await page.getByLabel('Status').selectOption('failed')
+    await expect(row).toHaveCount(0)
+    await page.getByLabel('Status').selectOption('all')
+    await expect(row).toBeVisible()
+
+    if (session.computer_id) {
+      const deleted = await request.delete(
+        `${cfg.baseURL}/v1/computers/${session.computer_id}`,
+        { headers: { Authorization: `Bearer ${cfg.apiKey}` } },
+      )
+      expect(deleted.status()).toBe(204)
+    }
   })
 
   test('sessions list and session page fit a 380 px viewport', async ({

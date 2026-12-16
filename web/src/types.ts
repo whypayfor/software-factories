@@ -90,6 +90,14 @@ export interface Resources {
   disk_gib: number
 }
 
+export type EgressDefault = 'allow' | 'deny'
+
+export interface EgressPolicy {
+  default: EgressDefault
+  allow_hosts: string[]
+  deny_hosts: string[]
+}
+
 export interface ComputerResponse {
   id: string
   project_id: string
@@ -98,9 +106,23 @@ export interface ComputerResponse {
   reason?: string
   persistent: boolean
   resources: Resources
+  image: string | null
+  image_digest: string | null
+  egress: EgressPolicy
+  ttl_secs: number | null
   node_id: string | null
   created_at: string
   started_at: string | null
+}
+
+export interface CreateComputerRequest {
+  name?: string
+  image?: string
+  resources?: Partial<Resources>
+  persistent?: boolean
+  ttl_secs?: number
+  env?: Record<string, string>
+  egress?: EgressPolicy
 }
 
 export type StopMode = 'pause' | 'suspend' | 'shutdown' | 'kill'
@@ -148,6 +170,11 @@ interface SessionEventBase {
   seq: number
   run_id: string | null
   ts: string
+}
+
+export interface SessionEventsResponse {
+  events: SessionEvent[]
+  last_seq: number
 }
 
 export type SessionEvent = SessionEventBase &

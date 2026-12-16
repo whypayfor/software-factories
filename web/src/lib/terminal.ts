@@ -80,21 +80,57 @@ export function parseServerMessage(raw: string): TerminalServerMessage | null {
   }
 }
 
-export function terminalTheme(dark: boolean): ITheme {
-  if (dark) {
-    return {
-      background: '#171717',
-      foreground: '#fafafa',
-      cursor: '#fafafa',
-      cursorAccent: '#171717',
-      selectionBackground: '#52525280',
-    }
-  }
+function withAlpha(hex: string, alpha: number): string {
+  const normalized = hex.replace('#', '')
+  if (!/^[0-9a-fA-F]{6}$/.test(normalized)) return hex
+  const value = Math.round(Math.max(0, Math.min(1, alpha)) * 255)
+  return `#${normalized}${value.toString(16).padStart(2, '0')}`
+}
+
+/** Builds an xterm theme from the active mode and accent tone. */
+export function terminalTheme(
+  dark: boolean,
+  accent: string,
+  accentForeground: string,
+): ITheme {
+  const palette = dark
+    ? {
+        background: '#0d0b0a',
+        foreground: '#f3efec',
+        muted: '#8a8380',
+        ok: '#6fab78',
+        bad: '#e5645f',
+        warn: '#e2a336',
+      }
+    : {
+        background: '#fdfcfb',
+        foreground: '#1d1a18',
+        muted: '#6b615c',
+        ok: '#3f7d4a',
+        bad: '#b3262b',
+        warn: '#9a6700',
+      }
   return {
-    background: '#ffffff',
-    foreground: '#171717',
-    cursor: '#171717',
-    cursorAccent: '#ffffff',
-    selectionBackground: '#d4d4d480',
+    background: palette.background,
+    foreground: palette.foreground,
+    cursor: accent,
+    cursorAccent: accentForeground,
+    selectionBackground: withAlpha(accent, 0.35),
+    black: palette.background,
+    red: palette.bad,
+    green: palette.ok,
+    yellow: palette.warn,
+    blue: accent,
+    magenta: accent,
+    cyan: palette.muted,
+    white: palette.foreground,
+    brightBlack: palette.muted,
+    brightRed: palette.bad,
+    brightGreen: palette.ok,
+    brightYellow: palette.warn,
+    brightBlue: accent,
+    brightMagenta: accent,
+    brightCyan: palette.muted,
+    brightWhite: palette.foreground,
   }
 }
