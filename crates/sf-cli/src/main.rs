@@ -1,6 +1,7 @@
 //! The `sf` command: API client.
 
 use std::{
+    collections::BTreeMap,
     env,
     io::{IsTerminal, Write},
 };
@@ -15,7 +16,7 @@ use sf_cli::{
     render,
 };
 use sf_core::{
-    compute::StopMode,
+    compute::{EgressDefault, EgressPolicy, StopMode},
     ids::{ApprovalId, ComputerId, SessionId},
 };
 
@@ -157,21 +158,8 @@ enum ComputersCommand {
     },
     /// Create a computer
     Create {
-        /// Number of virtual CPUs
-        #[arg(long)]
-        vcpus: Option<u16>,
-        /// Memory in MiB
-        #[arg(long)]
-        memory_mib: Option<u32>,
-        /// Disk in GiB
-        #[arg(long)]
-        disk_gib: Option<u32>,
-        /// Display name
-        #[arg(long)]
-        name: Option<String>,
-        /// Keep the computer until it is explicitly destroyed
-        #[arg(long)]
-        persistent: bool,
+        #[command(flatten)]
+        args: CreateComputerArgs,
     },
     /// Stop a computer
     Stop {
@@ -210,6 +198,58 @@ enum ComputersCommand {
         #[arg(last = true)]
         argv: Vec<String>,
     },
+}
+
+#[derive(Args)]
+struct CreateComputerArgs {
+    /// Number of virtual CPUs
+    #[arg(long)]
+    vcpus: Option<u16>,
+    /// Memory in MiB
+    #[arg(long)]
+    memory_mib: Option<u32>,
+    /// Disk in GiB
+    #[arg(long)]
+    disk_gib: Option<u32>,
+    /// Display name
+    #[arg(long)]
+    name: Option<String>,
+    /// Keep the computer until it is explicitly destroyed
+    #[arg(long)]
+    persistent: bool,
+    /// OCI image reference
+    #[arg(long)]
+    image: Option<String>,
+    /// Environment variable as KEY=VALUE; repeatable
+    #[arg(long = "env", value_name = "KEY=VALUE", value_parser = parse_env_pair)]
+    env: Vec<(String, String)>,
+    /// Lifetime in seconds for an ephemeral computer
+    #[arg(long)]
+    ttl_secs: Option<u64>,
+    /// Default outbound egress decision for hosts not listed
+    #[arg(long, value_enum)]
+    egress_default: Option<EgressDefaultArg>,
+    /// Hostname or *.wildcard to allow through egress; repeatable
+    #[arg(long = "allow-host")]
+    allow_hosts: Vec<String>,
+    /// Hostname or *.wildcard to deny through egress; repeatable
+    #[arg(long = "deny-host")]
+    deny_hosts: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum EgressDefaultArg {
+    Allow,
+    Deny,
+}
+
+impl From<EgressDefaultArg> for EgressDefault {
+    fn from(value: EgressDefaultArg) -> Self {
+        match value {
+            EgressDefaultArg::Allow => Self::Allow,
+            EgressDefaultArg::Deny => Self::Deny,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -374,28 +414,9 @@ async fn run() -> Result<i32, CommandError> {
                 commands::computers_show(&client, id, json, &mut stdout).await?;
                 Ok(0)
             }
-            ComputersCommand::Create {
-                vcpus,
-                memory_mib,
-                disk_gib,
-                name,
-                persistent,
-            } => {
+            ComputersCommand::Create { args } => {
                 let project = config::require_project(&config, &config_path)?;
-                let resources = if vcpus.is_some() || memory_mib.is_some() || disk_gib.is_some() {
-                    Some(CreateComputerResources {
-                        vcpus,
-                        memory_mib,
-                        disk_gib,
-                    })
-                } else {
-                    None
-                };
-                let request = CreateComputerRequest {
-                    name,
-                    resources,
-                    persistent: persistent.then_some(true),
-                };
+                let request = create_computer_request(args);
                 commands::computers_create(&client, project, &request, &mut stdout).await?;
                 Ok(0)
             }
@@ -439,6 +460,55 @@ async fn run() -> Result<i32, CommandError> {
             }
         },
     }
+}
+
+fn create_computer_request(args: CreateComputerArgs) -> CreateComputerRequest {
+    let resources = if args.vcpus.is_some() || args.memory_mib.is_some() || args.disk_gib.is_some()
+    {
+        Some(CreateComputerResources {
+            vcpus: args.vcpus,
+            memory_mib: args.memory_mib,
+            disk_gib: args.disk_gib,
+        })
+    } else {
+        None
+    };
+    let env: Option<BTreeMap<String, String>> = if args.env.is_empty() {
+        None
+    } else {
+        Some(args.env.into_iter().collect())
+    };
+    let egress = if args.egress_default.is_some()
+        || !args.allow_hosts.is_empty()
+        || !args.deny_hosts.is_empty()
+    {
+        Some(EgressPolicy {
+            default: args.egress_default.unwrap_or(EgressDefaultArg::Deny).into(),
+            allow_hosts: args.allow_hosts,
+            deny_hosts: args.deny_hosts,
+        })
+    } else {
+        None
+    };
+    CreateComputerRequest {
+        name: args.name,
+        resources,
+        persistent: args.persistent.then_some(true),
+        image: args.image,
+        egress,
+        env,
+        ttl_secs: args.ttl_secs,
+    }
+}
+
+fn parse_env_pair(value: &str) -> Result<(String, String), String> {
+    let Some((key, val)) = value.split_once('=') else {
+        return Err("expected KEY=VALUE".to_owned());
+    };
+    if key.is_empty() {
+        return Err("environment variable name must not be empty".to_owned());
+    }
+    Ok((key.to_owned(), val.to_owned()))
 }
 
 /// Parses a dollar amount such as `0.25` into micro-dollars.
@@ -499,22 +569,100 @@ mod cli_tests {
         let cli = Cli::try_parse_from(["sf", "computers", "create"]).expect("parses");
         match cli.command {
             Command::Computers {
-                command:
-                    ComputersCommand::Create {
-                        vcpus,
-                        memory_mib,
-                        disk_gib,
-                        name,
-                        persistent,
-                    },
+                command: ComputersCommand::Create { args },
             } => {
-                assert_eq!(vcpus, None);
-                assert_eq!(memory_mib, None);
-                assert_eq!(disk_gib, None);
-                assert_eq!(name, None);
-                assert!(!persistent);
+                assert_eq!(args.vcpus, None);
+                assert_eq!(args.memory_mib, None);
+                assert_eq!(args.disk_gib, None);
+                assert_eq!(args.name, None);
+                assert!(!args.persistent);
+                assert_eq!(args.image, None);
+                assert!(args.env.is_empty());
+                assert_eq!(args.ttl_secs, None);
+                assert!(args.egress_default.is_none());
+                assert!(args.allow_hosts.is_empty());
+                assert!(args.deny_hosts.is_empty());
+                assert_eq!(
+                    serde_json::to_value(create_computer_request(args)).expect("serializes"),
+                    serde_json::json!({})
+                );
             }
             _ => panic!("expected computers create"),
         }
+    }
+
+    #[test]
+    fn computers_create_flags_build_expected_request_body() {
+        let cli = Cli::try_parse_from([
+            "sf",
+            "computers",
+            "create",
+            "--image",
+            "ghcr.io/acme/dev:1",
+            "--env",
+            "FOO=bar",
+            "--env",
+            "WITH_EQUALS=a=b",
+            "--ttl-secs",
+            "7200",
+            "--egress-default",
+            "allow",
+            "--allow-host",
+            "example.com",
+            "--allow-host",
+            "*.github.com",
+            "--deny-host",
+            "evil.example",
+        ])
+        .expect("parses");
+        match cli.command {
+            Command::Computers {
+                command: ComputersCommand::Create { args },
+            } => {
+                assert_eq!(
+                    serde_json::to_value(create_computer_request(args)).expect("serializes"),
+                    serde_json::json!({
+                        "image": "ghcr.io/acme/dev:1",
+                        "env": {"FOO": "bar", "WITH_EQUALS": "a=b"},
+                        "ttl_secs": 7200,
+                        "egress": {
+                            "default": "allow",
+                            "allow_hosts": ["example.com", "*.github.com"],
+                            "deny_hosts": ["evil.example"],
+                        },
+                    })
+                );
+            }
+            _ => panic!("expected computers create"),
+        }
+    }
+
+    #[test]
+    fn computers_create_egress_hosts_without_default_deny() {
+        let cli = Cli::try_parse_from(["sf", "computers", "create", "--allow-host", "example.com"])
+            .expect("parses");
+        match cli.command {
+            Command::Computers {
+                command: ComputersCommand::Create { args },
+            } => {
+                assert_eq!(
+                    serde_json::to_value(create_computer_request(args)).expect("serializes"),
+                    serde_json::json!({
+                        "egress": {
+                            "default": "deny",
+                            "allow_hosts": ["example.com"],
+                            "deny_hosts": [],
+                        },
+                    })
+                );
+            }
+            _ => panic!("expected computers create"),
+        }
+    }
+
+    #[test]
+    fn computers_create_rejects_env_without_equals() {
+        assert!(Cli::try_parse_from(["sf", "computers", "create", "--env", "NOEQUALS"]).is_err());
+        assert!(Cli::try_parse_from(["sf", "computers", "create", "--env", "=value"]).is_err());
     }
 }

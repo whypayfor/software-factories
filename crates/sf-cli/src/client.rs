@@ -1,6 +1,10 @@
 //! HTTP API client and Server-Sent Events stream parsing.
 
-use std::{collections::VecDeque, pin::Pin, time::Duration};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    pin::Pin,
+    time::Duration,
+};
 
 use bytes::Bytes;
 use futures::{Stream, StreamExt};
@@ -8,7 +12,7 @@ use reqwest::Response;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sf_core::{
     authz::Principal,
-    compute::{Resources, StopMode},
+    compute::{EgressPolicy, Resources, StopMode},
     ids::{ApprovalId, ComputerId, NodeId, OrgId, ProjectId, RunId, SessionId},
     session::{EventBody, SessionEvent, SessionStatus},
 };
@@ -106,6 +110,15 @@ pub struct ComputerResponse {
     pub persistent: bool,
     /// CPU, memory and disk.
     pub resources: Resources,
+    /// OCI image reference, or `None` when booting from a snapshot.
+    pub image: Option<String>,
+    /// Resolved image digest, when known.
+    pub image_digest: Option<String>,
+    /// Outbound network rules.
+    #[serde(default)]
+    pub egress: EgressPolicy,
+    /// Lifetime in seconds for an ephemeral computer.
+    pub ttl_secs: Option<u64>,
     /// Assigned node, once scheduled.
     pub node_id: Option<NodeId>,
     /// Creation time.
@@ -128,6 +141,18 @@ pub struct CreateComputerRequest {
     /// Whether the computer is persistent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub persistent: Option<bool>,
+    /// OCI image reference.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
+    /// Outbound network rules.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub egress: Option<EgressPolicy>,
+    /// Environment variables visible to processes in the guest.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub env: Option<BTreeMap<String, String>>,
+    /// Lifetime in seconds for an ephemeral computer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ttl_secs: Option<u64>,
 }
 
 /// Resource overrides for a new computer.
