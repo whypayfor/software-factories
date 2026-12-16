@@ -826,6 +826,7 @@ fn actor_string(actor: AuditActor) -> String {
         AuditActor::ServiceAccount(id) => id.to_string(),
         AuditActor::System => "system".to_owned(),
         AuditActor::Cli => "cli".to_owned(),
+        AuditActor::Agent(id) => id.to_string(),
     }
 }
 
