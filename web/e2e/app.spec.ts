@@ -368,7 +368,7 @@ test.describe('web UI end to end', () => {
     const cfg = stack()
     await signInWithApiKey(page)
     const prompt = 'run-shell: echo e2e-terminal-42'
-    await createSessionFromList(page, prompt)
+    await createSessionFromComposer(page, prompt)
     await expect(
       page.getByText('The shell command finished.', { exact: true }),
     ).toBeVisible()
@@ -405,8 +405,9 @@ test.describe('web UI end to end', () => {
   })
 
   test('cancel stops an active run', async ({ page, request }) => {
+    await ensureProvider(request)
     await signInWithApiKey(page)
-    await createSessionFromList(page, 'slow-response please keep streaming')
+    await createSessionFromComposer(page, 'slow-response please keep streaming')
     const sessionId = /\/sessions\/([^/]+)$/.exec(page.url())?.[1]
 
     await expect(
