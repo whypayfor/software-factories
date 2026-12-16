@@ -80,6 +80,9 @@ struct RunArgs {
     /// Keep the session open for more prompts after the run
     #[arg(long)]
     keep: bool,
+    /// Stop the session once its model spend reaches this many US dollars
+    #[arg(long, value_name = "USD", value_parser = parse_usd_micros)]
+    max_cost: Option<u64>,
     /// Prompt to send
     prompt: String,
 }
@@ -292,6 +295,7 @@ async fn run() -> Result<i32, CommandError> {
                     title: args.title.as_deref(),
                     detach: args.detach,
                     keep: args.keep,
+                    max_cost_micros: args.max_cost,
                     prompt: &args.prompt,
                     color,
                     verbose: cli.verbose,
@@ -384,5 +388,54 @@ async fn run() -> Result<i32, CommandError> {
                 Ok(0)
             }
         },
+    }
+}
+
+/// Parses a dollar amount such as `0.25` into micro-dollars.
+fn parse_usd_micros(value: &str) -> Result<u64, String> {
+    let (whole, fraction) = value.split_once('.').unwrap_or((value, ""));
+    let digits = |part: &str| part.chars().all(|c| c.is_ascii_digit());
+    if (whole.is_empty() && fraction.is_empty())
+        || !digits(whole)
+        || !digits(fraction)
+        || fraction.len() > 6
+    {
+        return Err(
+            "expected a dollar amount such as 0.25, with at most six decimal places".to_owned(),
+        );
+    }
+    let whole: u64 = if whole.is_empty() {
+        0
+    } else {
+        whole
+            .parse()
+            .map_err(|_| "amount is too large".to_owned())?
+    };
+    let fraction: u64 = format!("{fraction:0<6}")
+        .parse()
+        .map_err(|_| "invalid amount".to_owned())?;
+    whole
+        .checked_mul(1_000_000)
+        .and_then(|micros| micros.checked_add(fraction))
+        .ok_or_else(|| "amount is too large".to_owned())
+}
+
+#[cfg(test)]
+mod usd_tests {
+    use super::parse_usd_micros;
+
+    #[test]
+    fn parses_dollar_amounts_into_micro_dollars() {
+        assert_eq!(parse_usd_micros("0.25"), Ok(250_000));
+        assert_eq!(parse_usd_micros("3"), Ok(3_000_000));
+        assert_eq!(parse_usd_micros(".000001"), Ok(1));
+        assert_eq!(parse_usd_micros("1.5"), Ok(1_500_000));
+    }
+
+    #[test]
+    fn rejects_malformed_or_too_precise_amounts() {
+        for bad in ["", ".", "-1", "1.0000001", "abc", "1e3"] {
+            assert!(parse_usd_micros(bad).is_err(), "{bad}");
+        }
     }
 }
