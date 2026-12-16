@@ -36,8 +36,14 @@ use sf_node::{
     egress::{EgressTarget, run_egress},
     link::{LinkConfig, LinkError, run},
 };
-use sf_proto::node::{
-    Capacity, Command, CommandOutcome, ComputerReport, ControlMessage, NodeMessage, TunnelTarget,
+use sf_proto::{
+    PROTOCOL_VERSION,
+    codec::{Incoming, NodeSide},
+    guest::{GuestRequest, GuestResponse},
+    node::{
+        Capacity, Command, CommandOutcome, ComputerReport, ControlMessage, NodeMessage,
+        TunnelTarget,
+    },
 };
 use sf_server::nodes::{
     HubConfig, MemoryNodeRegistry, NodeEvents, NodeHub, NodeRecord, NodeRegistry, router,
@@ -548,12 +554,18 @@ async fn start_raw_control() -> (TestServer, RawControl) {
 }
 
 async fn raw_create_running(control: &mut RawControl, command_id: u64, computer_id: ComputerId) {
+    raw_create_running_with_spec(control, command_id, computer_id, spec()).await;
+}
+
+async fn raw_create_running_with_spec(
+    control: &mut RawControl,
+    command_id: u64,
+    computer_id: ComputerId,
+    spec: ComputerSpec,
+) {
     control.send(ControlMessage::Command {
         command_id,
-        command: Command::CreateComputer {
-            computer_id,
-            spec: spec(),
-        },
+        command: Command::CreateComputer { computer_id, spec },
     });
     let mut got_result = false;
     let mut got_running = false;
@@ -906,6 +918,119 @@ async fn open_tunnel_after_kill_returns_error() {
         }
 
         raw_destroy(&mut control, 3, computer_id).await;
+        node.stop().await.expect("node stops");
+        drop(state);
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test]
+async fn computer_environment_applies_to_exec_and_terminal_tunnels() {
+    let Some(harness) = firecracker_harness() else {
+        return;
+    };
+    let FcHarness { state, config } = harness;
+    tokio::time::timeout(TEST_TIMEOUT, async move {
+        let identity_path = state.path.join("identity.json");
+        let backend =
+            Arc::new(FirecrackerBackend::new(config).expect("create firecracker backend"));
+        let (server, mut control) = start_raw_control().await;
+        let node = spawn_node(server.url.clone(), identity_path, backend.clone());
+        assert!(matches!(
+            control.next_message().await,
+            NodeMessage::Hello { .. }
+        ));
+        let computer_id = ComputerId::new();
+        let mut request = spec();
+        request.env = BTreeMap::from([
+            ("GREETING".to_owned(), "hola".to_owned()),
+            ("PATH_EXTRA".to_owned(), "x".to_owned()),
+            (
+                "HTTP_PROXY".to_owned(),
+                "http://computer-proxy:1".to_owned(),
+            ),
+        ]);
+        raw_create_running_with_spec(&mut control, 1, computer_id, request).await;
+
+        let (output, code) = raw_exec(
+            &mut control,
+            10,
+            computer_id,
+            &[
+                "sh",
+                "-c",
+                "printf '%s|%s|%s' \"$GREETING\" \"$PATH_EXTRA\" \"$HTTP_PROXY\"",
+            ],
+        )
+        .await;
+        assert_eq!(code, 0, "exec failed: {}", String::from_utf8_lossy(&output));
+        assert_eq!(
+            String::from_utf8(output).expect("exec output is utf-8"),
+            "hola|x|http://127.0.0.1:3128"
+        );
+
+        control.send(ControlMessage::OpenTunnel {
+            tunnel_id: 11,
+            computer_id,
+            target: TunnelTarget::Terminal {
+                argv: vec!["sh".into()],
+                cols: 80,
+                rows: 24,
+            },
+        });
+        control.send_binary(11, b"echo $GREETING\n");
+        let mut terminal_output = Vec::new();
+        while !terminal_output.windows(4).any(|window| window == b"hola") {
+            let (id, payload) = control.next_binary().await;
+            assert_eq!(id, 11);
+            terminal_output.extend_from_slice(&payload);
+        }
+        control.send(ControlMessage::CloseTunnel { tunnel_id: 11 });
+
+        let stream = backend
+            .connect_guest(computer_id)
+            .await
+            .expect("connect guest directly");
+        let mut link = NodeSide::new(stream);
+        link.send(&GuestRequest::Hello {
+            protocol_version: PROTOCOL_VERSION,
+        })
+        .await
+        .expect("send hello");
+        assert!(matches!(
+            link.recv().await.expect("recv hello"),
+            Some(Incoming::Message(GuestResponse::Hello { .. }))
+        ));
+        link.send(&GuestRequest::Exec {
+            stream_id: 2,
+            argv: vec!["sh".into(), "-c".into(), "printf '%s' \"$GREETING\"".into()],
+            env: BTreeMap::from([("GREETING".to_owned(), "adios".to_owned())]),
+            cwd: None,
+            pty: None,
+        })
+        .await
+        .expect("send request exec");
+        let mut request_output = Vec::new();
+        loop {
+            match link.recv().await.expect("recv request exec") {
+                Some(Incoming::Data { stream_id: 2, data }) if !data.is_empty() => {
+                    request_output.extend_from_slice(&data)
+                }
+                Some(Incoming::Message(GuestResponse::Exited { stream_id: 2, code })) => {
+                    assert_eq!(code, 0);
+                    break;
+                }
+                Some(Incoming::Message(GuestResponse::StreamError { stream_id, message })) => {
+                    panic!("stream {stream_id} failed: {message}")
+                }
+                Some(_) => {}
+                None => panic!("guest connection closed before request exec exited"),
+            }
+        }
+        assert_eq!(request_output, b"adios");
+
+        raw_destroy(&mut control, 2, computer_id).await;
         node.stop().await.expect("node stops");
         drop(state);
     })
