@@ -10,3 +10,12 @@ web/test-results
 web/playwright-report
 .env
 .env.*
+bench/.venv
+bench/jobs
+bench/datasets
+bench/tasks
+bench/.cache
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+*.egg-info/

@@ -1,0 +1,5 @@
+terminal-bench/music-harmony
+terminal-bench/foodstuff-beta-activity
+terminal-bench/cargo-flight-dispatch
+terminal-bench/production-planning
+terminal-bench/photonic-waveguide-routing

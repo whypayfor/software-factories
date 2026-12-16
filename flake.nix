@@ -19,6 +19,8 @@
             nodejs_22
             pnpm
             playwright-driver.browsers
+            python313
+            uv
           ];
           SF_TEST_DATABASE_URL = "postgres:///sf_test?host=/tmp/sf-pg";
           SF_STATIC_GLIBC = "${pkgs.glibc.static}";
