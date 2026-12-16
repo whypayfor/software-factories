@@ -14,9 +14,14 @@ use sf_core::{
     session::{EventBody, NewSessionEvent, Session, SessionStatus},
     store::{BusMessage, EventBus, EventStore, Job, JobQueue, StoreError, StoreResult},
 };
-use sf_db::{Computers, NewComputer, NewSession, Sessions};
+use sf_db::{
+    Computers, NewComputer, NewSession, ProviderKind as DbProviderKind, Providers, Sessions,
+};
 use sf_gateway::token::TokenSigner;
-use sf_proto::node::{Command, CommandOutcome};
+use sf_proto::{
+    GatewayApi,
+    node::{Command, CommandOutcome},
+};
 use time::OffsetDateTime;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
@@ -118,6 +123,7 @@ struct SessionPromptPayload {
 pub struct SessionOrchestrator {
     sessions: Arc<Sessions>,
     computers: Arc<Computers>,
+    providers: Providers,
     registry: Arc<PgNodeRegistry>,
     hub: NodeHub,
     jobs: Arc<dyn JobQueue>,
@@ -133,6 +139,7 @@ impl SessionOrchestrator {
     pub fn new(
         sessions: Sessions,
         computers: Computers,
+        providers: Providers,
         registry: Arc<PgNodeRegistry>,
         hub: NodeHub,
         jobs: Arc<dyn JobQueue>,
@@ -144,6 +151,7 @@ impl SessionOrchestrator {
         Self {
             sessions: Arc::new(sessions),
             computers: Arc::new(computers),
+            providers,
             registry,
             hub,
             jobs,
@@ -419,6 +427,24 @@ impl SessionOrchestrator {
         Ok(computer.node_id)
     }
 
+    async fn gateway_api_for(&self, session: &Session) -> StoreResult<GatewayApi> {
+        let Some((provider_name, _)) = session.model.split_once('/') else {
+            return Ok(GatewayApi::default());
+        };
+        let kind = self
+            .providers
+            .resolve(session.org_id, provider_name)
+            .await?
+            .map(|provider| provider.kind);
+        Ok(match kind {
+            Some(DbProviderKind::Anthropic) => GatewayApi::AnthropicMessages,
+            Some(
+                DbProviderKind::OpenAi | DbProviderKind::OpenAiCompatible | DbProviderKind::Bedrock,
+            )
+            | None => GatewayApi::OpenAiChat,
+        })
+    }
+
     async fn end_session_failed(&self, session: SessionId, reason: &str) -> StoreResult<()> {
         let event = NewSessionEvent {
             run_id: None,
@@ -495,6 +521,7 @@ impl SessionOrchestrator {
                 .retry_or_fail_start(&job, &session, "computer has no node")
                 .await;
         };
+        let gateway_api = self.gateway_api_for(&session).await?;
         let token = self.signer.mint(
             session.id,
             OffsetDateTime::now_utc() + self.config.token_ttl,
@@ -506,7 +533,7 @@ impl SessionOrchestrator {
             model: session.model.clone(),
             gateway_url: self.config.gateway_url.clone(),
             gateway_token: token,
-            gateway_api: sf_proto::GatewayApi::default(),
+            gateway_api,
             cwd: self.config.workspace_dir.clone(),
         };
         match self.hub.send_command(node_id, command, START_TIMEOUT).await {
@@ -714,12 +741,13 @@ mod tests {
         store::{EventBus, EventStore, JobQueue},
     };
     use sf_db::{
-        Computers, Db, PgEventStore, PgJobQueue, Sessions, Tenancy, insert_test_pool, test_db,
+        Computers, Db, PgEventStore, PgJobQueue, ProviderKind as DbProviderKind, Providers,
+        SecretKey, Sessions, Tenancy, insert_test_pool, test_db,
     };
     use sf_gateway::token::TokenSigner;
     use sf_guest::SessionHost;
     use sf_proto::{
-        PROTOCOL_VERSION,
+        GatewayApi, PROTOCOL_VERSION,
         codec::{GuestSide, Incoming},
         guest::{GuestRequest, GuestResponse},
     };
@@ -744,6 +772,8 @@ mod tests {
     const WAIT_TIMEOUT: Duration = Duration::from_secs(20);
     const GATEWAY_URL: &str = "http://gateway.test";
     const SECRET: &[u8] = b"0123456789abcdef0123456789abcdef";
+    const PROVIDER_KEY_HEX: &str =
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
     struct Server {
         task: JoinHandle<()>,
@@ -759,6 +789,7 @@ mod tests {
         db: Db,
         sessions: Sessions,
         computers: Computers,
+        providers: Providers,
         registry: Arc<dyn NodeRegistry>,
         hub: NodeHub,
         scheduler: Scheduler,
@@ -822,10 +853,15 @@ mod tests {
                 let _ = serve(listener, app).await;
             });
             let signer = Arc::new(TokenSigner::new(SECRET).expect("valid secret"));
+            let providers = Providers::new(
+                db.clone(),
+                SecretKey::from_hex(PROVIDER_KEY_HEX).expect("valid provider key"),
+            );
             let jobs_dyn: Arc<dyn JobQueue> = jobs.clone();
             let orchestrator = SessionOrchestrator::new(
                 Sessions::new(db.clone()),
                 Computers::new(db.clone()),
+                providers.clone(),
                 Arc::clone(&pg_registry),
                 hub.clone(),
                 jobs_dyn,
@@ -845,6 +881,7 @@ mod tests {
                 db,
                 sessions,
                 computers,
+                providers,
                 registry,
                 hub,
                 scheduler,
@@ -1020,6 +1057,36 @@ mod tests {
         Policy {
             min_isolation: Some(IsolationLevel::Container),
             ..Policy::default()
+        }
+    }
+
+    async fn capture_session_start(
+        env: &TestEnv,
+        requests: &mut mpsc::UnboundedReceiver<GuestRequest>,
+        session_id: SessionId,
+    ) -> GuestRequest {
+        let deadline = tokio::time::Instant::now() + WAIT_TIMEOUT;
+        loop {
+            env.scheduler.run_once().await.expect("scheduler runs");
+            env.orchestrator
+                .run_once()
+                .await
+                .expect("orchestrator runs");
+            while let Ok(request) = requests.try_recv() {
+                if let GuestRequest::SessionStart {
+                    session_id: started,
+                    ..
+                } = &request
+                    && *started == session_id
+                {
+                    return request;
+                }
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "session start was not captured"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
 
@@ -1548,37 +1615,24 @@ mod tests {
             .await
             .expect("creates session");
 
-        let deadline = tokio::time::Instant::now() + WAIT_TIMEOUT;
-        let captured = loop {
-            env.scheduler.run_once().await.expect("scheduler runs");
-            env.orchestrator
-                .run_once()
-                .await
-                .expect("orchestrator runs");
-            if let Ok(GuestRequest::SessionStart {
-                session_id,
-                agent,
-                model,
-                gateway_url,
-                gateway_token,
-                gateway_api: _,
-                cwd,
-            }) = requests.try_recv()
-            {
-                break (session_id, agent, model, gateway_url, gateway_token, cwd);
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "session start was not captured"
-            );
-            tokio::time::sleep(Duration::from_millis(20)).await;
+        let start = capture_session_start(&env, &mut requests, session.id).await;
+        let GuestRequest::SessionStart {
+            session_id,
+            agent,
+            model,
+            gateway_url,
+            gateway_token: token,
+            gateway_api,
+            cwd,
+        } = start
+        else {
+            panic!("expected a session start request");
         };
-
-        let (session_id, agent, model, gateway_url, token, cwd) = captured;
         assert_eq!(session_id, session.id);
         assert_eq!(agent, "opencode");
         assert_eq!(model, "test/model");
         assert_eq!(gateway_url, GATEWAY_URL);
+        assert_eq!(gateway_api, GatewayApi::OpenAiChat);
         assert_eq!(cwd, std::env::temp_dir().to_string_lossy());
         assert_eq!(
             env.signer
@@ -1586,6 +1640,75 @@ mod tests {
                 .expect("token verifies"),
             session.id
         );
+
+        node.stop().await.expect("node stops");
+    }
+
+    #[tokio::test]
+    async fn start_session_sends_gateway_api_matching_provider_kind() {
+        let Some(db) = test_db().await else { return };
+        let (org, project, user) = fixtures(&db).await;
+        let env = TestEnv::start(db, Some(org)).await;
+        let (backend, mut requests) = recording_backend();
+        let node = env.spawn_node(backend);
+        env.wait_node_online().await;
+        env.providers
+            .create(
+                Some(org),
+                "anthropic",
+                DbProviderKind::Anthropic,
+                None,
+                "anthropic-key",
+            )
+            .await
+            .expect("creates anthropic provider");
+        env.providers
+            .create(
+                Some(org),
+                "openai",
+                DbProviderKind::OpenAi,
+                None,
+                "openai-key",
+            )
+            .await
+            .expect("creates openai provider");
+        env.providers
+            .create(
+                Some(org),
+                "compatible",
+                DbProviderKind::OpenAiCompatible,
+                Some("http://upstream.test/v1"),
+                "compatible-key",
+            )
+            .await
+            .expect("creates compatible provider");
+
+        for (model, expected) in [
+            ("anthropic/claude-sonnet", GatewayApi::AnthropicMessages),
+            ("openai/gpt-4o", GatewayApi::OpenAiChat),
+            ("compatible/model", GatewayApi::OpenAiChat),
+            ("missing/model", GatewayApi::OpenAiChat),
+        ] {
+            let mut new_session = request(org, project, user, None);
+            new_session.model = model.to_owned();
+            let session = env
+                .orchestrator
+                .create(new_session)
+                .await
+                .expect("creates session");
+
+            let start = capture_session_start(&env, &mut requests, session.id).await;
+            let GuestRequest::SessionStart {
+                gateway_api,
+                model: started_model,
+                ..
+            } = start
+            else {
+                panic!("expected a session start request");
+            };
+            assert_eq!(started_model, model);
+            assert_eq!(gateway_api, expected, "model {model}");
+        }
 
         node.stop().await.expect("node stops");
     }

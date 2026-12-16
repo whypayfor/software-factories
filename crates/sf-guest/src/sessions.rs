@@ -34,7 +34,6 @@ pub(crate) struct SessionStart {
     pub(crate) model: String,
     pub(crate) gateway_url: String,
     pub(crate) gateway_token: String,
-    #[allow(dead_code)]
     pub(crate) gateway_api: sf_proto::GatewayApi,
     pub(crate) cwd: String,
 }
@@ -292,6 +291,7 @@ impl SessionHost {
             &request.model,
             &gateway_url,
             &request.gateway_token,
+            request.gateway_api,
         )
         .map_err(|error| error.to_string())?;
         if let Some(argv) = self.agent_commands.get(&request.agent) {
