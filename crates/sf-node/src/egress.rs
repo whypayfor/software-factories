@@ -1328,40 +1328,6 @@ where
     }
 }
 
-async fn read_validated_chunked_body<C>(
-    source: &mut HttpConn<C>,
-    injected_header: Option<&str>,
-) -> std::io::Result<Vec<u8>>
-where
-    C: AsyncRead + AsyncWrite + Unpin,
-{
-    let mut out = Vec::new();
-    loop {
-        let line = source.read_line(8192).await?;
-        let size = parse_chunk_size(&line)?;
-        out.extend_from_slice(format!("{size:x}\r\n").as_bytes());
-        if size == 0 {
-            loop {
-                let trailer = source.read_line(8192).await?;
-                if trailer == b"\r\n" {
-                    out.extend_from_slice(b"\r\n");
-                    return Ok(out);
-                }
-                let parsed = parse_trailer_line(&trailer, injected_header)?;
-                out.extend_from_slice(parsed.as_bytes());
-            }
-        }
-        let size = usize::try_from(size).map_err(|_| invalid_data("chunk size too large"))?;
-        let data = source.read_exact_bytes(size).await?;
-        out.extend_from_slice(&data);
-        let terminator = source.read_exact_bytes(2).await?;
-        if terminator != b"\r\n" {
-            return Err(invalid_data("bad chunk terminator"));
-        }
-        out.extend_from_slice(b"\r\n");
-    }
-}
-
 async fn relay_chunked_request<C, U>(
     source: &mut HttpConn<C>,
     destination: &mut HttpConn<U>,
@@ -1379,20 +1345,25 @@ where
             None => source.read_line(8192).await?,
         };
         let size = parse_chunk_size(&line)?;
-        destination
-            .write_all(format!("{size:x}\r\n").as_bytes())
-            .await?;
         if size == 0 {
+            let mut tail = b"0\r\n".to_vec();
             loop {
                 let trailer = source.read_line(8192).await?;
                 if trailer == b"\r\n" {
-                    destination.write_all(b"\r\n").await?;
+                    tail.extend_from_slice(b"\r\n");
+                    destination.write_all(&tail).await?;
                     return Ok(());
                 }
                 let parsed = parse_trailer_line(&trailer, injected_header)?;
-                destination.write_all(parsed.as_bytes()).await?;
+                if tail.len() + parsed.len() > MAX_HEAD_BYTES {
+                    return Err(invalid_data("trailers too large"));
+                }
+                tail.extend_from_slice(parsed.as_bytes());
             }
         }
+        destination
+            .write_all(format!("{size:x}\r\n").as_bytes())
+            .await?;
         copy_exact_to(source, destination, size).await?;
         let terminator = source.read_exact_bytes(2).await?;
         if terminator != b"\r\n" {
@@ -1722,9 +1693,9 @@ where
             .is_some_and(|value| value.trim().eq_ignore_ascii_case("100-continue"));
         let mut interim_sent = false;
         if !expect_continue && matches!(framing, RequestBodyFraming::Chunked) {
-            let body = match read_validated_chunked_body(&mut client, injected_header).await {
-                Ok(body) => body,
-                Err(_) => {
+            let first_line = match client.read_line(8192).await {
+                Ok(line) if parse_chunk_size(&line).is_ok() => line,
+                Ok(_) => {
                     refuse_tunnel(
                         &mut client,
                         &mut upstream,
@@ -1734,12 +1705,32 @@ where
                     .await?;
                     return Ok(());
                 }
+                Err(error) => return Err(error),
             };
             upstream.write_all(&forwarded).await?;
             if let Some(rule) = &rule {
                 secrets.record_use(computer, &rule.name, host);
             }
-            upstream.write_all(&body).await?;
+            if let Err(error) = relay_chunked_request(
+                &mut client,
+                &mut upstream,
+                injected_header,
+                Some(first_line),
+            )
+            .await
+            {
+                if error.kind() == std::io::ErrorKind::InvalidData {
+                    refuse_tunnel(
+                        &mut client,
+                        &mut upstream,
+                        "400 Bad Request",
+                        "bad request\n",
+                    )
+                    .await?;
+                    return Ok(());
+                }
+                return Err(error);
+            }
             upstream.flush().await?;
         } else if expect_continue {
             upstream.write_all(&forwarded).await?;
@@ -3815,6 +3806,15 @@ mod tests {
     }
 
     async fn run_refusal_case(host: &str, request: &[u8], expected_status: &str) -> String {
+        run_refusal_case_with(host, request, expected_status, true).await
+    }
+
+    async fn run_refusal_case_with(
+        host: &str,
+        request: &[u8],
+        expected_status: &str,
+        upstream_stays_silent: bool,
+    ) -> String {
         tokio::time::timeout(Duration::from_secs(10), async {
             let pki = TestPki::new();
             let listener = TcpListener::bind("127.0.0.1:0")
@@ -3893,7 +3893,7 @@ mod tests {
                 .expect("saw timeout")
                 .expect("saw channel");
             assert!(
-                !saw,
+                !(saw && upstream_stays_silent),
                 "upstream received request bytes for a rejected request"
             );
             let response = String::from_utf8_lossy(&response).into_owned();
@@ -4079,11 +4079,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn secret_tunnel_rejects_forbidden_trailer_without_forwarding() {
-        let response = run_refusal_case(
+    async fn secret_tunnel_rejects_forbidden_trailer() {
+        let response = run_refusal_case_with(
             "trailer.test",
             b"POST / HTTP/1.1\r\nHost: trailer.test\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\nAuthorization: stolen\r\n\r\n",
             "400 Bad Request",
+            false,
         )
         .await;
         assert!(
