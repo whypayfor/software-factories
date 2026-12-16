@@ -767,9 +767,7 @@ mod tests {
     }
 
     #[test]
-    fn tls_connector_builds() {
-        // A local TLS server with a self-signed certificate is not required;
-        // this only checks that the connector configuration can be constructed.
+    fn tls_connector_configuration_can_be_constructed() {
         let _connector = tls_connector().expect("tls connector builds");
     }
 
@@ -958,7 +956,6 @@ mod tests {
                 shutdown.clone(),
             ));
 
-            // Keep all admitted relays alive while the next dial is rejected.
             let mut extra = backend.inject_dial(computer, GATEWAY_VSOCK_PORT);
             let mut buf = [0u8; 1];
             let read = tokio::time::timeout(Duration::from_secs(5), extra.read(&mut buf))
