@@ -22,3 +22,8 @@ pub const GUEST_VSOCK_PORT: u32 = 52;
 /// Port a computer dials on its node to reach the inference gateway. The node
 /// relays the connection to the control plane.
 pub const GATEWAY_VSOCK_PORT: u32 = 53;
+
+/// Port a computer dials on its node to reach the egress proxy. The node
+/// answers as an HTTP forward proxy (`CONNECT` and absolute-form requests)
+/// and applies the computer's `EgressPolicy`.
+pub const EGRESS_VSOCK_PORT: u32 = 54;
