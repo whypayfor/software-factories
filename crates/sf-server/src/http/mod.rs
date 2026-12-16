@@ -3,9 +3,11 @@
 pub mod auth;
 mod computers;
 pub mod error;
+mod projects;
 mod routes;
 mod sessions;
 mod sse;
+pub(crate) mod web;
 
 use std::sync::Arc;
 

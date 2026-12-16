@@ -54,6 +54,8 @@ pub struct ServerConfig {
     /// Directory inside a computer where agents start. `/workspace` in the
     /// guest image.
     pub workspace_dir: String,
+    /// Directory containing the built web UI, if it is served by this server.
+    pub web_dir: Option<PathBuf>,
 }
 
 /// The rows created by [`bootstrap`].
@@ -236,6 +238,10 @@ pub async fn build(config: ServerConfig) -> Result<Server, AppError> {
     let router = api_router(state)
         .merge(node_router(hub))
         .nest("/gateway", gateway_router(gateway_state));
+    let router = match config.web_dir {
+        Some(web_dir) => crate::http::web::attach(router, web_dir),
+        None => router,
+    };
     let blob_store: Arc<dyn BlobStore> = Arc::new(FsBlobStore::new(config.blob_dir));
     Ok(Server {
         router,
@@ -376,6 +382,14 @@ mod tests {
 
     impl RunningServer {
         async fn start(db: &Db, isolation: IsolationLevel) -> Self {
+            Self::start_with_web(db, isolation, None).await
+        }
+
+        async fn start_with_web(
+            db: &Db,
+            isolation: IsolationLevel,
+            web_dir: Option<PathBuf>,
+        ) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0")
                 .await
                 .expect("binds test listener");
@@ -392,6 +406,7 @@ mod tests {
                 default_min_isolation: isolation,
                 // The fake backend runs the guest server on this host.
                 workspace_dir: std::env::temp_dir().to_string_lossy().into_owned(),
+                web_dir,
             };
             let server = build(config).await.expect("builds server");
             let shutdown = CancellationToken::new();
@@ -865,6 +880,116 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn serves_web_ui_and_lists_projects_through_built_server() {
+        let Some(db) = test_db().await else { return };
+        let boot = bootstrap(&db, "admin@example.com", "acme", "web")
+            .await
+            .expect("bootstraps");
+        let web_dir = temp_path("web");
+        std::fs::create_dir_all(web_dir.join("assets")).expect("creates web dir");
+        std::fs::write(web_dir.join("index.html"), "<html>app</html>").expect("writes index");
+        std::fs::write(web_dir.join("assets/app.js"), "console.log(1);").expect("writes asset");
+        let server =
+            RunningServer::start_with_web(&db, IsolationLevel::MicroVm, Some(web_dir.clone()))
+                .await;
+        let base = format!("http://{}", server.addr);
+        let client = reqwest::Client::new();
+
+        let response = client
+            .get(format!("{base}/"))
+            .send()
+            .await
+            .expect("index request succeeds");
+        assert_eq!(response.status().as_u16(), 200);
+        assert_eq!(
+            response
+                .headers()
+                .get("cache-control")
+                .and_then(|value| value.to_str().ok()),
+            Some("no-cache")
+        );
+        assert_eq!(
+            response.text().await.expect("index body"),
+            "<html>app</html>"
+        );
+
+        let response = client
+            .get(format!("{base}/assets/app.js"))
+            .send()
+            .await
+            .expect("asset request succeeds");
+        assert_eq!(response.status().as_u16(), 200);
+        assert_eq!(
+            response
+                .headers()
+                .get("cache-control")
+                .and_then(|value| value.to_str().ok()),
+            Some("public, max-age=31536000, immutable")
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get("content-type")
+                .and_then(|value| value.to_str().ok()),
+            Some("text/javascript; charset=utf-8")
+        );
+
+        let response = client
+            .get(format!("{base}/sessions/abc"))
+            .send()
+            .await
+            .expect("spa route request succeeds");
+        assert_eq!(response.status().as_u16(), 200);
+        assert_eq!(
+            response.text().await.expect("spa route body"),
+            "<html>app</html>"
+        );
+
+        let response = client
+            .get(format!("{base}/%2e%2e%2fsecret"))
+            .send()
+            .await
+            .expect("traversal request succeeds");
+        assert_eq!(response.status().as_u16(), 404);
+
+        let response = client
+            .get(format!("{base}/v1/unknown"))
+            .send()
+            .await
+            .expect("unknown api request succeeds");
+        assert_eq!(response.status().as_u16(), 404);
+        let body: Value = response.json().await.expect("api error is json");
+        assert_eq!(
+            body,
+            json!({"error": {"code": "not_found", "message": "not found"}})
+        );
+
+        let response = client
+            .get(format!("{base}/v1/projects"))
+            .bearer_auth(&boot.api_key)
+            .send()
+            .await
+            .expect("projects request succeeds");
+        assert_eq!(response.status().as_u16(), 200);
+        let body: Value = response.json().await.expect("projects is json");
+        assert_eq!(body["projects"].as_array().expect("array").len(), 1);
+        assert_eq!(body["projects"][0]["slug"], "web");
+        assert_eq!(body["projects"][0]["name"], "web");
+        assert!(body["projects"][0]["id"].is_string());
+
+        let response = client
+            .get(format!("{base}/v1/projects"))
+            .send()
+            .await
+            .expect("unauthenticated projects request succeeds");
+        assert_eq!(response.status().as_u16(), 401);
+
+        drop(client);
+        server.stop().await;
+        let _ = std::fs::remove_dir_all(&web_dir);
+    }
+
+    #[tokio::test]
     async fn bootstrap_twice_returns_already_bootstrapped() {
         let Some(db) = test_db().await else { return };
         bootstrap(&db, "admin@example.com", "acme", "web")
@@ -890,6 +1015,7 @@ mod tests {
             node_loss_grace: Duration::from_millis(200),
             default_min_isolation: IsolationLevel::MicroVm,
             workspace_dir: "/workspace".to_owned(),
+            web_dir: None,
         };
         let error = match build(config).await {
             Ok(_) => panic!("bad secret key should fail"),
