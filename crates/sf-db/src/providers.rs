@@ -12,6 +12,7 @@ use sf_core::{
     store::{StoreError, StoreResult},
 };
 use sqlx::Row;
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::pool::{Db, store_error};
@@ -125,6 +126,8 @@ pub struct ProviderRow {
     pub base_url: Option<String>,
     /// Whether the provider can be resolved.
     pub enabled: bool,
+    /// When the provider was created.
+    pub created_at: OffsetDateTime,
 }
 
 /// A provider with its decrypted credential.
@@ -211,7 +214,7 @@ impl Providers {
     /// Lists the org's providers and platform providers without credentials.
     pub async fn list(&self, org: OrgId) -> StoreResult<Vec<ProviderRow>> {
         let rows = sqlx::query(
-            "SELECT id, org_id, name, kind, base_url, enabled
+            "SELECT id, org_id, name, kind, base_url, enabled, created_at
              FROM providers
              WHERE org_id = $1 OR org_id IS NULL
              ORDER BY name ASC, id ASC",
@@ -221,6 +224,54 @@ impl Providers {
         .await
         .store()?;
         rows.iter().map(provider_row_from_row).collect()
+    }
+
+    /// Lists the providers owned by `org` without credentials.
+    pub async fn list_for_org(&self, org: OrgId) -> StoreResult<Vec<ProviderRow>> {
+        let rows = sqlx::query(
+            "SELECT id, org_id, name, kind, base_url, enabled, created_at
+             FROM providers
+             WHERE org_id = $1
+             ORDER BY name ASC, id ASC",
+        )
+        .bind(org.as_uuid())
+        .fetch_all(self.db.pool())
+        .await
+        .store()?;
+        rows.iter().map(provider_row_from_row).collect()
+    }
+
+    /// Returns one provider owned by `org`, without its credential.
+    pub async fn get_for_org(
+        &self,
+        org: OrgId,
+        id: ProviderId,
+    ) -> StoreResult<Option<ProviderRow>> {
+        let row = sqlx::query(
+            "SELECT id, org_id, name, kind, base_url, enabled, created_at
+             FROM providers
+             WHERE id = $1 AND org_id = $2",
+        )
+        .bind(id.as_uuid())
+        .bind(org.as_uuid())
+        .fetch_optional(self.db.pool())
+        .await
+        .store()?;
+        row.as_ref().map(provider_row_from_row).transpose()
+    }
+
+    /// Returns whether an enabled provider usable by `org` exists.
+    pub async fn has_enabled_for_org(&self, org: OrgId) -> StoreResult<bool> {
+        sqlx::query_scalar(
+            "SELECT EXISTS(
+                 SELECT 1 FROM providers
+                 WHERE enabled AND (org_id = $1 OR org_id IS NULL)
+             )",
+        )
+        .bind(org.as_uuid())
+        .fetch_one(self.db.pool())
+        .await
+        .store()
     }
 
     /// Resolves an enabled provider by name, preferring the org's own provider.
@@ -262,6 +313,45 @@ impl Providers {
         }))
     }
 
+    /// Resolves an org-owned provider by id, regardless of whether it is enabled.
+    pub async fn resolve_by_id(
+        &self,
+        org: OrgId,
+        id: ProviderId,
+    ) -> StoreResult<Option<ResolvedProvider>> {
+        let row = sqlx::query(
+            "SELECT id, org_id, kind, base_url, credential_ciphertext, credential_nonce
+             FROM providers
+             WHERE id = $1 AND org_id = $2",
+        )
+        .bind(id.as_uuid())
+        .bind(org.as_uuid())
+        .fetch_optional(self.db.pool())
+        .await
+        .store()?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let id = ProviderId::from_uuid(row.try_get::<Uuid, _>("id").store()?);
+        let org_id = row
+            .try_get::<Option<Uuid>, _>("org_id")
+            .store()?
+            .map(OrgId::from_uuid);
+        let kind_name: String = row.try_get("kind").store()?;
+        let kind = ProviderKind::from_str(&kind_name)?;
+        let base_url: Option<String> = row.try_get("base_url").store()?;
+        let ciphertext: Vec<u8> = row.try_get("credential_ciphertext").store()?;
+        let nonce: Vec<u8> = row.try_get("credential_nonce").store()?;
+        let credential = self.decrypt(id, &ciphertext, &nonce)?;
+        Ok(Some(ResolvedProvider {
+            id,
+            kind,
+            base_url,
+            credential,
+            platform: org_id.is_none(),
+        }))
+    }
+
     /// Enables or disables a provider.
     pub async fn set_enabled(&self, id: ProviderId, enabled: bool) -> StoreResult<()> {
         let result = sqlx::query("UPDATE providers SET enabled = $2 WHERE id = $1")
@@ -270,6 +360,26 @@ impl Providers {
             .execute(self.db.pool())
             .await
             .store()?;
+        if result.rows_affected() == 0 {
+            return Err(StoreError::NotFound);
+        }
+        Ok(())
+    }
+
+    /// Replaces a provider's encrypted credential.
+    pub async fn set_credential(&self, id: ProviderId, credential: &str) -> StoreResult<()> {
+        let (ciphertext, nonce) = self.encrypt(id, credential)?;
+        let result = sqlx::query(
+            "UPDATE providers
+             SET credential_ciphertext = $2, credential_nonce = $3
+             WHERE id = $1",
+        )
+        .bind(id.as_uuid())
+        .bind(ciphertext)
+        .bind(nonce.to_vec())
+        .execute(self.db.pool())
+        .await
+        .store()?;
         if result.rows_affected() == 0 {
             return Err(StoreError::NotFound);
         }
@@ -289,7 +399,7 @@ impl Providers {
         Ok(())
     }
 
-    /// Inserts or replaces the price for `kind` and `model`.
+    /// Inserts or replaces the instance-wide default price for `kind` and `model`.
     pub async fn set_price(
         &self,
         kind: ProviderKind,
@@ -301,7 +411,7 @@ impl Providers {
              (provider_kind, model, input_micros_per_mtok,
               cached_input_micros_per_mtok, output_micros_per_mtok)
              VALUES ($1, $2, $3, $4, $5)
-             ON CONFLICT (provider_kind, model) DO UPDATE SET
+             ON CONFLICT (provider_kind, model) WHERE provider_id IS NULL DO UPDATE SET
                  input_micros_per_mtok = EXCLUDED.input_micros_per_mtok,
                  cached_input_micros_per_mtok = EXCLUDED.cached_input_micros_per_mtok,
                  output_micros_per_mtok = EXCLUDED.output_micros_per_mtok",
@@ -317,7 +427,105 @@ impl Providers {
         Ok(())
     }
 
-    /// Returns the price for `kind` and `model`, if configured.
+    /// Lists the instance-wide default model prices for `kind`, ordered by model.
+    pub async fn prices_for_kind(
+        &self,
+        kind: ProviderKind,
+    ) -> StoreResult<Vec<(String, ModelPriceRow)>> {
+        let rows = sqlx::query(
+            "SELECT model, input_micros_per_mtok, cached_input_micros_per_mtok,
+                    output_micros_per_mtok
+             FROM model_prices
+             WHERE provider_kind = $1 AND provider_id IS NULL
+             ORDER BY model ASC",
+        )
+        .bind(kind.as_str())
+        .fetch_all(self.db.pool())
+        .await
+        .store()?;
+        let mut prices = Vec::with_capacity(rows.len());
+        for row in rows {
+            prices.push((
+                row.try_get("model").store()?,
+                ModelPriceRow {
+                    input_micros_per_mtok: to_u64(row.try_get("input_micros_per_mtok").store()?)?,
+                    cached_input_micros_per_mtok: to_u64(
+                        row.try_get("cached_input_micros_per_mtok").store()?,
+                    )?,
+                    output_micros_per_mtok: to_u64(row.try_get("output_micros_per_mtok").store()?)?,
+                },
+            ));
+        }
+        Ok(prices)
+    }
+
+    /// Lists the model prices belonging to `provider_id`, ordered by model.
+    pub async fn prices_for_provider(
+        &self,
+        provider_id: ProviderId,
+    ) -> StoreResult<Vec<(String, ModelPriceRow)>> {
+        let rows = sqlx::query(
+            "SELECT model, input_micros_per_mtok, cached_input_micros_per_mtok,
+                    output_micros_per_mtok
+             FROM model_prices
+             WHERE provider_id = $1
+             ORDER BY model ASC",
+        )
+        .bind(provider_id.as_uuid())
+        .fetch_all(self.db.pool())
+        .await
+        .store()?;
+        let mut prices = Vec::with_capacity(rows.len());
+        for row in rows {
+            prices.push((
+                row.try_get("model").store()?,
+                ModelPriceRow {
+                    input_micros_per_mtok: to_u64(row.try_get("input_micros_per_mtok").store()?)?,
+                    cached_input_micros_per_mtok: to_u64(
+                        row.try_get("cached_input_micros_per_mtok").store()?,
+                    )?,
+                    output_micros_per_mtok: to_u64(row.try_get("output_micros_per_mtok").store()?)?,
+                },
+            ));
+        }
+        Ok(prices)
+    }
+
+    /// Replaces all model prices belonging to `provider_id`.
+    pub async fn replace_provider_prices(
+        &self,
+        provider_id: ProviderId,
+        kind: ProviderKind,
+        prices: &[(String, ModelPriceRow)],
+    ) -> StoreResult<()> {
+        let mut tx = self.db.pool().begin().await.store()?;
+        sqlx::query("DELETE FROM model_prices WHERE provider_id = $1")
+            .bind(provider_id.as_uuid())
+            .execute(&mut *tx)
+            .await
+            .store()?;
+        for (model, price) in prices {
+            sqlx::query(
+                "INSERT INTO model_prices
+                 (provider_id, provider_kind, model, input_micros_per_mtok,
+                  cached_input_micros_per_mtok, output_micros_per_mtok)
+                 VALUES ($1, $2, $3, $4, $5, $6)",
+            )
+            .bind(provider_id.as_uuid())
+            .bind(kind.as_str())
+            .bind(model)
+            .bind(to_i64(price.input_micros_per_mtok)?)
+            .bind(to_i64(price.cached_input_micros_per_mtok)?)
+            .bind(to_i64(price.output_micros_per_mtok)?)
+            .execute(&mut *tx)
+            .await
+            .store()?;
+        }
+        tx.commit().await.store()?;
+        Ok(())
+    }
+
+    /// Returns the instance-wide default price for `kind` and `model`, if configured.
     pub async fn price(
         &self,
         kind: ProviderKind,
@@ -327,8 +535,42 @@ impl Providers {
             "SELECT input_micros_per_mtok, cached_input_micros_per_mtok,
                     output_micros_per_mtok
              FROM model_prices
-             WHERE provider_kind = $1 AND model = $2",
+             WHERE provider_kind = $1 AND model = $2 AND provider_id IS NULL",
         )
+        .bind(kind.as_str())
+        .bind(model)
+        .fetch_optional(self.db.pool())
+        .await
+        .store()?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        Ok(Some(ModelPriceRow {
+            input_micros_per_mtok: to_u64(row.try_get("input_micros_per_mtok").store()?)?,
+            cached_input_micros_per_mtok: to_u64(
+                row.try_get("cached_input_micros_per_mtok").store()?,
+            )?,
+            output_micros_per_mtok: to_u64(row.try_get("output_micros_per_mtok").store()?)?,
+        }))
+    }
+
+    /// Returns the price for `provider_id` and `model`, falling back to the instance-wide default.
+    pub async fn price_for_provider(
+        &self,
+        provider_id: ProviderId,
+        kind: ProviderKind,
+        model: &str,
+    ) -> StoreResult<Option<ModelPriceRow>> {
+        let row = sqlx::query(
+            "SELECT input_micros_per_mtok, cached_input_micros_per_mtok,
+                    output_micros_per_mtok
+             FROM model_prices
+             WHERE model = $3
+               AND (provider_id = $1 OR (provider_id IS NULL AND provider_kind = $2))
+             ORDER BY (provider_id IS NULL) ASC
+             LIMIT 1",
+        )
+        .bind(provider_id.as_uuid())
         .bind(kind.as_str())
         .bind(model)
         .fetch_optional(self.db.pool())
@@ -402,6 +644,7 @@ fn provider_row_from_row(row: &sqlx::postgres::PgRow) -> StoreResult<ProviderRow
         kind: ProviderKind::from_str(&kind_name)?,
         base_url: row.try_get("base_url").store()?,
         enabled: row.try_get("enabled").store()?,
+        created_at: row.try_get("created_at").store()?,
     })
 }
 
@@ -677,27 +920,19 @@ mod tests {
             .expect("creates other provider");
 
         let listed = providers.list(org_id_value).await.expect("lists providers");
-        assert_eq!(
-            listed,
-            vec![
-                ProviderRow {
-                    id: org_id,
-                    org_id: Some(org_id_value),
-                    name: "mine".to_owned(),
-                    kind: ProviderKind::OpenAi,
-                    base_url: Some("https://mine.test".to_owned()),
-                    enabled: true,
-                },
-                ProviderRow {
-                    id: platform_id,
-                    org_id: None,
-                    name: "platform".to_owned(),
-                    kind: ProviderKind::Anthropic,
-                    base_url: None,
-                    enabled: true,
-                },
-            ]
-        );
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].id, org_id);
+        assert_eq!(listed[0].org_id, Some(org_id_value));
+        assert_eq!(listed[0].name, "mine");
+        assert_eq!(listed[0].kind, ProviderKind::OpenAi);
+        assert_eq!(listed[0].base_url, Some("https://mine.test".to_owned()));
+        assert!(listed[0].enabled);
+        assert_eq!(listed[1].id, platform_id);
+        assert_eq!(listed[1].org_id, None);
+        assert_eq!(listed[1].name, "platform");
+        assert_eq!(listed[1].kind, ProviderKind::Anthropic);
+        assert_eq!(listed[1].base_url, None);
+        assert!(listed[1].enabled);
     }
 
     #[tokio::test]
@@ -791,6 +1026,199 @@ mod tests {
                 .await
                 .expect("reads other kind price"),
             None
+        );
+    }
+
+    #[tokio::test]
+    async fn provider_prices_are_isolated_from_other_providers_and_defaults() {
+        let Some(db) = test_db().await else { return };
+        let acme = org(&db, "acme").await;
+        let other = org(&db, "other").await;
+        let providers = Providers::new(db, key());
+        let default_price = ModelPriceRow {
+            input_micros_per_mtok: 1_000_000,
+            cached_input_micros_per_mtok: 100_000,
+            output_micros_per_mtok: 2_000_000,
+        };
+        providers
+            .set_price(ProviderKind::Anthropic, "claude", default_price)
+            .await
+            .expect("sets default price");
+
+        let acme_id = providers
+            .create(
+                Some(acme),
+                "shared",
+                ProviderKind::Anthropic,
+                None,
+                "acme-key",
+            )
+            .await
+            .expect("creates acme provider");
+        let other_id = providers
+            .create(
+                Some(other),
+                "shared",
+                ProviderKind::Anthropic,
+                None,
+                "other-key",
+            )
+            .await
+            .expect("creates other provider");
+        let acme_price = ModelPriceRow {
+            input_micros_per_mtok: 3_000_000,
+            cached_input_micros_per_mtok: 300_000,
+            output_micros_per_mtok: 15_000_000,
+        };
+        let other_price = ModelPriceRow {
+            input_micros_per_mtok: 4_000_000,
+            cached_input_micros_per_mtok: 400_000,
+            output_micros_per_mtok: 16_000_000,
+        };
+        providers
+            .replace_provider_prices(
+                acme_id,
+                ProviderKind::Anthropic,
+                &[("claude".to_owned(), acme_price)],
+            )
+            .await
+            .expect("sets acme prices");
+        providers
+            .replace_provider_prices(
+                other_id,
+                ProviderKind::Anthropic,
+                &[("claude".to_owned(), other_price)],
+            )
+            .await
+            .expect("sets other prices");
+
+        assert_eq!(
+            providers
+                .price_for_provider(acme_id, ProviderKind::Anthropic, "claude")
+                .await
+                .expect("resolves acme price"),
+            Some(acme_price)
+        );
+        assert_eq!(
+            providers
+                .price_for_provider(other_id, ProviderKind::Anthropic, "claude")
+                .await
+                .expect("resolves other price"),
+            Some(other_price)
+        );
+        assert_eq!(
+            providers
+                .price(ProviderKind::Anthropic, "claude")
+                .await
+                .expect("reads default price"),
+            Some(default_price)
+        );
+        assert_eq!(
+            providers
+                .prices_for_kind(ProviderKind::Anthropic)
+                .await
+                .expect("lists defaults"),
+            vec![("claude".to_owned(), default_price)]
+        );
+        assert_eq!(
+            providers
+                .prices_for_provider(acme_id)
+                .await
+                .expect("lists acme prices"),
+            vec![("claude".to_owned(), acme_price)]
+        );
+
+        let bare_id = providers
+            .create(
+                Some(acme),
+                "bare",
+                ProviderKind::Anthropic,
+                None,
+                "bare-key",
+            )
+            .await
+            .expect("creates provider without own prices");
+        assert_eq!(
+            providers
+                .price_for_provider(bare_id, ProviderKind::Anthropic, "claude")
+                .await
+                .expect("resolves fallback price"),
+            Some(default_price)
+        );
+        assert!(
+            providers
+                .prices_for_provider(bare_id)
+                .await
+                .expect("lists bare prices")
+                .is_empty()
+        );
+
+        let other_new_price = ModelPriceRow {
+            input_micros_per_mtok: 5_000_000,
+            cached_input_micros_per_mtok: 500_000,
+            output_micros_per_mtok: 17_000_000,
+        };
+        providers
+            .replace_provider_prices(
+                other_id,
+                ProviderKind::Anthropic,
+                &[("claude".to_owned(), other_new_price)],
+            )
+            .await
+            .expect("updates other prices");
+        assert_eq!(
+            providers
+                .price_for_provider(acme_id, ProviderKind::Anthropic, "claude")
+                .await
+                .expect("resolves acme price after other update"),
+            Some(acme_price)
+        );
+        assert_eq!(
+            providers
+                .price(ProviderKind::Anthropic, "claude")
+                .await
+                .expect("reads default price after other update"),
+            Some(default_price)
+        );
+        assert_eq!(
+            providers
+                .price_for_provider(other_id, ProviderKind::Anthropic, "claude")
+                .await
+                .expect("resolves other new price"),
+            Some(other_new_price)
+        );
+
+        providers
+            .delete(acme_id)
+            .await
+            .expect("deletes acme provider");
+        assert!(
+            providers
+                .prices_for_provider(acme_id)
+                .await
+                .expect("lists deleted provider prices")
+                .is_empty()
+        );
+        assert_eq!(
+            providers
+                .price_for_provider(other_id, ProviderKind::Anthropic, "claude")
+                .await
+                .expect("resolves other price after delete"),
+            Some(other_new_price)
+        );
+        assert_eq!(
+            providers
+                .price(ProviderKind::Anthropic, "claude")
+                .await
+                .expect("reads default price after delete"),
+            Some(default_price)
+        );
+        assert_eq!(
+            providers
+                .price_for_provider(bare_id, ProviderKind::Anthropic, "claude")
+                .await
+                .expect("resolves fallback after delete"),
+            Some(default_price)
         );
     }
 }

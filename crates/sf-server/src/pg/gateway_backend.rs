@@ -101,7 +101,7 @@ impl GatewayBackend for PgGatewayBackend {
         };
         let price = self
             .providers
-            .price(provider.kind, model_name)
+            .price_for_provider(provider.id, provider.kind, model_name)
             .await
             .map_err(GatewayError::new)?
             .map(|row| ModelPrice {
@@ -627,6 +627,166 @@ data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usa
         assert_eq!(custom.base_url, "http://upstream.test/v1");
         assert_eq!(custom.api_key, "custom-key");
         assert_eq!(custom.model, "org/model");
+    }
+
+    #[tokio::test]
+    async fn providers_bill_each_org_at_their_own_model_prices() {
+        let Some(db) = test_db().await else { return };
+        let env = env_from(db.clone()).await;
+        let tenancy = Tenancy::new(db.clone());
+        let other_org = tenancy
+            .create_org("other", "Other")
+            .await
+            .expect("creates other org")
+            .id;
+        let other_user = tenancy
+            .create_user("bob@example.com", "Bob", false)
+            .await
+            .expect("creates other user")
+            .id;
+        let other_project = tenancy
+            .create_project(other_org, "web", "Web")
+            .await
+            .expect("creates other project")
+            .id;
+        let (base_url, _requests) = spawn_upstream(MockResponse {
+            content_type: "text/event-stream",
+            body: OPENAI_STREAM.as_bytes().to_vec(),
+        })
+        .await;
+        let default_price = ModelPriceRow {
+            input_micros_per_mtok: 2_000_000,
+            cached_input_micros_per_mtok: 200_000,
+            output_micros_per_mtok: 10_000_000,
+        };
+        env.providers
+            .set_price(
+                DbProviderKind::OpenAiCompatible,
+                "gpt-4o-mini",
+                default_price,
+            )
+            .await
+            .expect("sets default price");
+        let acme_provider = env
+            .providers
+            .create(
+                Some(env.org),
+                "acme",
+                DbProviderKind::OpenAiCompatible,
+                Some(&base_url),
+                UPSTREAM_KEY,
+            )
+            .await
+            .expect("creates acme provider");
+        let other_provider = env
+            .providers
+            .create(
+                Some(other_org),
+                "acme",
+                DbProviderKind::OpenAiCompatible,
+                Some(&base_url),
+                UPSTREAM_KEY,
+            )
+            .await
+            .expect("creates other provider");
+        env.providers
+            .replace_provider_prices(
+                acme_provider,
+                DbProviderKind::OpenAiCompatible,
+                &[(
+                    "gpt-4o-mini".to_owned(),
+                    ModelPriceRow {
+                        input_micros_per_mtok: 3_000_000,
+                        cached_input_micros_per_mtok: 300_000,
+                        output_micros_per_mtok: 15_000_000,
+                    },
+                )],
+            )
+            .await
+            .expect("sets acme prices");
+        env.providers
+            .replace_provider_prices(
+                other_provider,
+                DbProviderKind::OpenAiCompatible,
+                &[(
+                    "gpt-4o-mini".to_owned(),
+                    ModelPriceRow {
+                        input_micros_per_mtok: 1_000_000,
+                        cached_input_micros_per_mtok: 100_000,
+                        output_micros_per_mtok: 5_000_000,
+                    },
+                )],
+            )
+            .await
+            .expect("sets other prices");
+        env.providers
+            .create(
+                Some(env.org),
+                "fallback",
+                DbProviderKind::OpenAiCompatible,
+                Some(&base_url),
+                UPSTREAM_KEY,
+            )
+            .await
+            .expect("creates fallback provider");
+
+        let acme_session = create_session(&env, Policy::default()).await;
+        let other_session = env
+            .sessions
+            .create(NewSession {
+                org_id: other_org,
+                project_id: other_project,
+                created_by: Principal::User(other_user),
+                agent: "opencode".to_owned(),
+                model: "acme/gpt-4o-mini".to_owned(),
+                policy: Policy::default(),
+                title: "Other session".to_owned(),
+            })
+            .await
+            .expect("creates other session");
+        let fallback_session =
+            create_session_with_model(&env, Policy::default(), "fallback/gpt-4o-mini").await;
+        let (backend, _bus) = backend_with_bus(&env).await;
+        let signer = TokenSigner::new(TOKEN_SECRET).expect("valid token secret");
+        let state = GatewayState {
+            backend: Arc::new(backend),
+            signer: Arc::new(signer),
+            http: Default::default(),
+        };
+        for (session_id, model, expected_cost) in [
+            (acme_session.id, "acme/gpt-4o-mini", 5670),
+            (other_session.id, "acme/gpt-4o-mini", 1890),
+            (fallback_session.id, "fallback/gpt-4o-mini", 3780),
+        ] {
+            let token = state
+                .signer
+                .mint(session_id, OffsetDateTime::now_utc() + Duration::minutes(5));
+            let body = format!(
+                r#"{{"model":"{model}","stream":true,"messages":[{{"role":"user","content":"hello"}}]}}"#
+            );
+            let response = gateway_router(state.clone())
+                .oneshot(openai_request(&token, &body))
+                .await
+                .expect("router handles request");
+            assert_eq!(response.status(), StatusCode::OK);
+            let _ = response
+                .into_body()
+                .collect()
+                .await
+                .expect("response body collects");
+            assert_eq!(
+                session_cost(&env.db, session_id).await,
+                expected_cost,
+                "unexpected cost for {model}"
+            );
+        }
+        assert_eq!(
+            env.providers
+                .price(DbProviderKind::OpenAiCompatible, "gpt-4o-mini")
+                .await
+                .expect("reads default price"),
+            Some(default_price)
+        );
     }
 
     #[tokio::test]

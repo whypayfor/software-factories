@@ -43,7 +43,7 @@ pub use job_queue::PgJobQueue;
 pub use login_tokens::{LoginOutcome, LoginSession, LoginTokens};
 pub use passwords::{MIN_PASSWORD_LEN, PasswordError, hash_password, verify_password};
 pub use pool::{Db, DbError};
-pub use pools::find_pool;
+pub use pools::{find_pool, has_online_node_for_org};
 pub use providers::{
     ModelPriceRow, ProviderKind, ProviderRow, Providers, ResolvedProvider, SecretKey,
 };

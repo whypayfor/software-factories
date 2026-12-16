@@ -7,8 +7,10 @@ mod exec;
 mod inbox;
 pub(crate) mod login;
 mod projects;
+mod providers;
 mod routes;
 mod sessions;
+mod setup;
 mod sse;
 pub(crate) mod web;
 
@@ -19,7 +21,7 @@ use sf_core::{
     compute::{EgressDefault, IsolationLevel},
     store::{EventBus, EventStore},
 };
-use sf_db::{Computers, LoginTokens, Sessions, Tenancy};
+use sf_db::{Computers, Db, LoginTokens, Providers, Sessions, Tenancy};
 
 use self::{auth::Authenticator, login::LoginLimiter};
 use crate::{control::SessionOrchestrator, nodes::NodeHub, pg::PgNodeRegistry};
@@ -29,8 +31,14 @@ use crate::{control::SessionOrchestrator, nodes::NodeHub, pg::PgNodeRegistry};
 pub struct AppState {
     /// Resolves bearer tokens to authentication contexts.
     pub authenticator: Arc<dyn Authenticator>,
+    /// Database pool for setup status queries.
+    pub db: Db,
     /// Tenancy repository for orgs, users and projects.
     pub tenancy: Arc<Tenancy>,
+    /// Provider repository for provider management routes.
+    pub providers: Arc<Providers>,
+    /// Whether provider test requests may reach non-public addresses.
+    pub allow_private_providers: bool,
     /// Computer repository.
     pub computers: Arc<Computers>,
     /// Session repository.
@@ -396,8 +404,8 @@ pub(crate) mod test_support {
         );
         let orchestrator = Arc::new(SessionOrchestrator::new(
             Sessions::new(db.clone()),
-            Computers::new(db),
-            providers,
+            Computers::new(db.clone()),
+            providers.clone(),
             pools.clone(),
             hub.clone(),
             jobs,
@@ -413,7 +421,10 @@ pub(crate) mod test_support {
         ));
         AppState {
             authenticator,
+            db,
             tenancy,
+            providers: Arc::new(providers),
+            allow_private_providers: false,
             computers,
             sessions,
             login_tokens,

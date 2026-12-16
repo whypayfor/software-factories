@@ -70,6 +70,9 @@ pub struct RunArgs {
     /// Directory containing the built web UI to serve
     #[arg(long, env = "SF_WEB_DIR")]
     web_dir: Option<PathBuf>,
+    /// Allow provider test requests to reach non-public addresses
+    #[arg(long, env = "SF_ALLOW_PRIVATE_PROVIDERS", default_value_t = false)]
+    allow_private_providers: bool,
 }
 
 /// Isolation levels accepted on the command line.
@@ -301,6 +304,7 @@ pub async fn run(command: ServerCommand) -> anyhow::Result<()> {
                 default_egress: args.default_egress.into(),
                 workspace_dir: "/workspace".to_owned(),
                 web_dir: args.web_dir,
+                allow_private_providers: args.allow_private_providers,
             };
             let listen = config.listen;
             let server = app::build(config).await.context("failed to start")?;
