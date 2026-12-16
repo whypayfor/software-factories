@@ -28,7 +28,7 @@ use sf_core::{
     ids::{ComputerId, SnapshotId},
 };
 use sf_proto::{
-    GATEWAY_VSOCK_PORT, GUEST_VSOCK_PORT, PROTOCOL_VERSION,
+    EGRESS_VSOCK_PORT, GATEWAY_VSOCK_PORT, GUEST_VSOCK_PORT, PROTOCOL_VERSION,
     codec::{Incoming, NodeSide},
     guest::{GuestRequest, GuestResponse},
 };
@@ -97,10 +97,10 @@ struct ComputerEntry {
     state: ComputerState,
     spec: ComputerSpec,
     process: Option<VmProcess>,
-    listener: Option<GatewayListener>,
+    listeners: Vec<VsockListener>,
 }
 
-struct GatewayListener {
+struct VsockListener {
     stop: Option<oneshot::Sender<()>>,
     task: JoinHandle<()>,
 }
@@ -113,10 +113,11 @@ impl Drop for RemoveFileOnDrop {
     }
 }
 
-impl GatewayListener {
+impl VsockListener {
     fn start(
         computer: ComputerId,
         socket_path: &Path,
+        port: u32,
         dial_tx: mpsc::UnboundedSender<GuestDial>,
     ) -> std::io::Result<Self> {
         let _ = std::fs::remove_file(socket_path);
@@ -133,7 +134,7 @@ impl GatewayListener {
                             Ok((stream, _)) => {
                                 let dial = GuestDial {
                                     computer,
-                                    port: GATEWAY_VSOCK_PORT,
+                                    port,
                                     stream: Box::new(stream),
                                 };
                                 if dial_tx.send(dial).is_err() {
@@ -143,8 +144,9 @@ impl GatewayListener {
                             Err(error) => {
                                 tracing::warn!(
                                     computer_id = %computer,
+                                    port,
                                     error = %error,
-                                    "gateway vsock listener accept failed"
+                                    "vsock listener accept failed"
                                 );
                                 break;
                             }
@@ -245,20 +247,20 @@ impl FirecrackerBackend {
 
     /// Kills every running VM process and waits for each one to exit.
     pub async fn shutdown(&self) {
-        let entries: Vec<(ComputerId, Option<VmProcess>, Option<GatewayListener>)> = {
+        let entries: Vec<(ComputerId, Option<VmProcess>, Vec<VsockListener>)> = {
             let mut state = self.lock();
             state
                 .computers
                 .drain()
-                .map(|(id, entry)| (id, entry.process, entry.listener))
+                .map(|(id, entry)| (id, entry.process, entry.listeners))
                 .collect()
         };
-        for (id, process, listener) in entries {
+        for (id, process, listeners) in entries {
             if let Some(process) = process {
                 process.kill().await;
                 tracing::info!(computer_id = %id, "stopped firecracker for shutdown");
             }
-            if let Some(listener) = listener {
+            for listener in listeners {
                 listener.shutdown().await;
             }
         }
@@ -297,23 +299,29 @@ impl FirecrackerBackend {
                     )));
                 }
             };
-        let gateway_sock = dir.join(format!("v.sock_{GATEWAY_VSOCK_PORT}"));
-        let listener = match GatewayListener::start(id, &gateway_sock, self.inner.dial_tx.clone()) {
-            Ok(listener) => listener,
-            Err(error) => {
-                process.mark_intentional_stop();
-                process.kill().await;
-                return Err(other(format!(
-                    "failed to listen for guest gateway connections for {id}: {error}"
-                )));
+        let mut listeners = Vec::with_capacity(2);
+        for port in [GATEWAY_VSOCK_PORT, EGRESS_VSOCK_PORT] {
+            let socket_path = dir.join(format!("v.sock_{port}"));
+            match VsockListener::start(id, &socket_path, port, self.inner.dial_tx.clone()) {
+                Ok(listener) => listeners.push(listener),
+                Err(error) => {
+                    process.mark_intentional_stop();
+                    process.kill().await;
+                    for listener in listeners {
+                        listener.shutdown().await;
+                    }
+                    return Err(other(format!(
+                        "failed to listen for guest vsock connections on port {port} for {id}: {error}"
+                    )));
+                }
             }
-        };
+        }
         {
             let mut state = self.lock();
             let entry = state.computers.get_mut(&id).ok_or(BackendError::NotFound)?;
             entry.state = ComputerState::Creating;
             entry.process = Some(process.clone());
-            entry.listener = Some(listener);
+            entry.listeners = listeners;
         }
         self.spawn_watcher(id, &process);
         tracing::info!(computer_id = %id, pid = process.pid(), "starting firecracker");
@@ -347,9 +355,9 @@ impl FirecrackerBackend {
                 process.mark_intentional_stop();
                 process.kill().await;
                 let tail = console_tail(&console_path);
-                let listener = {
+                let listeners = {
                     let mut state = self.lock();
-                    let mut listener = None;
+                    let mut listeners = Vec::new();
                     if let Some(entry) = state.computers.get_mut(&id) {
                         if entry
                             .process
@@ -357,13 +365,13 @@ impl FirecrackerBackend {
                             .is_some_and(|p| p.token() == process.token())
                         {
                             entry.process = None;
-                            listener = entry.listener.take();
+                            listeners = std::mem::take(&mut entry.listeners);
                         }
                         entry.state = ComputerState::Stopped;
                     }
-                    listener
+                    listeners
                 };
-                if let Some(listener) = listener {
+                for listener in listeners {
                     listener.shutdown().await;
                 }
                 Err(failure.into_error(tail))
@@ -499,7 +507,7 @@ impl FirecrackerBackend {
             let failed = ComputerState::Failed {
                 reason: "firecracker exited unexpectedly".to_owned(),
             };
-            let (event, listener) = {
+            let (event, listeners) = {
                 let mut state = inner.state.lock().expect("state mutex poisoned");
                 let Some(entry) = state.computers.get_mut(&id) else {
                     return;
@@ -511,11 +519,11 @@ impl FirecrackerBackend {
                 entry.state = failed.clone();
                 (
                     Some(BackendEvent::StateChanged { id, state: failed }),
-                    entry.listener.take(),
+                    std::mem::take(&mut entry.listeners),
                 )
             };
             tracing::warn!(computer_id = %id, "firecracker exited unexpectedly");
-            if let Some(listener) = listener {
+            for listener in listeners {
                 listener.shutdown().await;
             }
             if let Some(event) = event {
@@ -525,9 +533,9 @@ impl FirecrackerBackend {
     }
 
     async fn finish_stop(&self, id: ComputerId, process: &VmProcess) {
-        let listener = {
+        let listeners = {
             let mut state = self.lock();
-            let mut listener = None;
+            let mut listeners = Vec::new();
             if let Some(entry) = state.computers.get_mut(&id) {
                 if entry
                     .process
@@ -535,13 +543,13 @@ impl FirecrackerBackend {
                     .is_some_and(|p| p.token() == process.token())
                 {
                     entry.process = None;
-                    listener = entry.listener.take();
+                    listeners = std::mem::take(&mut entry.listeners);
                 }
                 entry.state = ComputerState::Stopped;
             }
-            listener
+            listeners
         };
-        if let Some(listener) = listener {
+        for listener in listeners {
             listener.shutdown().await;
         }
     }
@@ -576,7 +584,7 @@ impl ComputeBackend for FirecrackerBackend {
                     state: ComputerState::Creating,
                     spec: spec.clone(),
                     process: None,
-                    listener: None,
+                    listeners: Vec::new(),
                 },
             );
         }
@@ -780,18 +788,18 @@ impl ComputeBackend for FirecrackerBackend {
     }
 
     async fn destroy(&self, id: ComputerId) -> BackendResult<()> {
-        let (process, listener) = {
+        let (process, listeners) = {
             let mut state = self.lock();
             match state.computers.remove(&id) {
-                Some(entry) => (entry.process, entry.listener),
-                None => (None, None),
+                Some(entry) => (entry.process, entry.listeners),
+                None => (None, Vec::new()),
             }
         };
         if let Some(process) = process {
             process.mark_intentional_stop();
             process.kill().await;
         }
-        if let Some(listener) = listener {
+        for listener in listeners {
             listener.shutdown().await;
         }
         let dir = self.dir(id);
