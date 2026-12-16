@@ -267,7 +267,6 @@ async fn handle(
             session_id,
             model,
             recording: None,
-            record_args: None,
             finished: false,
         };
         return upstream_response_with_body(status, content_type, Body::from_stream(stream));
@@ -422,8 +421,6 @@ struct RecordArgs {
     usage: TokenUsage,
 }
 
-type RecordFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
-
 type UpstreamBytesStream = Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>;
 
 async fn record_usage(args: RecordArgs) {
@@ -440,20 +437,17 @@ async fn record_usage(args: RecordArgs) {
     }
 }
 
-fn record_future(args: RecordArgs) -> RecordFuture {
-    Box::pin(record_usage(args))
-}
-
-fn spawn_record(args: RecordArgs) {
+/// Records usage on its own task, so the record is written exactly once
+/// whether or not the response stream is polled to its end.
+fn spawn_record(args: RecordArgs) -> Option<tokio::task::JoinHandle<()>> {
     match tokio::runtime::Handle::try_current() {
-        Ok(handle) => {
-            handle.spawn(record_usage(args));
-        }
+        Ok(handle) => Some(handle.spawn(record_usage(args))),
         Err(_) => {
             tracing::warn!(
                 session_id = %args.session_id,
                 "cannot record model usage without a tokio runtime"
             );
+            None
         }
     }
 }
@@ -465,8 +459,9 @@ struct MeteredStream {
     backend: Arc<dyn GatewayBackend>,
     session_id: SessionId,
     model: String,
-    recording: Option<RecordFuture>,
-    record_args: Option<RecordArgs>,
+    /// The task writing this call's usage record. The stream ends once it
+    /// completes, so the next call's budget check sees the cost.
+    recording: Option<tokio::task::JoinHandle<()>>,
     finished: bool,
 }
 
@@ -484,8 +479,7 @@ impl MeteredStream {
             model: self.model.clone(),
             usage: to_token_usage(&raw, &self.price),
         };
-        self.recording = Some(record_future(args.clone()));
-        self.record_args = Some(args);
+        self.recording = spawn_record(args);
     }
 }
 
@@ -497,12 +491,11 @@ impl Stream for MeteredStream {
         loop {
             if this.recording.is_some() {
                 let ready = match this.recording.as_mut() {
-                    Some(future) => future.as_mut().poll(cx).is_ready(),
+                    Some(task) => Pin::new(task).poll(cx).is_ready(),
                     None => false,
                 };
                 if ready {
                     this.recording = None;
-                    this.record_args = None;
                     this.finished = true;
                     return Poll::Ready(None);
                 }
@@ -545,8 +538,8 @@ impl Drop for MeteredStream {
         if self.finished {
             return;
         }
-        if let Some(args) = self.record_args.take() {
-            spawn_record(args);
+        if self.recording.is_some() {
+            // Already being written by its own task, which outlives us.
             return;
         }
         if let Some(tracker) = self.tracker.take()
@@ -558,7 +551,7 @@ impl Drop for MeteredStream {
                 model: self.model.clone(),
                 usage: to_token_usage(&raw, &self.price),
             };
-            spawn_record(args);
+            let _ = spawn_record(args);
         }
     }
 }
@@ -740,6 +733,7 @@ data: [DONE]\n\
         calls: Mutex<Vec<BackendCall>>,
         resolved_models: Mutex<Vec<String>>,
         recorded: Mutex<Vec<Recorded>>,
+        slow_record: bool,
     }
 
     impl TestBackend {
@@ -752,6 +746,7 @@ data: [DONE]\n\
                 calls: Mutex::new(Vec::new()),
                 resolved_models: Mutex::new(Vec::new()),
                 recorded: Mutex::new(Vec::new()),
+                slow_record: false,
             }
         }
 
@@ -843,8 +838,49 @@ data: [DONE]\n\
                 model: model.to_owned(),
                 usage,
             });
+            if self.slow_record {
+                // Models the work a real backend still does after the ledger
+                // row is written (publishing the usage event).
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
             Ok(())
         }
+    }
+
+    #[tokio::test]
+    async fn usage_is_recorded_once_when_the_client_leaves_while_recording() {
+        use crate::{
+            proxy::{MeteredStream, UpstreamBytesStream},
+            usage::{SseUsageTracker, WireFormat},
+        };
+        use futures::StreamExt as _;
+        let mut backend = TestBackend::new(None, None);
+        backend.slow_record = true;
+        let backend = Arc::new(backend);
+        let inner: UpstreamBytesStream = Box::pin(futures::stream::iter(vec![Ok(
+            Bytes::from_static(OPENAI_STREAM.as_bytes()),
+        )]));
+        let mut stream = MeteredStream {
+            inner: Some(inner),
+            tracker: Some(SseUsageTracker::new(WireFormat::OpenAiChat)),
+            price: PRICE,
+            backend: Arc::clone(&backend) as Arc<dyn GatewayBackend>,
+            session_id: SessionId::new(),
+            model: "test-model".to_owned(),
+            recording: None,
+            finished: false,
+        };
+
+        let first = stream.next().await.expect("body chunk").expect("ok chunk");
+        assert_eq!(first, Bytes::from_static(OPENAI_STREAM.as_bytes()));
+        // The upstream has ended and the record is in flight; the client
+        // disconnects before it completes.
+        let pending = tokio::time::timeout(std::time::Duration::from_millis(50), stream.next());
+        assert!(pending.await.is_err(), "stream waits for the record");
+        drop(stream);
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+
+        assert_eq!(backend.recorded.lock().expect("recorded lock").len(), 1);
     }
 
     fn gateway(backend: Arc<TestBackend>) -> GatewayState {
