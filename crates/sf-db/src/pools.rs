@@ -8,6 +8,22 @@ use uuid::Uuid;
 
 use crate::pool::{Db, store_error};
 
+/// Returns whether an online node exists in a pool `org` can use.
+pub async fn has_online_node_for_org(db: &Db, org: OrgId) -> StoreResult<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(
+             SELECT 1
+             FROM nodes n
+             JOIN pools p ON p.id = n.pool_id
+             WHERE n.status = 'online' AND (p.org_id = $1 OR p.org_id IS NULL)
+         )",
+    )
+    .bind(org.as_uuid())
+    .fetch_one(db.pool())
+    .await
+    .map_err(store_error)
+}
+
 /// Returns the id of the pool named `name`, owned by `org` or instance-level
 /// when `org` is `None`.
 pub async fn find_pool(db: &Db, org: Option<OrgId>, name: &str) -> StoreResult<Option<PoolId>> {

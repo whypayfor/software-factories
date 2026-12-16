@@ -64,6 +64,8 @@ pub struct ServerConfig {
     pub workspace_dir: String,
     /// Directory containing the built web UI, if it is served by this server.
     pub web_dir: Option<PathBuf>,
+    /// Whether provider test requests may reach non-public addresses.
+    pub allow_private_providers: bool,
 }
 
 /// The rows created by [`bootstrap`].
@@ -227,7 +229,7 @@ pub async fn build(config: ServerConfig) -> Result<Server, AppError> {
     ));
     let gateway_backend: Arc<dyn GatewayBackend> = Arc::new(PgGatewayBackend::new(
         db.clone(),
-        providers,
+        providers.clone(),
         Sessions::new(db.clone()),
         Arc::clone(&ledger),
         Arc::clone(&event_store),
@@ -241,7 +243,10 @@ pub async fn build(config: ServerConfig) -> Result<Server, AppError> {
     let authenticator: Arc<dyn Authenticator> = Arc::new(PgAuthenticator::new(db.clone()));
     let state = AppState {
         authenticator,
+        db: db.clone(),
         tenancy: Arc::new(tenancy),
+        providers: Arc::new(providers),
+        allow_private_providers: config.allow_private_providers,
         computers: Arc::new(Computers::new(db.clone())),
         sessions: Arc::new(Sessions::new(db.clone())),
         login_tokens: Arc::new(LoginTokens::new(db)),
@@ -478,6 +483,7 @@ mod tests {
                 default_egress,
                 workspace_dir: std::env::temp_dir().to_string_lossy().into_owned(),
                 web_dir,
+                allow_private_providers: false,
             };
             let server = build(config).await.expect("builds server");
             let shutdown = CancellationToken::new();
@@ -1088,6 +1094,7 @@ mod tests {
             default_egress: EgressDefault::Deny,
             workspace_dir: "/workspace".to_owned(),
             web_dir: None,
+            allow_private_providers: false,
         };
         let error = match build(config).await {
             Ok(_) => panic!("bad secret key should fail"),

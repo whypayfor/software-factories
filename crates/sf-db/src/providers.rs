@@ -12,6 +12,7 @@ use sf_core::{
     store::{StoreError, StoreResult},
 };
 use sqlx::Row;
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::pool::{Db, store_error};
@@ -125,6 +126,8 @@ pub struct ProviderRow {
     pub base_url: Option<String>,
     /// Whether the provider can be resolved.
     pub enabled: bool,
+    /// When the provider was created.
+    pub created_at: OffsetDateTime,
 }
 
 /// A provider with its decrypted credential.
@@ -211,7 +214,7 @@ impl Providers {
     /// Lists the org's providers and platform providers without credentials.
     pub async fn list(&self, org: OrgId) -> StoreResult<Vec<ProviderRow>> {
         let rows = sqlx::query(
-            "SELECT id, org_id, name, kind, base_url, enabled
+            "SELECT id, org_id, name, kind, base_url, enabled, created_at
              FROM providers
              WHERE org_id = $1 OR org_id IS NULL
              ORDER BY name ASC, id ASC",
@@ -221,6 +224,54 @@ impl Providers {
         .await
         .store()?;
         rows.iter().map(provider_row_from_row).collect()
+    }
+
+    /// Lists the providers owned by `org` without credentials.
+    pub async fn list_for_org(&self, org: OrgId) -> StoreResult<Vec<ProviderRow>> {
+        let rows = sqlx::query(
+            "SELECT id, org_id, name, kind, base_url, enabled, created_at
+             FROM providers
+             WHERE org_id = $1
+             ORDER BY name ASC, id ASC",
+        )
+        .bind(org.as_uuid())
+        .fetch_all(self.db.pool())
+        .await
+        .store()?;
+        rows.iter().map(provider_row_from_row).collect()
+    }
+
+    /// Returns one provider owned by `org`, without its credential.
+    pub async fn get_for_org(
+        &self,
+        org: OrgId,
+        id: ProviderId,
+    ) -> StoreResult<Option<ProviderRow>> {
+        let row = sqlx::query(
+            "SELECT id, org_id, name, kind, base_url, enabled, created_at
+             FROM providers
+             WHERE id = $1 AND org_id = $2",
+        )
+        .bind(id.as_uuid())
+        .bind(org.as_uuid())
+        .fetch_optional(self.db.pool())
+        .await
+        .store()?;
+        row.as_ref().map(provider_row_from_row).transpose()
+    }
+
+    /// Returns whether an enabled provider usable by `org` exists.
+    pub async fn has_enabled_for_org(&self, org: OrgId) -> StoreResult<bool> {
+        sqlx::query_scalar(
+            "SELECT EXISTS(
+                 SELECT 1 FROM providers
+                 WHERE enabled AND (org_id = $1 OR org_id IS NULL)
+             )",
+        )
+        .bind(org.as_uuid())
+        .fetch_one(self.db.pool())
+        .await
+        .store()
     }
 
     /// Resolves an enabled provider by name, preferring the org's own provider.
@@ -262,6 +313,45 @@ impl Providers {
         }))
     }
 
+    /// Resolves an org-owned provider by id, regardless of whether it is enabled.
+    pub async fn resolve_by_id(
+        &self,
+        org: OrgId,
+        id: ProviderId,
+    ) -> StoreResult<Option<ResolvedProvider>> {
+        let row = sqlx::query(
+            "SELECT id, org_id, kind, base_url, credential_ciphertext, credential_nonce
+             FROM providers
+             WHERE id = $1 AND org_id = $2",
+        )
+        .bind(id.as_uuid())
+        .bind(org.as_uuid())
+        .fetch_optional(self.db.pool())
+        .await
+        .store()?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let id = ProviderId::from_uuid(row.try_get::<Uuid, _>("id").store()?);
+        let org_id = row
+            .try_get::<Option<Uuid>, _>("org_id")
+            .store()?
+            .map(OrgId::from_uuid);
+        let kind_name: String = row.try_get("kind").store()?;
+        let kind = ProviderKind::from_str(&kind_name)?;
+        let base_url: Option<String> = row.try_get("base_url").store()?;
+        let ciphertext: Vec<u8> = row.try_get("credential_ciphertext").store()?;
+        let nonce: Vec<u8> = row.try_get("credential_nonce").store()?;
+        let credential = self.decrypt(id, &ciphertext, &nonce)?;
+        Ok(Some(ResolvedProvider {
+            id,
+            kind,
+            base_url,
+            credential,
+            platform: org_id.is_none(),
+        }))
+    }
+
     /// Enables or disables a provider.
     pub async fn set_enabled(&self, id: ProviderId, enabled: bool) -> StoreResult<()> {
         let result = sqlx::query("UPDATE providers SET enabled = $2 WHERE id = $1")
@@ -270,6 +360,26 @@ impl Providers {
             .execute(self.db.pool())
             .await
             .store()?;
+        if result.rows_affected() == 0 {
+            return Err(StoreError::NotFound);
+        }
+        Ok(())
+    }
+
+    /// Replaces a provider's encrypted credential.
+    pub async fn set_credential(&self, id: ProviderId, credential: &str) -> StoreResult<()> {
+        let (ciphertext, nonce) = self.encrypt(id, credential)?;
+        let result = sqlx::query(
+            "UPDATE providers
+             SET credential_ciphertext = $2, credential_nonce = $3
+             WHERE id = $1",
+        )
+        .bind(id.as_uuid())
+        .bind(ciphertext)
+        .bind(nonce.to_vec())
+        .execute(self.db.pool())
+        .await
+        .store()?;
         if result.rows_affected() == 0 {
             return Err(StoreError::NotFound);
         }
@@ -314,6 +424,70 @@ impl Providers {
         .execute(self.db.pool())
         .await
         .store()?;
+        Ok(())
+    }
+
+    /// Lists all configured model prices for `kind`, ordered by model.
+    pub async fn prices_for_kind(
+        &self,
+        kind: ProviderKind,
+    ) -> StoreResult<Vec<(String, ModelPriceRow)>> {
+        let rows = sqlx::query(
+            "SELECT model, input_micros_per_mtok, cached_input_micros_per_mtok,
+                    output_micros_per_mtok
+             FROM model_prices
+             WHERE provider_kind = $1
+             ORDER BY model ASC",
+        )
+        .bind(kind.as_str())
+        .fetch_all(self.db.pool())
+        .await
+        .store()?;
+        let mut prices = Vec::with_capacity(rows.len());
+        for row in rows {
+            prices.push((
+                row.try_get("model").store()?,
+                ModelPriceRow {
+                    input_micros_per_mtok: to_u64(row.try_get("input_micros_per_mtok").store()?)?,
+                    cached_input_micros_per_mtok: to_u64(
+                        row.try_get("cached_input_micros_per_mtok").store()?,
+                    )?,
+                    output_micros_per_mtok: to_u64(row.try_get("output_micros_per_mtok").store()?)?,
+                },
+            ));
+        }
+        Ok(prices)
+    }
+
+    /// Replaces all model prices for `kind`.
+    pub async fn replace_prices(
+        &self,
+        kind: ProviderKind,
+        prices: &[(String, ModelPriceRow)],
+    ) -> StoreResult<()> {
+        let mut tx = self.db.pool().begin().await.store()?;
+        sqlx::query("DELETE FROM model_prices WHERE provider_kind = $1")
+            .bind(kind.as_str())
+            .execute(&mut *tx)
+            .await
+            .store()?;
+        for (model, price) in prices {
+            sqlx::query(
+                "INSERT INTO model_prices
+                 (provider_kind, model, input_micros_per_mtok,
+                  cached_input_micros_per_mtok, output_micros_per_mtok)
+                 VALUES ($1, $2, $3, $4, $5)",
+            )
+            .bind(kind.as_str())
+            .bind(model)
+            .bind(to_i64(price.input_micros_per_mtok)?)
+            .bind(to_i64(price.cached_input_micros_per_mtok)?)
+            .bind(to_i64(price.output_micros_per_mtok)?)
+            .execute(&mut *tx)
+            .await
+            .store()?;
+        }
+        tx.commit().await.store()?;
         Ok(())
     }
 
@@ -402,6 +576,7 @@ fn provider_row_from_row(row: &sqlx::postgres::PgRow) -> StoreResult<ProviderRow
         kind: ProviderKind::from_str(&kind_name)?,
         base_url: row.try_get("base_url").store()?,
         enabled: row.try_get("enabled").store()?,
+        created_at: row.try_get("created_at").store()?,
     })
 }
 
@@ -677,27 +852,19 @@ mod tests {
             .expect("creates other provider");
 
         let listed = providers.list(org_id_value).await.expect("lists providers");
-        assert_eq!(
-            listed,
-            vec![
-                ProviderRow {
-                    id: org_id,
-                    org_id: Some(org_id_value),
-                    name: "mine".to_owned(),
-                    kind: ProviderKind::OpenAi,
-                    base_url: Some("https://mine.test".to_owned()),
-                    enabled: true,
-                },
-                ProviderRow {
-                    id: platform_id,
-                    org_id: None,
-                    name: "platform".to_owned(),
-                    kind: ProviderKind::Anthropic,
-                    base_url: None,
-                    enabled: true,
-                },
-            ]
-        );
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].id, org_id);
+        assert_eq!(listed[0].org_id, Some(org_id_value));
+        assert_eq!(listed[0].name, "mine");
+        assert_eq!(listed[0].kind, ProviderKind::OpenAi);
+        assert_eq!(listed[0].base_url, Some("https://mine.test".to_owned()));
+        assert!(listed[0].enabled);
+        assert_eq!(listed[1].id, platform_id);
+        assert_eq!(listed[1].org_id, None);
+        assert_eq!(listed[1].name, "platform");
+        assert_eq!(listed[1].kind, ProviderKind::Anthropic);
+        assert_eq!(listed[1].base_url, None);
+        assert!(listed[1].enabled);
     }
 
     #[tokio::test]

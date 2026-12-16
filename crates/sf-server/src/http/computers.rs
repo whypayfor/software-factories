@@ -797,7 +797,10 @@ mod tests {
             .await;
             let state = AppState {
                 authenticator: Arc::clone(&env.state.authenticator),
+                db: env.state.db.clone(),
                 tenancy: Arc::clone(&env.state.tenancy),
+                providers: Arc::clone(&env.state.providers),
+                allow_private_providers: env.state.allow_private_providers,
                 computers: Arc::clone(&env.state.computers),
                 sessions: Arc::clone(&env.state.sessions),
                 login_tokens: Arc::clone(&env.state.login_tokens),
