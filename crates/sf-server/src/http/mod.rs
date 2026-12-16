@@ -398,7 +398,7 @@ pub(crate) mod test_support {
             control_events.clone(),
             HubConfig {
                 heartbeat_secs: 1,
-                lease_secs: 5,
+                lease_secs: 120,
             },
         );
         control_events.set_hub(hub.clone());

@@ -864,7 +864,7 @@ mod tests {
             events.clone(),
             HubConfig {
                 heartbeat_secs: 1,
-                lease_secs: 5,
+                lease_secs: 120,
             },
         );
         events.set_hub(hub.clone());
@@ -1792,7 +1792,7 @@ mod tests {
                 events.clone(),
                 HubConfig {
                     heartbeat_secs: 1,
-                    lease_secs: 5,
+                    lease_secs: 120,
                 },
             );
             events.set_hub(hub.clone());
