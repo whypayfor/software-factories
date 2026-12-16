@@ -219,9 +219,9 @@ pub struct UploadResponse {
 /// Actor in an audit log item.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuditActor {
-    /// Actor kind: `user`, `service_account`, `system` or `cli`.
+    /// Actor kind: `user`, `service_account`, `agent`, `system` or `cli`.
     pub kind: String,
-    /// Actor id, for users and service accounts.
+    /// Actor id, for users, service accounts and sessions.
     pub id: Option<String>,
     /// Display name.
     pub display: String,
@@ -246,6 +246,8 @@ pub struct AuditItem {
     pub ts: OffsetDateTime,
     /// Who performed the action.
     pub actor: AuditActor,
+    /// Principal an agent acted on behalf of.
+    pub on_behalf_of: Option<Principal>,
     /// Credential used, when one was presented.
     pub credential: Option<AuditCredential>,
     /// Action name.
@@ -274,6 +276,12 @@ pub struct AuditListResponse {
 pub struct AuditFilters {
     /// Actor id or kind.
     pub actor: Option<String>,
+    /// Actor kind.
+    pub actor_kind: Option<String>,
+    /// Principal an agent acted on behalf of.
+    pub on_behalf_of: Option<String>,
+    /// Whether to include agent events in list results.
+    pub include_agents: Option<bool>,
     /// Exact action or `area.*`.
     pub action: Option<String>,
     /// Exact target.
@@ -741,6 +749,8 @@ impl Client {
         let mut pairs: Vec<(&str, String)> = Vec::new();
         for (key, value) in [
             ("actor", filters.actor.as_ref()),
+            ("actor_kind", filters.actor_kind.as_ref()),
+            ("on_behalf_of", filters.on_behalf_of.as_ref()),
             ("action", filters.action.as_ref()),
             ("target", filters.target.as_ref()),
             ("session", filters.session.as_ref()),
@@ -752,6 +762,9 @@ impl Client {
             if let Some(value) = value.filter(|value| !value.is_empty()) {
                 pairs.push((key, value.clone()));
             }
+        }
+        if let Some(include_agents) = filters.include_agents {
+            pairs.push(("include_agents", include_agents.to_string()));
         }
         if let Some(limit) = filters.limit {
             pairs.push(("limit", limit.to_string()));

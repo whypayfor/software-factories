@@ -90,9 +90,18 @@ enum Command {
 
 #[derive(Args, Clone, Default)]
 struct AuditFilterArgs {
-    /// Actor id or actor kind (user, service_account, system, cli)
+    /// Actor id or actor kind (user, service_account, agent, system, cli)
     #[arg(long)]
     actor: Option<String>,
+    /// Actor kind (user, service_account, agent, system, cli)
+    #[arg(long)]
+    actor_kind: Option<String>,
+    /// Principal an agent acted on behalf of
+    #[arg(long)]
+    on_behalf_of: Option<String>,
+    /// Include agent events in list results
+    #[arg(long)]
+    include_agents: bool,
     /// Exact action or area.*
     #[arg(long)]
     action: Option<String>,
@@ -738,6 +747,9 @@ async fn run() -> Result<i32, CommandError> {
 fn audit_filters(args: AuditFilterArgs) -> AuditFilters {
     AuditFilters {
         actor: args.actor,
+        actor_kind: args.actor_kind,
+        on_behalf_of: args.on_behalf_of,
+        include_agents: args.include_agents.then_some(true),
         action: args.action,
         target: args.target,
         session: args.session,

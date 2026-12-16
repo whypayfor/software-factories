@@ -1,17 +1,26 @@
 //! Postgres-backed session event log.
 
 use async_trait::async_trait;
+use serde_json::json;
 use sf_core::{
     authz::Principal,
-    ids::{RunId, SessionId},
-    session::{Channel, EventBody, NewSessionEvent, Role, SessionEvent, SessionStatus, StopReason},
+    ids::{ComputerId, OrgId, RunId, SessionId},
+    session::{
+        Channel, EventBody, NewSessionEvent, Role, SessionEvent, SessionStatus, StopReason,
+        TokenUsage, ToolKind, ToolStatus,
+    },
     store::{EventStore, StoreError, StoreResult},
 };
 use sqlx::Row;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use crate::pool::{Db, store_error};
+use crate::{
+    audit::{AuditAction, AuditActor, AuditContext, AuditLog},
+    pool::{Db, store_error},
+};
+
+const MAX_TOOL_TITLE_BYTES: usize = 2 * 1024;
 
 trait StoreExt<T> {
     fn store(self) -> StoreResult<T>;
@@ -66,6 +75,313 @@ struct InboxState {
     ts: Option<OffsetDateTime>,
     summary: Option<String>,
     last_assistant_line: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+struct SessionAudit {
+    org_id: OrgId,
+    computer_id: Option<ComputerId>,
+}
+
+fn session_audit_from_row(row: &sqlx::postgres::PgRow) -> StoreResult<SessionAudit> {
+    Ok(SessionAudit {
+        org_id: OrgId::from_uuid(row.try_get::<Uuid, _>("org_id").store()?),
+        computer_id: row
+            .try_get::<Option<Uuid>, _>("computer_id")
+            .store()?
+            .map(ComputerId::from_uuid),
+    })
+}
+
+fn truncate_title(text: &str) -> String {
+    if text.len() <= MAX_TOOL_TITLE_BYTES {
+        return text.to_owned();
+    }
+    let mut end = MAX_TOOL_TITLE_BYTES;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_owned()
+}
+
+fn tool_kind_name(kind: ToolKind) -> &'static str {
+    match kind {
+        ToolKind::Read => "read",
+        ToolKind::Edit => "edit",
+        ToolKind::Delete => "delete",
+        ToolKind::Move => "move",
+        ToolKind::Search => "search",
+        ToolKind::Execute => "execute",
+        ToolKind::Think => "think",
+        ToolKind::Fetch => "fetch",
+        ToolKind::Other => "other",
+    }
+}
+
+fn tool_status_name(status: ToolStatus) -> &'static str {
+    match status {
+        ToolStatus::Pending => "pending",
+        ToolStatus::InProgress => "in_progress",
+        ToolStatus::Completed => "completed",
+        ToolStatus::Failed => "failed",
+    }
+}
+
+fn stop_reason_name(reason: StopReason) -> &'static str {
+    match reason {
+        StopReason::EndTurn => "end_turn",
+        StopReason::MaxTokens => "max_tokens",
+        StopReason::MaxTurnRequests => "max_turn_requests",
+        StopReason::Refusal => "refusal",
+        StopReason::Cancelled => "cancelled",
+        StopReason::BudgetExhausted => "budget_exhausted",
+    }
+}
+
+struct DiffStats {
+    path: String,
+    added_lines: usize,
+    removed_lines: usize,
+}
+
+fn diff_stats(diff: &str) -> Option<DiffStats> {
+    let lines: Vec<&str> = diff.lines().collect();
+    let mut path = None;
+    let mut added_lines = 0usize;
+    let mut removed_lines = 0usize;
+    let mut in_hunk = false;
+    let mut index = 0;
+    while index < lines.len() {
+        let line = lines[index];
+        if line.starts_with("--- ")
+            && lines
+                .get(index + 1)
+                .is_some_and(|next| next.starts_with("+++ "))
+        {
+            let raw = lines
+                .get(index + 1)
+                .and_then(|next| next.strip_prefix("+++ "))
+                .unwrap_or_default()
+                .trim();
+            let shown = raw.strip_prefix("b/").unwrap_or(raw);
+            if path.is_none() && !shown.is_empty() && shown != "/dev/null" {
+                path = Some(shown.to_owned());
+            }
+            in_hunk = false;
+            index += 2;
+            continue;
+        }
+        if line.starts_with("@@") {
+            in_hunk = true;
+        } else if in_hunk {
+            if line.starts_with('+') {
+                added_lines += 1;
+            } else if line.starts_with('-') {
+                removed_lines += 1;
+            }
+        }
+        index += 1;
+    }
+    path.map(|path| DiffStats {
+        path,
+        added_lines,
+        removed_lines,
+    })
+}
+
+async fn tool_call_already_audited(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    session: SessionId,
+    tool_call_id: &str,
+) -> StoreResult<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(
+             SELECT 1
+             FROM audit_events
+             WHERE action = 'agent.tool_call'
+               AND session_id = $1
+               AND detail->>'tool_call_id' = $2
+         )",
+    )
+    .bind(session.as_uuid())
+    .bind(tool_call_id)
+    .fetch_one(&mut **tx)
+    .await
+    .store()
+}
+
+async fn run_token_usage(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    session: SessionId,
+    end_seq: u64,
+) -> StoreResult<TokenUsage> {
+    let start_seq: Option<i64> = sqlx::query_scalar(
+        "SELECT seq
+         FROM session_events
+         WHERE session_id = $1
+           AND seq <= $2
+           AND body->>'type' = 'run.started'
+         ORDER BY seq DESC
+         LIMIT 1",
+    )
+    .bind(session.as_uuid())
+    .bind(to_i64(end_seq)?)
+    .fetch_optional(&mut **tx)
+    .await
+    .store()?;
+    let bodies: Vec<serde_json::Value> = sqlx::query_scalar(
+        "SELECT body
+         FROM session_events
+         WHERE session_id = $1
+           AND seq > $2
+           AND seq <= $3
+           AND body->>'type' = 'model.usage'
+         ORDER BY seq ASC",
+    )
+    .bind(session.as_uuid())
+    .bind(start_seq.unwrap_or(0))
+    .bind(to_i64(end_seq)?)
+    .fetch_all(&mut **tx)
+    .await
+    .store()?;
+    let mut total = TokenUsage::default();
+    for value in bodies {
+        let body: EventBody =
+            serde_json::from_value(value).map_err(|err| StoreError::Backend(Box::new(err)))?;
+        if let EventBody::ModelUsage { usage, .. } = body {
+            total.input_tokens = total.input_tokens.saturating_add(usage.input_tokens);
+            total.cached_input_tokens = total
+                .cached_input_tokens
+                .saturating_add(usage.cached_input_tokens);
+            total.output_tokens = total.output_tokens.saturating_add(usage.output_tokens);
+            total.cost_micros = total.cost_micros.saturating_add(usage.cost_micros);
+        }
+    }
+    Ok(total)
+}
+
+async fn record_agent_audits(
+    audit: &AuditLog,
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    session: SessionId,
+    session_audit: SessionAudit,
+    events: &[SessionEvent],
+) -> StoreResult<()> {
+    let context = AuditContext {
+        session_id: Some(session),
+        computer_id: session_audit.computer_id,
+        ..AuditContext::default()
+    };
+    let target = session_audit
+        .computer_id
+        .map_or_else(|| session.to_string(), |id| id.to_string());
+    for event in events {
+        match &event.body {
+            EventBody::RunStarted => {
+                let detail = json!({
+                    "run_id": event.run_id.map(|id| id.to_string()),
+                    "seq": event.seq,
+                });
+                audit
+                    .record(
+                        tx,
+                        Some(session_audit.org_id),
+                        AuditActor::Agent(session),
+                        AuditAction::AgentRunStarted,
+                        &target,
+                        detail,
+                        &context,
+                    )
+                    .await?;
+            }
+            EventBody::RunCompleted { stop_reason } => {
+                let usage = run_token_usage(tx, session, event.seq).await?;
+                let detail = json!({
+                    "run_id": event.run_id.map(|id| id.to_string()),
+                    "seq": event.seq,
+                    "stop_reason": stop_reason_name(*stop_reason),
+                    "cost_micros": usage.cost_micros,
+                    "input_tokens": usage.input_tokens,
+                    "cached_input_tokens": usage.cached_input_tokens,
+                    "output_tokens": usage.output_tokens,
+                });
+                audit
+                    .record(
+                        tx,
+                        Some(session_audit.org_id),
+                        AuditActor::Agent(session),
+                        AuditAction::AgentRunEnded,
+                        &target,
+                        detail,
+                        &context,
+                    )
+                    .await?;
+            }
+            EventBody::RunFailed { .. } => {
+                let usage = run_token_usage(tx, session, event.seq).await?;
+                let detail = json!({
+                    "run_id": event.run_id.map(|id| id.to_string()),
+                    "seq": event.seq,
+                    "stop_reason": "failed",
+                    "cost_micros": usage.cost_micros,
+                    "input_tokens": usage.input_tokens,
+                    "cached_input_tokens": usage.cached_input_tokens,
+                    "output_tokens": usage.output_tokens,
+                });
+                audit
+                    .record(
+                        tx,
+                        Some(session_audit.org_id),
+                        AuditActor::Agent(session),
+                        AuditAction::AgentRunEnded,
+                        &target,
+                        detail,
+                        &context,
+                    )
+                    .await?;
+            }
+            EventBody::ToolCall {
+                tool_call_id,
+                title,
+                kind,
+                status,
+                output,
+                ..
+            } if matches!(status, ToolStatus::Completed | ToolStatus::Failed) => {
+                if tool_call_already_audited(tx, session, tool_call_id).await? {
+                    continue;
+                }
+                let mut detail = json!({
+                    "tool_call_id": tool_call_id,
+                    "kind": tool_kind_name(*kind),
+                    "title": truncate_title(title),
+                    "status": tool_status_name(*status),
+                    "seq": event.seq,
+                    "run_id": event.run_id.map(|id| id.to_string()),
+                });
+                if *kind == ToolKind::Edit
+                    && let Some(stats) = output.as_deref().and_then(diff_stats)
+                {
+                    detail["path"] = json!(stats.path);
+                    detail["added_lines"] = json!(stats.added_lines);
+                    detail["removed_lines"] = json!(stats.removed_lines);
+                }
+                audit
+                    .record(
+                        tx,
+                        Some(session_audit.org_id),
+                        AuditActor::Agent(session),
+                        AuditAction::AgentToolCall,
+                        &target,
+                        detail,
+                        &context,
+                    )
+                    .await?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 fn first_line(text: &str) -> String {
@@ -273,7 +589,7 @@ impl EventStore for PgEventStore {
         let mut tx = self.db.pool().begin().await.store()?;
         let row = sqlx::query(
             "SELECT last_seq, last_local_seq, inbox_kind, inbox_seq, inbox_ts,
-                    inbox_summary, last_assistant_line
+                    inbox_summary, last_assistant_line, org_id, computer_id
              FROM sessions
              WHERE id = $1
              FOR UPDATE",
@@ -286,6 +602,7 @@ impl EventStore for PgEventStore {
         let last_seq = to_u64(row.try_get::<i64, _>("last_seq").store()?)?;
         let last_local_seq = row.try_get::<i64, _>("last_local_seq").store()?;
         let mut inbox = InboxState::from_row(&row)?;
+        let session_audit = session_audit_from_row(&row)?;
 
         let (batch, stored) = prepare_events(session, last_seq + 1, events)?;
         let new_last_seq = to_i64(last_seq + stored.len() as u64)?;
@@ -294,6 +611,14 @@ impl EventStore for PgEventStore {
             inbox.apply(event)?;
             apply_approval_event(&mut tx, event).await?;
         }
+        record_agent_audits(
+            &AuditLog::new(self.db.clone()),
+            &mut tx,
+            session,
+            session_audit,
+            &stored,
+        )
+        .await?;
         sqlx::query(
             "UPDATE sessions
              SET last_seq = $2,
@@ -332,7 +657,7 @@ impl EventStore for PgEventStore {
         let mut tx = self.db.pool().begin().await.store()?;
         let row = sqlx::query(
             "SELECT last_seq, last_local_seq, inbox_kind, inbox_seq, inbox_ts,
-                    inbox_summary, last_assistant_line
+                    inbox_summary, last_assistant_line, org_id, computer_id
              FROM sessions
              WHERE id = $1
              FOR UPDATE",
@@ -345,6 +670,7 @@ impl EventStore for PgEventStore {
         let last_seq = to_u64(row.try_get::<i64, _>("last_seq").store()?)?;
         let last_local_seq = to_u64(row.try_get::<i64, _>("last_local_seq").store()?)?;
         let mut inbox = InboxState::from_row(&row)?;
+        let session_audit = session_audit_from_row(&row)?;
 
         if first_local_seq > last_local_seq + 1 {
             return Err(StoreError::Conflict(format!(
@@ -372,6 +698,14 @@ impl EventStore for PgEventStore {
             inbox.apply(event)?;
             apply_approval_event(&mut tx, event).await?;
         }
+        record_agent_audits(
+            &AuditLog::new(self.db.clone()),
+            &mut tx,
+            session,
+            session_audit,
+            &stored,
+        )
+        .await?;
         sqlx::query(
             "UPDATE sessions
              SET last_seq = $2,

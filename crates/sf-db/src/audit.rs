@@ -47,6 +47,12 @@ pub enum AuditAction {
     SessionEnded,
     /// An approval was decided.
     ApprovalDecided,
+    /// An agent run started.
+    AgentRunStarted,
+    /// An agent run ended.
+    AgentRunEnded,
+    /// An agent completed or failed a tool call.
+    AgentToolCall,
     /// A computer was created.
     ComputerCreated,
     /// A computer was started.
@@ -142,6 +148,9 @@ impl AuditAction {
         Self::SessionCancelled,
         Self::SessionEnded,
         Self::ApprovalDecided,
+        Self::AgentRunStarted,
+        Self::AgentRunEnded,
+        Self::AgentToolCall,
         Self::ComputerCreated,
         Self::ComputerStarted,
         Self::ComputerStopped,
@@ -201,6 +210,9 @@ impl AuditAction {
             Self::SessionCancelled => "session.cancelled",
             Self::SessionEnded => "session.ended",
             Self::ApprovalDecided => "approval.decided",
+            Self::AgentRunStarted => "agent.run_started",
+            Self::AgentRunEnded => "agent.run_ended",
+            Self::AgentToolCall => "agent.tool_call",
             Self::ComputerCreated => "computer.created",
             Self::ComputerStarted => "computer.started",
             Self::ComputerStopped => "computer.stopped",
@@ -272,6 +284,8 @@ pub enum AuditActor {
     User(UserId),
     /// A service account.
     ServiceAccount(ServiceAccountId),
+    /// An agent working in a session.
+    Agent(SessionId),
     /// The control plane itself.
     System,
     /// A `sf server` administrative command.
@@ -294,6 +308,7 @@ impl AuditActor {
         match self {
             Self::User(_) => "user",
             Self::ServiceAccount(_) => "service_account",
+            Self::Agent(_) => "agent",
             Self::System => "system",
             Self::Cli => "cli",
         }
@@ -387,6 +402,12 @@ impl AuditCursor {
 pub struct AuditFilter {
     /// Actor id, or an actor kind such as `system` or `cli`.
     pub actor: Option<String>,
+    /// Actor kind such as `user`, `agent` or `system`.
+    pub actor_kind: Option<String>,
+    /// Principal the actor acted on behalf of.
+    pub on_behalf_of: Option<String>,
+    /// Whether agent events are included.
+    pub include_agents: bool,
     /// Exact action or `area.*`.
     pub action: Option<String>,
     /// Exact target string.
@@ -418,6 +439,8 @@ pub struct AuditEventRow {
     pub actor_id: Option<String>,
     /// Actor display name.
     pub actor_display: String,
+    /// Principal the actor acted on behalf of.
+    pub on_behalf_of: Option<Principal>,
     /// Credential used.
     pub credential: Option<AuditCredential>,
     /// Action.
@@ -478,35 +501,78 @@ impl AuditLog {
         detail: Value,
         context: &AuditContext,
     ) -> StoreResult<i64> {
-        let (actor_user_id, actor_service_account_id, display) = match actor {
-            AuditActor::User(id) => {
-                let display: Option<String> =
-                    sqlx::query_scalar("SELECT display_name FROM users WHERE id = $1")
-                        .bind(id.as_uuid())
-                        .fetch_optional(&mut **tx)
-                        .await
+        let (actor_user_id, actor_service_account_id, actor_session_id, display, on_behalf_of) =
+            match actor {
+                AuditActor::User(id) => {
+                    let display: Option<String> =
+                        sqlx::query_scalar("SELECT display_name FROM users WHERE id = $1")
+                            .bind(id.as_uuid())
+                            .fetch_optional(&mut **tx)
+                            .await
+                            .map_err(store_err)?;
+                    (
+                        Some(id.as_uuid()),
+                        None,
+                        None,
+                        display.unwrap_or_else(|| id.to_string()),
+                        None,
+                    )
+                }
+                AuditActor::ServiceAccount(id) => {
+                    let display: Option<String> =
+                        sqlx::query_scalar("SELECT name FROM service_accounts WHERE id = $1")
+                            .bind(id.as_uuid())
+                            .fetch_optional(&mut **tx)
+                            .await
+                            .map_err(store_err)?;
+                    (
+                        None,
+                        Some(id.as_uuid()),
+                        None,
+                        display.unwrap_or_else(|| id.to_string()),
+                        None,
+                    )
+                }
+                AuditActor::Agent(id) => {
+                    let row = sqlx::query(
+                        "SELECT created_by_user_id, created_by_service_account_id
+                         FROM sessions
+                         WHERE id = $1",
+                    )
+                    .bind(id.as_uuid())
+                    .fetch_optional(&mut **tx)
+                    .await
+                    .map_err(store_err)?
+                    .ok_or(StoreError::NotFound)?;
+                    let user_id: Option<Uuid> =
+                        row.try_get("created_by_user_id").map_err(store_err)?;
+                    let service_account_id: Option<Uuid> = row
+                        .try_get("created_by_service_account_id")
                         .map_err(store_err)?;
-                (
-                    Some(id.as_uuid()),
-                    None,
-                    display.unwrap_or_else(|| id.to_string()),
-                )
-            }
-            AuditActor::ServiceAccount(id) => {
-                let display: Option<String> =
-                    sqlx::query_scalar("SELECT name FROM service_accounts WHERE id = $1")
-                        .bind(id.as_uuid())
-                        .fetch_optional(&mut **tx)
-                        .await
-                        .map_err(store_err)?;
-                (
-                    None,
-                    Some(id.as_uuid()),
-                    display.unwrap_or_else(|| id.to_string()),
-                )
-            }
-            AuditActor::System => (None, None, "system".to_owned()),
-            AuditActor::Cli => (None, None, "cli".to_owned()),
+                    let on_behalf_of = match (user_id, service_account_id) {
+                        (Some(user_id), None) => Some(Principal::User(UserId::from_uuid(user_id))),
+                        (None, Some(service_account_id)) => Some(Principal::ServiceAccount(
+                            ServiceAccountId::from_uuid(service_account_id),
+                        )),
+                        _ => {
+                            return Err(StoreError::Backend(Box::new(InvalidPrincipal)));
+                        }
+                    };
+                    (
+                        None,
+                        None,
+                        Some(id.as_uuid()),
+                        "agent".to_owned(),
+                        on_behalf_of,
+                    )
+                }
+                AuditActor::System => (None, None, None, "system".to_owned(), None),
+                AuditActor::Cli => (None, None, None, "cli".to_owned(), None),
+            };
+        let (on_behalf_of_kind, on_behalf_of_id) = match on_behalf_of {
+            Some(Principal::User(id)) => (Some("user"), Some(id.as_uuid())),
+            Some(Principal::ServiceAccount(id)) => (Some("service_account"), Some(id.as_uuid())),
+            None => (None, None),
         };
         let (credential_kind, credential_id) = match context.credential {
             Some(credential) => (
@@ -517,17 +583,20 @@ impl AuditLog {
         };
         let row = sqlx::query(
             "INSERT INTO audit_events
-             (org_id, actor_kind, actor_user_id, actor_service_account_id, actor_display,
-              credential_kind, credential_id, action, target, detail, client_ip, user_agent,
-              session_id, computer_id)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+             (org_id, actor_kind, actor_user_id, actor_service_account_id, actor_session_id,
+              actor_display, on_behalf_of_kind, on_behalf_of_id, credential_kind, credential_id,
+              action, target, detail, client_ip, user_agent, session_id, computer_id)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
              RETURNING id",
         )
         .bind(org.map(|id| id.as_uuid()))
         .bind(actor.kind())
         .bind(actor_user_id)
         .bind(actor_service_account_id)
+        .bind(actor_session_id)
         .bind(display)
+        .bind(on_behalf_of_kind)
+        .bind(on_behalf_of_id)
         .bind(credential_kind)
         .bind(credential_id)
         .bind(action.as_str())
@@ -552,12 +621,40 @@ impl AuditLog {
     ) -> StoreResult<AuditPage> {
         let mut query = QueryBuilder::<Postgres>::new(
             "SELECT id, org_id, ts, actor_kind, actor_user_id, actor_service_account_id,
-                    actor_display, credential_kind, credential_id, action, target, detail,
+                    actor_session_id, actor_display, on_behalf_of_kind, on_behalf_of_id,
+                    credential_kind, credential_id, action, target, detail,
                     client_ip, user_agent, session_id, computer_id
              FROM audit_events
              WHERE org_id = ",
         );
         query.push_bind(org.as_uuid());
+        if !filter.include_agents {
+            query.push(" AND actor_kind <> 'agent'");
+        }
+        if let Some(actor_kind) = filter.actor_kind.as_deref() {
+            query
+                .push(" AND actor_kind = ")
+                .push_bind(actor_kind.to_owned());
+        }
+        if let Some(on_behalf_of) = filter.on_behalf_of.as_deref() {
+            let id = on_behalf_of
+                .parse::<UserId>()
+                .ok()
+                .map(|id| id.as_uuid())
+                .or_else(|| {
+                    on_behalf_of
+                        .parse::<ServiceAccountId>()
+                        .ok()
+                        .map(|id| id.as_uuid())
+                });
+            if let Some(id) = id {
+                query.push(" AND on_behalf_of_id = ").push_bind(id);
+            } else {
+                query
+                    .push(" AND on_behalf_of_kind = ")
+                    .push_bind(on_behalf_of.to_owned());
+            }
+        }
         if let Some(actor) = filter.actor.as_deref() {
             if let Ok(user_id) = actor.parse::<UserId>() {
                 query
@@ -674,12 +771,28 @@ fn event_from_row(row: &PgRow) -> StoreResult<AuditEventRow> {
     let actor_user_id: Option<Uuid> = row.try_get("actor_user_id").map_err(store_err)?;
     let actor_service_account_id: Option<Uuid> =
         row.try_get("actor_service_account_id").map_err(store_err)?;
+    let actor_session_id: Option<Uuid> = row.try_get("actor_session_id").map_err(store_err)?;
     let actor_id = match actor_kind.as_str() {
         "user" => actor_user_id.map(|id| UserId::from_uuid(id).to_string()),
         "service_account" => {
             actor_service_account_id.map(|id| ServiceAccountId::from_uuid(id).to_string())
         }
+        "agent" => actor_session_id.map(|id| SessionId::from_uuid(id).to_string()),
         _ => None,
+    };
+    let on_behalf_of_kind: Option<String> = row.try_get("on_behalf_of_kind").map_err(store_err)?;
+    let on_behalf_of_id: Option<Uuid> = row.try_get("on_behalf_of_id").map_err(store_err)?;
+    let on_behalf_of = match (on_behalf_of_kind.as_deref(), on_behalf_of_id) {
+        (Some("user"), Some(id)) => Some(Principal::User(UserId::from_uuid(id))),
+        (Some("service_account"), Some(id)) => {
+            Some(Principal::ServiceAccount(ServiceAccountId::from_uuid(id)))
+        }
+        (Some(other), _) => {
+            return Err(StoreError::Backend(Box::new(UnknownOnBehalfOfKind(
+                other.to_owned(),
+            ))));
+        }
+        (None, _) => None,
     };
     let credential_kind: Option<String> = row.try_get("credential_kind").map_err(store_err)?;
     let credential_id: Option<Uuid> = row.try_get("credential_id").map_err(store_err)?;
@@ -707,6 +820,7 @@ fn event_from_row(row: &PgRow) -> StoreResult<AuditEventRow> {
         actor_kind,
         actor_id,
         actor_display: row.try_get("actor_display").map_err(store_err)?,
+        on_behalf_of,
         credential,
         action,
         target: row.try_get("target").map_err(store_err)?,
@@ -727,6 +841,14 @@ fn event_from_row(row: &PgRow) -> StoreResult<AuditEventRow> {
 #[derive(Debug, thiserror::Error)]
 #[error("unknown audit credential kind: {0}")]
 struct UnknownAuditCredential(String);
+
+#[derive(Debug, thiserror::Error)]
+#[error("row has an invalid principal")]
+struct InvalidPrincipal;
+
+#[derive(Debug, thiserror::Error)]
+#[error("unknown on_behalf_of kind: {0}")]
+struct UnknownOnBehalfOfKind(String);
 
 /// Builds a detail object with a `denied` outcome.
 #[must_use]
