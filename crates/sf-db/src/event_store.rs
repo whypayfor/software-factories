@@ -2,8 +2,9 @@
 
 use async_trait::async_trait;
 use sf_core::{
+    authz::Principal,
     ids::{RunId, SessionId},
-    session::{EventBody, NewSessionEvent, SessionEvent},
+    session::{Channel, EventBody, NewSessionEvent, Role, SessionEvent, SessionStatus, StopReason},
     store::{EventStore, StoreError, StoreResult},
 };
 use sqlx::Row;
@@ -56,6 +57,155 @@ struct Batch {
     run_ids: Vec<Option<Uuid>>,
     timestamps: Vec<OffsetDateTime>,
     bodies: Vec<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct InboxState {
+    kind: Option<String>,
+    seq: i64,
+    ts: Option<OffsetDateTime>,
+    summary: Option<String>,
+    last_assistant_line: Option<String>,
+}
+
+fn first_line(text: &str) -> String {
+    text.lines().next().unwrap_or_default().to_owned()
+}
+
+fn failure_summary(error: &str) -> String {
+    first_line(error).chars().take(200).collect()
+}
+
+impl InboxState {
+    fn from_row(row: &sqlx::postgres::PgRow) -> StoreResult<Self> {
+        Ok(Self {
+            kind: row.try_get("inbox_kind").store()?,
+            seq: row.try_get("inbox_seq").store()?,
+            ts: row.try_get("inbox_ts").store()?,
+            summary: row.try_get("inbox_summary").store()?,
+            last_assistant_line: row.try_get("last_assistant_line").store()?,
+        })
+    }
+
+    fn clear(&mut self) {
+        self.kind = None;
+        self.seq = 0;
+        self.ts = None;
+        self.summary = None;
+    }
+
+    fn set(
+        &mut self,
+        kind: &str,
+        seq: u64,
+        ts: OffsetDateTime,
+        summary: String,
+    ) -> StoreResult<()> {
+        self.kind = Some(kind.to_owned());
+        self.seq = to_i64(seq)?;
+        self.ts = Some(ts);
+        self.summary = Some(summary);
+        Ok(())
+    }
+
+    fn apply(&mut self, event: &SessionEvent) -> StoreResult<()> {
+        match &event.body {
+            EventBody::RunStarted => self.clear(),
+            EventBody::MessageCompleted {
+                role: Role::Assistant,
+                channel: Channel::Text,
+                text,
+            } => {
+                let line = first_line(text);
+                if self.kind.as_deref() == Some("done") {
+                    self.summary = Some(line.clone());
+                }
+                self.last_assistant_line = Some(line);
+            }
+            EventBody::RunCompleted { stop_reason } => match stop_reason {
+                StopReason::BudgetExhausted => {
+                    self.set("failed", event.seq, event.ts, "budget exhausted".to_owned())?;
+                }
+                StopReason::Cancelled => self.clear(),
+                _ => {
+                    let summary = self.last_assistant_line.clone().unwrap_or_default();
+                    self.set("done", event.seq, event.ts, summary)?;
+                }
+            },
+            EventBody::RunFailed { error } => {
+                self.set("failed", event.seq, event.ts, failure_summary(error))?;
+            }
+            EventBody::SessionEnded { status, reason } => match status {
+                SessionStatus::Completed => {
+                    let summary = self.last_assistant_line.clone().unwrap_or_default();
+                    self.set("done", event.seq, event.ts, summary)?;
+                }
+                SessionStatus::Failed => {
+                    let summary = failure_summary(reason.as_deref().unwrap_or("session failed"));
+                    self.set("failed", event.seq, event.ts, summary)?;
+                }
+                SessionStatus::Cancelled => self.clear(),
+                _ => {}
+            },
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+async fn apply_approval_event(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    event: &SessionEvent,
+) -> StoreResult<()> {
+    match &event.body {
+        EventBody::ApprovalRequested {
+            approval_id,
+            summary,
+        } => {
+            sqlx::query(
+                "INSERT INTO approvals (id, session_id, summary, event_seq, created_at)
+                 VALUES ($1, $2, $3, $4, $5)
+                 ON CONFLICT (id) DO UPDATE SET
+                     summary = EXCLUDED.summary,
+                     event_seq = EXCLUDED.event_seq,
+                     created_at = EXCLUDED.created_at",
+            )
+            .bind(approval_id.as_uuid())
+            .bind(event.session_id.as_uuid())
+            .bind(summary)
+            .bind(to_i64(event.seq)?)
+            .bind(event.ts)
+            .execute(&mut **tx)
+            .await
+            .store()?;
+        }
+        EventBody::ApprovalResolved {
+            approval_id,
+            allowed,
+            decided_by,
+        } => {
+            let decided_by = match decided_by {
+                Principal::User(id) => Some(id.as_uuid()),
+                Principal::ServiceAccount(_) => None,
+            };
+            sqlx::query(
+                "UPDATE approvals
+                 SET allowed = $2,
+                     decided_at = COALESCE(decided_at, $3),
+                     decided_by_user_id = COALESCE(decided_by_user_id, $4)
+                 WHERE id = $1 AND allowed IS NULL",
+            )
+            .bind(approval_id.as_uuid())
+            .bind(allowed)
+            .bind(event.ts)
+            .bind(decided_by)
+            .execute(&mut **tx)
+            .await
+            .store()?;
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 async fn insert_batch(
@@ -121,26 +271,51 @@ impl EventStore for PgEventStore {
             return Ok(Vec::new());
         }
         let mut tx = self.db.pool().begin().await.store()?;
-        let row =
-            sqlx::query("SELECT last_seq, last_local_seq FROM sessions WHERE id = $1 FOR UPDATE")
-                .bind(session.as_uuid())
-                .fetch_optional(&mut *tx)
-                .await
-                .store()?
-                .ok_or(StoreError::NotFound)?;
+        let row = sqlx::query(
+            "SELECT last_seq, last_local_seq, inbox_kind, inbox_seq, inbox_ts,
+                    inbox_summary, last_assistant_line
+             FROM sessions
+             WHERE id = $1
+             FOR UPDATE",
+        )
+        .bind(session.as_uuid())
+        .fetch_optional(&mut *tx)
+        .await
+        .store()?
+        .ok_or(StoreError::NotFound)?;
         let last_seq = to_u64(row.try_get::<i64, _>("last_seq").store()?)?;
         let last_local_seq = row.try_get::<i64, _>("last_local_seq").store()?;
+        let mut inbox = InboxState::from_row(&row)?;
 
         let (batch, stored) = prepare_events(session, last_seq + 1, events)?;
         let new_last_seq = to_i64(last_seq + stored.len() as u64)?;
         insert_batch(&mut tx, session, batch).await?;
-        sqlx::query("UPDATE sessions SET last_seq = $2, last_local_seq = $3 WHERE id = $1")
-            .bind(session.as_uuid())
-            .bind(new_last_seq)
-            .bind(last_local_seq)
-            .execute(&mut *tx)
-            .await
-            .store()?;
+        for event in &stored {
+            inbox.apply(event)?;
+            apply_approval_event(&mut tx, event).await?;
+        }
+        sqlx::query(
+            "UPDATE sessions
+             SET last_seq = $2,
+                 last_local_seq = $3,
+                 inbox_kind = $4,
+                 inbox_seq = $5,
+                 inbox_ts = $6,
+                 inbox_summary = $7,
+                 last_assistant_line = $8
+             WHERE id = $1",
+        )
+        .bind(session.as_uuid())
+        .bind(new_last_seq)
+        .bind(last_local_seq)
+        .bind(inbox.kind)
+        .bind(inbox.seq)
+        .bind(inbox.ts)
+        .bind(inbox.summary)
+        .bind(inbox.last_assistant_line)
+        .execute(&mut *tx)
+        .await
+        .store()?;
         tx.commit().await.store()?;
         Ok(stored)
     }
@@ -155,15 +330,21 @@ impl EventStore for PgEventStore {
             return Ok(Vec::new());
         }
         let mut tx = self.db.pool().begin().await.store()?;
-        let row =
-            sqlx::query("SELECT last_seq, last_local_seq FROM sessions WHERE id = $1 FOR UPDATE")
-                .bind(session.as_uuid())
-                .fetch_optional(&mut *tx)
-                .await
-                .store()?
-                .ok_or(StoreError::NotFound)?;
+        let row = sqlx::query(
+            "SELECT last_seq, last_local_seq, inbox_kind, inbox_seq, inbox_ts,
+                    inbox_summary, last_assistant_line
+             FROM sessions
+             WHERE id = $1
+             FOR UPDATE",
+        )
+        .bind(session.as_uuid())
+        .fetch_optional(&mut *tx)
+        .await
+        .store()?
+        .ok_or(StoreError::NotFound)?;
         let last_seq = to_u64(row.try_get::<i64, _>("last_seq").store()?)?;
         let last_local_seq = to_u64(row.try_get::<i64, _>("last_local_seq").store()?)?;
+        let mut inbox = InboxState::from_row(&row)?;
 
         if first_local_seq > last_local_seq + 1 {
             return Err(StoreError::Conflict(format!(
@@ -187,13 +368,32 @@ impl EventStore for PgEventStore {
         let (batch, stored) = prepare_events(session, last_seq + 1, new_events)?;
         let new_last_seq = to_i64(last_seq + stored.len() as u64)?;
         insert_batch(&mut tx, session, batch).await?;
-        sqlx::query("UPDATE sessions SET last_seq = $2, last_local_seq = $3 WHERE id = $1")
-            .bind(session.as_uuid())
-            .bind(new_last_seq)
-            .bind(to_i64(new_last_local_seq)?)
-            .execute(&mut *tx)
-            .await
-            .store()?;
+        for event in &stored {
+            inbox.apply(event)?;
+            apply_approval_event(&mut tx, event).await?;
+        }
+        sqlx::query(
+            "UPDATE sessions
+             SET last_seq = $2,
+                 last_local_seq = $3,
+                 inbox_kind = $4,
+                 inbox_seq = $5,
+                 inbox_ts = $6,
+                 inbox_summary = $7,
+                 last_assistant_line = $8
+             WHERE id = $1",
+        )
+        .bind(session.as_uuid())
+        .bind(new_last_seq)
+        .bind(to_i64(new_last_local_seq)?)
+        .bind(inbox.kind)
+        .bind(inbox.seq)
+        .bind(inbox.ts)
+        .bind(inbox.summary)
+        .bind(inbox.last_assistant_line)
+        .execute(&mut *tx)
+        .await
+        .store()?;
         tx.commit().await.store()?;
         Ok(stored)
     }

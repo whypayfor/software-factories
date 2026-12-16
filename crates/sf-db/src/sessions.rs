@@ -13,7 +13,10 @@ use sqlx::{Row, postgres::PgRow};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use crate::pool::{Db, store_error};
+use crate::{
+    inbox::InboxListing,
+    pool::{Db, store_error},
+};
 
 trait StoreExt<T> {
     fn store(self) -> StoreResult<T>;
@@ -265,6 +268,21 @@ impl Sessions {
         Ok(pending)
     }
 
+    /// Lists inbox items for `user` in `project`, blocking first then newest first.
+    pub async fn inbox(&self, project: ProjectId, user: UserId) -> StoreResult<InboxListing> {
+        crate::inbox::list(&self.db, project, user).await
+    }
+
+    /// Records that `user` dismissed inbox items for `session` up to `upto_seq`.
+    pub async fn dismiss_inbox(
+        &self,
+        user: UserId,
+        session: SessionId,
+        upto_seq: u64,
+    ) -> StoreResult<()> {
+        crate::inbox::dismiss(&self.db, user, session, upto_seq).await
+    }
+
     /// Records a pending approval reported by the guest under `id`.
     ///
     /// Redelivery of the same approval id is ignored.
@@ -275,8 +293,8 @@ impl Sessions {
         summary: &str,
     ) -> StoreResult<()> {
         sqlx::query(
-            "INSERT INTO approvals (id, session_id, summary)
-             VALUES ($1, $2, $3)
+            "INSERT INTO approvals (id, session_id, summary, event_seq)
+             VALUES ($1, $2, $3, COALESCE((SELECT last_seq FROM sessions WHERE id = $2), 0))
              ON CONFLICT (id) DO NOTHING",
         )
         .bind(id.as_uuid())
