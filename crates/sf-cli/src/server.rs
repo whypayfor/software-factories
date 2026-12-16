@@ -5,7 +5,10 @@ use std::{net::SocketAddr, path::PathBuf, time::Duration};
 use anyhow::{Context, bail};
 use clap::{Args, Subcommand, ValueEnum};
 use sf_core::compute::{EgressDefault, IsolationLevel};
-use sf_db::{Db, ModelPriceRow, ProviderKind, Providers, SecretKey, Tenancy};
+use sf_db::{
+    AuditActor, AuditContext, AuditCredential, Db, ModelPriceRow, ProviderKind, Providers,
+    SecretKey, Tenancy,
+};
 use sf_server::app::{self, ServerConfig};
 use tokio_util::sync::CancellationToken;
 
@@ -284,6 +287,13 @@ fn placeholder_key() -> anyhow::Result<SecretKey> {
         .context("failed to build a placeholder key")
 }
 
+fn cli_audit_context() -> AuditContext {
+    AuditContext {
+        credential: Some(AuditCredential::Cli),
+        ..AuditContext::default()
+    }
+}
+
 /// Runs an `sf server` subcommand.
 pub async fn run(command: ServerCommand) -> anyhow::Result<()> {
     match command {
@@ -365,7 +375,16 @@ pub async fn run(command: ServerCommand) -> anyhow::Result<()> {
                 bail!("--base-url is required for an openai-compatible provider");
             }
             let id = Providers::new(db, key)
-                .create(org, &args.name, kind, args.base_url.as_deref(), &credential)
+                .create_audited(
+                    org,
+                    &args.name,
+                    kind,
+                    args.base_url.as_deref(),
+                    &credential,
+                    &[],
+                    AuditActor::Cli,
+                    &cli_audit_context(),
+                )
                 .await
                 .context("failed to store the provider")?;
             println!("provider {} stored as {id}", args.name);
@@ -375,7 +394,7 @@ pub async fn run(command: ServerCommand) -> anyhow::Result<()> {
             let db = connect(&args.database).await?;
             let key = placeholder_key()?;
             Providers::new(db, key)
-                .set_price(
+                .set_price_audited(
                     args.kind.into(),
                     &args.model,
                     ModelPriceRow {
@@ -383,6 +402,8 @@ pub async fn run(command: ServerCommand) -> anyhow::Result<()> {
                         cached_input_micros_per_mtok: dollars_to_micros(args.cached_input)?,
                         output_micros_per_mtok: dollars_to_micros(args.output)?,
                     },
+                    AuditActor::Cli,
+                    &cli_audit_context(),
                 )
                 .await
                 .context("failed to store the price")?;
@@ -398,7 +419,7 @@ pub async fn run(command: ServerCommand) -> anyhow::Result<()> {
                 .with_context(|| format!("no org with slug {}", args.org))?;
             let delta = signed_dollars_to_micros(args.dollars)?;
             let balance = tenancy
-                .add_credit(org.id, delta)
+                .add_credit_audited(org.id, delta, AuditActor::Cli, &cli_audit_context())
                 .await
                 .context("failed to add credit")?;
             let dollars = balance as f64 / 1_000_000.0;
@@ -414,7 +435,12 @@ pub async fn run(command: ServerCommand) -> anyhow::Result<()> {
                 })?;
             let db = connect(&args.database).await?;
             Tenancy::new(db)
-                .set_password(&args.email, &password)
+                .set_password_audited(
+                    &args.email,
+                    &password,
+                    AuditActor::Cli,
+                    &cli_audit_context(),
+                )
                 .await
                 .context("failed to set password")?;
             println!("password set for {}", args.email);

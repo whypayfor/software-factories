@@ -2,6 +2,7 @@
 
 use std::{
     collections::{BTreeMap, VecDeque},
+    io::Write,
     path::Path,
     pin::Pin,
     time::Duration,
@@ -213,6 +214,82 @@ pub struct UploadResponse {
     pub size: u64,
     /// SHA-256 digest of the uploaded bytes, in lowercase hex.
     pub sha256: String,
+}
+
+/// Actor in an audit log item.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditActor {
+    /// Actor kind: `user`, `service_account`, `system` or `cli`.
+    pub kind: String,
+    /// Actor id, for users and service accounts.
+    pub id: Option<String>,
+    /// Display name.
+    pub display: String,
+}
+
+/// Credential used for an audited action.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditCredential {
+    /// Credential kind: `api_key`, `login_token` or `cli`.
+    pub kind: String,
+    /// API key id, when an API key was used.
+    pub id: Option<String>,
+}
+
+/// One audit log item returned by the API.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditItem {
+    /// Event id.
+    pub id: i64,
+    /// When the event was recorded.
+    #[serde(with = "time::serde::rfc3339")]
+    pub ts: OffsetDateTime,
+    /// Who performed the action.
+    pub actor: AuditActor,
+    /// Credential used, when one was presented.
+    pub credential: Option<AuditCredential>,
+    /// Action name.
+    pub action: String,
+    /// Target identifier.
+    pub target: String,
+    /// Non-secret detail.
+    pub detail: serde_json::Value,
+    /// Client IP.
+    pub ip: Option<String>,
+    /// Client user agent.
+    pub user_agent: Option<String>,
+}
+
+/// Response from `GET /v1/audit`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditListResponse {
+    /// Events, newest first.
+    pub events: Vec<AuditItem>,
+    /// Cursor for the next page.
+    pub next_cursor: Option<String>,
+}
+
+/// Filters for audit log reads and exports.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AuditFilters {
+    /// Actor id or kind.
+    pub actor: Option<String>,
+    /// Exact action or `area.*`.
+    pub action: Option<String>,
+    /// Exact target.
+    pub target: Option<String>,
+    /// Session id.
+    pub session: Option<String>,
+    /// Computer id.
+    pub computer: Option<String>,
+    /// Earliest timestamp.
+    pub since: Option<String>,
+    /// Latest timestamp.
+    pub until: Option<String>,
+    /// Page size.
+    pub limit: Option<u32>,
+    /// Pagination cursor.
+    pub cursor: Option<String>,
 }
 
 /// One item yielded by [`Client::stream_events`].
@@ -557,6 +634,63 @@ impl Client {
             file.write_all(&chunk).await?;
         }
         file.flush().await?;
+        Ok(())
+    }
+
+    fn audit_query(filters: &AuditFilters) -> String {
+        let mut pairs: Vec<(&str, String)> = Vec::new();
+        for (key, value) in [
+            ("actor", filters.actor.as_ref()),
+            ("action", filters.action.as_ref()),
+            ("target", filters.target.as_ref()),
+            ("session", filters.session.as_ref()),
+            ("computer", filters.computer.as_ref()),
+            ("since", filters.since.as_ref()),
+            ("until", filters.until.as_ref()),
+            ("cursor", filters.cursor.as_ref()),
+        ] {
+            if let Some(value) = value.filter(|value| !value.is_empty()) {
+                pairs.push((key, value.clone()));
+            }
+        }
+        if let Some(limit) = filters.limit {
+            pairs.push(("limit", limit.to_string()));
+        }
+        if pairs.is_empty() {
+            return String::new();
+        }
+        let query = pairs
+            .into_iter()
+            .map(|(key, value)| format!("{key}={}", Self::encoded_query_value(&value)))
+            .collect::<Vec<_>>()
+            .join("&");
+        format!("?{query}")
+    }
+
+    /// Lists audit events for the caller's org.
+    pub async fn list_audit(
+        &self,
+        filters: &AuditFilters,
+    ) -> Result<AuditListResponse, ClientError> {
+        let query = Self::audit_query(filters);
+        let response = self.get(&format!("/v1/audit{query}")).send().await?;
+        Self::decode(response).await
+    }
+
+    /// Streams audit events as JSON Lines into `out`.
+    pub async fn export_audit(
+        &self,
+        filters: &AuditFilters,
+        out: &mut impl Write,
+    ) -> Result<(), ClientError> {
+        let query = Self::audit_query(filters);
+        let response = self.get(&format!("/v1/audit/export{query}")).send().await?;
+        let response = check_status(response).await?;
+        let mut stream = response.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            out.write_all(&chunk?)?;
+        }
+        out.flush()?;
         Ok(())
     }
 

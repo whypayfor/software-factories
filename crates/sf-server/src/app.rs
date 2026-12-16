@@ -9,8 +9,9 @@ use sf_core::{
     store::{BlobStore, EventBus, EventStore, JobQueue, StoreError, UsageLedger},
 };
 use sf_db::{
-    ApiKeys, Computers, Db, DbError, FsBlobStore, LoginTokens, PgEventBus, PgEventStore,
-    PgJobQueue, PgUsageLedger, Providers, SecretKey, Sessions, Tenancy, find_pool,
+    ApiKeys, AuditAction, AuditActor, AuditContext, AuditCredential, AuditLog, Computers, Db,
+    DbError, FsBlobStore, LoginTokens, PgEventBus, PgEventStore, PgJobQueue, PgUsageLedger,
+    Providers, SecretKey, Sessions, Tenancy, find_pool,
 };
 use sf_gateway::{
     proxy::{GatewayState, router as gateway_router},
@@ -153,9 +154,13 @@ impl Server {
             reaper.run(reaper_shutdown).await;
         });
         let serve_shutdown = shutdown.clone();
-        let serve = axum::serve(listener, self.router)
-            .with_graceful_shutdown(async move { serve_shutdown.cancelled().await })
-            .await;
+        let serve = axum::serve(
+            listener,
+            self.router
+                .into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move { serve_shutdown.cancelled().await })
+        .await;
         shutdown.cancel();
         let _ = scheduler_task.await;
         let _ = orchestrator_task.await;
@@ -244,6 +249,7 @@ pub async fn build(config: ServerConfig) -> Result<Server, AppError> {
     let state = AppState {
         authenticator,
         db: db.clone(),
+        audit: AuditLog::new(db.clone()),
         tenancy: Arc::new(tenancy),
         providers: Arc::new(providers),
         allow_private_providers: config.allow_private_providers,
@@ -297,21 +303,47 @@ pub async fn bootstrap(
         }
         Err(error) => return Err(AppError::Store(error)),
     };
+    let cli_context = AuditContext {
+        credential: Some(AuditCredential::Cli),
+        ..AuditContext::default()
+    };
     let keys = ApiKeys::new(db.clone());
     let (_, api_key) = keys
-        .create(
+        .create_audited(
             bootstrap.org.id,
             Principal::User(bootstrap.user.id),
             "bootstrap",
             None,
             None,
+            AuditActor::Cli,
+            &cli_context,
         )
         .await?;
     let registry = PgNodeRegistry::new(db.clone());
     let pool = registry.create_pool(None, "default").await?;
     let join_token = registry
-        .create_join_token(pool, time::Duration::hours(24))
+        .create_join_token_audited(
+            pool,
+            time::Duration::hours(24),
+            AuditActor::Cli,
+            &cli_context,
+        )
         .await?;
+    let audit = AuditLog::new(db.clone());
+    crate::audit::record_now(
+        &audit,
+        Some(bootstrap.org.id),
+        AuditActor::Cli,
+        AuditAction::InstanceBootstrapped,
+        &bootstrap.org.id.to_string(),
+        serde_json::json!({
+            "admin_email": admin_email,
+            "org": bootstrap.org.slug,
+            "project": bootstrap.project.slug,
+        }),
+        &cli_context,
+    )
+    .await?;
     Ok(BootstrapOutput {
         api_key,
         join_token,
@@ -346,8 +378,12 @@ pub async fn create_join_token(
         AppError::PoolNotFound(target)
     })?;
     let registry = PgNodeRegistry::new(db.clone());
+    let cli_context = AuditContext {
+        credential: Some(AuditCredential::Cli),
+        ..AuditContext::default()
+    };
     registry
-        .create_join_token(pool_id, ttl)
+        .create_join_token_audited(pool_id, ttl, AuditActor::Cli, &cli_context)
         .await
         .map_err(AppError::from)
 }

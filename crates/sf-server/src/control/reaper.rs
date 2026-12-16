@@ -3,12 +3,12 @@
 use std::{sync::Arc, time::Duration};
 
 use sf_core::{
-    compute::{ComputerState, Retention},
+    compute::Retention,
     ids::ComputerId,
     session::{EventBody, NewSessionEvent, SessionStatus},
     store::{BusMessage, EventBus, EventStore, StoreResult},
 };
-use sf_db::{Computers, Sessions};
+use sf_db::{AuditActor, AuditContext, Computers, Sessions};
 use sf_proto::node::{Command, CommandOutcome};
 use time::OffsetDateTime;
 use tokio_util::sync::CancellationToken;
@@ -113,8 +113,19 @@ impl Reaper {
                     }
                 }
             }
+            let context = AuditContext {
+                computer_id: Some(computer.id),
+                ..AuditContext::default()
+            };
             self.computers
-                .set_state(computer.id, &ComputerState::Destroyed)
+                .delete_audited(
+                    computer.id,
+                    serde_json::json!({
+                        "reason": if ttl_expired { "ttl_expired" } else { "session_ended" },
+                    }),
+                    AuditActor::System,
+                    &context,
+                )
                 .await?;
             reaped += 1;
         }
@@ -166,7 +177,7 @@ impl Reaper {
             }
             if let Err(error) = self
                 .sessions
-                .set_status(session.id, SessionStatus::Failed)
+                .set_status_ended(session.id, SessionStatus::Failed, Some(reason))
                 .await
             {
                 warn!(

@@ -12,7 +12,7 @@ use sf_core::{
     session::{EventBody, NewSessionEvent, SessionEvent, SessionStatus},
     store::{BusMessage, EventBus, EventStore, StoreError},
 };
-use sf_db::{Computers, Sessions};
+use sf_db::{AuditAction, AuditActor, AuditContext, Computers, Sessions};
 use sf_proto::node::{Command, CommandOutcome, ComputerReport};
 use time::OffsetDateTime;
 use tracing::warn;
@@ -197,7 +197,10 @@ impl ControlEvents {
         let event = NewSessionEvent {
             run_id: None,
             ts: OffsetDateTime::now_utc(),
-            body: EventBody::SessionEnded { status, reason },
+            body: EventBody::SessionEnded {
+                status,
+                reason: reason.clone(),
+            },
         };
         match self.event_store.append(session, vec![event]).await {
             Ok(stored) => {
@@ -209,7 +212,11 @@ impl ControlEvents {
                 {
                     warn!(session_id = %session, error = %error, "failed to publish session end");
                 }
-                if let Err(error) = self.sessions.set_status(session, status).await {
+                if let Err(error) = self
+                    .sessions
+                    .set_status_ended(session, status, reason.as_deref())
+                    .await
+                {
                     warn!(session_id = %session, error = %error, "failed to mark session ended");
                 }
                 self.forget_session(session);
@@ -251,7 +258,7 @@ impl ControlEvents {
         self.forget_session(session);
         if let Err(error) = self
             .sessions
-            .set_status(session, SessionStatus::Failed)
+            .set_status_ended(session, SessionStatus::Failed, Some(reason))
             .await
         {
             warn!(
@@ -417,10 +424,14 @@ impl ControlEvents {
 
     /// Reconciles stored computers with the inventory reported in a node's hello.
     pub async fn reconcile_node(&self, node: NodeId, inventory: Vec<ComputerReport>) {
+        let reported = inventory.len();
         let inventory: HashMap<ComputerId, sf_core::compute::ComputerState> = inventory
             .into_iter()
             .map(|report| (report.computer_id, report.state))
             .collect();
+        let mut failed = 0usize;
+        let mut destroyed = 0usize;
+        let mut updated = 0usize;
         let live = match self.computers.list_live_on_node(node).await {
             Ok(live) => live,
             Err(error) => {
@@ -454,6 +465,7 @@ impl ControlEvents {
                 );
                 continue;
             }
+            failed += 1;
             self.end_sessions_on_computer(row.id, LOST_ON_RECONNECT_REASON)
                 .await;
         }
@@ -480,11 +492,38 @@ impl ControlEvents {
                 }
             };
             if stale {
+                destroyed += 1;
                 self.destroy_on_node(node, computer_id, &hub).await;
                 continue;
             }
+            updated += 1;
             self.apply_computer_state(node, ComputerReport { computer_id, state })
                 .await;
+        }
+        let org = match self.computers.org_for_node(node).await {
+            Ok(org) => org,
+            Err(error) => {
+                warn!(node_id = %node, error = %error, "failed to find node org");
+                None
+            }
+        };
+        if let Err(error) = crate::audit::record_now(
+            &self.computers.audit_log(),
+            org,
+            AuditActor::System,
+            AuditAction::NodeComputersReconciled,
+            &node.to_string(),
+            serde_json::json!({
+                "reported": reported,
+                "failed": failed,
+                "destroyed": destroyed,
+                "updated": updated,
+            }),
+            &AuditContext::default(),
+        )
+        .await
+        {
+            warn!(node_id = %node, error = %error, "failed to record audit event");
         }
     }
 
@@ -598,15 +637,26 @@ impl NodeEvents for ControlEvents {
                             }
                             _ => {}
                         }
-                        if let Some(status) = status_for_event(&event.body)
-                            && let Err(error) = self.sessions.set_status(session, status).await
-                        {
-                            warn!(
-                                node_id = %node,
-                                session_id = %session,
-                                error = %error,
-                                "failed to update session status"
-                            );
+                        let ended_reason = match &event.body {
+                            EventBody::SessionEnded { reason, .. } => reason.as_deref(),
+                            _ => None,
+                        };
+                        if let Some(status) = status_for_event(&event.body) {
+                            let result = if matches!(event.body, EventBody::SessionEnded { .. }) {
+                                self.sessions
+                                    .set_status_ended(session, status, ended_reason)
+                                    .await
+                            } else {
+                                self.sessions.set_status(session, status).await
+                            };
+                            if let Err(error) = result {
+                                warn!(
+                                    node_id = %node,
+                                    session_id = %session,
+                                    error = %error,
+                                    "failed to update session status"
+                                );
+                            }
                         }
                     }
                     if let Some((status, reason)) = idle_end {
@@ -698,6 +748,60 @@ impl NodeEvents for ControlEvents {
             tokio::time::sleep(this.node_loss_grace).await;
             this.handle_node_offline(node).await;
         });
+    }
+
+    async fn node_registered(&self, node: NodeId, pool: sf_core::ids::PoolId, agent_version: &str) {
+        let org = self.computers.org_for_pool(pool).await.unwrap_or(None);
+        if let Err(error) = crate::audit::record_now(
+            &self.computers.audit_log(),
+            org,
+            AuditActor::System,
+            AuditAction::NodeRegistered,
+            &node.to_string(),
+            serde_json::json!({
+                "pool_id": pool.to_string(),
+                "agent_version": agent_version,
+            }),
+            &AuditContext::default(),
+        )
+        .await
+        {
+            warn!(node_id = %node, error = %error, "failed to record node registration");
+        }
+    }
+
+    async fn node_connected(&self, node: NodeId) {
+        let org = self.computers.org_for_node(node).await.unwrap_or(None);
+        if let Err(error) = crate::audit::record_now(
+            &self.computers.audit_log(),
+            org,
+            AuditActor::System,
+            AuditAction::NodeConnected,
+            &node.to_string(),
+            serde_json::json!({}),
+            &AuditContext::default(),
+        )
+        .await
+        {
+            warn!(node_id = %node, error = %error, "failed to record node connection");
+        }
+    }
+
+    async fn node_disconnected(&self, node: NodeId) {
+        let org = self.computers.org_for_node(node).await.unwrap_or(None);
+        if let Err(error) = crate::audit::record_now(
+            &self.computers.audit_log(),
+            org,
+            AuditActor::System,
+            AuditAction::NodeDisconnected,
+            &node.to_string(),
+            serde_json::json!({}),
+            &AuditContext::default(),
+        )
+        .await
+        {
+            warn!(node_id = %node, error = %error, "failed to record node disconnection");
+        }
     }
 }
 

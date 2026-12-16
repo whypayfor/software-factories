@@ -9,6 +9,7 @@ use sqlx::{Row, postgres::PgRow};
 use uuid::Uuid;
 
 use crate::{
+    audit::{AuditAction, AuditActor, AuditContext, AuditLog},
     passwords::{self, PasswordError},
     pool::{Db, store_error},
 };
@@ -148,19 +149,55 @@ impl Tenancy {
 
     /// Adds `delta_micros` to the org's credit balance and returns the new balance.
     pub async fn add_credit(&self, org: OrgId, delta_micros: i64) -> StoreResult<i64> {
-        let row = sqlx::query(
-            "UPDATE orgs
-             SET credit_micros = credit_micros + $2
-             WHERE id = $1
-             RETURNING credit_micros",
+        self.add_credit_audited(
+            org,
+            delta_micros,
+            AuditActor::System,
+            &AuditContext::default(),
         )
-        .bind(org.as_uuid())
-        .bind(delta_micros)
-        .fetch_optional(self.db.pool())
         .await
-        .store()?
-        .ok_or(StoreError::NotFound)?;
-        row.try_get("credit_micros").store()
+    }
+
+    /// Adds `delta_micros` to the org's credit balance and records the change.
+    pub async fn add_credit_audited(
+        &self,
+        org: OrgId,
+        delta_micros: i64,
+        actor: AuditActor,
+        context: &AuditContext,
+    ) -> StoreResult<i64> {
+        let mut tx = self.db.pool().begin().await.store()?;
+        let row = sqlx::query("SELECT credit_micros FROM orgs WHERE id = $1 FOR UPDATE")
+            .bind(org.as_uuid())
+            .fetch_optional(&mut *tx)
+            .await
+            .store()?
+            .ok_or(StoreError::NotFound)?;
+        let before: i64 = row.try_get("credit_micros").store()?;
+        let after = before.saturating_add(delta_micros);
+        sqlx::query("UPDATE orgs SET credit_micros = $2 WHERE id = $1")
+            .bind(org.as_uuid())
+            .bind(after)
+            .execute(&mut *tx)
+            .await
+            .store()?;
+        AuditLog::new(self.db.clone())
+            .record(
+                &mut tx,
+                Some(org),
+                actor,
+                AuditAction::CreditGranted,
+                &org.to_string(),
+                serde_json::json!({
+                    "delta_micros": delta_micros,
+                    "before_micros": before,
+                    "after_micros": after,
+                }),
+                context,
+            )
+            .await?;
+        tx.commit().await.store()?;
+        Ok(after)
     }
 
     /// Creates a user.
@@ -205,20 +242,76 @@ impl Tenancy {
     /// The password must be at least ten characters long and is stored as an
     /// Argon2id PHC string.
     pub async fn set_password(&self, email: &str, password: &str) -> Result<(), SetPasswordError> {
+        self.set_password_audited(
+            email,
+            password,
+            AuditActor::System,
+            &AuditContext::default(),
+        )
+        .await
+    }
+
+    /// Sets a user's password and records who changed it.
+    pub async fn set_password_audited(
+        &self,
+        email: &str,
+        password: &str,
+        actor: AuditActor,
+        context: &AuditContext,
+    ) -> Result<(), SetPasswordError> {
         let password = password.to_owned();
         let hash = tokio::task::spawn_blocking(move || passwords::hash_password(&password))
             .await
             .map_err(|error| SetPasswordError::Store(StoreError::Backend(Box::new(error))))??;
-        let result =
-            sqlx::query("UPDATE users SET password_hash = $1 WHERE lower(email) = lower($2)")
-                .bind(hash)
-                .bind(email)
-                .execute(self.db.pool())
-                .await
-                .store()?;
-        if result.rows_affected() == 0 {
+        let mut tx = self
+            .db
+            .pool()
+            .begin()
+            .await
+            .map_err(store_error)
+            .map_err(SetPasswordError::Store)?;
+        let row = sqlx::query(
+            "UPDATE users
+             SET password_hash = $1
+             WHERE lower(email) = lower($2)
+             RETURNING id",
+        )
+        .bind(hash)
+        .bind(email)
+        .fetch_optional(&mut *tx)
+        .await
+        .store()?;
+        let Some(row) = row else {
             return Err(SetPasswordError::UserNotFound(email.to_owned()));
-        }
+        };
+        let user_id = UserId::from_uuid(row.try_get::<Uuid, _>("id").store()?);
+        let org_rows = sqlx::query("SELECT DISTINCT org_id FROM role_bindings WHERE user_id = $1")
+            .bind(user_id.as_uuid())
+            .fetch_all(&mut *tx)
+            .await
+            .store()?;
+        let org = if org_rows.len() == 1 {
+            Some(OrgId::from_uuid(
+                org_rows[0].try_get::<Uuid, _>("org_id").store()?,
+            ))
+        } else {
+            None
+        };
+        AuditLog::new(self.db.clone())
+            .record(
+                &mut tx,
+                org,
+                actor,
+                AuditAction::AuthPasswordSet,
+                &user_id.to_string(),
+                serde_json::json!({"email": email}),
+                context,
+            )
+            .await?;
+        tx.commit()
+            .await
+            .map_err(store_error)
+            .map_err(SetPasswordError::Store)?;
         Ok(())
     }
 

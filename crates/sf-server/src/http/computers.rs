@@ -16,7 +16,7 @@ use sf_core::{
     },
     ids::{ComputerId, NodeId, ProjectId},
 };
-use sf_db::ComputerRow;
+use sf_db::{AuditAction, AuditActor, ComputerRow};
 use sf_proto::node::{Command, CommandOutcome};
 use time::OffsetDateTime;
 
@@ -159,6 +159,29 @@ async fn load_computer(
         return Err(ApiError::NotFound);
     }
     Ok(row)
+}
+
+async fn require_manage(
+    state: &AppState,
+    auth: &Auth,
+    action: AuditAction,
+    target: &str,
+    project: ProjectId,
+) -> Result<(), ApiError> {
+    if !auth.0.can(Permission::ComputersManage, Some(project)) {
+        crate::audit::record_denied(
+            &state.audit,
+            auth.0.org,
+            AuditActor::from_principal(auth.0.principal),
+            action,
+            target,
+            &auth.audit_context(None, None),
+            "computers.manage",
+        )
+        .await?;
+        return Err(ApiError::Forbidden);
+    }
+    Ok(())
 }
 
 const DEFAULT_VCPUS: i64 = 2;
@@ -449,7 +472,15 @@ pub(super) async fn create(
     payload: Result<Json<CreateComputerRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<ComputerResponse>), ApiError> {
     let project = resolve_project(&state, &auth, &project_slug).await?;
-    auth.require(Permission::ComputersManage, Some(project.id))?;
+    let target = project.id.to_string();
+    require_manage(
+        &state,
+        &auth,
+        AuditAction::ComputerCreated,
+        &target,
+        project.id,
+    )
+    .await?;
     let Json(request) =
         payload.map_err(|_| ApiError::BadRequest("invalid request body".to_owned()))?;
     let resources = validate_resources(request.resources)?;
@@ -486,14 +517,17 @@ pub(super) async fn create(
     };
     let row = state
         .computers
-        .create(sf_db::NewComputer {
-            org_id: org,
-            project_id: project.id,
-            pool_id,
-            name: request.name,
-            spec,
-            created_by: auth.0.principal,
-        })
+        .create_audited(
+            sf_db::NewComputer {
+                org_id: org,
+                project_id: project.id,
+                pool_id,
+                name: request.name,
+                spec,
+                created_by: auth.0.principal,
+            },
+            &auth.audit_context(None, None),
+        )
         .await?;
     Ok((StatusCode::CREATED, Json(ComputerResponse::from_row(row))))
 }
@@ -534,14 +568,38 @@ pub(super) async fn stop(
     payload: Result<Json<StopComputerRequest>, JsonRejection>,
 ) -> Result<Json<ComputerResponse>, ApiError> {
     let row = load_computer(&state, &auth, &raw_id).await?;
-    auth.require(Permission::ComputersManage, Some(row.project_id))?;
+    let target = row.id.to_string();
+    require_manage(
+        &state,
+        &auth,
+        AuditAction::ComputerStopped,
+        &target,
+        row.project_id,
+    )
+    .await?;
     let Json(request) =
         payload.map_err(|_| ApiError::BadRequest("invalid request body".to_owned()))?;
+    let mode_name = match request.mode {
+        StopMode::Pause => "pause",
+        StopMode::Suspend => "suspend",
+        StopMode::Shutdown => "shutdown",
+        StopMode::Kill => "kill",
+    };
     let command = Command::StopComputer {
         computer_id: row.id,
         mode: request.mode,
     };
     send_lifecycle_command(&state, &row, command).await?;
+    crate::audit::record_now(
+        &state.audit,
+        auth.0.org,
+        AuditActor::from_principal(auth.0.principal),
+        AuditAction::ComputerStopped,
+        &target,
+        serde_json::json!({"mode": mode_name}),
+        &auth.audit_context(None, Some(row.id)),
+    )
+    .await?;
     let implied_state = match request.mode {
         StopMode::Pause => "paused",
         StopMode::Suspend => "suspended",
@@ -559,11 +617,29 @@ pub(super) async fn start(
     Path(raw_id): Path<String>,
 ) -> Result<Json<ComputerResponse>, ApiError> {
     let row = load_computer(&state, &auth, &raw_id).await?;
-    auth.require(Permission::ComputersManage, Some(row.project_id))?;
+    let target = row.id.to_string();
+    require_manage(
+        &state,
+        &auth,
+        AuditAction::ComputerStarted,
+        &target,
+        row.project_id,
+    )
+    .await?;
     let command = Command::StartComputer {
         computer_id: row.id,
     };
     send_lifecycle_command(&state, &row, command).await?;
+    crate::audit::record_now(
+        &state.audit,
+        auth.0.org,
+        AuditActor::from_principal(auth.0.principal),
+        AuditAction::ComputerStarted,
+        &target,
+        serde_json::json!({}),
+        &auth.audit_context(None, Some(row.id)),
+    )
+    .await?;
     Ok(Json(ComputerResponse::from_row(row).with_state("running")))
 }
 
@@ -596,7 +672,15 @@ pub(super) async fn delete(
     Path(raw_id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
     let row = load_computer(&state, &auth, &raw_id).await?;
-    auth.require(Permission::ComputersManage, Some(row.project_id))?;
+    let target = row.id.to_string();
+    require_manage(
+        &state,
+        &auth,
+        AuditAction::ComputerDeleted,
+        &target,
+        row.project_id,
+    )
+    .await?;
     if row.state == ComputerState::Destroyed {
         return Ok(StatusCode::NO_CONTENT);
     }
@@ -637,7 +721,12 @@ pub(super) async fn delete(
     }
     state
         .computers
-        .set_state(row.id, &ComputerState::Destroyed)
+        .delete_audited(
+            row.id,
+            serde_json::json!({}),
+            AuditActor::from_principal(auth.0.principal),
+            &auth.audit_context(None, Some(row.id)),
+        )
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -798,6 +887,7 @@ mod tests {
             let state = AppState {
                 authenticator: Arc::clone(&env.state.authenticator),
                 db: env.state.db.clone(),
+                audit: env.state.audit.clone(),
                 tenancy: Arc::clone(&env.state.tenancy),
                 providers: Arc::clone(&env.state.providers),
                 allow_private_providers: env.state.allow_private_providers,

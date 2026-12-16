@@ -14,6 +14,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::{
+    audit::{AuditAction, AuditActor, AuditContext, AuditLog},
     inbox::InboxListing,
     pool::{Db, store_error},
 };
@@ -71,12 +72,44 @@ impl Sessions {
         Self { db }
     }
 
+    /// Returns an audit log backed by the same database.
+    #[must_use]
+    pub fn audit_log(&self) -> AuditLog {
+        AuditLog::new(self.db.clone())
+    }
+
     /// Creates a session in the `starting` state with no computer attached.
     pub async fn create(&self, new: NewSession) -> StoreResult<Session> {
+        self.create_inner(new, &AuditContext::default(), false)
+            .await
+    }
+
+    /// Creates a session and records the request context.
+    pub async fn create_audited(
+        &self,
+        new: NewSession,
+        context: &AuditContext,
+    ) -> StoreResult<Session> {
+        self.create_inner(new, context, false).await
+    }
+
+    async fn create_inner(
+        &self,
+        new: NewSession,
+        context: &AuditContext,
+        existing_computer: bool,
+    ) -> StoreResult<Session> {
         let id = SessionId::new();
         let policy_value =
             serde_json::to_value(&new.policy).map_err(|err| StoreError::Backend(Box::new(err)))?;
         let (user_id, service_account_id) = principal_columns(new.created_by);
+        let detail = serde_json::json!({
+            "model": new.model,
+            "computer_id": null,
+            "spend_cap_micros": new.policy.max_session_cost_micros,
+            "existing_computer": existing_computer,
+        });
+        let mut tx = self.db.pool().begin().await.store()?;
         let row = sqlx::query(
             "INSERT INTO sessions
              (id, org_id, project_id, created_by_user_id, created_by_service_account_id,
@@ -94,9 +127,23 @@ impl Sessions {
         .bind(session_status_as_str(SessionStatus::Starting))
         .bind(policy_value)
         .bind(&new.title)
-        .fetch_one(self.db.pool())
+        .fetch_one(&mut *tx)
         .await
         .store()?;
+        let mut audit_context = context.clone();
+        audit_context.session_id = Some(id);
+        AuditLog::new(self.db.clone())
+            .record(
+                &mut tx,
+                Some(new.org_id),
+                AuditActor::from_principal(new.created_by),
+                AuditAction::SessionCreated,
+                &id.to_string(),
+                detail,
+                &audit_context,
+            )
+            .await?;
+        tx.commit().await.store()?;
         let created_at: OffsetDateTime = row.try_get("created_at").store()?;
         Ok(Session {
             id,
@@ -120,10 +167,39 @@ impl Sessions {
         new: NewSession,
         computer: ComputerId,
     ) -> StoreResult<Option<Session>> {
+        self.create_attached_inner(new, computer, &AuditContext::default(), true)
+            .await
+    }
+
+    /// Creates an attached session and records the request context.
+    pub async fn create_attached_audited(
+        &self,
+        new: NewSession,
+        computer: ComputerId,
+        existing_computer: bool,
+        context: &AuditContext,
+    ) -> StoreResult<Option<Session>> {
+        self.create_attached_inner(new, computer, context, existing_computer)
+            .await
+    }
+
+    async fn create_attached_inner(
+        &self,
+        new: NewSession,
+        computer: ComputerId,
+        context: &AuditContext,
+        existing_computer: bool,
+    ) -> StoreResult<Option<Session>> {
         let id = SessionId::new();
         let policy_value =
             serde_json::to_value(&new.policy).map_err(|err| StoreError::Backend(Box::new(err)))?;
         let (user_id, service_account_id) = principal_columns(new.created_by);
+        let detail = serde_json::json!({
+            "model": new.model,
+            "computer_id": computer.to_string(),
+            "spend_cap_micros": new.policy.max_session_cost_micros,
+            "existing_computer": existing_computer,
+        });
         let mut tx = self.db.pool().begin().await.store()?;
         let locked = sqlx::query("SELECT id FROM computers WHERE id = $1 FOR UPDATE")
             .bind(computer.as_uuid())
@@ -169,8 +245,22 @@ impl Sessions {
         .fetch_one(&mut *tx)
         .await
         .store()?;
-        let created_at: OffsetDateTime = row.try_get("created_at").store()?;
+        let mut audit_context = context.clone();
+        audit_context.session_id = Some(id);
+        audit_context.computer_id = Some(computer);
+        AuditLog::new(self.db.clone())
+            .record(
+                &mut tx,
+                Some(new.org_id),
+                AuditActor::from_principal(new.created_by),
+                AuditAction::SessionCreated,
+                &id.to_string(),
+                detail,
+                &audit_context,
+            )
+            .await?;
         tx.commit().await.store()?;
+        let created_at: OffsetDateTime = row.try_get("created_at").store()?;
         Ok(Some(Session {
             id,
             org_id: new.org_id,
@@ -243,7 +333,27 @@ impl Sessions {
     /// terminal status sets `ended_at` once. Returns whether a row was
     /// updated.
     pub async fn set_status(&self, id: SessionId, status: SessionStatus) -> StoreResult<bool> {
-        let result = sqlx::query(
+        self.set_status_inner(id, status, None).await
+    }
+
+    /// Updates a session's status and records the ending reason.
+    pub async fn set_status_ended(
+        &self,
+        id: SessionId,
+        status: SessionStatus,
+        reason: Option<&str>,
+    ) -> StoreResult<bool> {
+        self.set_status_inner(id, status, reason).await
+    }
+
+    async fn set_status_inner(
+        &self,
+        id: SessionId,
+        status: SessionStatus,
+        reason: Option<&str>,
+    ) -> StoreResult<bool> {
+        let mut tx = self.db.pool().begin().await.store()?;
+        let row = sqlx::query(
             "UPDATE sessions
              SET status = $2,
                  ended_at = CASE
@@ -251,15 +361,46 @@ impl Sessions {
                      ELSE ended_at
                  END
              WHERE id = $1
-               AND status NOT IN ('completed', 'cancelled', 'failed')",
+               AND status NOT IN ('completed', 'cancelled', 'failed')
+             RETURNING org_id, computer_id",
         )
         .bind(id.as_uuid())
         .bind(session_status_as_str(status))
         .bind(status.is_terminal())
-        .execute(self.db.pool())
+        .fetch_optional(&mut *tx)
         .await
         .store()?;
-        Ok(result.rows_affected() > 0)
+        let Some(row) = row else {
+            return Ok(false);
+        };
+        if status.is_terminal() {
+            let org = OrgId::from_uuid(row.try_get::<Uuid, _>("org_id").store()?);
+            let computer_id = row
+                .try_get::<Option<Uuid>, _>("computer_id")
+                .store()?
+                .map(ComputerId::from_uuid);
+            let context = AuditContext {
+                session_id: Some(id),
+                computer_id,
+                ..AuditContext::default()
+            };
+            AuditLog::new(self.db.clone())
+                .record(
+                    &mut tx,
+                    Some(org),
+                    AuditActor::System,
+                    AuditAction::SessionEnded,
+                    &id.to_string(),
+                    serde_json::json!({
+                        "status": session_status_as_str(status),
+                        "reason": reason,
+                    }),
+                    &context,
+                )
+                .await?;
+        }
+        tx.commit().await.store()?;
+        Ok(true)
     }
 
     /// Lists non-terminal sessions attached to `computer`, oldest first.
@@ -387,6 +528,29 @@ impl Sessions {
         allowed: bool,
         decided_by: UserId,
     ) -> StoreResult<bool> {
+        self.decide_approval_audited(id, allowed, decided_by, &AuditContext::default())
+            .await
+    }
+
+    /// Records an approval decision and its audit event in one transaction.
+    pub async fn decide_approval_audited(
+        &self,
+        id: ApprovalId,
+        allowed: bool,
+        decided_by: UserId,
+        context: &AuditContext,
+    ) -> StoreResult<bool> {
+        let mut tx = self.db.pool().begin().await.store()?;
+        let session_row = sqlx::query(
+            "SELECT s.org_id, s.computer_id
+             FROM approvals a
+             JOIN sessions s ON s.id = a.session_id
+             WHERE a.id = $1",
+        )
+        .bind(id.as_uuid())
+        .fetch_optional(&mut *tx)
+        .await
+        .store()?;
         let result = sqlx::query(
             "UPDATE approvals
              SET allowed = $2,
@@ -397,10 +561,48 @@ impl Sessions {
         .bind(id.as_uuid())
         .bind(allowed)
         .bind(decided_by.as_uuid())
-        .execute(self.db.pool())
+        .execute(&mut *tx)
         .await
         .store()?;
-        Ok(result.rows_affected() > 0)
+        if result.rows_affected() == 0 {
+            return Ok(false);
+        }
+        let (org, session_id, computer_id) = match session_row {
+            Some(row) => {
+                let org = OrgId::from_uuid(row.try_get::<Uuid, _>("org_id").store()?);
+                let computer_id = row
+                    .try_get::<Option<Uuid>, _>("computer_id")
+                    .store()?
+                    .map(ComputerId::from_uuid);
+                let session_id: Option<Uuid> =
+                    sqlx::query_scalar("SELECT session_id FROM approvals WHERE id = $1")
+                        .bind(id.as_uuid())
+                        .fetch_one(&mut *tx)
+                        .await
+                        .store()?;
+                (Some(org), session_id.map(SessionId::from_uuid), computer_id)
+            }
+            None => (None, None, None),
+        };
+        let mut audit_context = context.clone();
+        audit_context.session_id = session_id;
+        audit_context.computer_id = computer_id;
+        AuditLog::new(self.db.clone())
+            .record(
+                &mut tx,
+                org,
+                AuditActor::User(decided_by),
+                AuditAction::ApprovalDecided,
+                &id.to_string(),
+                serde_json::json!({
+                    "allowed": allowed,
+                    "decision": if allowed { "allowed" } else { "denied" },
+                }),
+                &audit_context,
+            )
+            .await?;
+        tx.commit().await.store()?;
+        Ok(true)
     }
 
     /// Lists pending approvals for `session` as `(id, summary)`, oldest first.

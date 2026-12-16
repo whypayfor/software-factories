@@ -14,7 +14,7 @@ use sf_core::{
     compute::ComputerState,
     ids::{ComputerId, NodeId},
 };
-use sf_db::ComputerRow;
+use sf_db::{AuditAction, AuditActor, ComputerRow};
 use sf_proto::{
     files::{
         FileEntry, FileError, FileErrorCode, FileKind, FileRange, FileSessionRequest,
@@ -156,10 +156,12 @@ pub(super) async fn list(
     Path(raw_id): Path<String>,
     query: Result<Query<PathQuery>, QueryRejection>,
 ) -> Result<Json<FileListResponse>, ApiError> {
-    let (computer, node) = load_running(&state, &auth, &raw_id).await?;
+    let (computer, node) =
+        load_running(&state, &auth, &raw_id, AuditAction::ComputerFilesListed).await?;
     let Query(query) =
         query.map_err(|_| ApiError::BadRequest("invalid query parameters".to_owned()))?;
     let path = required_path(query.path)?;
+    let audit_path = path.clone();
     let mut session = FileSession::open(&state, node, computer.id).await?;
     let result = async {
         session
@@ -183,7 +185,18 @@ pub(super) async fn list(
     }
     .await;
     session.close().await;
-    result
+    let response = result?;
+    crate::audit::record_now(
+        &state.audit,
+        Some(computer.org_id),
+        AuditActor::from_principal(auth.0.principal),
+        AuditAction::ComputerFilesListed,
+        &computer.id.to_string(),
+        serde_json::json!({"path": audit_path}),
+        &auth.audit_context(None, Some(computer.id)),
+    )
+    .await?;
+    Ok(response)
 }
 
 /// Streams a file from a computer, optionally serving one byte range.
@@ -194,7 +207,8 @@ pub(super) async fn content(
     headers: HeaderMap,
     query: Result<Query<PathQuery>, QueryRejection>,
 ) -> Result<Response, ApiError> {
-    let (computer, node) = load_running(&state, &auth, &raw_id).await?;
+    let (computer, node) =
+        load_running(&state, &auth, &raw_id, AuditAction::ComputerFileRead).await?;
     let Query(query) =
         query.map_err(|_| ApiError::BadRequest("invalid query parameters".to_owned()))?;
     let path = required_path(query.path)?;
@@ -238,6 +252,16 @@ pub(super) async fn content(
             return Err(internal("unexpected file response"));
         }
     };
+    crate::audit::record_now(
+        &state.audit,
+        Some(computer.org_id),
+        AuditActor::from_principal(auth.0.principal),
+        AuditAction::ComputerFileRead,
+        &computer.id.to_string(),
+        serde_json::json!({"path": path, "size": size}),
+        &auth.audit_context(None, Some(computer.id)),
+    )
+    .await?;
     let disposition = content_disposition(&path);
     let mut builder = Response::builder()
         .status(if range_requested {
@@ -341,10 +365,12 @@ pub(super) async fn upload(
     query: Result<Query<WriteQuery>, QueryRejection>,
     body: Body,
 ) -> Result<Json<UploadResponse>, ApiError> {
-    let (computer, node) = load_running(&state, &auth, &raw_id).await?;
+    let (computer, node) =
+        load_running(&state, &auth, &raw_id, AuditAction::ComputerFileWritten).await?;
     let Query(query) =
         query.map_err(|_| ApiError::BadRequest("invalid query parameters".to_owned()))?;
     let path = required_path(query.path)?;
+    let audit_path = path.clone();
     let mode = parse_mode(query.mode.as_deref())?;
     if let Some(value) = headers.get(header::CONTENT_LENGTH) {
         let length = value
@@ -389,6 +415,16 @@ pub(super) async fn upload(
                 if size != total {
                     return Err(internal("written size did not match uploaded size"));
                 }
+                crate::audit::record_now(
+                    &state.audit,
+                    Some(computer.org_id),
+                    AuditActor::from_principal(auth.0.principal),
+                    AuditAction::ComputerFileWritten,
+                    &computer.id.to_string(),
+                    serde_json::json!({"path": audit_path, "size": total}),
+                    &auth.audit_context(None, Some(computer.id)),
+                )
+                .await?;
                 Ok(Json(UploadResponse {
                     size: total,
                     sha256: hex::encode(hasher.finalize()),
@@ -410,10 +446,12 @@ pub(super) async fn delete(
     Path(raw_id): Path<String>,
     query: Result<Query<DeleteQuery>, QueryRejection>,
 ) -> Result<StatusCode, ApiError> {
-    let (computer, node) = load_running(&state, &auth, &raw_id).await?;
+    let (computer, node) =
+        load_running(&state, &auth, &raw_id, AuditAction::ComputerFileDeleted).await?;
     let Query(query) =
         query.map_err(|_| ApiError::BadRequest("invalid query parameters".to_owned()))?;
     let path = required_path(query.path)?;
+    let audit_path = path.clone();
     if is_protected_delete_path(&path) {
         return Err(ApiError::BadRequest(
             "refusing to delete protected path".to_owned(),
@@ -435,13 +473,25 @@ pub(super) async fn delete(
     }
     .await;
     session.close().await;
-    result
+    result?;
+    crate::audit::record_now(
+        &state.audit,
+        Some(computer.org_id),
+        AuditActor::from_principal(auth.0.principal),
+        AuditAction::ComputerFileDeleted,
+        &computer.id.to_string(),
+        serde_json::json!({"path": audit_path}),
+        &auth.audit_context(None, Some(computer.id)),
+    )
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn load_running(
     state: &AppState,
     auth: &Auth,
     raw_id: &str,
+    action: AuditAction,
 ) -> Result<(ComputerRow, NodeId), ApiError> {
     let id = raw_id
         .parse::<ComputerId>()
@@ -450,7 +500,22 @@ async fn load_running(
     if Some(row.org_id) != auth.0.org {
         return Err(ApiError::NotFound);
     }
-    auth.require(Permission::ComputersAttach, Some(row.project_id))?;
+    if !auth
+        .0
+        .can(Permission::ComputersAttach, Some(row.project_id))
+    {
+        crate::audit::record_denied(
+            &state.audit,
+            Some(row.org_id),
+            AuditActor::from_principal(auth.0.principal),
+            action,
+            &row.id.to_string(),
+            &auth.audit_context(None, Some(row.id)),
+            "computers.attach",
+        )
+        .await?;
+        return Err(ApiError::Forbidden);
+    }
     if row.state != ComputerState::Running {
         return Err(ApiError::Conflict("computer is not running".to_owned()));
     }

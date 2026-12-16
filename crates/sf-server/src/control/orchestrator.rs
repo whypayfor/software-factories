@@ -15,7 +15,8 @@ use sf_core::{
     store::{BusMessage, EventBus, EventStore, Job, JobQueue, StoreError, StoreResult},
 };
 use sf_db::{
-    Computers, NewComputer, NewSession, ProviderKind as DbProviderKind, Providers, Sessions,
+    AuditAction, AuditActor, AuditContext, Computers, NewComputer, NewSession,
+    ProviderKind as DbProviderKind, Providers, Sessions,
 };
 use sf_gateway::token::TokenSigner;
 use sf_proto::{
@@ -180,6 +181,15 @@ impl SessionOrchestrator {
     /// Creates a session, attaching to an existing computer when asked, and
     /// enqueues its start.
     pub async fn create(&self, request: NewSessionRequest) -> Result<Session, OrchestratorError> {
+        self.create_audited(request, &AuditContext::default()).await
+    }
+
+    /// Creates a session and records the request context.
+    pub async fn create_audited(
+        &self,
+        request: NewSessionRequest,
+        context: &AuditContext,
+    ) -> Result<Session, OrchestratorError> {
         if !request.policy.allows_model(&request.model) {
             return Err(OrchestratorError::ModelNotAllowed);
         }
@@ -200,7 +210,7 @@ impl SessionOrchestrator {
                 return Err(OrchestratorError::NodeOffline);
             }
             self.sessions
-                .create_attached(
+                .create_attached_audited(
                     NewSession {
                         org_id: request.org_id,
                         project_id: request.project_id,
@@ -211,6 +221,8 @@ impl SessionOrchestrator {
                         title: request.title,
                     },
                     computer.id,
+                    true,
+                    context,
                 )
                 .await?
                 .ok_or(OrchestratorError::ComputerBusy)?
@@ -246,36 +258,35 @@ impl SessionOrchestrator {
             };
             let computer = self
                 .computers
-                .create_for_session(NewComputer {
-                    org_id: request.org_id,
-                    project_id: request.project_id,
-                    pool_id,
-                    name: None,
-                    spec,
-                    created_by: request.created_by,
-                })
+                .create_for_session_audited(
+                    NewComputer {
+                        org_id: request.org_id,
+                        project_id: request.project_id,
+                        pool_id,
+                        name: None,
+                        spec,
+                        created_by: request.created_by,
+                    },
+                    context,
+                )
                 .await?;
-            let mut session = self
-                .sessions
-                .create(NewSession {
-                    org_id: request.org_id,
-                    project_id: request.project_id,
-                    created_by: request.created_by,
-                    agent: request.agent,
-                    model: request.model,
-                    policy: request.policy,
-                    title: request.title,
-                })
-                .await?;
-            if !self
-                .sessions
-                .attach_computer(session.id, computer.id)
+            self.sessions
+                .create_attached_audited(
+                    NewSession {
+                        org_id: request.org_id,
+                        project_id: request.project_id,
+                        created_by: request.created_by,
+                        agent: request.agent,
+                        model: request.model,
+                        policy: request.policy,
+                        title: request.title,
+                    },
+                    computer.id,
+                    false,
+                    context,
+                )
                 .await?
-            {
-                return Err(OrchestratorError::Store(StoreError::NotFound));
-            }
-            session.computer_id = Some(computer.id);
-            session
+                .ok_or(OrchestratorError::Store(StoreError::NotFound))?
         };
         if request.end_when_idle {
             self.sessions.set_end_when_idle(session.id, true).await?;
@@ -336,6 +347,17 @@ impl SessionOrchestrator {
 
     /// Cancels the session's current run on its node.
     pub async fn cancel(&self, session: SessionId) -> Result<(), OrchestratorError> {
+        self.cancel_audited(session, AuditActor::System, &AuditContext::default())
+            .await
+    }
+
+    /// Cancels the session's current run and records who cancelled it.
+    pub async fn cancel_audited(
+        &self,
+        session: SessionId,
+        actor: AuditActor,
+        context: &AuditContext,
+    ) -> Result<(), OrchestratorError> {
         let Some(stored) = self.sessions.get(session).await? else {
             return Err(OrchestratorError::NotFound);
         };
@@ -357,7 +379,21 @@ impl SessionOrchestrator {
             )
             .await
             .map_err(map_hub_error)?;
-        command_outcome(outcome)
+        command_outcome(outcome)?;
+        let mut audit_context = context.clone();
+        audit_context.session_id = Some(session);
+        audit_context.computer_id = stored.computer_id;
+        crate::audit::record_now(
+            &self.computers.audit_log(),
+            Some(stored.org_id),
+            actor,
+            AuditAction::SessionCancelled,
+            &session.to_string(),
+            serde_json::json!({}),
+            &audit_context,
+        )
+        .await?;
+        Ok(())
     }
 
     /// Tells the node an approval decision and records it once delivered.
@@ -367,6 +403,25 @@ impl SessionOrchestrator {
         approval: ApprovalId,
         allowed: bool,
         decided_by: UserId,
+    ) -> Result<(), OrchestratorError> {
+        self.respond_approval_audited(
+            session,
+            approval,
+            allowed,
+            decided_by,
+            &AuditContext::default(),
+        )
+        .await
+    }
+
+    /// Tells the node an approval decision, records it, and adds request context.
+    pub async fn respond_approval_audited(
+        &self,
+        session: SessionId,
+        approval: ApprovalId,
+        allowed: bool,
+        decided_by: UserId,
+        context: &AuditContext,
     ) -> Result<(), OrchestratorError> {
         let Some(stored) = self.sessions.get(session).await? else {
             return Err(OrchestratorError::NotFound);
@@ -401,9 +456,12 @@ impl SessionOrchestrator {
             .await
             .map_err(map_hub_error)?;
         command_outcome(outcome)?;
+        let mut audit_context = context.clone();
+        audit_context.session_id = Some(session);
+        audit_context.computer_id = stored.computer_id;
         if !self
             .sessions
-            .decide_approval(approval, allowed, decided_by)
+            .decide_approval_audited(approval, allowed, decided_by, &audit_context)
             .await?
         {
             return Err(OrchestratorError::NotFound);
@@ -514,7 +572,7 @@ impl SessionOrchestrator {
                 .await?;
         }
         self.sessions
-            .set_status(session, SessionStatus::Failed)
+            .set_status_ended(session, SessionStatus::Failed, Some(reason))
             .await?;
         Ok(())
     }

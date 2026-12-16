@@ -10,7 +10,7 @@ mod server;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use sf_cli::{
-    client::{Client, CreateComputerRequest, CreateComputerResources},
+    client::{AuditFilters, Client, CreateComputerRequest, CreateComputerResources},
     commands::{self, CommandError, RunOptions},
     config::{self, ConfigValues},
     render,
@@ -64,6 +64,59 @@ enum Command {
     Computers {
         #[command(subcommand)]
         command: ComputersCommand,
+    },
+    /// Read and export the audit log
+    Audit {
+        #[command(subcommand)]
+        command: AuditCommand,
+    },
+}
+
+#[derive(Args, Clone, Default)]
+struct AuditFilterArgs {
+    /// Actor id or actor kind (user, service_account, system, cli)
+    #[arg(long)]
+    actor: Option<String>,
+    /// Exact action or area.*
+    #[arg(long)]
+    action: Option<String>,
+    /// Exact target
+    #[arg(long)]
+    target: Option<String>,
+    /// Session id
+    #[arg(long)]
+    session: Option<String>,
+    /// Computer id
+    #[arg(long)]
+    computer: Option<String>,
+    /// Earliest timestamp, RFC 3339
+    #[arg(long)]
+    since: Option<String>,
+    /// Latest timestamp, RFC 3339
+    #[arg(long)]
+    until: Option<String>,
+    /// Maximum number of events
+    #[arg(long)]
+    limit: Option<u32>,
+    /// Pagination cursor
+    #[arg(long)]
+    cursor: Option<String>,
+}
+
+#[derive(Subcommand)]
+enum AuditCommand {
+    /// List audit events
+    List {
+        #[command(flatten)]
+        filters: AuditFilterArgs,
+        /// Print raw JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Export audit events as JSON Lines
+    Export {
+        #[command(flatten)]
+        filters: AuditFilterArgs,
     },
 }
 
@@ -487,6 +540,30 @@ async fn run() -> Result<i32, CommandError> {
                 Ok(0)
             }
         },
+        Command::Audit { command } => match command {
+            AuditCommand::List { filters, json } => {
+                commands::audit_list(&client, &audit_filters(filters), json, &mut stdout).await?;
+                Ok(0)
+            }
+            AuditCommand::Export { filters } => {
+                commands::audit_export(&client, &audit_filters(filters), &mut stdout).await?;
+                Ok(0)
+            }
+        },
+    }
+}
+
+fn audit_filters(args: AuditFilterArgs) -> AuditFilters {
+    AuditFilters {
+        actor: args.actor,
+        action: args.action,
+        target: args.target,
+        session: args.session,
+        computer: args.computer,
+        since: args.since,
+        until: args.until,
+        limit: args.limit,
+        cursor: args.cursor,
     }
 }
 

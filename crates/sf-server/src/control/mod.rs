@@ -167,16 +167,28 @@ pub(crate) mod test_support {
 
     pub(crate) struct RunningNode {
         shutdown: CancellationToken,
-        task: JoinHandle<Result<(), LinkError>>,
+        task: Option<JoinHandle<Result<(), LinkError>>>,
     }
 
     impl RunningNode {
-        pub(crate) async fn stop(self) -> Result<(), LinkError> {
+        pub(crate) async fn stop(mut self) -> Result<(), LinkError> {
             self.shutdown.cancel();
-            match tokio::time::timeout(Duration::from_secs(30), self.task).await {
+            let Some(task) = self.task.take() else {
+                return Ok(());
+            };
+            match tokio::time::timeout(Duration::from_secs(30), task).await {
                 Ok(Ok(result)) => result,
                 Ok(Err(error)) => panic!("node task failed: {error}"),
                 Err(_) => panic!("node task did not stop in time"),
+            }
+        }
+    }
+
+    impl Drop for RunningNode {
+        fn drop(&mut self) {
+            self.shutdown.cancel();
+            if let Some(task) = &self.task {
+                task.abort();
             }
         }
     }
@@ -221,6 +233,9 @@ pub(crate) mod test_support {
         let task_shutdown = shutdown.clone();
         let backend: Arc<dyn ComputeBackend> = backend;
         let task = tokio::spawn(async move { run(config, backend, task_shutdown).await });
-        RunningNode { shutdown, task }
+        RunningNode {
+            shutdown,
+            task: Some(task),
+        }
     }
 }

@@ -19,8 +19,8 @@ use tokio::io::AsyncRead;
 
 use crate::{
     client::{
-        Client, ClientError, ComputerResponse, CreateComputerRequest, CreateSessionRequest,
-        SessionResponse, StreamItem,
+        AuditFilters, Client, ClientError, ComputerResponse, CreateComputerRequest,
+        CreateSessionRequest, SessionResponse, StreamItem,
     },
     config::{Config, ConfigError, write_config},
     exec::{self, ExecError, TunnelEnd},
@@ -580,6 +580,47 @@ pub async fn computers_ls(
             entry.name, entry.kind, entry.size, entry.mode, entry.modified
         )?;
     }
+    Ok(())
+}
+
+/// Lists audit events for the caller's org.
+pub async fn audit_list(
+    client: &Client,
+    filters: &AuditFilters,
+    json: bool,
+    out: &mut impl Write,
+) -> Result<(), CommandError> {
+    let response = client.list_audit(filters).await?;
+    if json {
+        return write_json(out, &response);
+    }
+    writeln!(out, "ID\tTS\tACTOR\tCREDENTIAL\tACTION\tTARGET\tIP")?;
+    for item in response.events {
+        let credential = item.credential.map_or_else(
+            || "-".to_owned(),
+            |credential| match credential.id {
+                Some(id) => format!("{}:{id}", credential.kind),
+                None => credential.kind,
+            },
+        );
+        let actor = format!("{}:{}", item.actor.kind, item.actor.display);
+        let ip = item.ip.unwrap_or_else(|| "-".to_owned());
+        writeln!(
+            out,
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            item.id, item.ts, actor, credential, item.action, item.target, ip
+        )?;
+    }
+    Ok(())
+}
+
+/// Exports audit events for the caller's org as JSON Lines.
+pub async fn audit_export(
+    client: &Client,
+    filters: &AuditFilters,
+    out: &mut impl Write,
+) -> Result<(), CommandError> {
+    client.export_audit(filters, out).await?;
     Ok(())
 }
 

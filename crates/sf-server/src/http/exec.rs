@@ -15,15 +15,15 @@ use futures::{
     stream::{SplitSink, SplitStream},
 };
 use serde::Deserialize;
-use sf_core::{
-    authz::{AuthContext, Permission},
-    compute::ComputerState,
-    ids::ComputerId,
-};
-use sf_db::ComputerRow;
+use sf_core::{authz::Permission, compute::ComputerState, ids::ComputerId};
+use sf_db::{AuditAction, AuditActor, AuditContext, ComputerRow};
 use sf_proto::node::TunnelTarget;
 
-use super::{AppState, auth::bearer_token, error::ApiError};
+use super::{
+    AppState,
+    auth::{Authenticated, RequestMeta, bearer_token},
+    error::ApiError,
+};
 use crate::nodes::{HubError, TunnelEvent};
 
 const AUTH_TIMEOUT: Duration = Duration::from_secs(5);
@@ -69,6 +69,7 @@ pub(super) async fn exec(
     ws: WebSocketUpgrade,
     State(state): State<AppState>,
     Path(raw_id): Path<String>,
+    meta: RequestMeta,
     headers: HeaderMap,
 ) -> Response {
     let header_token = if headers.contains_key(header::AUTHORIZATION) {
@@ -76,7 +77,7 @@ pub(super) async fn exec(
     } else {
         None
     };
-    ws.on_upgrade(move |socket| handle_socket(socket, state, raw_id, header_token))
+    ws.on_upgrade(move |socket| handle_socket(socket, state, raw_id, header_token, meta))
 }
 
 async fn handle_socket(
@@ -84,6 +85,7 @@ async fn handle_socket(
     state: AppState,
     raw_id: String,
     header_token: Option<Result<String, ApiError>>,
+    meta: RequestMeta,
 ) {
     let (mut sender, mut receiver) = socket.split();
 
@@ -95,27 +97,47 @@ async fn handle_socket(
         }
     };
 
-    let computer = match load_computer(&state, &auth, &raw_id).await {
+    let computer = match load_computer(&state, &auth.context, &raw_id).await {
         Ok(computer) => computer,
         Err(code) => {
             close_with_code(&mut sender, code).await;
             return;
         }
     };
-    if !auth.can(Permission::ComputersAttach, Some(computer.project_id)) {
+    let audit_context = AuditContext {
+        credential: auth.credential,
+        client_ip: meta.ip.clone(),
+        user_agent: meta.user_agent.clone(),
+        session_id: None,
+        computer_id: Some(computer.id),
+    };
+    if !auth
+        .context
+        .can(Permission::ComputersAttach, Some(computer.project_id))
+    {
+        let _ = crate::audit::record_denied(
+            &state.audit,
+            Some(computer.org_id),
+            AuditActor::from_principal(auth.context.principal),
+            AuditAction::ComputerExecOpened,
+            &computer.id.to_string(),
+            &audit_context,
+            "computers.attach",
+        )
+        .await;
         close_with_code(&mut sender, FORBIDDEN_CLOSE).await;
         return;
     }
     if computer.state != ComputerState::Running {
-        close_with_code(&mut sender, UNAVAILABLE_CLOSE).await;
+        close_unavailable(&mut sender, "computer is not running").await;
         return;
     }
     let Some(node) = computer.node_id else {
-        close_with_code(&mut sender, UNAVAILABLE_CLOSE).await;
+        close_unavailable(&mut sender, "computer has no node").await;
         return;
     };
     if !state.hub.is_connected(node) {
-        close_with_code(&mut sender, UNAVAILABLE_CLOSE).await;
+        close_unavailable(&mut sender, "node is not connected").await;
         return;
     }
 
@@ -124,6 +146,7 @@ async fn handle_socket(
         Err(()) => return,
     };
     let is_terminal = start.tty.is_some();
+    let argv_detail = truncate_argv(&start.argv);
     let target = match start.tty {
         Some(tty) => TunnelTarget::Terminal {
             argv: start.argv,
@@ -138,15 +161,47 @@ async fn handle_socket(
     let mut tunnel = match state.hub.open_tunnel(node, computer.id, target).await {
         Ok(tunnel) => tunnel,
         Err(HubError::NotConnected) => {
-            close_with_code(&mut sender, UNAVAILABLE_CLOSE).await;
+            close_unavailable(&mut sender, "node is not connected").await;
             return;
         }
         Err(error) => {
+            let _ = crate::audit::record_failed(
+                &state.audit,
+                Some(computer.org_id),
+                AuditActor::from_principal(auth.context.principal),
+                if is_terminal {
+                    AuditAction::ComputerTerminalOpened
+                } else {
+                    AuditAction::ComputerExecOpened
+                },
+                &computer.id.to_string(),
+                &audit_context,
+                "tunnel_failed",
+            )
+            .await;
             send_error(&mut sender, &error.to_string()).await;
             close_socket(&mut sender).await;
             return;
         }
     };
+    let action = if is_terminal {
+        AuditAction::ComputerTerminalOpened
+    } else {
+        AuditAction::ComputerExecOpened
+    };
+    if let Err(error) = crate::audit::record_now(
+        &state.audit,
+        Some(computer.org_id),
+        AuditActor::from_principal(auth.context.principal),
+        action,
+        &computer.id.to_string(),
+        serde_json::json!({"argv": argv_detail}),
+        &audit_context,
+    )
+    .await
+    {
+        tracing::warn!(computer_id = %computer.id, error = %error, "failed to record exec audit event");
+    }
     let handle = tunnel.handle();
     let send_timeout = state.hub.client_send_timeout();
     let mut delivered: u64 = 0;
@@ -253,7 +308,7 @@ async fn authenticate(
     state: &AppState,
     receiver: &mut SplitStream<WebSocket>,
     header_token: Option<Result<String, ApiError>>,
-) -> Result<AuthContext, u16> {
+) -> Result<Authenticated, u16> {
     match header_token {
         Some(Ok(token)) => authenticate_token(state, &token).await,
         Some(Err(_)) => Err(UNAUTHORIZED_CLOSE),
@@ -272,9 +327,9 @@ async fn authenticate(
     }
 }
 
-async fn authenticate_token(state: &AppState, token: &str) -> Result<AuthContext, u16> {
+async fn authenticate_token(state: &AppState, token: &str) -> Result<Authenticated, u16> {
     match state.authenticator.authenticate(token).await {
-        Ok(Some(context)) => Ok(context),
+        Ok(Some(authenticated)) => Ok(authenticated),
         Ok(None) => Err(UNAUTHORIZED_CLOSE),
         Err(error) => {
             tracing::error!(error = %error, "failed to authenticate exec websocket");
@@ -285,7 +340,7 @@ async fn authenticate_token(state: &AppState, token: &str) -> Result<AuthContext
 
 async fn load_computer(
     state: &AppState,
-    auth: &AuthContext,
+    auth: &sf_core::authz::AuthContext,
     raw_id: &str,
 ) -> Result<ComputerRow, u16> {
     let Ok(id) = raw_id.parse::<ComputerId>() else {
@@ -370,6 +425,30 @@ async fn close_with_code(sender: &mut SplitSink<WebSocket, Message>, code: u16) 
             reason: "".into(),
         })))
         .await;
+}
+
+async fn close_unavailable(sender: &mut SplitSink<WebSocket, Message>, reason: &'static str) {
+    let _ = sender
+        .send(Message::Close(Some(CloseFrame {
+            code: UNAVAILABLE_CLOSE,
+            reason: reason.into(),
+        })))
+        .await;
+}
+
+fn truncate_argv(argv: &[String]) -> Vec<String> {
+    let mut result = Vec::new();
+    for arg in argv {
+        let truncated: String = arg.chars().take(200).collect();
+        result.push(truncated);
+        let detail = serde_json::json!({"argv": result});
+        let len = serde_json::to_vec(&detail).map_or(usize::MAX, |bytes| bytes.len());
+        if len > 2048 {
+            result.pop();
+            break;
+        }
+    }
+    result
 }
 
 #[cfg(test)]
@@ -560,6 +639,21 @@ mod tests {
                 .await
                 .expect("create command succeeds");
             assert_eq!(outcome, CommandOutcome::Ok);
+            let computers = self.env.state.computers.clone();
+            wait_until(
+                || {
+                    let computers = computers.clone();
+                    async move {
+                        computers
+                            .get(id)
+                            .await
+                            .expect("computer loads")
+                            .is_some_and(|row| row.state == ComputerState::Running)
+                    }
+                },
+                WAIT_TIMEOUT,
+            )
+            .await;
             self.env
                 .state
                 .computers
@@ -646,6 +740,13 @@ mod tests {
                         Some("error") => panic!("server sent an error: {value}"),
                         other => panic!("unexpected server message {other:?}: {value}"),
                     }
+                }
+                WsMessage::Close(Some(frame)) if u16::from(frame.code) != 1000 => {
+                    panic!(
+                        "server closed with code {}: {}",
+                        u16::from(frame.code),
+                        frame.reason
+                    )
                 }
                 WsMessage::Close(_) => break,
                 other => panic!("unexpected websocket message: {other:?}"),
@@ -814,10 +915,8 @@ mod tests {
         start_exec(&mut second, &["sh", "-c", "printf two"]).await;
         let (first_result, second_result) =
             tokio::join!(collect_exec(&mut first), collect_exec(&mut second));
-        assert_eq!(first_result.0, b"one");
-        assert_eq!(first_result.1, Some(0));
-        assert_eq!(second_result.0, b"two");
-        assert_eq!(second_result.1, Some(0));
+        assert_eq!(first_result, (b"one".to_vec(), Some(0)));
+        assert_eq!(second_result, (b"two".to_vec(), Some(0)));
     }
 
     #[tokio::test]
