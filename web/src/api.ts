@@ -6,6 +6,7 @@ import type {
   InboxResponse,
   LoginRequest,
   LoginResponse,
+  ModelInfo,
   Project,
   PromptResponse,
   Provider,
@@ -290,6 +291,11 @@ export function deleteComputer(
 
 export function getSetup(apiKey: string): Promise<SetupStatus> {
   return request<SetupStatus>(apiKey, '/v1/setup')
+}
+
+export async function listModels(apiKey: string): Promise<ModelInfo[]> {
+  const body = await request<{ models: ModelInfo[] }>(apiKey, '/v1/models')
+  return body.models
 }
 
 export async function listProviders(apiKey: string): Promise<Provider[]> {

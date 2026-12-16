@@ -1,4 +1,4 @@
-import type { Provider } from '../types'
+import type { ModelInfo } from '../types'
 
 export const MODEL_STORAGE_KEY = 'sf.model'
 
@@ -13,23 +13,47 @@ export interface ModelStorage {
   setItem(key: string, value: string): void
 }
 
-export function flattenProviderModels(
-  providers: readonly Provider[],
+export function modelOptionsFromModels(
+  models: readonly ModelInfo[],
 ): ModelOption[] {
   const options: ModelOption[] = []
-  for (const provider of providers) {
-    if (!provider.enabled) continue
-    for (const price of provider.models) {
-      const model = price.model.trim()
-      if (!model) continue
-      options.push({
-        value: `${provider.name}/${model}`,
-        providerName: provider.name,
-        model,
-      })
-    }
+  for (const info of models) {
+    const value = info.id.trim()
+    if (!value) continue
+    options.push({
+      value,
+      providerName: info.provider,
+      model: info.model,
+    })
   }
   return options
+}
+
+export function filterModelOptions(
+  options: readonly ModelOption[],
+  query: string,
+): ModelOption[] {
+  const needle = query.trim().toLowerCase()
+  if (!needle) return [...options]
+  return options.filter((option) =>
+    option.value.toLowerCase().includes(needle),
+  )
+}
+
+export function typedModelChoice(
+  options: readonly ModelOption[],
+  text: string,
+): string | null {
+  const value = text.trim()
+  if (!value) return null
+  if (options.some((option) => option.value === value)) return null
+  return value
+}
+
+export function modelChipLabel(model: string, pending: boolean): string {
+  const value = model.trim()
+  if (value) return value
+  return pending ? 'Loading...' : 'Choose a model'
 }
 
 export function readStoredModel(storage: ModelStorage | null): string {
@@ -58,8 +82,6 @@ export function resolveModelChoice(
   stored: string,
 ): string {
   const trimmed = stored.trim()
-  if (trimmed && options.some((option) => option.value === trimmed)) {
-    return trimmed
-  }
-  return options[0]?.value ?? trimmed
+  if (trimmed) return trimmed
+  return options[0]?.value ?? ''
 }

@@ -187,10 +187,27 @@ describe('transcript reducer', () => {
         kind: 'notice',
         id: 'notice-2',
         tone: 'info',
-        text: 'Session ended (failed): crashed',
+        text: 'Chat ended (failed): crashed',
         runId: null,
       },
     ])
     expect(state.status).toBe('failed')
+  })
+
+  it('shows chat ended without a status when the chat completed', () => {
+    const state = applyEvent(initialTranscript(), {
+      ...base(1),
+      type: 'session.ended',
+      payload: { status: 'completed', reason: null },
+    })
+    expect(state.items).toEqual([
+      {
+        kind: 'notice',
+        id: 'notice-1',
+        tone: 'info',
+        text: 'Chat ended',
+        runId: null,
+      },
+    ])
   })
 })

@@ -8,7 +8,7 @@ import {
   type FormEvent,
   type KeyboardEvent,
 } from 'react'
-import { createSession, getSetup, listProviders } from '../api'
+import { createSession, getSetup, listModels } from '../api'
 import { useAuth } from '../auth'
 import { Dither } from '../components/Dither'
 import { Button, buttonVariants } from '../components/ui/button'
@@ -17,9 +17,12 @@ import { Label } from '../components/ui/label'
 import { SegmentedControl } from '../components/ui/segmented'
 import { looksBigRequest } from '../lib/home'
 import {
-  flattenProviderModels,
+  filterModelOptions,
+  modelChipLabel,
+  modelOptionsFromModels,
   readStoredModel,
   resolveModelChoice,
+  typedModelChoice,
   writeStoredModel,
   type ModelStorage,
 } from '../lib/model'
@@ -166,12 +169,14 @@ export function HomePage() {
     readStoredModel(browserStorage()),
   )
   const [modelPickerOpen, setModelPickerOpen] = useState(false)
+  const [pickerText, setPickerText] = useState('')
   const [optionsOpen, setOptionsOpen] = useState(false)
   const [spendCap, setSpendCap] = useState('')
   const [keepComputer, setKeepComputer] = useState(false)
   const [formError, setFormError] = useState<string | null>(null)
   const [bigHintDismissed, setBigHintDismissed] = useState(false)
   const pickerRef = useRef<HTMLDivElement | null>(null)
+  const pickerInputRef = useRef<HTMLInputElement | null>(null)
 
   const setupQuery = useQuery({
     queryKey: ['setup', apiKey],
@@ -190,15 +195,15 @@ export function HomePage() {
     },
   })
 
-  const providersQuery = useQuery({
-    queryKey: ['providers', apiKey],
-    queryFn: () => listProviders(apiKey ?? ''),
+  const modelsQuery = useQuery({
+    queryKey: ['models', apiKey],
+    queryFn: () => listModels(apiKey ?? ''),
     enabled: apiKey !== null,
   })
 
   const modelOptions = useMemo(
-    () => flattenProviderModels(providersQuery.data ?? []),
-    [providersQuery.data],
+    () => modelOptionsFromModels(modelsQuery.data ?? []),
+    [modelsQuery.data],
   )
 
   useEffect(() => {
@@ -212,12 +217,17 @@ export function HomePage() {
     return () => document.removeEventListener('mousedown', handlePointer)
   }, [modelPickerOpen])
 
-  const model = providersQuery.isSuccess
+  useEffect(() => {
+    if (modelPickerOpen) pickerInputRef.current?.focus()
+  }, [modelPickerOpen])
+
+  const model = modelsQuery.isSuccess
     ? resolveModelChoice(modelOptions, modelInput)
     : modelInput
   const checklist = setupChecklistState(setupQuery.data)
-  const cannotListProviders = providersQuery.isError
   const showBigHint = looksBigRequest(prompt) && !bigHintDismissed
+  const visibleModelOptions = filterModelOptions(modelOptions, pickerText)
+  const typedChoice = typedModelChoice(modelOptions, pickerText)
 
   const createMutation = useMutation({
     mutationFn: (body: CreateSessionRequest) =>
@@ -236,7 +246,29 @@ export function HomePage() {
   function chooseModel(value: string) {
     setModelInput(value)
     writeStoredModel(browserStorage(), value)
+    setPickerText('')
     setModelPickerOpen(false)
+  }
+
+  function toggleModelPicker() {
+    if (modelPickerOpen) {
+      setModelPickerOpen(false)
+      return
+    }
+    setPickerText('')
+    setModelPickerOpen(true)
+  }
+
+  function handlePickerKeyDown(event: KeyboardEvent<HTMLInputElement>) {
+    if (event.key === 'Escape') {
+      setModelPickerOpen(false)
+      return
+    }
+    if (event.key === 'Enter') {
+      event.preventDefault()
+      const value = pickerText.trim()
+      if (value) chooseModel(value)
+    }
   }
 
   function submitComposer() {
@@ -343,47 +375,50 @@ export function HomePage() {
             ) : null}
             <div className="mt-2 flex flex-wrap items-center gap-2">
               <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
-                {cannotListProviders ? (
-                  <Input
+                <div ref={pickerRef} className="relative">
+                  <button
+                    type="button"
                     aria-label="Model"
-                    value={model}
-                    onChange={(event) => setModelInput(event.target.value)}
-                    placeholder="provider/model"
-                    className="h-7 w-44 rounded-[3px] font-mono text-[10.5px]"
-                  />
-                ) : (
-                  <div ref={pickerRef} className="relative">
-                    <button
-                      type="button"
-                      aria-label="Model"
-                      aria-haspopup="listbox"
-                      aria-expanded={modelPickerOpen}
-                      disabled={
-                        providersQuery.isPending || modelOptions.length === 0
-                      }
-                      title={
-                        modelOptions.length === 0
-                          ? 'Add a model provider first'
-                          : undefined
-                      }
-                      onClick={() => setModelPickerOpen((open) => !open)}
-                      className="inline-flex h-7 max-w-60 items-center gap-1.5 rounded-[3px] border border-line bg-panel px-2 font-mono text-[10.5px] text-fg transition-colors outline-none hover:bg-panel2 focus-visible:ring-1 focus-visible:ring-acc disabled:cursor-not-allowed disabled:opacity-50"
-                    >
-                      <span className="truncate">
-                        {model ||
-                          (providersQuery.isPending
-                            ? 'Loading...'
-                            : 'No models')}
-                      </span>
-                      <span aria-hidden="true">▾</span>
-                    </button>
-                    {modelPickerOpen ? (
+                    aria-haspopup="listbox"
+                    aria-expanded={modelPickerOpen}
+                    disabled={modelsQuery.isPending}
+                    onClick={toggleModelPicker}
+                    className="inline-flex h-7 max-w-60 items-center gap-1.5 rounded-[3px] border border-line bg-panel px-2 font-mono text-[10.5px] text-fg transition-colors outline-none hover:bg-panel2 focus-visible:ring-1 focus-visible:ring-acc disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    <span className="truncate">
+                      {modelChipLabel(model, modelsQuery.isPending)}
+                    </span>
+                    <span aria-hidden="true">▾</span>
+                  </button>
+                  {modelPickerOpen ? (
+                    <div className="absolute bottom-full left-0 z-20 mb-1 w-72 max-w-[calc(100vw-3rem)] rounded-[4px] border border-line bg-panel p-1">
+                      <input
+                        ref={pickerInputRef}
+                        type="text"
+                        aria-label="Model name"
+                        value={pickerText}
+                        onChange={(event) => setPickerText(event.target.value)}
+                        onKeyDown={handlePickerKeyDown}
+                        placeholder="Type a model, e.g. provider/model"
+                        className="mb-1 h-7 w-full rounded-[3px] border border-line bg-bg px-2 font-mono text-[10.5px] text-fg outline-none placeholder:text-mut focus-visible:ring-1 focus-visible:ring-acc"
+                      />
                       <div
                         role="listbox"
                         aria-label="Models"
-                        className="absolute bottom-full left-0 z-20 mb-1 max-h-64 w-72 max-w-[calc(100vw-3rem)] overflow-y-auto rounded-[4px] border border-line bg-panel p-1"
+                        className="max-h-56 overflow-y-auto"
                       >
-                        {modelOptions.map((option) => (
+                        {typedChoice ? (
+                          <button
+                            type="button"
+                            role="option"
+                            aria-selected={false}
+                            onClick={() => chooseModel(typedChoice)}
+                            className="block w-full truncate rounded-[3px] px-2 py-1.5 text-left font-mono text-[10.5px] text-fg transition-colors hover:bg-panel2"
+                          >
+                            Use {typedChoice}
+                          </button>
+                        ) : null}
+                        {visibleModelOptions.map((option) => (
                           <button
                             key={option.value}
                             type="button"
@@ -400,10 +435,15 @@ export function HomePage() {
                             {option.value}
                           </button>
                         ))}
+                        {modelOptions.length === 0 && !typedChoice ? (
+                          <p className="px-2 py-1.5 text-[11px] text-mut">
+                            Type a model name to use it.
+                          </p>
+                        ) : null}
                       </div>
-                    ) : null}
-                  </div>
-                )}
+                    </div>
+                  ) : null}
+                </div>
 
                 <button
                   type="button"

@@ -564,6 +564,30 @@ test.describe('web UI end to end', () => {
     }
   })
 
+  test('a model typed by hand in the picker starts a chat', async ({
+    page,
+    request,
+  }) => {
+    await ensureProvider(request)
+    await signInWithApiKey(page)
+    await page.getByRole('button', { name: 'Model' }).click()
+    await page.getByLabel('Model name').fill('fake/hand-typed-model')
+    await page
+      .getByRole('option', { name: 'Use fake/hand-typed-model' })
+      .click()
+    await expect(page.getByRole('button', { name: 'Model' })).toContainText(
+      'fake/hand-typed-model',
+    )
+    await page.getByLabel('Prompt').fill('Say hello for the typed model test')
+    await page.getByRole('button', { name: 'Send' }).click()
+    await expect(page).toHaveURL(/\/p\/default\/sessions\/ses_/)
+    await expect(
+      page
+        .getByRole('main')
+        .getByText('Hello from the fake provider.', { exact: true }),
+    ).toBeVisible()
+  })
+
   test('new chat streams a reply and shows a cost line', async ({
     page,
     request,

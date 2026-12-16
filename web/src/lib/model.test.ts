@@ -1,32 +1,22 @@
 import { describe, expect, it } from 'vitest'
-import type { Provider } from '../types'
+import type { ModelInfo } from '../types'
 import {
   MODEL_STORAGE_KEY,
-  flattenProviderModels,
+  filterModelOptions,
+  modelChipLabel,
+  modelOptionsFromModels,
   readStoredModel,
   resolveModelChoice,
+  typedModelChoice,
   writeStoredModel,
   type ModelStorage,
 } from './model'
 
-function provider(
-  name: string,
-  enabled: boolean,
-  models: string[],
-): Provider {
+function model(provider: string, name: string): ModelInfo {
   return {
-    id: `prv_${name}`,
-    name,
-    kind: 'openai-compatible',
-    base_url: null,
-    enabled,
-    created_at: '2026-01-01T00:00:00Z',
-    models: models.map((model) => ({
-      model,
-      input: 1,
-      cached_input: 0,
-      output: 2,
-    })),
+    id: `${provider}/${name}`,
+    provider,
+    model: name,
   }
 }
 
@@ -40,25 +30,54 @@ function memoryStorage(): ModelStorage {
   }
 }
 
-describe('flattenProviderModels', () => {
-  it('flattens enabled providers into provider/model choices', () => {
-    const options = flattenProviderModels([
-      provider('acme', true, ['sonnet', 'haiku']),
-      provider('openrouter', true, ['deepseek/deepseek-v4']),
+describe('model picker list', () => {
+  it('builds provider/model choices from the models list', () => {
+    const options = modelOptionsFromModels([
+      model('acme', 'sonnet'),
+      model('acme', 'haiku'),
+      model('openrouter', 'deepseek/deepseek-v4'),
     ])
     expect(options.map((option) => option.value)).toEqual([
       'acme/sonnet',
       'acme/haiku',
       'openrouter/deepseek/deepseek-v4',
     ])
+    expect(options[0]).toEqual({
+      value: 'acme/sonnet',
+      providerName: 'acme',
+      model: 'sonnet',
+    })
   })
 
-  it('skips disabled providers and blank model names', () => {
-    const options = flattenProviderModels([
-      provider('off', false, ['m1']),
-      provider('on', true, ['m1', '  ']),
+  it('skips blank ids and filters choices by typed text', () => {
+    const options = modelOptionsFromModels([
+      model('acme', 'sonnet'),
+      model('openrouter', 'deepseek/deepseek-v4'),
+      { id: '  ', provider: 'blank', model: 'blank' },
     ])
-    expect(options.map((option) => option.value)).toEqual(['on/m1'])
+    expect(filterModelOptions(options, '').map((option) => option.value)).toEqual(
+      ['acme/sonnet', 'openrouter/deepseek/deepseek-v4'],
+    )
+    expect(
+      filterModelOptions(options, 'DEEPSEEK').map((option) => option.value),
+    ).toEqual(['openrouter/deepseek/deepseek-v4'])
+  })
+})
+
+describe('model free-text entry', () => {
+  it('offers typed text that is not in the list', () => {
+    const options = modelOptionsFromModels([model('acme', 'sonnet')])
+    expect(typedModelChoice(options, ' acme/custom ')).toBe('acme/custom')
+    expect(typedModelChoice(options, 'acme/sonnet')).toBeNull()
+    expect(typedModelChoice(options, '   ')).toBeNull()
+  })
+})
+
+describe('model picker empty state', () => {
+  it('shows choose a model instead of no models', () => {
+    expect(modelChipLabel('', false)).toBe('Choose a model')
+    expect(modelChipLabel('', true)).toBe('Loading...')
+    expect(modelChipLabel('acme/sonnet', false)).toBe('acme/sonnet')
   })
 })
 
@@ -71,17 +90,27 @@ describe('remembered model choice', () => {
   })
 
   it('keeps a stored choice that is still listed', () => {
-    const options = flattenProviderModels([
-      provider('fake', true, ['other-model', 'fake-model']),
+    const options = modelOptionsFromModels([
+      model('fake', 'other-model'),
+      model('fake', 'fake-model'),
     ])
     expect(resolveModelChoice(options, 'fake/fake-model')).toBe(
       'fake/fake-model',
     )
   })
 
-  it('falls back to the first model when the stored choice is gone', () => {
-    const options = flattenProviderModels([provider('fake', true, ['m1', 'm2'])])
-    expect(resolveModelChoice(options, 'old/model')).toBe('fake/m1')
+  it('keeps a remembered typed model that is not listed', () => {
+    const options = modelOptionsFromModels([model('fake', 'm1')])
+    expect(resolveModelChoice(options, 'fake/custom-model')).toBe(
+      'fake/custom-model',
+    )
+  })
+
+  it('falls back to the first model when nothing is remembered', () => {
+    const options = modelOptionsFromModels([
+      model('fake', 'm1'),
+      model('fake', 'm2'),
+    ])
     expect(resolveModelChoice(options, '')).toBe('fake/m1')
   })
 
