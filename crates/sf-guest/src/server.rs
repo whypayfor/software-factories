@@ -1684,6 +1684,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn session_tool_call_enriches_path_and_diff() {
+        if !enter_fake_agent("server::tests::session_tool_call_enriches_path_and_diff") {
+            return;
+        }
+        tokio::time::timeout(TEST_TIMEOUT, async {
+            let host = Arc::new(SessionHost::new());
+            let mut client = SessionClient::new(host);
+            let session_id = SessionId::new();
+            client.start_session(session_id, "test-model").await;
+            client.prompt(session_id, RunId::new(), "write").await;
+            client
+                .wait_for_last(|body| matches!(body, EventBody::RunCompleted { .. }))
+                .await;
+
+            let bodies = client.bodies();
+            assert!(matches!(
+                bodies[3],
+                EventBody::ToolCall {
+                    tool_call_id,
+                    title,
+                    kind: ToolKind::Edit,
+                    status: ToolStatus::Pending,
+                    output: None,
+                    ..
+                } if tool_call_id == "call_write" && title == "write"
+            ));
+            assert!(matches!(
+                bodies[4],
+                EventBody::ToolCall {
+                    tool_call_id,
+                    title,
+                    status: ToolStatus::InProgress,
+                    ..
+                } if tool_call_id == "call_write" && title == "write notes.txt"
+            ));
+            let expected_diff = "--- a/notes.txt\n+++ b/notes.txt\n@@ -1,4 +1,4 @@\n alpha\n-beta\n+BETA\n gamma\n delta\n";
+            assert!(matches!(
+                bodies[5],
+                EventBody::ToolCall {
+                    tool_call_id,
+                    title,
+                    status: ToolStatus::Completed,
+                    output: Some(output),
+                    output_blob: None,
+                    ..
+                } if tool_call_id == "call_write"
+                    && title == "write notes.txt"
+                    && output == expected_diff
+            ));
+            client.finish().await;
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[tokio::test]
     async fn session_plan_emits_plan_updated() {
         if !enter_fake_agent("server::tests::session_plan_emits_plan_updated") {
             return;

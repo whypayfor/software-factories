@@ -13,6 +13,7 @@ pub mod launch;
 mod server;
 pub mod sessions;
 mod tcp;
+mod tool;
 
 /// Build version reported by the guest agent.
 pub(crate) const VERSION: &str = env!("SF_BUILD_VERSION");

@@ -9,10 +9,7 @@ use std::{
 use serde_json::{Value, json};
 use sf_core::{
     ids::{ApprovalId, RunId, SessionId},
-    session::{
-        Channel, EventBody, NewSessionEvent, PlanEntry, Role, SessionStatus, StopReason, ToolKind,
-        ToolStatus,
-    },
+    session::{Channel, EventBody, NewSessionEvent, PlanEntry, Role, SessionStatus, StopReason},
 };
 use time::OffsetDateTime;
 use tokio::sync::{mpsc, oneshot};
@@ -22,12 +19,12 @@ use crate::{
     config::{AgentImage, COMPUTER_ENV_PATH, ImageDefaults, RunUser, load_computer_env, merge_env},
     launch::{agent_command, rewrite_gateway_url},
     server::{Outbox, WeakOutbox},
+    tool::ToolCallState,
 };
 
 const COMMAND_CAPACITY: usize = 256;
 const INTERNAL_CAPACITY: usize = 64;
 const MAX_BUFFERED_EVENTS: usize = 10_000;
-const MAX_TOOL_OUTPUT: usize = 64 * 1024;
 
 /// Fields needed to launch a session's agent.
 pub(crate) struct SessionStart {
@@ -133,24 +130,6 @@ struct BufferedEvent {
 
 struct RunState {
     run_id: RunId,
-}
-
-struct ToolCallState {
-    title: String,
-    kind: ToolKind,
-    status: ToolStatus,
-    output: String,
-}
-
-impl Default for ToolCallState {
-    fn default() -> Self {
-        Self {
-            title: String::new(),
-            kind: ToolKind::Other,
-            status: ToolStatus::Pending,
-            output: String::new(),
-        }
-    }
 }
 
 struct PendingApproval {
@@ -286,7 +265,7 @@ impl SessionHost {
                 return Err(message);
             }
         };
-        let (connection, acp_session_id) = prepared;
+        let (connection, acp_session_id, cwd) = prepared;
         let client = connection.client();
         let (tx, commands) = mpsc::channel::<Command>(COMMAND_CAPACITY);
         let (internal_tx, internal) = mpsc::channel::<Internal>(INTERNAL_CAPACITY);
@@ -300,6 +279,7 @@ impl SessionHost {
         let actor = SessionActor {
             session_id: request.session_id,
             acp_session_id,
+            cwd,
             agent: request.agent,
             model: request.model,
             inner: Arc::clone(&self.inner),
@@ -324,7 +304,7 @@ impl SessionHost {
     async fn launch_and_setup(
         &self,
         request: &SessionStart,
-    ) -> Result<(AcpConnection, String), String> {
+    ) -> Result<(AcpConnection, String, String), String> {
         let gateway_url = match &self.gateway_override {
             Some(address) => rewrite_gateway_url(&request.gateway_url, address)?,
             None => request.gateway_url.clone(),
@@ -408,7 +388,7 @@ impl SessionHost {
                 .await
                 .map_err(|error| error.to_string())?;
         }
-        Ok((connection, acp_session_id))
+        Ok((connection, acp_session_id, cwd))
     }
 
     /// Sends a prompt to a session's agent.
@@ -534,6 +514,7 @@ fn initialize_params() -> Value {
 struct SessionActor {
     session_id: SessionId,
     acp_session_id: String,
+    cwd: String,
     agent: String,
     model: String,
     inner: Arc<Mutex<HostInner>>,
@@ -913,19 +894,7 @@ impl SessionActor {
             return;
         };
         let entry = self.tool_calls.entry(tool_call_id.to_string()).or_default();
-        if let Some(title) = update.get("title").and_then(Value::as_str) {
-            entry.title = title.to_string();
-        }
-        if let Some(kind) = update.get("kind").and_then(Value::as_str) {
-            entry.kind = parse_tool_kind(kind);
-        }
-        if let Some(status) = update.get("status").and_then(Value::as_str) {
-            entry.status = parse_tool_status(status);
-        }
-        if let Some(content) = update.get("content").and_then(Value::as_array) {
-            let joined = join_tool_text(content);
-            entry.output = truncate_output(&joined);
-        }
+        entry.apply(update, &self.cwd);
         let title = entry.title.clone();
         let kind = entry.kind;
         let status = entry.status;
@@ -1171,61 +1140,6 @@ fn text_content(value: Option<&Value>) -> Option<String> {
         .get("text")
         .and_then(Value::as_str)
         .map(ToString::to_string)
-}
-
-fn parse_tool_kind(kind: &str) -> ToolKind {
-    match kind {
-        "read" => ToolKind::Read,
-        "edit" => ToolKind::Edit,
-        "delete" => ToolKind::Delete,
-        "move" => ToolKind::Move,
-        "search" => ToolKind::Search,
-        "execute" => ToolKind::Execute,
-        "think" => ToolKind::Think,
-        "fetch" => ToolKind::Fetch,
-        _ => ToolKind::Other,
-    }
-}
-
-fn parse_tool_status(status: &str) -> ToolStatus {
-    match status {
-        "pending" => ToolStatus::Pending,
-        "in_progress" => ToolStatus::InProgress,
-        "completed" => ToolStatus::Completed,
-        "failed" => ToolStatus::Failed,
-        _ => ToolStatus::Pending,
-    }
-}
-
-fn join_tool_text(content: &[Value]) -> String {
-    let mut parts = Vec::new();
-    for item in content {
-        match item.get("type").and_then(Value::as_str) {
-            Some("content") => {
-                if let Some(text) = text_content(item.get("content")) {
-                    parts.push(text);
-                }
-            }
-            Some("text") => {
-                if let Some(text) = item.get("text").and_then(Value::as_str) {
-                    parts.push(text.to_string());
-                }
-            }
-            _ => {}
-        }
-    }
-    parts.join("\n")
-}
-
-fn truncate_output(text: &str) -> String {
-    if text.len() <= MAX_TOOL_OUTPUT {
-        return text.to_string();
-    }
-    let mut end = MAX_TOOL_OUTPUT;
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    text[..end].to_string()
 }
 
 #[cfg(test)]
