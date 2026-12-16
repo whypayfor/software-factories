@@ -39,7 +39,13 @@ export function HomeRedirect() {
                   ? projectsQuery.error.message
                   : 'failed to load projects'}
               </p>
-              <Button variant="outline" size="sm" onClick={signOut}>
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => {
+                  void signOut()
+                }}
+              >
                 Sign out
               </Button>
             </>
@@ -49,7 +55,13 @@ export function HomeRedirect() {
               <p className="text-sm text-muted-foreground">
                 No projects are available for this account.
               </p>
-              <Button variant="outline" size="sm" onClick={signOut}>
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => {
+                  void signOut()
+                }}
+              >
                 Sign out
               </Button>
             </>

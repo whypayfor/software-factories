@@ -8,20 +8,31 @@ import {
   useState,
   type ReactNode,
 } from 'react'
-
-const API_KEY_STORAGE = 'sf.apiKey'
+import { logout } from './api'
+import {
+  clearCredentials,
+  isLoginToken,
+  readCredential,
+  readOrgName,
+  storeApiKey,
+  storeLoginToken,
+  type CredentialStorage,
+  type StoredCredential,
+} from './lib/credentials'
 
 interface AuthContextValue {
   apiKey: string | null
+  orgName: string | null
   signIn: (apiKey: string) => void
-  signOut: () => void
+  signInWithLoginToken: (token: string, orgName: string) => void
+  signOut: () => Promise<void>
 }
 
 const AuthContext = createContext<AuthContextValue | null>(null)
 
-function readStoredKey(): string | null {
+function browserStorage(): CredentialStorage | null {
   try {
-    return window.localStorage.getItem(API_KEY_STORAGE)
+    return window.localStorage
   } catch {
     return null
   }
@@ -29,41 +40,91 @@ function readStoredKey(): string | null {
 
 export function AuthProvider({ children }: { children: ReactNode }) {
   const queryClient = useQueryClient()
-  const [apiKey, setApiKey] = useState<string | null>(() => readStoredKey())
+  const [credential, setCredential] = useState<StoredCredential | null>(() => {
+    const storage = browserStorage()
+    return storage ? readCredential(storage) : null
+  })
+  const [orgName, setOrgName] = useState<string | null>(() => {
+    const storage = browserStorage()
+    return storage ? readOrgName(storage) : null
+  })
 
   const signIn = useCallback(
     (key: string) => {
       const trimmed = key.trim()
-      queryClient.clear()
-      try {
-        window.localStorage.setItem(API_KEY_STORAGE, trimmed)
-      } catch {
-        // Storage can be unavailable in private modes; keep the key in memory.
+      const storage = browserStorage()
+      if (storage) {
+        try {
+          storeApiKey(storage, trimmed)
+        } catch {
+          // Storage can be unavailable in private modes; keep the key in memory.
+        }
       }
-      setApiKey(trimmed)
+      queryClient.clear()
+      setCredential({
+        kind: isLoginToken(trimmed) ? 'loginToken' : 'apiKey',
+        value: trimmed,
+      })
+      setOrgName(null)
     },
     [queryClient],
   )
 
-  const signOut = useCallback(() => {
-    try {
-      window.localStorage.removeItem(API_KEY_STORAGE)
-    } catch {
-      // Ignore storage failures while signing out.
+  const signInWithLoginToken = useCallback(
+    (token: string, name: string) => {
+      const storage = browserStorage()
+      if (storage) {
+        try {
+          storeLoginToken(storage, token, name)
+        } catch {
+          // Storage can be unavailable in private modes; keep the token in memory.
+        }
+      }
+      queryClient.clear()
+      setCredential({ kind: 'loginToken', value: token })
+      setOrgName(name)
+    },
+    [queryClient],
+  )
+
+  const signOut = useCallback(async () => {
+    if (credential?.kind === 'loginToken') {
+      try {
+        await logout(credential.value)
+      } catch {
+        // Signing out must still clear local credentials if revocation fails.
+      }
+    }
+    const storage = browserStorage()
+    if (storage) {
+      try {
+        clearCredentials(storage)
+      } catch {
+        // Ignore storage failures while signing out.
+      }
     }
     queryClient.clear()
-    setApiKey(null)
-  }, [queryClient])
+    setCredential(null)
+    setOrgName(null)
+  }, [credential, queryClient])
 
   useEffect(() => {
-    const handleUnauthorized = () => signOut()
+    const handleUnauthorized = () => {
+      void signOut()
+    }
     window.addEventListener('sf:unauthorized', handleUnauthorized)
     return () => window.removeEventListener('sf:unauthorized', handleUnauthorized)
   }, [signOut])
 
   const value = useMemo(
-    () => ({ apiKey, signIn, signOut }),
-    [apiKey, signIn, signOut],
+    () => ({
+      apiKey: credential?.value ?? null,
+      orgName,
+      signIn,
+      signInWithLoginToken,
+      signOut,
+    }),
+    [credential, orgName, signIn, signInWithLoginToken, signOut],
   )
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>

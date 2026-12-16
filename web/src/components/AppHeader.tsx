@@ -6,7 +6,7 @@ import { Button, buttonVariants } from './ui/button'
 import { cn } from '../lib/utils'
 
 export function AppHeader({ slug }: { slug: string }) {
-  const { apiKey, signOut } = useAuth()
+  const { apiKey, orgName, signOut } = useAuth()
   const navigate = useNavigate()
   const projectsQuery = useQuery({
     queryKey: ['projects', apiKey],
@@ -68,7 +68,18 @@ export function AppHeader({ slug }: { slug: string }) {
               </option>
             ))}
           </select>
-          <Button variant="ghost" size="sm" onClick={signOut}>
+          {orgName ? (
+            <span className="truncate text-sm text-muted-foreground">
+              {orgName}
+            </span>
+          ) : null}
+          <Button
+            variant="ghost"
+            size="sm"
+            onClick={() => {
+              void signOut()
+            }}
+          >
             Sign out
           </Button>
         </div>
