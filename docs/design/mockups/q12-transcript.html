@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&display=swap" rel="stylesheet">
+<style>
+  .opt { margin: 0 0 14px; }
+  .opt h3 { font: 600 13px var(--font-sans); margin: 0 0 2px; color: var(--foreground); }
+  .opt h3 b { display: inline-block; min-width: 20px; height: 20px; line-height: 20px; text-align: center; border-radius: 4px; background: #b3262b; color: #fff4f1; font-size: 12px; margin-right: 6px; }
+  .opt p { font: 12px/1.4 var(--font-sans); margin: 0 0 7px; color: var(--muted-foreground); }
+  .f { --sans: "Geist", ui-sans-serif, system-ui, sans-serif; --mono: "Geist Mono", ui-monospace, Menlo, monospace;
+       --bg:#0d0b0a; --side:#090807; --panel:#161413; --panel2:#1d1a18; --line:#2e2c2b; --fg:#f3efec; --mut:#8a8380; --ok:#6fab78; --warn:#e2a336; --acc:#b3262b; --accfg:#fff4f1;
+       height: 262px; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; background: var(--bg); color: var(--fg); font: 11px/1.45 var(--sans); display: flex; flex-direction: column; }
+  .f * { box-sizing: border-box; }
+  .lab { font: 500 9px var(--mono); letter-spacing: .09em; text-transform: uppercase; color: var(--mut); }
+  .mut { color: var(--mut); } .mono { font-family: var(--mono); font-size: 10.5px; }
+  .top { flex: none; display: flex; align-items: center; gap: 9px; padding: 7px 12px; border-bottom: 1px solid var(--line); }
+  .top .t { font: 500 13px var(--sans); letter-spacing: -.02em; }
+  .who { display: flex; } .who i { width: 14px; height: 14px; border-radius: 50%; background: var(--panel2); border: 1px solid var(--bg); margin-left: -4px; font: 500 8px/13px var(--mono); text-align: center; font-style: normal; }
+  .sp { flex: 1; }
+  .body { flex: 1; display: flex; min-height: 0; }
+  .col { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+  .col > * { flex: none; }
+  .bl { border-left: 1px solid var(--line); } .bb { border-bottom: 1px solid var(--line); }
+  .pad { padding: 9px 12px; gap: 6px; }
+  .msg { max-width: 94%; }
+  .msg b { font-weight: 500; }
+  .msg.u { align-self: flex-end; background: var(--panel2); padding: 3px 8px; border-radius: 5px; }
+  .composer { margin-top: auto !important; border: 1px solid var(--line); border-radius: 5px; padding: 5px 8px; color: var(--mut); background: var(--panel); display: flex; }
+  .composer span:last-child { margin-left: auto; color: var(--acc); }
+  .tabs { display: flex; gap: 13px; padding: 7px 12px 0; border-bottom: 1px solid var(--line); }
+  .tabs span { padding-bottom: 5px; color: var(--mut); }
+  .tabs .on { color: var(--fg); border-bottom: 2px solid var(--acc); }
+  .tabs em { font: 500 9px var(--mono); font-style: normal; background: var(--acc); color: var(--accfg); padding: 0 4px; border-radius: 2px; margin-left: 3px; }
+  .ag { display: grid; grid-template-columns: 16px 1fr auto; gap: 1px 7px; align-items: center; padding: 3px 0; }
+  .ag canvas.av { width: 16px; height: 16px; image-rendering: pixelated; border-radius: 2px; grid-row: span 2; }
+  .ag .st { font: 9.5px var(--mono); color: var(--mut); }
+  .ag .st.w { color: var(--warn); }
+  .bar { height: 4px; background: var(--panel2); overflow: hidden; grid-column: 2 / 4; }
+  .bar canvas { width: 100%; height: 100%; image-rendering: pixelated; display: block; }
+  .btn { border-radius: 3px; padding: 1px 8px; font: 500 10px var(--sans); background: var(--acc); color: var(--accfg); white-space: nowrap; }
+  .btn.g { background: transparent; color: var(--fg); border: 1px solid var(--line); }
+  .card { border: 1px solid var(--line); border-radius: 4px; background: var(--panel); padding: 5px 8px; }
+  .kan { flex: 1; display: flex; gap: 8px; padding: 9px 12px; min-width: 0; }
+  .kan > div { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 5px; }
+  .strip { flex: none; display: flex; gap: 14px; align-items: center; padding: 6px 12px; border-bottom: 1px solid var(--line); background: var(--panel); }
+  .ev { display: flex; gap: 8px; padding: 2px 0; }
+  .ev .tm { font: 9.5px var(--mono); color: var(--mut); width: 34px; flex: none; }
+  .stat { flex: 1; border: 1px solid var(--line); border-radius: 4px; padding: 6px 9px; background: var(--panel); }
+  .stat b { display: block; font: 500 17px var(--sans); letter-spacing: -.03em; }
+  .li { display: flex; gap: 8px; align-items: center; padding: 3px 6px; border-radius: 4px; }
+  .li.on { background: var(--panel2); }
+  .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--ok); flex: none; } .dot.w { background: var(--warn); } .dot.i { background: var(--mut); }
+  .it { display: flex; gap: 9px; align-items: center; padding: 5px 12px; border-bottom: 1px solid var(--line); }
+  .it.on { background: var(--panel2); }
+  .it .k { font: 500 9px var(--mono); letter-spacing: .06em; text-transform: uppercase; width: 58px; flex: none; }
+  .it .k.a { color: var(--warn); } .it .k.q { color: #6c9bd1; } .it .k.d { color: var(--ok); } .it .k.fl { color: #e5645f; } .it .k.m { color: var(--mut); }
+  .it .src { color: var(--mut); font: 10px var(--mono); white-space: nowrap; }
+  .it .tx { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .sec { padding: 6px 12px 3px; }
+  .big { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 9px; padding: 14px; text-align: center; }
+  .big .q { font: 500 16px var(--sans); letter-spacing: -.03em; }
+  .pop { position: absolute; left: 150px; top: 34px; width: 300px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); box-shadow: 0 12px 30px -10px #000; }
+  kbd { font: 9.5px var(--mono); border: 1px solid var(--line); border-radius: 3px; padding: 0 4px; color: var(--mut); }
+  .tr { flex: 1; padding: 10px 14px; display: flex; flex-direction: column; gap: 6px; max-width: 560px; width: 100%; margin: 0 auto; min-height: 0; }
+  .tr > * { flex: none; }
+  .tool { display: flex; gap: 8px; align-items: center; border: 1px solid var(--line); border-radius: 4px; padding: 2px 9px; font: 10.5px var(--mono); background: var(--panel); }
+  .tool i { font-style: normal; color: var(--ok); } .tool .r { margin-left: auto; color: var(--mut); }
+  .out { font: 10px/1.5 var(--mono); color: var(--mut); border: 1px solid var(--line); border-top: none; border-radius: 0 0 4px 4px; padding: 3px 9px; margin-top: -6px; white-space: pre; background: var(--bg); }
+  .grp { display: flex; gap: 8px; align-items: center; color: var(--mut); font: 10.5px var(--mono); }
+  .grp::before { content: '▸'; }
+  .think { color: var(--mut); font-style: italic; border-left: 2px solid var(--line); padding-left: 8px; }
+  .diffm { font: 10.5px/1.55 var(--mono); border: 1px solid var(--line); border-radius: 4px; overflow: hidden; background: var(--panel); }
+  .diffm div { padding: 0 9px; white-space: pre; }
+  .diffm .h { background: var(--panel2); display: flex; } .diffm .h span:last-child { margin-left: auto; }
+  .add { color: var(--ok); background: color-mix(in oklab, var(--ok) 12%, transparent); } .del { color: #e5645f; background: color-mix(in oklab, #e5645f 12%, transparent); }
+  .rail { position: relative; padding-left: 16px; }
+  .rail::before { content: ''; position: absolute; left: 4px; top: 4px; bottom: 4px; width: 1px; background: var(--line); }
+  .rail > div { position: relative; padding: 2px 0; }
+  .rail > div::before { content: ''; position: absolute; left: -15px; top: 7px; width: 7px; height: 7px; border-radius: 50%; background: var(--ok); border: 2px solid var(--bg); }
+  .rail > div.run::before { background: var(--warn); }
+</style>
+</head>
+<body><div id="root"><div class="opt"><h3><b>A</b>Grouped activity</h3><p>Consecutive tool calls fold into one line you can expand. Edits always show their diff. Thinking is hidden behind a toggle. My recommendation.</p><div class="f"><div class="top"><span class="t">Fix the flaky retry test</span><span class="mut mono">running · $0.04</span><span class="sp"></span><span class="btn g">Show thinking</span></div><div class="tr"><div class="msg u">Fix the flaky retry test</div><div class="grp">Read 3 files, ran 1 command · 4s</div><div class="msg">The test sleeps on the real clock and races the retry timer. I switched it to the fake clock.</div><div class="diffm"><div class="h"><span>tests/test_retry.py</span><span><span style="color:var(--ok)">+4</span> <span style="color:#e5645f">−2</span></span></div><div class="del">-     time.sleep(0.1)</div><div class="add">+     await clock.advance(0.1)</div></div><div class="grp">Ran 2 commands · 9s</div><div class="msg">Both retry tests pass now, 20 runs in a row.</div><div class="composer"><span>Message the agent…</span><span>↑</span></div></div></div></div><div class="opt"><h3><b>B</b>Every step, one line each</h3><p>Each tool call is its own compact row, in order. Click a row to see its output.</p><div class="f"><div class="top"><span class="t">Fix the flaky retry test</span><span class="mut mono">running · $0.04</span><span class="sp"></span></div><div class="tr"><div class="msg u">Fix the flaky retry test</div><div class="tool"><i>✓</i><span>read  tests/test_retry.py</span><span class="r"></span></div><div class="tool"><i>✓</i><span>read  src/retry.py</span><span class="r"></span></div><div class="tool"><i>✓</i><span>bash  pytest -k retry</span><span class="r">2 failed</span></div><div class="msg">The test sleeps on the real clock and races the retry timer. I switched it to the fake clock.</div><div class="tool"><i>✓</i><span>edit  tests/test_retry.py</span><span class="r">+4 −2</span></div><div class="tool"><i>✓</i><span>bash  pytest -k retry</span><span class="r">2 passed</span></div><div class="composer"><span>Message the agent…</span><span>↑</span></div></div></div></div><div class="opt"><h3><b>C</b>Every step, output open</h3><p>Tool calls show their output inline by default, like a terminal log. Nothing is hidden; long transcripts get long.</p><div class="f"><div class="top"><span class="t">Fix the flaky retry test</span><span class="mut mono">running · $0.04</span><span class="sp"></span></div><div class="tr"><div class="msg u">Fix the flaky retry test</div><div class="tool"><i>✓</i><span>bash  pytest -k retry</span><span class="r">0.4s</span></div><div class="out">FAILED test_retries_then_succeeds - assert 2 == 3
+FAILED test_backoff_grows - TimeoutError
+2 failed, 14 deselected</div><div class="msg">The test sleeps on the real clock and races the retry timer. I switched it to the fake clock.</div><div class="diffm"><div class="h"><span>tests/test_retry.py</span><span><span style="color:var(--ok)">+4</span> <span style="color:#e5645f">−2</span></span></div><div class="del">-     time.sleep(0.1)</div><div class="add">+     await clock.advance(0.1)</div></div><div class="tool"><i>✓</i><span>bash  pytest -k retry</span><span class="r">0.4s</span></div><div class="out">2 passed, 14 deselected</div><div class="composer"><span>Message the agent…</span><span>↑</span></div></div></div></div><div class="opt"><h3><b>D</b>Answer first, work behind a link</h3><p>Only the conversation and the final changes. One "Show work (6 steps)" link opens the full trace.</p><div class="f"><div class="top"><span class="t">Fix the flaky retry test</span><span class="mut mono">running · $0.04</span><span class="sp"></span></div><div class="tr"><div class="msg u">Fix the flaky retry test</div><div class="msg">The test sleeps on the real clock and races the retry timer. I switched it to the fake clock.</div><div class="diffm"><div class="h"><span>tests/test_retry.py</span><span><span style="color:var(--ok)">+4</span> <span style="color:#e5645f">−2</span></span></div><div class="del">-     time.sleep(0.1)</div><div class="add">+     await clock.advance(0.1)</div></div><div class="msg">Both retry tests pass now, 20 runs in a row.</div><div class="grp" style="color:var(--fg)">Show work · 6 steps · 13s</div><div class="composer"><span>Message the agent…</span><span>↑</span></div></div></div></div><div class="opt"><h3><b>E</b>Step rail</h3><p>A vertical rail of steps with a dot per action, messages and diffs attached to it. Reads like a build log.</p><div class="f"><div class="top"><span class="t">Fix the flaky retry test</span><span class="mut mono">running · $0.04</span><span class="sp"></span></div><div class="tr"><div class="msg u">Fix the flaky retry test</div><div class="rail"><div class="mono mut">read tests/test_retry.py, src/retry.py</div><div class="mono mut">pytest -k retry · 2 failed</div><div>The test sleeps on the real clock and races the retry timer.</div><div class="mono mut">edit tests/test_retry.py · +4 −2</div><div class="run mono">pytest -k retry · running…</div></div><div class="composer"><span>Message the agent…</span><span>↑</span></div></div></div></div><div class="opt"><h3><b>F</b>Thinking visible</h3><p>Like A, but the model’s reasoning is shown inline in a muted style between steps.</p><div class="f"><div class="top"><span class="t">Fix the flaky retry test</span><span class="mut mono">running · $0.04</span><span class="sp"></span><span class="btn g">Hide thinking</span></div><div class="tr"><div class="msg u">Fix the flaky retry test</div><div class="think">Two failures, both time-dependent. The fixture has a fake clock the test ignores…</div><div class="grp">Read 3 files, ran 1 command · 4s</div><div class="msg">The test sleeps on the real clock and races the retry timer. I switched it to the fake clock.</div><div class="diffm"><div class="h"><span>tests/test_retry.py</span><span><span style="color:var(--ok)">+4</span> <span style="color:#e5645f">−2</span></span></div><div class="del">-     time.sleep(0.1)</div><div class="add">+     await clock.advance(0.1)</div></div><div class="think">Run it repeatedly to be sure the race is gone.</div><div class="grp">Ran 2 commands · 9s</div><div class="composer"><span>Message the agent…</span><span>↑</span></div></div></div></div></div></body></html>

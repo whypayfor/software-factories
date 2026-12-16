@@ -1,0 +1,83 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&display=swap" rel="stylesheet">
+<style>
+  .opt { margin: 0 0 14px; }
+  .opt h3 { font: 600 13px var(--font-sans); margin: 0 0 2px; color: var(--foreground); }
+  .opt h3 b { display: inline-block; min-width: 20px; height: 20px; line-height: 20px; text-align: center; border-radius: 4px; background: #b3262b; color: #fff4f1; font-size: 12px; margin-right: 6px; }
+  .opt p { font: 12px/1.4 var(--font-sans); margin: 0 0 7px; color: var(--muted-foreground); }
+  .f { --sans: "Geist", ui-sans-serif, system-ui, sans-serif; --mono: "Geist Mono", ui-monospace, Menlo, monospace;
+       --bg:#0d0b0a; --side:#090807; --panel:#161413; --panel2:#1d1a18; --line:#2e2c2b; --fg:#f3efec; --mut:#8a8380; --ok:#6fab78; --warn:#e2a336; --acc:#b3262b; --accfg:#fff4f1;
+       height: 236px; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; background: var(--bg); color: var(--fg); font: 11px/1.45 var(--sans); display: flex; flex-direction: column; }
+  .f * { box-sizing: border-box; }
+  .lab { font: 500 9px var(--mono); letter-spacing: .09em; text-transform: uppercase; color: var(--mut); }
+  .mut { color: var(--mut); } .mono { font-family: var(--mono); font-size: 10.5px; }
+  .top { flex: none; display: flex; align-items: center; gap: 9px; padding: 7px 12px; border-bottom: 1px solid var(--line); }
+  .top .t { font: 500 13px var(--sans); letter-spacing: -.02em; }
+  .who { display: flex; } .who i { width: 14px; height: 14px; border-radius: 50%; background: var(--panel2); border: 1px solid var(--bg); margin-left: -4px; font: 500 8px/13px var(--mono); text-align: center; font-style: normal; }
+  .sp { flex: 1; }
+  .body { flex: 1; display: flex; min-height: 0; }
+  .col { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+  .col > * { flex: none; }
+  .bl { border-left: 1px solid var(--line); } .bb { border-bottom: 1px solid var(--line); }
+  .pad { padding: 9px 12px; gap: 6px; }
+  .msg { max-width: 94%; }
+  .msg b { font-weight: 500; }
+  .msg.u { align-self: flex-end; background: var(--panel2); padding: 3px 8px; border-radius: 5px; }
+  .composer { margin-top: auto !important; border: 1px solid var(--line); border-radius: 5px; padding: 5px 8px; color: var(--mut); background: var(--panel); display: flex; }
+  .composer span:last-child { margin-left: auto; color: var(--acc); }
+  .tabs { display: flex; gap: 13px; padding: 7px 12px 0; border-bottom: 1px solid var(--line); }
+  .tabs span { padding-bottom: 5px; color: var(--mut); }
+  .tabs .on { color: var(--fg); border-bottom: 2px solid var(--acc); }
+  .tabs em { font: 500 9px var(--mono); font-style: normal; background: var(--acc); color: var(--accfg); padding: 0 4px; border-radius: 2px; margin-left: 3px; }
+  .ag { display: grid; grid-template-columns: 16px 1fr auto; gap: 1px 7px; align-items: center; padding: 3px 0; }
+  .ag canvas.av { width: 16px; height: 16px; image-rendering: pixelated; border-radius: 2px; grid-row: span 2; }
+  .ag .st { font: 9.5px var(--mono); color: var(--mut); }
+  .ag .st.w { color: var(--warn); }
+  .bar { height: 4px; background: var(--panel2); overflow: hidden; grid-column: 2 / 4; }
+  .bar canvas { width: 100%; height: 100%; image-rendering: pixelated; display: block; }
+  .btn { border-radius: 3px; padding: 1px 8px; font: 500 10px var(--sans); background: var(--acc); color: var(--accfg); white-space: nowrap; }
+  .btn.g { background: transparent; color: var(--fg); border: 1px solid var(--line); }
+  .card { border: 1px solid var(--line); border-radius: 4px; background: var(--panel); padding: 5px 8px; }
+  .kan { flex: 1; display: flex; gap: 8px; padding: 9px 12px; min-width: 0; }
+  .kan > div { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 5px; }
+  .strip { flex: none; display: flex; gap: 14px; align-items: center; padding: 6px 12px; border-bottom: 1px solid var(--line); background: var(--panel); }
+  .ev { display: flex; gap: 8px; padding: 2px 0; }
+  .ev .tm { font: 9.5px var(--mono); color: var(--mut); width: 34px; flex: none; }
+  .stat { flex: 1; border: 1px solid var(--line); border-radius: 4px; padding: 6px 9px; background: var(--panel); }
+  .stat b { display: block; font: 500 17px var(--sans); letter-spacing: -.03em; }
+  .li { display: flex; gap: 8px; align-items: center; padding: 3px 6px; border-radius: 4px; }
+  .li.on { background: var(--panel2); }
+  .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--ok); flex: none; } .dot.w { background: var(--warn); } .dot.i { background: var(--mut); }
+  .it { display: flex; gap: 9px; align-items: center; padding: 5px 12px; border-bottom: 1px solid var(--line); }
+  .it.on { background: var(--panel2); }
+  .it .k { font: 500 9px var(--mono); letter-spacing: .06em; text-transform: uppercase; width: 58px; flex: none; }
+  .it .k.a { color: var(--warn); } .it .k.q { color: #6c9bd1; } .it .k.d { color: var(--ok); } .it .k.fl { color: #e5645f; } .it .k.m { color: var(--mut); }
+  .it .src { color: var(--mut); font: 10px var(--mono); white-space: nowrap; }
+  .it .tx { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .sec { padding: 6px 12px 3px; }
+  .big { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 9px; padding: 14px; text-align: center; }
+  .big .q { font: 500 16px var(--sans); letter-spacing: -.03em; }
+  .pop { position: absolute; left: 150px; top: 34px; width: 300px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); box-shadow: 0 12px 30px -10px #000; }
+  kbd { font: 9.5px var(--mono); border: 1px solid var(--line); border-radius: 3px; padding: 0 4px; color: var(--mut); }
+  .phones { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; }
+  @media (max-width: 600px) { .phones { grid-template-columns: repeat(2, 1fr); } }
+  .ph h3 { font: 600 12.5px var(--font-sans); margin: 0 0 2px; color: var(--foreground); }
+  .ph h3 b { display: inline-block; min-width: 19px; height: 19px; line-height: 19px; text-align: center; border-radius: 4px; background: #b3262b; color: #fff4f1; font-size: 11.5px; margin-right: 5px; }
+  .ph p { font: 11.5px/1.35 var(--font-sans); margin: 0 0 7px; color: var(--muted-foreground); min-height: 62px; }
+  .ph .f { height: 330px; border-radius: 16px; font-size: 10.5px; }
+  .bar { flex: none; display: flex; align-items: center; gap: 7px; padding: 7px 10px; border-bottom: 1px solid var(--line); height: auto; background: none; }
+  .tabbar { flex: none; display: flex; border-top: 1px solid var(--line); margin-top: auto; }
+  .tabbar > span { flex: 1; text-align: center; padding: 6px 0; color: var(--mut); font-size: 9.5px; }
+  .tabbar .on { color: var(--fg); box-shadow: inset 0 2px 0 var(--acc); }
+  .pp { flex: 1; padding: 8px 10px; display: flex; flex-direction: column; gap: 5px; min-height: 0; }
+  .pp > * { flex: none; }
+  .drawer { position: absolute; inset: 0 34% 0 0; background: var(--side); border-right: 1px solid var(--line); padding: 9px; display: flex; flex-direction: column; gap: 3px; box-shadow: 30px 0 0 100px #0008; }
+  .n { font: 500 9px var(--mono); background: var(--acc); color: var(--accfg); border-radius: 2px; padding: 0 4px; }
+  .crd { border: 1px solid var(--line); border-radius: 5px; background: var(--panel); padding: 6px 8px; display: flex; flex-direction: column; gap: 5px; }
+</style>
+</head>
+<body><div class="phones"><div class="ph"><h3><b>A</b>Drawer</h3><p>The desktop app, narrowed. The sidebar slides in from a menu button; chat is one column and the workspace panel becomes a full-screen sheet.</p><div class="f"><div class="body" style="position:relative;flex-direction:column"><div class="bar"><span>☰</span><span class="t" style="font-weight:500">Fix flaky test</span></div><div class="pp"><div class="msg u">Fix the flaky retry test</div><div class="grp" style="font:9.5px var(--mono);color:var(--mut)">▸ Read 3 files, ran 1 command</div><div class="msg">The test races the retry timer. Switched it to the fake clock.</div><div class="composer" style="margin-top:auto"><span>Message…</span><span>↑</span></div></div><div class="drawer"><b style="font-weight:600">Factories</b><div class="li on">Inbox <span class="sp"></span><span class="n">3</span></div><span class="lab" style="margin-top:5px">Goals</span><div class="li">Billing v2</div><span class="lab" style="margin-top:5px">Chats</span><div class="li">Fix flaky test</div><div class="li mut">Bump deps</div></div></div></div></div><div class="ph"><h3><b>B</b>Bottom tabs</h3><p>A phone-style tab bar: Chat, Inbox, Goals, More. One tap to the inbox from anywhere. My recommendation.</p><div class="f"><div class="bar"><span class="t" style="font-weight:500">Fix flaky test</span><span class="sp"></span><span class="mut mono">$0.04</span></div><div class="pp"><div class="msg u">Fix the flaky retry test</div><div class="grp" style="font:9.5px var(--mono);color:var(--mut)">▸ Read 3 files, ran 1 command</div><div class="msg">The test races the retry timer. Switched it to the fake clock.</div><div class="composer" style="margin-top:auto"><span>Message…</span><span>↑</span></div></div><div class="tabbar"><span class="on">Chat</span><span>Inbox <span class="n">3</span></span><span>Goals</span><span>More</span></div></div></div><div class="ph"><h3><b>C</b>Inbox first</h3><p>On a phone the app opens on the inbox as large cards: approve, answer, review. Starting new work is possible but secondary.</p><div class="f"><div class="bar"><span class="t" style="font-weight:500">Needs you</span><span class="n">3</span><span class="sp"></span><span class="btn g">+ New</span></div><div class="pp"><div class="crd"><span class="lab">Billing v2 · approval</span><span>api-agent wants to push to <span class="mono">main</span></span><span style="display:flex;gap:5px"><span class="btn">Approve</span><span class="btn g">Deny</span></span></div><div class="crd"><span class="lab">Fix flaky test · question</span><span>Which Postgres version should the fixture use?</span><span style="display:flex"><span class="btn g">Answer</span></span></div><div class="crd"><span class="lab">Bump deps · failed</span><span>Stopped: budget exhausted</span></div></div></div></div><div class="ph"><h3><b>D</b>Desktop only</h3><p>No phone layout. Small screens get the desktop page, scrollable, plus a note that it is built for larger screens.</p><div class="f"><div class="bar"><span class="t" style="font-weight:500">Factories</span></div><div class="pp" style="align-items:center;justify-content:center;text-align:center;gap:8px"><span class="lab">Small screen</span><span>Factories is built for a laptop or larger.</span><span class="btn g">Continue anyway</span></div></div></div></div></body></html>
