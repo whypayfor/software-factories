@@ -31,3 +31,4 @@ Product and architecture decisions made on 2026-12-15, in the order they were ta
 | 25 | Autonomy | Agents never ask inside their own computer. Approvals apply at the boundary: pushes, credentialed writes, write-capable MCP tools. |
 | 26 | Pools | Owned by the instance (shared) or an org (private). Nodes carry labels; the scheduler matches requirements to them. |
 | 27 | Spend | One inference key for development. Benchmarks run as replay tests and a cheap-model smoke tier until a budget is set. AWS credentials only when the AWS epic starts. |
+| 28 | Benchmarks | Python adapter for Harbor under `bench/`, isolated from the Rust workspace; run on demand, not in the default test suite. |
