@@ -109,13 +109,6 @@ struct SessionPromptPayload {
     text: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ApprovalEventState {
-    Missing,
-    Pending,
-    Resolved,
-}
-
 /// Creates sessions, sends prompts and approvals, and processes background jobs.
 pub struct SessionOrchestrator {
     sessions: Arc<Sessions>,
@@ -293,7 +286,7 @@ impl SessionOrchestrator {
         command_outcome(outcome)
     }
 
-    /// Records an approval decision, appends `approval.resolved` and tells the node.
+    /// Tells the node an approval decision and records it once delivered.
     pub async fn respond_approval(
         &self,
         session: SessionId,
@@ -306,9 +299,38 @@ impl SessionOrchestrator {
         };
         if !self
             .sessions
+            .pending_approvals(session)
+            .await?
+            .iter()
+            .any(|(id, _)| *id == approval)
+        {
+            return Err(OrchestratorError::NotFound);
+        }
+        let node_id = self
+            .node_for_session(&stored)
+            .await?
+            .ok_or(OrchestratorError::NotRunning)?;
+        if !self.hub.is_connected(node_id) {
+            return Err(OrchestratorError::NotRunning);
+        }
+        let outcome = self
+            .hub
+            .send_command(
+                node_id,
+                Command::RespondApproval {
+                    session_id: session,
+                    approval_id: approval,
+                    allowed,
+                },
+                COMMAND_TIMEOUT,
+            )
+            .await
+            .map_err(map_hub_error)?;
+        command_outcome(outcome)?;
+        if !self
+            .sessions
             .decide_approval(approval, allowed, decided_by)
             .await?
-            && self.approval_event_state(session, approval).await? != ApprovalEventState::Pending
         {
             return Err(OrchestratorError::NotFound);
         }
@@ -330,27 +352,7 @@ impl SessionOrchestrator {
         self.sessions
             .set_status(session, SessionStatus::Running)
             .await?;
-        let node_id = self
-            .node_for_session(&stored)
-            .await?
-            .ok_or(OrchestratorError::NotRunning)?;
-        if !self.hub.is_connected(node_id) {
-            return Err(OrchestratorError::NotRunning);
-        }
-        let outcome = self
-            .hub
-            .send_command(
-                node_id,
-                Command::RespondApproval {
-                    session_id: session,
-                    approval_id: approval,
-                    allowed,
-                },
-                COMMAND_TIMEOUT,
-            )
-            .await
-            .map_err(map_hub_error)?;
-        command_outcome(outcome)
+        Ok(())
     }
 
     /// Claims and handles at most one job from each queue.
@@ -402,36 +404,6 @@ impl SessionOrchestrator {
             return Ok(None);
         };
         Ok(computer.node_id)
-    }
-
-    async fn approval_event_state(
-        &self,
-        session: SessionId,
-        approval: ApprovalId,
-    ) -> StoreResult<ApprovalEventState> {
-        let mut after_seq = 0;
-        let mut state = ApprovalEventState::Missing;
-        loop {
-            let events = self.event_store.read(session, after_seq, 1000).await?;
-            let Some(last) = events.last() else {
-                return Ok(state);
-            };
-            after_seq = last.seq;
-            for event in events {
-                match event.body {
-                    EventBody::ApprovalRequested { approval_id, .. } if approval_id == approval => {
-                        state = ApprovalEventState::Pending;
-                    }
-                    EventBody::ApprovalResolved { approval_id, .. } if approval_id == approval => {
-                        return Ok(ApprovalEventState::Resolved);
-                    }
-                    _ => {}
-                }
-            }
-            if after_seq >= self.event_store.last_seq(session).await? {
-                return Ok(state);
-            }
-        }
     }
 
     async fn end_session_failed(&self, session: SessionId, reason: &str) -> StoreResult<()> {
@@ -721,7 +693,7 @@ mod tests {
     use sf_core::{
         authz::Principal,
         compute::{ComputerState, IsolationLevel, Resources, Retention},
-        ids::{NodeId, OrgId, ProjectId, SessionId, UserId},
+        ids::{ApprovalId, NodeId, OrgId, ProjectId, SessionId, UserId},
         memory::MemoryEventBus,
         policy::Policy,
         session::{Channel, EventBody, Role, SessionEvent, SessionStatus, StopReason},
@@ -748,7 +720,7 @@ mod tests {
             scheduler::Scheduler,
             test_support::{
                 IdentityFile, RunningNode, create_computer, create_session, fixtures, spawn_node,
-                test_spec, wait_until,
+                test_backend, test_spec, wait_until,
             },
         },
         nodes::{HubConfig, NodeHub, NodeRegistry, router},
@@ -1343,6 +1315,52 @@ mod tests {
                 .await,
             Err(OrchestratorError::NotFound)
         ));
+
+        node.stop().await.expect("node stops");
+    }
+
+    #[tokio::test]
+    async fn failed_approval_send_keeps_approval_pending_without_resolved_event() {
+        let Some(db) = test_db().await else { return };
+        let (org, project, user) = fixtures(&db).await;
+        let env = TestEnv::start(db, Some(org)).await;
+        let node = env.spawn_node(test_backend());
+        env.wait_node_online().await;
+
+        let session = env
+            .orchestrator
+            .create(request(org, project, user, None))
+            .await
+            .expect("creates session");
+        env.scheduler.run_once().await.expect("schedules computer");
+        let approval = ApprovalId::new();
+        env.sessions
+            .record_approval(session.id, approval, "push to main")
+            .await
+            .expect("records approval");
+
+        let result = env
+            .orchestrator
+            .respond_approval(session.id, approval, true, user)
+            .await;
+        assert!(
+            matches!(result, Err(OrchestratorError::Command(_))),
+            "result was {result:?}"
+        );
+        assert_eq!(
+            env.sessions
+                .pending_approvals(session.id)
+                .await
+                .expect("lists pending"),
+            vec![(approval, "push to main".to_owned())]
+        );
+        let events = env.events(session.id).await;
+        assert!(
+            events
+                .iter()
+                .all(|event| !matches!(event.body, EventBody::ApprovalResolved { .. })),
+            "events were {events:?}"
+        );
 
         node.stop().await.expect("node stops");
     }

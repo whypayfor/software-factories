@@ -265,16 +265,19 @@ impl Sessions {
         Ok(pending)
     }
 
-    /// Creates a pending approval request for `session`.
-    pub async fn create_approval(
+    /// Records a pending approval reported by the guest under `id`.
+    ///
+    /// Redelivery of the same approval id is ignored.
+    pub async fn record_approval(
         &self,
         session: SessionId,
+        id: ApprovalId,
         summary: &str,
-    ) -> StoreResult<ApprovalId> {
-        let id = ApprovalId::new();
+    ) -> StoreResult<()> {
         sqlx::query(
             "INSERT INTO approvals (id, session_id, summary)
-             VALUES ($1, $2, $3)",
+             VALUES ($1, $2, $3)
+             ON CONFLICT (id) DO NOTHING",
         )
         .bind(id.as_uuid())
         .bind(session.as_uuid())
@@ -282,7 +285,7 @@ impl Sessions {
         .execute(self.db.pool())
         .await
         .store()?;
-        Ok(id)
+        Ok(())
     }
 
     /// Records a decision on an undecided approval, returning whether it was
@@ -892,6 +895,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn record_approval_is_idempotent_by_id() {
+        let Some(db) = test_db().await else { return };
+        let (org, project, user) = fixtures(&db).await;
+        let sessions = Sessions::new(db.clone());
+        let session = sessions
+            .create(new_session(org, project, user))
+            .await
+            .expect("creates session");
+        let id = ApprovalId::new();
+
+        sessions
+            .record_approval(session.id, id, "push to main")
+            .await
+            .expect("records approval");
+        sessions
+            .record_approval(session.id, id, "changed summary")
+            .await
+            .expect("ignores duplicate approval id");
+
+        assert_eq!(
+            sessions
+                .pending_approvals(session.id)
+                .await
+                .expect("lists pending"),
+            vec![(id, "push to main".to_owned())]
+        );
+    }
+
+    #[tokio::test]
     async fn decide_approval_works_once() {
         let Some(db) = test_db().await else { return };
         let (org, project, user) = fixtures(&db).await;
@@ -901,14 +933,16 @@ mod tests {
             .await
             .expect("creates session");
 
-        let first = sessions
-            .create_approval(session.id, "push to main")
+        let first = ApprovalId::new();
+        let second = ApprovalId::new();
+        sessions
+            .record_approval(session.id, first, "push to main")
             .await
-            .expect("creates first approval");
-        let second = sessions
-            .create_approval(session.id, "write to production")
+            .expect("records first approval");
+        sessions
+            .record_approval(session.id, second, "write to production")
             .await
-            .expect("creates second approval");
+            .expect("records second approval");
         assert_eq!(
             sessions
                 .pending_approvals(session.id)

@@ -109,6 +109,12 @@ pub(super) struct ApprovalRequest {
     allowed: bool,
 }
 
+#[derive(Serialize)]
+pub(super) struct ApprovalResponse {
+    id: ApprovalId,
+    summary: String,
+}
+
 async fn resolve_project(
     state: &AppState,
     auth: &Auth,
@@ -391,6 +397,23 @@ pub(super) async fn cancel(
         .await
         .map_err(map_orchestrator_error)?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Lists pending approvals for a session, oldest first.
+pub(super) async fn list_approvals(
+    State(state): State<AppState>,
+    auth: Auth,
+    Path(raw_id): Path<String>,
+) -> Result<Json<Vec<ApprovalResponse>>, ApiError> {
+    let session = load_session(&state, &auth, &raw_id).await?;
+    let approvals = state
+        .sessions
+        .pending_approvals(session.id)
+        .await?
+        .into_iter()
+        .map(|(id, summary)| ApprovalResponse { id, summary })
+        .collect();
+    Ok(Json(approvals))
 }
 
 /// Records an approval decision for a session.
@@ -1086,12 +1109,12 @@ mod tests {
         let session = env
             .create_session(env.org, env.project, env.owner_user, "Approval")
             .await;
-        let approval = env
-            .state
+        let approval = ApprovalId::new();
+        env.state
             .sessions
-            .create_approval(session.id, "push to main")
+            .record_approval(session.id, approval, "push to main")
             .await
-            .expect("creates approval");
+            .expect("records approval");
 
         let service_account = ServiceAccountId::new();
         sqlx::query("INSERT INTO service_accounts (id, org_id, name) VALUES ($1, $2, $3)")
@@ -1168,5 +1191,110 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn list_approvals_returns_only_pending_and_enforces_permissions() {
+        let Some(env) = test_env().await else { return };
+        let session = env
+            .create_session(env.org, env.project, env.owner_user, "Approvals")
+            .await;
+        let first = ApprovalId::new();
+        let second = ApprovalId::new();
+        env.state
+            .sessions
+            .record_approval(session.id, first, "push to main")
+            .await
+            .expect("records first approval");
+        env.state
+            .sessions
+            .record_approval(session.id, second, "write to production")
+            .await
+            .expect("records second approval");
+        let base = OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(1_700_000_000);
+        sqlx::query("UPDATE approvals SET created_at = $2 WHERE id = $1")
+            .bind(first.as_uuid())
+            .bind(base)
+            .execute(env.db.pool())
+            .await
+            .expect("sets first created_at");
+        sqlx::query("UPDATE approvals SET created_at = $2 WHERE id = $1")
+            .bind(second.as_uuid())
+            .bind(base + time::Duration::seconds(10))
+            .execute(env.db.pool())
+            .await
+            .expect("sets second created_at");
+        assert!(
+            env.state
+                .sessions
+                .decide_approval(first, true, env.owner_user)
+                .await
+                .expect("decides first approval")
+        );
+
+        let (status, listed) = send_json(
+            &env.state,
+            "GET",
+            &format!("/v1/sessions/{}/approvals", session.id),
+            Some(&env.owner_key),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            listed,
+            json!([{"id": second.to_string(), "summary": "write to production"}])
+        );
+
+        let (status, listed) = send_json(
+            &env.state,
+            "GET",
+            &format!("/v1/sessions/{}/approvals", session.id),
+            Some(&env.viewer_key),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            listed,
+            json!([{"id": second.to_string(), "summary": "write to production"}])
+        );
+
+        let (status, _) = send_json(
+            &env.state,
+            "GET",
+            &format!("/v1/sessions/{}/approvals", session.id),
+            Some(&env.member_key),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _) = send_json(
+            &env.state,
+            "GET",
+            &format!("/v1/sessions/{}/approvals", session.id),
+            Some(&env.other_org_key),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        assert!(
+            env.state
+                .sessions
+                .decide_approval(second, false, env.owner_user)
+                .await
+                .expect("decides second approval")
+        );
+        let (status, listed) = send_json(
+            &env.state,
+            "GET",
+            &format!("/v1/sessions/{}/approvals", session.id),
+            Some(&env.owner_key),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(listed, json!([]));
     }
 }

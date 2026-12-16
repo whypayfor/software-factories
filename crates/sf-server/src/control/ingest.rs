@@ -380,6 +380,24 @@ impl NodeEvents for ControlEvents {
                             EventBody::RunFailed { error } => {
                                 idle_end = Some((SessionStatus::Failed, Some(error.clone())));
                             }
+                            EventBody::ApprovalRequested {
+                                approval_id,
+                                summary,
+                            } => {
+                                if let Err(error) = self
+                                    .sessions
+                                    .record_approval(session, *approval_id, summary)
+                                    .await
+                                {
+                                    warn!(
+                                        node_id = %node,
+                                        session_id = %session,
+                                        approval_id = %approval_id,
+                                        error = %error,
+                                        "failed to record approval"
+                                    );
+                                }
+                            }
                             _ => {}
                         }
                         if let Some(status) = status_for_event(&event.body)
@@ -700,6 +718,49 @@ mod tests {
             2
         );
         assert_eq!(env.store.last_seq(session.id).await.expect("last seq"), 2);
+    }
+
+    #[tokio::test]
+    async fn approval_requested_event_records_pending_approval_once() {
+        let Some(db) = test_db().await else { return };
+        let env = setup(db, Duration::from_millis(200)).await;
+        let (org, project, user) = fixtures(&env.db).await;
+        let session = create_session(&env.db, org, project, user).await;
+        let node = host_session(&env, org, project, user, session.id).await;
+        let approval = ApprovalId::new();
+        let batch = vec![event(EventBody::ApprovalRequested {
+            approval_id: approval,
+            summary: "push to main".to_owned(),
+        })];
+
+        let first = env
+            .events
+            .session_events(node, session.id, 1, batch.clone())
+            .await;
+        assert_eq!(first, Some(1));
+        assert_eq!(
+            env.sessions
+                .pending_approvals(session.id)
+                .await
+                .expect("lists pending"),
+            vec![(approval, "push to main".to_owned())]
+        );
+
+        let redelivered = env.events.session_events(node, session.id, 1, batch).await;
+        assert_eq!(redelivered, Some(1));
+        assert_eq!(
+            env.sessions
+                .pending_approvals(session.id)
+                .await
+                .expect("lists pending"),
+            vec![(approval, "push to main".to_owned())]
+        );
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM approvals WHERE session_id = $1")
+            .bind(session.id.as_uuid())
+            .fetch_one(env.db.pool())
+            .await
+            .expect("counts approvals");
+        assert_eq!(count, 1);
     }
 
     #[tokio::test]
@@ -1075,7 +1136,8 @@ mod tests {
         env.events.node_offline(node).await;
         wait_until(
             || async {
-                env.computers
+                let computer_failed = env
+                    .computers
                     .get(computer.id)
                     .await
                     .expect("gets computer")
@@ -1084,7 +1146,14 @@ mod tests {
                             == ComputerState::Failed {
                                 reason: "node lost".to_owned(),
                             }
-                    })
+                    });
+                let session_failed = env
+                    .sessions
+                    .get(session.id)
+                    .await
+                    .expect("gets session")
+                    .is_some_and(|row| row.status == SessionStatus::Failed);
+                computer_failed && session_failed
             },
             WAIT_TIMEOUT,
         )

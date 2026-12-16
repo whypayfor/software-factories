@@ -37,6 +37,7 @@ pub(super) fn router(state: AppState) -> Router {
         )
         .route("/v1/sessions/{id}/prompts", post(sessions::prompt))
         .route("/v1/sessions/{id}/cancel", post(sessions::cancel))
+        .route("/v1/sessions/{id}/approvals", get(sessions::list_approvals))
         .route(
             "/v1/sessions/{id}/approvals/{approval_id}",
             post(sessions::decide_approval),
