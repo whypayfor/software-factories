@@ -1,6 +1,7 @@
 //! Guest agent library: serves exec, terminals, files and TCP relays over the guest link.
 
 mod acp;
+mod ca;
 mod children;
 /// Image configuration defaults and user resolution.
 pub mod config;

@@ -36,6 +36,7 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 nix = { version = "0.32", features = ["signal", "process", "term"] }
 pty-process = { version = "0.5", features = ["async"] }
 rand = "0.10.5"
+rcgen = "0.14.12"
 reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "rustls"] }
 rust-embed = "8.14"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

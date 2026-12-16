@@ -20,6 +20,7 @@ use sf_proto::{
 use crate::{
     egress::{EgressPolicies, default_egress_policies},
     guest::{GuestConnections, GuestError},
+    secrets::default_secret_store,
 };
 
 const MAX_CACHED_COMMANDS: usize = 1024;
@@ -385,6 +386,13 @@ impl Dispatcher {
                         if reserved {
                             self.guests.set_environment(computer_id, env);
                         }
+                        if let Err(error) = self.guests.ensure_ca(computer_id).await {
+                            tracing::warn!(
+                                computer_id = %computer_id,
+                                error = %error,
+                                "failed to write node certificate authority into guest"
+                            );
+                        }
                         CommandOutcome::Ok
                     }
                     Err(error) => {
@@ -409,7 +417,17 @@ impl Dispatcher {
                 }
             }
             Command::StartComputer { computer_id } => {
-                unit_outcome(self.backend.start(computer_id).await)
+                let outcome = unit_outcome(self.backend.start(computer_id).await);
+                if matches!(outcome, CommandOutcome::Ok)
+                    && let Err(error) = self.guests.ensure_ca(computer_id).await
+                {
+                    tracing::warn!(
+                        computer_id = %computer_id,
+                        error = %error,
+                        "failed to write node certificate authority into guest"
+                    );
+                }
+                outcome
             }
             Command::StopComputer { computer_id, mode } => {
                 let outcome = unit_outcome(self.backend.stop(computer_id, mode).await);
@@ -425,6 +443,7 @@ impl Dispatcher {
                     self.guests.remove_environment(computer_id);
                     self.persist_inventory();
                     self.egress_policies.remove(computer_id);
+                    default_secret_store().clear_rules(computer_id);
                     self.guests.close(computer_id).await;
                 }
                 outcome

@@ -29,6 +29,7 @@ const LINK_CHANNEL_CAPACITY: usize = 256;
 const STREAM_CHANNEL_CAPACITY: usize = 256;
 const INITIAL_STREAM_ID: u32 = 2;
 const COMPUTER_ENV_PATH: &str = "/run/sf/computer-env.json";
+const NODE_CA_PATH: &str = "/.sf/ca.pem";
 const PROXY_ENV_VARS: [&str; 8] = [
     "HTTP_PROXY",
     "HTTPS_PROXY",
@@ -174,6 +175,7 @@ pub struct GuestConnections {
     updates: mpsc::Sender<GuestUpdate>,
     slots: Mutex<HashMap<ComputerId, Arc<ComputerSlot>>>,
     environments: Mutex<HashMap<ComputerId, BTreeMap<String, String>>>,
+    ca_pem: Mutex<Option<String>>,
 }
 
 struct ComputerSlot {
@@ -336,7 +338,23 @@ impl GuestConnections {
             updates,
             slots: Mutex::new(HashMap::new()),
             environments: Mutex::new(HashMap::new()),
+            ca_pem: Mutex::new(None),
         }
+    }
+
+    pub(crate) fn set_ca(&self, pem: String) {
+        *self.ca_pem.lock().expect("guest ca mutex poisoned") = Some(pem);
+    }
+
+    fn ca_pem(&self) -> Option<String> {
+        self.ca_pem.lock().expect("guest ca mutex poisoned").clone()
+    }
+
+    pub(crate) async fn ensure_ca(&self, computer_id: ComputerId) -> Result<(), GuestError> {
+        if self.ca_pem().is_none() {
+            return Ok(());
+        }
+        self.link(computer_id).await.map(|_| ())
     }
 
     pub(crate) fn set_environment(&self, computer_id: ComputerId, env: BTreeMap<String, String>) {
@@ -561,11 +579,15 @@ impl GuestConnections {
         let reader = tokio::spawn(async move {
             reader_task(reader_inner, reader).await;
         });
-        Ok(Arc::new(Link {
+        let link = Arc::new(Link {
             inner,
             out_tx,
             tasks: Mutex::new(vec![writer, reader]),
-        }))
+        });
+        if let Some(pem) = self.ca_pem() {
+            write_guest_file(&link, NODE_CA_PATH, 0o644, pem.as_bytes()).await?;
+        }
+        Ok(link)
     }
 }
 
@@ -786,17 +808,26 @@ fn process_env(env: &BTreeMap<String, String>) -> BTreeMap<String, String> {
 async fn write_computer_env(link: &Link, env: &BTreeMap<String, String>) -> Result<(), GuestError> {
     let bytes = serde_json::to_vec(env)
         .map_err(|error| GuestError::Protocol(format!("failed to encode computer env: {error}")))?;
+    write_guest_file(link, COMPUTER_ENV_PATH, 0o600, &bytes).await
+}
+
+async fn write_guest_file(
+    link: &Link,
+    path: &str,
+    mode: u32,
+    bytes: &[u8],
+) -> Result<(), GuestError> {
     let (handle, mut events) = link.allocate_stream(false)?;
     let request = GuestRequest::WriteFile {
         stream_id: handle.stream_id(),
-        path: COMPUTER_ENV_PATH.to_owned(),
-        mode: 0o600,
+        path: path.to_owned(),
+        mode,
     };
     if let Err(error) = handle.send_request(request).await {
         handle.forget();
         return Err(error);
     }
-    if let Err(error) = handle.send_data(Bytes::from(bytes)).await {
+    if let Err(error) = handle.send_data(Bytes::copy_from_slice(bytes)).await {
         handle.forget();
         return Err(error);
     }
@@ -810,14 +841,14 @@ async fn write_computer_env(link: &Link, env: &BTreeMap<String, String>) -> Resu
             Some(StreamEvent::Data(_)) => {}
             Some(StreamEvent::Error(message)) => break Err(GuestError::Protocol(message)),
             Some(StreamEvent::Exited { .. }) => {
-                break Err(GuestError::Protocol(
-                    "guest exited while writing computer environment".to_owned(),
-                ));
+                break Err(GuestError::Protocol(format!(
+                    "guest exited while writing {path}"
+                )));
             }
             None => {
-                break Err(GuestError::Closed(
-                    "guest link closed while writing computer environment".to_owned(),
-                ));
+                break Err(GuestError::Closed(format!(
+                    "guest link closed while writing {path}"
+                )));
             }
         }
     };

@@ -11,6 +11,7 @@ use clap::{Parser, ValueEnum};
 use sf_compute::{ComputeBackend, fake::FakeBackend};
 use sf_firecracker::{FirecrackerBackend, FirecrackerConfig, ImageTools};
 use sf_node::{
+    ca::CertificateAuthority,
     egress::{EgressTarget, run_egress},
     link::{LinkConfig, run},
 };
@@ -101,6 +102,10 @@ async fn main() -> anyhow::Result<()> {
 
     std::fs::create_dir_all(&args.state_dir)
         .with_context(|| format!("failed to create state dir {}", args.state_dir.display()))?;
+    let ca = Arc::new(
+        CertificateAuthority::load_or_create(&args.state_dir)
+            .context("failed to load node certificate authority")?,
+    );
 
     let vcpus = match args.vcpus {
         Some(vcpus) => vcpus,
@@ -206,6 +211,7 @@ async fn main() -> anyhow::Result<()> {
     let egress_task = tokio::spawn(run_egress(
         backend.guest_dials(),
         egress_target,
+        ca,
         shutdown.clone(),
     ));
     let link_shutdown = shutdown.clone();
