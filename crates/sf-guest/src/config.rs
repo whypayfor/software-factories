@@ -4,6 +4,51 @@ use serde::{Deserialize, Serialize};
 
 pub(crate) const COMPUTER_ENV_PATH: &str = "/run/sf/computer-env.json";
 
+/// Block device where the node attaches the agent image.
+pub const AGENT_DEVICE_PATH: &str = "/dev/vdb";
+
+/// Mount point where the guest exposes the agent image.
+pub const AGENT_MOUNT_PATH: &str = "/nix";
+
+/// Manifest file at the root of the agent image naming the agent binary.
+pub const AGENT_MANIFEST_FILE: &str = "agent.json";
+
+/// State of the agent image inside the guest.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum AgentImage {
+    /// No agent image block device was attached.
+    #[default]
+    NotMounted,
+    /// The agent image is mounted and provides this absolute binary path.
+    Available {
+        /// Absolute path to the agent binary inside the mounted image.
+        binary: String,
+    },
+    /// The agent image could not be mounted or read.
+    Unavailable {
+        /// Why the agent image cannot be used, for the session error.
+        message: String,
+    },
+}
+
+#[derive(Deserialize)]
+struct AgentManifest {
+    path: String,
+}
+
+/// Parses an agent manifest and returns the absolute binary path it names.
+pub fn parse_agent_manifest(raw: &str) -> Result<String, String> {
+    let manifest: AgentManifest =
+        serde_json::from_str(raw).map_err(|error| format!("invalid agent manifest: {error}"))?;
+    if !manifest.path.starts_with('/') {
+        return Err(format!(
+            "agent manifest path {:?} must be absolute",
+            manifest.path
+        ));
+    }
+    Ok(manifest.path)
+}
+
 /// Loads the computer's environment variables from `path`.
 pub(crate) fn load_computer_env(path: &Path) -> Result<BTreeMap<String, String>, String> {
     let raw = match std::fs::read_to_string(path) {
@@ -338,6 +383,16 @@ mod tests {
                 ("GREETING", "hola"),
             ])
         );
+    }
+
+    #[test]
+    fn parses_agent_manifest_binary_path() {
+        assert_eq!(
+            parse_agent_manifest(r#"{"path":"/nix/store/abc-opencode/bin/opencode"}"#),
+            Ok("/nix/store/abc-opencode/bin/opencode".to_owned())
+        );
+        assert!(parse_agent_manifest(r#"{"path":"relative/bin"}"#).is_err());
+        assert!(parse_agent_manifest("not json").is_err());
     }
 
     #[test]

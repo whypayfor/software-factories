@@ -113,6 +113,79 @@ impl Sessions {
         })
     }
 
+    /// Creates a session already attached to `computer`, refusing when that
+    /// computer already hosts a non-terminal session.
+    pub async fn create_attached(
+        &self,
+        new: NewSession,
+        computer: ComputerId,
+    ) -> StoreResult<Option<Session>> {
+        let id = SessionId::new();
+        let policy_value =
+            serde_json::to_value(&new.policy).map_err(|err| StoreError::Backend(Box::new(err)))?;
+        let (user_id, service_account_id) = principal_columns(new.created_by);
+        let mut tx = self.db.pool().begin().await.store()?;
+        let locked = sqlx::query("SELECT id FROM computers WHERE id = $1 FOR UPDATE")
+            .bind(computer.as_uuid())
+            .fetch_optional(&mut *tx)
+            .await
+            .store()?;
+        if locked.is_none() {
+            return Err(StoreError::NotFound);
+        }
+        let busy: bool = sqlx::query_scalar(
+            "SELECT EXISTS(
+                 SELECT 1
+                 FROM sessions
+                 WHERE computer_id = $1
+                   AND status NOT IN ('completed', 'cancelled', 'failed')
+             )",
+        )
+        .bind(computer.as_uuid())
+        .fetch_one(&mut *tx)
+        .await
+        .store()?;
+        if busy {
+            return Ok(None);
+        }
+        let row = sqlx::query(
+            "INSERT INTO sessions
+             (id, org_id, project_id, computer_id, created_by_user_id,
+              created_by_service_account_id, agent, model, status, policy, title)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+             RETURNING created_at",
+        )
+        .bind(id.as_uuid())
+        .bind(new.org_id.as_uuid())
+        .bind(new.project_id.as_uuid())
+        .bind(computer.as_uuid())
+        .bind(user_id)
+        .bind(service_account_id)
+        .bind(&new.agent)
+        .bind(&new.model)
+        .bind(session_status_as_str(SessionStatus::Starting))
+        .bind(policy_value)
+        .bind(&new.title)
+        .fetch_one(&mut *tx)
+        .await
+        .store()?;
+        let created_at: OffsetDateTime = row.try_get("created_at").store()?;
+        tx.commit().await.store()?;
+        Ok(Some(Session {
+            id,
+            org_id: new.org_id,
+            project_id: new.project_id,
+            created_by: new.created_by,
+            computer_id: Some(computer),
+            agent: new.agent,
+            model: new.model,
+            status: SessionStatus::Starting,
+            policy: new.policy,
+            title: new.title,
+            created_at,
+        }))
+    }
+
     /// Returns the session with `id`, if it exists.
     pub async fn get(&self, id: SessionId) -> StoreResult<Option<Session>> {
         let row = sqlx::query(

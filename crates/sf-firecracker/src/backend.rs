@@ -68,6 +68,8 @@ pub struct FirecrackerConfig {
     pub kernel_path: PathBuf,
     /// Path to the base root filesystem image.
     pub rootfs_path: PathBuf,
+    /// Path to the read-only agent image attached as a second drive.
+    pub agent_image_path: Option<PathBuf>,
     /// Directory holding per-computer state.
     pub state_dir: PathBuf,
     /// Path to `resize2fs`, looked up on `PATH` when `None`.
@@ -207,6 +209,14 @@ impl FirecrackerBackend {
             if !path.exists() {
                 return Err(other(format!("{label} does not exist: {}", path.display())));
             }
+        }
+        if let Some(agent_image) = &config.agent_image_path
+            && !agent_image.is_file()
+        {
+            return Err(other(format!(
+                "agent image does not exist: {}",
+                agent_image.display()
+            )));
         }
         std::fs::create_dir_all(&config.state_dir).map_err(|error| {
             other(format!(
@@ -450,6 +460,16 @@ impl FirecrackerBackend {
         })
         .await
         .map_err(|error| StartFailure::Other(format!("put drive failed: {error}")))?;
+        if let Some(agent_image) = &self.inner.config.agent_image_path {
+            api.put_drive(&Drive {
+                drive_id: "agent".to_owned(),
+                path_on_host: Some(agent_image.to_string_lossy().into_owned()),
+                is_root_device: false,
+                is_read_only: Some(true),
+            })
+            .await
+            .map_err(|error| StartFailure::Other(format!("put agent drive failed: {error}")))?;
+        }
         api.put_vsock(&Vsock {
             guest_cid: GUEST_CID,
             uds_path: vsock_sock.to_string_lossy().into_owned(),

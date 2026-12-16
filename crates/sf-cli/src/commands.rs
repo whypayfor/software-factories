@@ -60,6 +60,10 @@ pub struct RunOptions<'a> {
     pub keep: bool,
     /// Spend cap for the session, in micro-dollars.
     pub max_cost_micros: Option<u64>,
+    /// Existing running computer to attach to.
+    pub computer_id: Option<ComputerId>,
+    /// Working directory for the agent.
+    pub cwd: Option<&'a str>,
     /// Initial prompt.
     pub prompt: &'a str,
     /// Whether to colour output.
@@ -115,6 +119,8 @@ pub async fn run(
                 title: options.title.map(str::to_owned),
                 end_when_idle: (!options.keep).then_some(true),
                 max_cost_micros: options.max_cost_micros,
+                computer_id: options.computer_id,
+                cwd: options.cwd.map(str::to_owned),
             },
         )
         .await?;
@@ -954,6 +960,8 @@ mod tests {
                 detach: false,
                 keep: false,
                 max_cost_micros: None,
+                computer_id: None,
+                cwd: None,
                 prompt: "hi",
                 color: false,
                 verbose: false,
@@ -995,6 +1003,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn run_sends_computer_and_cwd_when_given() {
+        let session_id = SessionId::new();
+        let computer_id = ComputerId::new();
+        let (base, recorded) = start_mock(move |request| {
+            if request.method == "POST" && request.path == "/v1/projects/web/sessions" {
+                MockReply::json(201, session_json(session_id))
+            } else {
+                MockReply::empty(404)
+            }
+        })
+        .await;
+        let client = Client::new(base, "key");
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run(
+            &client,
+            RunOptions {
+                project: "web",
+                model: "m",
+                title: None,
+                detach: true,
+                keep: false,
+                max_cost_micros: None,
+                computer_id: Some(computer_id),
+                cwd: Some("/app"),
+                prompt: "p",
+                color: false,
+                verbose: false,
+            },
+            &mut out,
+            &mut err,
+        )
+        .await
+        .expect("run");
+        assert_eq!(code, 0);
+        let requests = recorded.lock().expect("recorded lock").clone();
+        assert_eq!(requests.len(), 1);
+        let body: Value = serde_json::from_str(&requests[0].body).expect("json body");
+        assert_eq!(
+            body,
+            json!({
+                "model": "m",
+                "prompt": "p",
+                "end_when_idle": true,
+                "computer_id": computer_id.to_string(),
+                "cwd": "/app",
+            })
+        );
+    }
+
+    #[tokio::test]
     async fn run_detach_prints_session_id_without_streaming() {
         let session_id = SessionId::new();
         let (base, recorded) = start_mock(move |request| {
@@ -1017,6 +1076,8 @@ mod tests {
                 detach: true,
                 keep: false,
                 max_cost_micros: None,
+                computer_id: None,
+                cwd: None,
                 prompt: "p",
                 color: false,
                 verbose: false,
@@ -1064,6 +1125,8 @@ mod tests {
                 detach: true,
                 keep: true,
                 max_cost_micros: None,
+                computer_id: None,
+                cwd: None,
                 prompt: "p",
                 color: false,
                 verbose: false,
@@ -1144,6 +1207,8 @@ mod tests {
                 detach: false,
                 keep: false,
                 max_cost_micros: None,
+                computer_id: None,
+                cwd: None,
                 prompt: "p",
                 color: false,
                 verbose: false,

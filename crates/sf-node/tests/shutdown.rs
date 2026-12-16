@@ -189,6 +189,16 @@ async fn sigterm_stops_node_and_kills_firecracker() {
     let Some(rootfs_path) = std::env::var_os("SF_TEST_FC_ROOTFS") else {
         return;
     };
+    let rootfs_path = PathBuf::from(rootfs_path);
+    let agent_image = std::env::var_os("SF_TEST_FC_AGENT_IMAGE")
+        .map(PathBuf::from)
+        .filter(|path| path.is_file())
+        .or_else(|| {
+            rootfs_path
+                .parent()
+                .map(|parent| parent.join("agent.ext4"))
+                .filter(|path| path.is_file())
+        });
     let state = TempState::new();
     let vms_dir = state.path.join("vms");
     tokio::time::timeout(TEST_TIMEOUT, async {
@@ -208,7 +218,8 @@ async fn sigterm_stops_node_and_kills_firecracker() {
             let _ = axum::serve(listener, app).await;
         });
 
-        let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_sf-node"))
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_sf-node"));
+        command
             .arg("--url")
             .arg(format!("ws://{addr}/ws"))
             .arg("--join-token")
@@ -227,9 +238,11 @@ async fn sigterm_stops_node_and_kills_firecracker() {
             .arg("2")
             .arg("--memory-mib")
             .arg("1024")
-            .kill_on_drop(true)
-            .spawn()
-            .expect("spawn sf-node");
+            .kill_on_drop(true);
+        if let Some(agent_image) = &agent_image {
+            command.arg("--agent-image").arg(agent_image);
+        }
+        let mut child = command.spawn().expect("spawn sf-node");
         let pid = child.id().expect("child pid");
 
         let mut got_result = false;

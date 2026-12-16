@@ -56,6 +56,9 @@ struct Args {
     /// Path to the base root filesystem, required for the firecracker backend.
     #[arg(long, env = "SF_NODE_ROOTFS")]
     rootfs: Option<PathBuf>,
+    /// Path to the read-only agent image attached to every computer.
+    #[arg(long, env = "SF_NODE_AGENT_IMAGE")]
+    agent_image: Option<PathBuf>,
     /// Path to the resize2fs binary, defaulting to a PATH lookup.
     #[arg(long, env = "SF_NODE_RESIZE2FS_BIN")]
     resize2fs_bin: Option<PathBuf>,
@@ -130,10 +133,18 @@ async fn main() -> anyhow::Result<()> {
                 }
                 None => None,
             };
+            let agent_image_path = match &args.agent_image {
+                Some(path) if path.is_file() => Some(path.clone()),
+                Some(path) => {
+                    bail!("agent image does not exist: {}", path.display());
+                }
+                None => None,
+            };
             let config = FirecrackerConfig {
                 firecracker_bin,
                 kernel_path: kernel.to_path_buf(),
                 rootfs_path: rootfs.to_path_buf(),
+                agent_image_path,
                 state_dir: args.state_dir.join("vms"),
                 resize2fs_bin: args.resize2fs_bin.clone(),
                 e2fsck_bin: args.e2fsck_bin.clone(),

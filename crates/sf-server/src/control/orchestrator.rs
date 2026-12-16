@@ -9,7 +9,7 @@ use sf_core::{
         BootSource, ComputerSpec, ComputerState, EgressDefault, EgressPolicy, IsolationLevel,
         Resources, Retention,
     },
-    ids::{ApprovalId, NodeId, OrgId, ProjectId, RunId, SessionId, UserId},
+    ids::{ApprovalId, ComputerId, NodeId, OrgId, ProjectId, RunId, SessionId, UserId},
     policy::Policy,
     session::{EventBody, NewSessionEvent, Session, SessionStatus},
     store::{BusMessage, EventBus, EventStore, Job, JobQueue, StoreError, StoreResult},
@@ -76,6 +76,10 @@ pub struct NewSessionRequest {
     pub prompt: Option<String>,
     /// Whether to end the session once its runs complete.
     pub end_when_idle: bool,
+    /// Existing running computer to attach to instead of creating one.
+    pub computer_id: Option<ComputerId>,
+    /// Working directory for the agent, or the default when `None`.
+    pub cwd: Option<String>,
 }
 
 /// Why a session operation could not be completed.
@@ -105,11 +109,22 @@ pub enum OrchestratorError {
     /// The node rejected a command.
     #[error("node command failed: {0}")]
     Command(String),
+    /// The computer is not running.
+    #[error("computer is not running")]
+    ComputerNotRunning,
+    /// The computer's node is offline.
+    #[error("node_offline")]
+    NodeOffline,
+    /// The computer already hosts an active session.
+    #[error("computer_busy")]
+    ComputerBusy,
 }
 
 #[derive(Debug, Deserialize)]
 struct SessionStartPayload {
     session_id: SessionId,
+    #[serde(default)]
+    cwd: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -162,78 +177,116 @@ impl SessionOrchestrator {
         }
     }
 
-    /// Creates a pending ephemeral computer and session, and enqueues its start.
+    /// Creates a session, attaching to an existing computer when asked, and
+    /// enqueues its start.
     pub async fn create(&self, request: NewSessionRequest) -> Result<Session, OrchestratorError> {
         if !request.policy.allows_model(&request.model) {
             return Err(OrchestratorError::ModelNotAllowed);
         }
-        let pool_id = self
-            .registry
-            .default_pool_for_org(request.org_id)
-            .await?
-            .ok_or(OrchestratorError::NoPool)?;
-        let spec = ComputerSpec {
-            boot: BootSource::Oci {
-                reference: "sf/dev".to_owned(),
-                digest: String::new(),
-            },
-            resources: request.resources,
-            retention: Retention::Ephemeral { ttl_secs: 3600 },
-            egress: request
-                .policy
-                .egress
-                .clone()
-                .unwrap_or_else(|| EgressPolicy {
-                    default: self.config.default_egress,
-                    allow_hosts: Vec::new(),
-                    deny_hosts: Vec::new(),
-                }),
-            env: BTreeMap::new(),
-            min_isolation: request
-                .policy
-                .min_isolation
-                .unwrap_or(IsolationLevel::MicroVm),
-            arch: None,
-            node_selector: BTreeMap::new(),
+        let session = if let Some(computer_id) = request.computer_id {
+            let computer = self
+                .computers
+                .get(computer_id)
+                .await?
+                .ok_or(OrchestratorError::NotFound)?;
+            if computer.org_id != request.org_id || computer.project_id != request.project_id {
+                return Err(OrchestratorError::NotFound);
+            }
+            if computer.state != ComputerState::Running {
+                return Err(OrchestratorError::ComputerNotRunning);
+            }
+            let node_id = computer.node_id.ok_or(OrchestratorError::NodeOffline)?;
+            if !self.hub.is_connected(node_id) {
+                return Err(OrchestratorError::NodeOffline);
+            }
+            self.sessions
+                .create_attached(
+                    NewSession {
+                        org_id: request.org_id,
+                        project_id: request.project_id,
+                        created_by: request.created_by,
+                        agent: request.agent,
+                        model: request.model,
+                        policy: request.policy,
+                        title: request.title,
+                    },
+                    computer.id,
+                )
+                .await?
+                .ok_or(OrchestratorError::ComputerBusy)?
+        } else {
+            let pool_id = self
+                .registry
+                .default_pool_for_org(request.org_id)
+                .await?
+                .ok_or(OrchestratorError::NoPool)?;
+            let spec = ComputerSpec {
+                boot: BootSource::Oci {
+                    reference: "sf/dev".to_owned(),
+                    digest: String::new(),
+                },
+                resources: request.resources,
+                retention: Retention::Ephemeral { ttl_secs: 3600 },
+                egress: request
+                    .policy
+                    .egress
+                    .clone()
+                    .unwrap_or_else(|| EgressPolicy {
+                        default: self.config.default_egress,
+                        allow_hosts: Vec::new(),
+                        deny_hosts: Vec::new(),
+                    }),
+                env: BTreeMap::new(),
+                min_isolation: request
+                    .policy
+                    .min_isolation
+                    .unwrap_or(IsolationLevel::MicroVm),
+                arch: None,
+                node_selector: BTreeMap::new(),
+            };
+            let computer = self
+                .computers
+                .create_for_session(NewComputer {
+                    org_id: request.org_id,
+                    project_id: request.project_id,
+                    pool_id,
+                    name: None,
+                    spec,
+                    created_by: request.created_by,
+                })
+                .await?;
+            let mut session = self
+                .sessions
+                .create(NewSession {
+                    org_id: request.org_id,
+                    project_id: request.project_id,
+                    created_by: request.created_by,
+                    agent: request.agent,
+                    model: request.model,
+                    policy: request.policy,
+                    title: request.title,
+                })
+                .await?;
+            if !self
+                .sessions
+                .attach_computer(session.id, computer.id)
+                .await?
+            {
+                return Err(OrchestratorError::Store(StoreError::NotFound));
+            }
+            session.computer_id = Some(computer.id);
+            session
         };
-        let computer = self
-            .computers
-            .create(NewComputer {
-                org_id: request.org_id,
-                project_id: request.project_id,
-                pool_id,
-                name: None,
-                spec,
-                created_by: request.created_by,
-            })
-            .await?;
-        let mut session = self
-            .sessions
-            .create(NewSession {
-                org_id: request.org_id,
-                project_id: request.project_id,
-                created_by: request.created_by,
-                agent: request.agent,
-                model: request.model,
-                policy: request.policy,
-                title: request.title,
-            })
-            .await?;
-        if !self
-            .sessions
-            .attach_computer(session.id, computer.id)
-            .await?
-        {
-            return Err(OrchestratorError::Store(StoreError::NotFound));
-        }
         if request.end_when_idle {
             self.sessions.set_end_when_idle(session.id, true).await?;
         }
-        session.computer_id = Some(computer.id);
         self.jobs
             .enqueue(
                 SESSION_START_QUEUE,
-                serde_json::json!({"session_id": session.id}),
+                serde_json::json!({
+                    "session_id": session.id,
+                    "cwd": request.cwd,
+                }),
                 None,
             )
             .await?;
@@ -526,6 +579,10 @@ impl SessionOrchestrator {
             session.id,
             OffsetDateTime::now_utc() + self.config.token_ttl,
         );
+        let cwd = payload
+            .cwd
+            .filter(|cwd| !cwd.is_empty())
+            .unwrap_or_else(|| self.config.workspace_dir.clone());
         let command = Command::StartSession {
             computer_id,
             session_id: session.id,
@@ -534,7 +591,7 @@ impl SessionOrchestrator {
             gateway_url: self.config.gateway_url.clone(),
             gateway_token: token,
             gateway_api,
-            cwd: self.config.workspace_dir.clone(),
+            cwd,
         };
         match self.hub.send_command(node_id, command, START_TIMEOUT).await {
             Ok(CommandOutcome::Ok) => self.jobs.complete(job.id).await,
@@ -734,7 +791,7 @@ mod tests {
     use sf_core::{
         authz::Principal,
         compute::{ComputerState, EgressDefault, IsolationLevel, Resources, Retention},
-        ids::{ApprovalId, NodeId, OrgId, ProjectId, SessionId, UserId},
+        ids::{ApprovalId, ComputerId, NodeId, OrgId, ProjectId, SessionId, UserId},
         memory::MemoryEventBus,
         policy::Policy,
         session::{Channel, EventBody, Role, SessionEvent, SessionStatus, StopReason},
@@ -1111,6 +1168,8 @@ mod tests {
             },
             prompt: prompt.map(str::to_owned),
             end_when_idle: false,
+            computer_id: None,
+            cwd: None,
         }
     }
 
@@ -1142,6 +1201,218 @@ mod tests {
         })
         .await;
         session.id
+    }
+
+    async fn running_computer_on_node(
+        env: &TestEnv,
+        backend: &Arc<FakeBackend>,
+        node_id: NodeId,
+        org: OrgId,
+        project: ProjectId,
+        user: UserId,
+    ) -> ComputerId {
+        let pool = insert_test_pool(&env.db, Some(org)).await;
+        let computer = create_computer(&env.db, pool, org, project, user, test_spec()).await;
+        assert!(
+            env.computers
+                .assign_node(computer.id, node_id)
+                .await
+                .expect("assigns node")
+        );
+        backend
+            .create(computer.id, test_spec())
+            .await
+            .expect("creates backend computer");
+        backend
+            .start(computer.id)
+            .await
+            .expect("starts backend computer");
+        env.computers
+            .set_state(computer.id, &ComputerState::Running)
+            .await
+            .expect("sets computer running");
+        computer.id
+    }
+
+    #[tokio::test]
+    async fn attach_session_uses_existing_computer_and_sends_requested_cwd() {
+        let Some(db) = test_db().await else { return };
+        let (org, project, user) = fixtures(&db).await;
+        let env = TestEnv::start(db, Some(org)).await;
+        let (backend, mut requests) = recording_backend();
+        let node = env.spawn_node(Arc::clone(&backend));
+        let node_id = env.wait_node_online().await;
+        let computer = running_computer_on_node(&env, &backend, node_id, org, project, user).await;
+        let before = env
+            .computers
+            .get(computer)
+            .await
+            .expect("gets computer")
+            .expect("computer exists");
+
+        let mut new_session = request(org, project, user, None);
+        new_session.computer_id = Some(computer);
+        new_session.cwd = Some("/app".to_owned());
+        let session = env
+            .orchestrator
+            .create(new_session)
+            .await
+            .expect("attaches session");
+        assert_eq!(session.computer_id, Some(computer));
+        let computers = env
+            .computers
+            .list_for_project(project, 10)
+            .await
+            .expect("lists computers");
+        assert_eq!(computers.len(), 1);
+        assert_eq!(
+            env.computers
+                .get(computer)
+                .await
+                .expect("gets computer")
+                .expect("computer exists"),
+            before
+        );
+
+        let start = capture_session_start(&env, &mut requests, session.id).await;
+        let GuestRequest::SessionStart {
+            cwd, agent, model, ..
+        } = start
+        else {
+            panic!("expected a session start request");
+        };
+        assert_eq!(cwd, "/app");
+        assert_eq!(agent, "opencode");
+        assert_eq!(model, "test/model");
+
+        node.stop().await.expect("node stops");
+    }
+
+    #[tokio::test]
+    async fn attached_session_ends_itself_but_leaves_computer_untouched_and_allows_next() {
+        let Some(db) = test_db().await else { return };
+        let Some(host) = session_host() else { return };
+        let (org, project, user) = fixtures(&db).await;
+        let env = TestEnv::start(db, Some(org)).await;
+        let backend = real_guest_backend(host);
+        let node = env.spawn_node(Arc::clone(&backend));
+        let node_id = env.wait_node_online().await;
+        let computer = running_computer_on_node(&env, &backend, node_id, org, project, user).await;
+        let before = env
+            .computers
+            .get(computer)
+            .await
+            .expect("gets computer")
+            .expect("computer exists");
+
+        let mut new_session = end_when_idle_request(org, project, user, Some("hello"));
+        new_session.computer_id = Some(computer);
+        let session = env
+            .orchestrator
+            .create(new_session)
+            .await
+            .expect("attaches first session");
+        assert_eq!(session.computer_id, Some(computer));
+
+        let mut second = request(org, project, user, None);
+        second.computer_id = Some(computer);
+        assert!(matches!(
+            env.orchestrator.create(second).await,
+            Err(OrchestratorError::ComputerBusy)
+        ));
+
+        env.drive_until(|| async {
+            env.status(session.id).await == SessionStatus::Completed
+                && env.events(session.id).await.last().is_some_and(|event| {
+                    matches!(
+                        event.body,
+                        EventBody::SessionEnded {
+                            status: SessionStatus::Completed,
+                            ..
+                        }
+                    )
+                })
+        })
+        .await;
+
+        assert_eq!(env.reaper().run_once().await.expect("reaps"), 0);
+        let after = env
+            .computers
+            .get(computer)
+            .await
+            .expect("gets computer")
+            .expect("computer exists");
+        assert_eq!(after, before);
+        assert_eq!(after.state, ComputerState::Running);
+        assert_eq!(
+            backend.state(computer).await.expect("backend state"),
+            ComputerState::Running
+        );
+
+        let mut third = request(org, project, user, None);
+        third.computer_id = Some(computer);
+        let next = env
+            .orchestrator
+            .create(third)
+            .await
+            .expect("allows session after previous ended");
+        assert_eq!(next.computer_id, Some(computer));
+
+        node.stop().await.expect("node stops");
+    }
+
+    #[tokio::test]
+    async fn attach_defaults_cwd_to_workspace_dir_and_rejects_unavailable_computers() {
+        let Some(db) = test_db().await else { return };
+        let (org, project, user) = fixtures(&db).await;
+        let env = TestEnv::start(db, Some(org)).await;
+        let (backend, mut requests) = recording_backend();
+        let node = env.spawn_node(Arc::clone(&backend));
+        let node_id = env.wait_node_online().await;
+        let computer = running_computer_on_node(&env, &backend, node_id, org, project, user).await;
+
+        let mut missing = request(org, project, user, None);
+        missing.computer_id = Some(ComputerId::new());
+        assert!(matches!(
+            env.orchestrator.create(missing).await,
+            Err(OrchestratorError::NotFound)
+        ));
+
+        let pool = insert_test_pool(&env.db, Some(org)).await;
+        let stopped = create_computer(&env.db, pool, org, project, user, test_spec()).await;
+        let mut not_running = request(org, project, user, None);
+        not_running.computer_id = Some(stopped.id);
+        assert!(matches!(
+            env.orchestrator.create(not_running).await,
+            Err(OrchestratorError::ComputerNotRunning)
+        ));
+
+        let offline = create_computer(&env.db, pool, org, project, user, test_spec()).await;
+        env.computers
+            .set_state(offline.id, &ComputerState::Running)
+            .await
+            .expect("sets running");
+        let mut offline_request = request(org, project, user, None);
+        offline_request.computer_id = Some(offline.id);
+        assert!(matches!(
+            env.orchestrator.create(offline_request).await,
+            Err(OrchestratorError::NodeOffline)
+        ));
+
+        let mut new_session = request(org, project, user, None);
+        new_session.computer_id = Some(computer);
+        let session = env
+            .orchestrator
+            .create(new_session)
+            .await
+            .expect("attaches session");
+        let start = capture_session_start(&env, &mut requests, session.id).await;
+        let GuestRequest::SessionStart { cwd, .. } = start else {
+            panic!("expected a session start request");
+        };
+        assert_eq!(cwd, std::env::temp_dir().to_string_lossy());
+
+        node.stop().await.expect("node stops");
     }
 
     #[tokio::test]

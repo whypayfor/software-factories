@@ -26,6 +26,7 @@ use sf_proto::{
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(60);
 const OCI_TIMEOUT: Duration = Duration::from_secs(300);
+const AGENT_TIMEOUT: Duration = Duration::from_secs(120);
 
 struct TempState {
     path: PathBuf,
@@ -56,15 +57,26 @@ struct Harness {
     config: FirecrackerConfig,
 }
 
+fn agent_image_from_env_or_sibling(rootfs_path: &Path) -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("SF_TEST_FC_AGENT_IMAGE") {
+        let path = PathBuf::from(path);
+        return path.is_file().then_some(path);
+    }
+    let sibling = rootfs_path.parent()?.join("agent.ext4");
+    sibling.is_file().then_some(sibling)
+}
+
 fn harness() -> Option<Harness> {
     let firecracker_bin = std::env::var_os("SF_TEST_FC_BIN")?;
     let kernel_path = std::env::var_os("SF_TEST_FC_KERNEL")?;
-    let rootfs_path = std::env::var_os("SF_TEST_FC_ROOTFS")?;
+    let rootfs_path = PathBuf::from(std::env::var_os("SF_TEST_FC_ROOTFS")?);
+    let agent_image_path = agent_image_from_env_or_sibling(&rootfs_path);
     let state = TempState::new();
     let config = FirecrackerConfig {
         firecracker_bin: PathBuf::from(firecracker_bin),
         kernel_path: PathBuf::from(kernel_path),
-        rootfs_path: PathBuf::from(rootfs_path),
+        rootfs_path,
+        agent_image_path,
         state_dir: state.path.clone(),
         resize2fs_bin: None,
         e2fsck_bin: None,
@@ -985,6 +997,139 @@ async fn boots_image_with_non_root_user() {
         let digest = cached_digest(&state_dir);
         let size = cached_image_bytes(&state_dir, &digest);
         eprintln!("curl: cached_ext4_bytes={size}");
+    })
+    .await
+    .expect("test timed out");
+}
+
+async fn manifest_binary(link: &mut Link) -> String {
+    let (stdout, stderr, code) = exec(link, 2, &["cat", "/nix/agent.json"]).await;
+    assert_eq!(
+        code,
+        0,
+        "reading manifest failed: {}",
+        String::from_utf8_lossy(&stderr)
+    );
+    let manifest: serde_json::Value = serde_json::from_slice(&stdout).expect("manifest is json");
+    manifest["path"]
+        .as_str()
+        .expect("manifest names path")
+        .to_owned()
+}
+
+async fn assert_agent_starts_session(
+    link: &mut Link,
+    session_id: sf_core::ids::SessionId,
+    cwd: &str,
+) {
+    link.send(&GuestRequest::SessionStart {
+        session_id,
+        agent: "opencode".into(),
+        model: "test/model".into(),
+        gateway_url: "http://127.0.0.1:1".into(),
+        gateway_token: "test-token".into(),
+        gateway_api: sf_proto::GatewayApi::default(),
+        cwd: cwd.into(),
+    })
+    .await
+    .expect("send session start");
+    loop {
+        match link.recv().await.expect("recv session start") {
+            Some(Incoming::Message(GuestResponse::SessionEvents {
+                session_id: id,
+                events,
+                ..
+            })) if id == session_id => {
+                if events.iter().any(|event| {
+                    matches!(
+                        event.body,
+                        sf_core::session::EventBody::SessionStarted { .. }
+                    )
+                }) {
+                    return;
+                }
+            }
+            Some(Incoming::Message(GuestResponse::SessionError {
+                session_id: id,
+                message,
+            })) if id == session_id => panic!("session failed: {message}"),
+            Some(Incoming::Data { .. }) | Some(Incoming::Message(_)) => {}
+            None => panic!("guest closed before session started"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn development_image_starts_agent_from_the_agent_image() {
+    let Some(harness) = harness() else { return };
+    let Some(_agent_image) = harness.config.agent_image_path.clone() else {
+        return;
+    };
+    let config = harness.config.clone();
+    let _state = harness.state;
+    tokio::time::timeout(AGENT_TIMEOUT, async move {
+        let backend = FirecrackerBackend::new(config).expect("create backend");
+        let id = ComputerId::new();
+        backend.create(id, spec()).await.expect("create");
+        backend.start(id).await.expect("start");
+        let mut link = connect(&backend, id).await;
+        let binary = manifest_binary(&mut link).await;
+        let (stdout, stderr, code) = exec(&mut link, 4, &[&binary, "--version"]).await;
+        assert_eq!(
+            code,
+            0,
+            "agent --version failed: {}",
+            String::from_utf8_lossy(&stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&stdout).contains("opencode"),
+            "unexpected version output: {}",
+            String::from_utf8_lossy(&stdout)
+        );
+        assert_agent_starts_session(&mut link, sf_core::ids::SessionId::new(), "/workspace").await;
+        drop(link);
+        backend.shutdown().await;
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test]
+async fn python_image_has_the_agent_binary_and_initializes_acp() {
+    if std::env::var("SF_TEST_FC_OCI").as_deref() != Ok("1") {
+        return;
+    }
+    let Some((harness, backend, _counter)) = oci_harness() else {
+        return;
+    };
+    assert!(
+        harness.config.agent_image_path.is_some(),
+        "agent.ext4 is required for the python image test"
+    );
+    tokio::time::timeout(OCI_TIMEOUT, async move {
+        let id = ComputerId::new();
+        backend
+            .create(id, oci_spec("docker.io/library/python:3.12-slim", ""))
+            .await
+            .expect("create python");
+        backend.start(id).await.expect("start python");
+        let mut link = connect(&backend, id).await;
+        let binary = manifest_binary(&mut link).await;
+        let (stdout, stderr, code) = exec(&mut link, 4, &[&binary, "--version"]).await;
+        assert_eq!(
+            code,
+            0,
+            "agent --version failed: {}",
+            String::from_utf8_lossy(&stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&stdout).contains("opencode"),
+            "unexpected version output: {}",
+            String::from_utf8_lossy(&stdout)
+        );
+        assert_agent_starts_session(&mut link, sf_core::ids::SessionId::new(), "/").await;
+        drop(link);
+        backend.shutdown().await;
     })
     .await
     .expect("test timed out");

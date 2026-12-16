@@ -74,6 +74,12 @@ pub struct CreateSessionRequest {
     /// Spend cap for the session, in micro-dollars.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_cost_micros: Option<u64>,
+    /// Existing running computer to attach to.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub computer_id: Option<ComputerId>,
+    /// Working directory for the agent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
 }
 
 /// Response from `POST /v1/sessions/{id}/prompts`.

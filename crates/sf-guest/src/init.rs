@@ -1,8 +1,10 @@
-use std::fs;
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::PermissionsExt;
+use std::{fs, os::fd::AsRawFd, os::unix::fs::PermissionsExt, path::Path};
 
 use nix::mount::{MsFlags, mount};
+
+use crate::config::{
+    AGENT_DEVICE_PATH, AGENT_MANIFEST_FILE, AGENT_MOUNT_PATH, AgentImage, parse_agent_manifest,
+};
 use nix::sys::socket::{
     AddressFamily, MsgFlags, NetlinkAddr, SockFlag, SockProtocol, SockType, bind, recv, send,
     socket,
@@ -86,6 +88,76 @@ pub fn setup_init() -> Result<(), String> {
     Ok(())
 }
 
+/// Mounts the attached agent image read-only at `/nix` when present.
+pub fn mount_agent_image() -> AgentImage {
+    mount_agent_image_at(Path::new(AGENT_DEVICE_PATH), Path::new(AGENT_MOUNT_PATH))
+}
+
+fn mount_agent_image_at(device: &Path, mount_point: &Path) -> AgentImage {
+    if !device.exists() {
+        return AgentImage::NotMounted;
+    }
+    if let Err(message) = prepare_mount_point(mount_point) {
+        return AgentImage::Unavailable { message };
+    }
+    if let Err(error) = mount(
+        Some(device),
+        mount_point,
+        Some("ext4"),
+        MsFlags::MS_RDONLY,
+        None::<&str>,
+    ) {
+        return AgentImage::Unavailable {
+            message: format!(
+                "failed to mount the agent image at {}: {error}",
+                mount_point.display()
+            ),
+        };
+    }
+    match read_agent_manifest(mount_point) {
+        Ok(binary) => AgentImage::Available { binary },
+        Err(message) => AgentImage::Unavailable { message },
+    }
+}
+
+fn prepare_mount_point(mount_point: &Path) -> Result<(), String> {
+    if mount_point.exists() {
+        let metadata = fs::metadata(mount_point)
+            .map_err(|error| format!("failed to inspect {}: {error}", mount_point.display()))?;
+        if !metadata.is_dir() {
+            return Err(format!(
+                "agent image cannot be mounted: {} exists and is not a directory",
+                mount_point.display()
+            ));
+        }
+        let mut entries = fs::read_dir(mount_point)
+            .map_err(|error| format!("failed to read {}: {error}", mount_point.display()))?;
+        if entries.next().is_some() {
+            return Err(format!(
+                "agent image cannot be mounted: the image already has a non-empty {} directory",
+                mount_point.display()
+            ));
+        }
+        return Ok(());
+    }
+    fs::create_dir_all(mount_point)
+        .map_err(|error| format!("failed to create {}: {error}", mount_point.display()))
+}
+
+fn read_agent_manifest(mount_point: &Path) -> Result<String, String> {
+    let manifest_path = mount_point.join(AGENT_MANIFEST_FILE);
+    let raw = fs::read_to_string(&manifest_path)
+        .map_err(|error| format!("failed to read {}: {error}", manifest_path.display()))?;
+    let binary = parse_agent_manifest(&raw)?;
+    let relative = binary
+        .strip_prefix("/nix/")
+        .ok_or_else(|| format!("agent manifest path {binary} must be under /nix"))?;
+    if !mount_point.join(relative).is_file() {
+        return Err(format!("agent manifest names missing binary {binary}"));
+    }
+    Ok(binary)
+}
+
 fn bring_up_loopback() -> Result<(), String> {
     let fd = socket(
         AddressFamily::Netlink,
@@ -151,6 +223,39 @@ fn push_i32(buffer: &mut Vec<u8>, value: i32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prepare_mount_point_rejects_non_empty_nix_with_conflict_message() {
+        let base = std::env::temp_dir().join(format!("sf-agent-conflict-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let mount_point = base.join("nix");
+        fs::create_dir_all(mount_point.join("store")).expect("creates fixture");
+        let error = prepare_mount_point(&mount_point).expect_err("non-empty /nix conflicts");
+        assert!(error.contains("non-empty"), "message was {error:?}");
+        assert!(error.contains("nix"), "message was {error:?}");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn prepare_mount_point_creates_missing_nix_directory() {
+        let base = std::env::temp_dir().join(format!("sf-agent-create-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let mount_point = base.join("nix");
+        prepare_mount_point(&mount_point).expect("creates mount point");
+        assert!(mount_point.is_dir());
+        prepare_mount_point(&mount_point).expect("accepts empty mount point");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn missing_agent_device_reports_not_mounted() {
+        let device = Path::new("/nonexistent/sf-agent-device");
+        let mount_point = Path::new("/nonexistent/sf-agent-mount");
+        assert_eq!(
+            mount_agent_image_at(device, mount_point),
+            AgentImage::NotMounted
+        );
+    }
 
     #[test]
     fn loopback_netlink_message_sets_interface_up() {

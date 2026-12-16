@@ -92,10 +92,26 @@ impl Computers {
 
     /// Creates a computer in the `pending` state.
     pub async fn create(&self, new: NewComputer) -> StoreResult<ComputerRow> {
+        self.create_inner(new, false).await
+    }
+
+    /// Creates a computer owned by the session that requested it.
+    pub async fn create_for_session(&self, new: NewComputer) -> StoreResult<ComputerRow> {
+        self.create_inner(new, true).await
+    }
+
+    async fn create_inner(
+        &self,
+        new: NewComputer,
+        session_owned: bool,
+    ) -> StoreResult<ComputerRow> {
         let id = ComputerId::new();
         let persistent = matches!(new.spec.retention, Retention::Persistent { .. });
-        let spec =
+        let mut spec =
             serde_json::to_value(&new.spec).map_err(|err| StoreError::Backend(Box::new(err)))?;
+        if session_owned && let Some(object) = spec.as_object_mut() {
+            object.insert("session_owned".to_owned(), serde_json::Value::Bool(true));
+        }
         let (user_id, service_account_id) = principal_columns(new.created_by);
         let row = sqlx::query(
             "INSERT INTO computers
@@ -135,6 +151,18 @@ impl Computers {
         .await
         .store()?;
         row.as_ref().map(computer_from_row).transpose()
+    }
+
+    /// Returns whether `id` was created for a session that owns its lifetime.
+    pub async fn is_session_owned(&self, id: ComputerId) -> StoreResult<bool> {
+        let owned: Option<bool> = sqlx::query_scalar(
+            "SELECT COALESCE((spec->>'session_owned')::boolean, false) FROM computers WHERE id = $1",
+        )
+        .bind(id.as_uuid())
+        .fetch_optional(self.db.pool())
+        .await
+        .store()?;
+        Ok(owned.unwrap_or(false))
     }
 
     /// Lists up to `limit` non-destroyed computers in `project`, newest first.
