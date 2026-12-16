@@ -610,9 +610,14 @@ test.describe('web UI end to end', () => {
     await createSessionFromComposer(page, prompt)
 
     await expect(page.getByRole('main').getByText(prompt, { exact: true })).toBeVisible()
+    await expect(
+      page.getByText('The shell command finished.', { exact: true }),
+    ).toBeVisible()
+    await expect(page.getByPlaceholder('Chat ended')).toBeVisible()
     const group = page.getByRole('button', { name: /Ran 1 command/ })
     await expect(group).toBeVisible()
     await group.click()
+    await expect(group).toHaveAttribute('aria-expanded', 'true')
 
     const commandRow = page.getByRole('button', { name: /echo e2e-shell-42/ })
     await expect(commandRow).toBeVisible()

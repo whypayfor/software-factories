@@ -207,6 +207,9 @@ start_stack() {
     --url "ws://127.0.0.1:$server_port/v1/node/connect" \
     --join-token "$join_token" \
     --state-dir "$run_dir/node" \
+    --vcpus 64 \
+    --memory-mib 65536 \
+    --disk-gib 2000 \
     --kernel "$kernel" \
     --rootfs "$rootfs" \
     >"$log_dir/node.log" 2>&1 </dev/null &
