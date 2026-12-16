@@ -396,6 +396,13 @@ async fn run_connection(
                             } => {
                                 tunnels.ack(tunnel_id, acked_bytes);
                             }
+                            ControlMessage::SetComputerSecrets { computer_id, rules } => {
+                                tracing::warn!(
+                                    computer_id = %computer_id,
+                                    secrets = rules.len(),
+                                    "this node cannot inject secrets yet; ignoring them"
+                                );
+                            }
                             ControlMessage::EventsAck {
                                 session_id,
                                 local_seq,
