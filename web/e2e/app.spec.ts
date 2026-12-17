@@ -2611,6 +2611,152 @@ test.describe('web UI end to end', () => {
     }
   })
 
+  test('a member editor adds access an editor and creates a minion secret', async ({
+    browser,
+    request,
+  }) => {
+    const cfg = stack()
+    const stamp = Date.now()
+    const email = `e2e-minion-editor-${stamp}@example.com`
+    const minionName = `editor-${stamp}`
+    const secretName = `E2E_EDITOR_MINION_${stamp}`
+    const secretMarker = `MARKER-editor-minion-secret-${stamp}`
+    const minion = await createMinionViaApi(request, {
+      name: minionName,
+      description: 'Managed by an editor',
+      default_model: cfg.model,
+    })
+    const context = await browser.newContext()
+    let memberUserId: string | null = null
+    try {
+      const invited = await request.post(`${cfg.baseURL}/v1/invites`, {
+        headers: authHeaders(),
+        data: { email, role: 'member' },
+      })
+      expect(invited.status(), await invited.text()).toBe(201)
+      const invite = (await invited.json()) as { token: string }
+      const memberPage = await context.newPage()
+      await memberPage.goto(
+        `${cfg.baseURL}/accept-invite?token=${invite.token}`,
+      )
+      await expect(
+        memberPage.getByRole('heading', { name: 'Accept invite' }),
+      ).toBeVisible()
+      await memberPage.getByLabel('Name').fill('Minion Editor')
+      await memberPage
+        .getByLabel('Password')
+        .fill('e2e-minion-editor-password')
+      await memberPage
+        .getByRole('button', { name: 'Accept invite' })
+        .click()
+      await expect(memberPage).toHaveURL(/\/p\/default$/)
+
+      const membersResponse = await request.get(`${cfg.baseURL}/v1/members`, {
+        headers: authHeaders(),
+      })
+      expect(membersResponse.status(), await membersResponse.text()).toBe(200)
+      const members = (await membersResponse.json()) as {
+        members: Array<{ user: string; email: string }>
+      }
+      const admin = members.members.find((entry) => entry.email === cfg.email)
+      const member = members.members.find((entry) => entry.email === email)
+      expect(admin).toBeTruthy()
+      expect(member).toBeTruthy()
+      memberUserId = member?.user ?? null
+      const grant = await request.put(
+        `${cfg.baseURL}/v1/minions/${minion.id}/editors/${member?.user}`,
+        { headers: authHeaders() },
+      )
+      expect(grant.status(), await grant.text()).toBe(204)
+
+      await memberPage.goto(
+        `${cfg.baseURL}/p/default/settings/minions/${minion.id}`,
+      )
+      await expect(
+        memberPage.getByRole('heading', { name: minionName, exact: true }),
+      ).toBeVisible()
+
+      const accessSelect = memberPage.getByLabel('Add person or team')
+      await accessSelect.selectOption({ label: 'Minion Editor' })
+      await memberPage.getByRole('button', { name: 'Add access' }).click()
+      await expect(
+        memberPage.getByRole('button', {
+          name: 'Remove access for Minion Editor',
+        }),
+      ).toBeVisible()
+
+      await memberPage.getByLabel('Add editor').selectOption({ label: cfg.email })
+      await memberPage.getByRole('button', { name: 'Add editor' }).click()
+      await expect(
+        memberPage.getByRole('button', {
+          name: `Remove editor ${cfg.email}`,
+        }),
+      ).toBeVisible()
+
+      await memberPage.getByRole('button', { name: 'New secret' }).click()
+      const secretForm = memberPage
+        .locator('form')
+        .filter({ has: memberPage.getByRole('button', { name: 'Create secret' }) })
+      await secretForm.getByLabel('Name', { exact: true }).fill(secretName)
+      await secretForm
+        .getByLabel('Value', { exact: true })
+        .fill(secretMarker)
+      await secretForm
+        .getByLabel('Hosts', { exact: true })
+        .fill('api.example.com')
+      await memberPage.getByRole('button', { name: 'Create secret' }).click()
+      await expect(
+        memberPage.getByRole('group', { name: `Secret ${secretName}` }),
+      ).toBeVisible()
+      expect(await pageLeaksValue(memberPage, secretMarker)).toBe(false)
+      await saveShots(memberPage, 'minions-member-editor')
+
+      const saved = await getMinionViaApi(request, minion.id)
+      expect(
+        saved.access.some(
+          (entry) =>
+            entry.subject_kind === 'user' &&
+            entry.subject_id === member?.user &&
+            entry.display_name === 'Minion Editor',
+        ),
+      ).toBe(true)
+      expect(
+        saved.editors.some((editor) => editor.user === admin?.user),
+      ).toBe(true)
+      expect(
+        saved.editors.some((editor) => editor.user === member?.user),
+      ).toBe(true)
+      const secretsResponse = await request.get(
+        `${cfg.baseURL}/v1/secrets?owner=service_account:${minion.service_account_id}`,
+        { headers: authHeaders() },
+      )
+      expect(
+        secretsResponse.status(),
+        await secretsResponse.text(),
+      ).toBe(200)
+      const secretsBody = (await secretsResponse.json()) as {
+        secrets: Array<{ name: string }>
+      }
+      expect(secretsBody.secrets.some((secret) => secret.name === secretName)).toBe(
+        true,
+      )
+    } finally {
+      await context.close()
+      await deleteSecretsNamed(
+        request,
+        `service_account:${minion.service_account_id}`,
+        secretName,
+      ).catch(() => undefined)
+      await deleteMinionViaApi(request, minion.id).catch(() => undefined)
+      if (memberUserId) {
+        await request.delete(
+          `${cfg.baseURL}/v1/members/${memberUserId}`,
+          { headers: authHeaders() },
+        )
+      }
+    }
+  })
+
   test('activity sections respect roles and scope to the entity', async ({
     page,
     browser,

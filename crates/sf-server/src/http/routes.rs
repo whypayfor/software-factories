@@ -89,6 +89,7 @@ pub(super) fn router(state: AppState) -> Router {
             "/v1/minions/{id}/editors/{user}",
             put(minions::add_editor).delete(minions::remove_editor),
         )
+        .route("/v1/minions/{id}/candidates", get(minions::candidates))
         .route("/v1/api-keys", get(api_keys::list).post(api_keys::create))
         .route("/v1/api-keys/{id}", axum::routing::delete(api_keys::revoke))
         .route("/v1/projects", get(projects::list).post(projects::create))

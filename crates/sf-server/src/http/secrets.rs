@@ -111,6 +111,26 @@ fn parse_owner(query: &SecretOwnerQuery) -> Result<RequestedOwner, ApiError> {
     }
 }
 
+async fn deny_secrets_manage(
+    state: &AppState,
+    auth: &Auth,
+    action: AuditAction,
+    target: &str,
+    reason: &str,
+) -> Result<(), ApiError> {
+    crate::audit::record_denied(
+        &state.audit,
+        auth.0.org,
+        AuditActor::from_principal(auth.0.principal),
+        action,
+        target,
+        &auth.audit_context(None, None),
+        reason,
+    )
+    .await?;
+    Ok(())
+}
+
 async fn require_secrets_manage(
     state: &AppState,
     auth: &Auth,
@@ -120,16 +140,45 @@ async fn require_secrets_manage(
         return Ok(());
     }
     if let Some((action, target)) = denial {
-        crate::audit::record_denied(
-            &state.audit,
-            auth.0.org,
-            AuditActor::from_principal(auth.0.principal),
-            action,
-            &target,
-            &auth.audit_context(None, None),
-            "secrets.manage",
-        )
+        deny_secrets_manage(state, auth, action, &target, "secrets.manage").await?;
+    }
+    Err(ApiError::Forbidden)
+}
+
+async fn authorize_service_account_owner(
+    state: &AppState,
+    auth: &Auth,
+    org: OrgId,
+    service_account_id: ServiceAccountId,
+    denial: Option<(AuditAction, String)>,
+) -> Result<(), ApiError> {
+    if !state
+        .org_store()
+        .service_account_in_org(org, service_account_id)
+        .await?
+    {
+        return Err(ApiError::NotFound);
+    }
+    let minion = state
+        .minion_store()
+        .get_by_service_account(org, service_account_id)
         .await?;
+    let locked = minion.as_ref().is_some_and(|minion| minion.locked);
+    if !locked && auth.0.can(Permission::SecretsManage, None) {
+        return Ok(());
+    }
+    if let Some(minion) = &minion
+        && super::minions::can_edit_minion(state, auth, org, minion).await?
+    {
+        return Ok(());
+    }
+    if let Some((action, target)) = denial {
+        let reason = match &minion {
+            Some(minion) if minion.locked => "minion.locked",
+            Some(_) => "service_accounts.manage",
+            None => "secrets.manage",
+        };
+        deny_secrets_manage(state, auth, action, &target, reason).await?;
     }
     Err(ApiError::Forbidden)
 }
@@ -154,10 +203,7 @@ async fn resolve_owner(
             Ok((org, SecretOwner::Org(org)))
         }
         RequestedOwner::ServiceAccount(id) => {
-            require_secrets_manage(state, auth, denial).await?;
-            if !state.org_store().service_account_in_org(org, id).await? {
-                return Err(ApiError::NotFound);
-            }
+            authorize_service_account_owner(state, auth, org, id, denial).await?;
             Ok((org, SecretOwner::ServiceAccount(id)))
         }
     }
@@ -185,8 +231,18 @@ async fn authorize_existing(
                 Err(ApiError::NotFound)
             }
         }
-        SecretOwner::Org(_) | SecretOwner::ServiceAccount(_) => {
+        SecretOwner::Org(_) => {
             require_secrets_manage(state, auth, Some((action, secret.id.to_string()))).await
+        }
+        SecretOwner::ServiceAccount(id) => {
+            authorize_service_account_owner(
+                state,
+                auth,
+                secret.org_id,
+                id,
+                Some((action, secret.id.to_string())),
+            )
+            .await
         }
     }
 }
@@ -788,6 +844,378 @@ mod tests {
                 .expect("reads audit rows");
         for row in rows.iter().chain(audit_rows.iter()) {
             assert!(!row.contains(MARKER), "row leaked marker: {row}");
+        }
+    }
+
+    #[tokio::test]
+    async fn minion_editors_manage_their_minion_secrets_while_others_cannot() {
+        let Some(env) = test_env().await else { return };
+        let (status, created) = send_json(
+            &env.state,
+            "POST",
+            "/v1/minions",
+            Some(&env.owner_key),
+            Some(&json!({"name": "secret-minion"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "response was {created}");
+        let minion_id = created["id"].as_str().expect("minion id").to_owned();
+        let service_account: ServiceAccountId = created["service_account_id"]
+            .as_str()
+            .expect("service account id")
+            .parse()
+            .expect("service account id parses");
+        let (status, other) = send_json(
+            &env.state,
+            "POST",
+            "/v1/minions",
+            Some(&env.owner_key),
+            Some(&json!({"name": "other-secret-minion"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "response was {other}");
+        let other_service_account: ServiceAccountId = other["service_account_id"]
+            .as_str()
+            .expect("other service account id")
+            .parse()
+            .expect("other service account id parses");
+        let non_minion_account = ServiceAccountId::new();
+        sqlx::query("INSERT INTO service_accounts (id, org_id, name) VALUES ($1, $2, $3)")
+            .bind(non_minion_account.as_uuid())
+            .bind(env.org.as_uuid())
+            .bind("plain-bot")
+            .execute(env.db.pool())
+            .await
+            .expect("inserts non-minion service account");
+
+        let (status, org_secret) = create_secret(
+            &env,
+            &env.owner_key,
+            "org",
+            &bearer_body("ORG_MARKER", MARKER, &["api.example.com"]),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "response was {org_secret}");
+        let (status, other_secret) = create_secret(
+            &env,
+            &env.owner_key,
+            &format!("service_account:{other_service_account}"),
+            &bearer_body("OTHER_KEY", "MARKER-other-minion", &["api.example.com"]),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "response was {other_secret}");
+        let other_secret_id: SecretId = other_secret["id"]
+            .as_str()
+            .expect("other secret id")
+            .parse()
+            .expect("other secret id parses");
+
+        let owner = format!("service_account:{service_account}");
+        let other_owner = format!("service_account:{other_service_account}");
+        let non_minion_owner = format!("service_account:{non_minion_account}");
+        let minion_body = bearer_body("MINION_KEY", MARKER, &["api.example.com"]);
+
+        let (status, denied) = create_secret(&env, &env.member_key, &owner, &minion_body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "response was {denied}");
+        let denied_detail: Value = sqlx::query_scalar(
+            "SELECT detail FROM audit_events WHERE action = 'secret.created' ORDER BY id DESC LIMIT 1",
+        )
+        .fetch_one(env.db.pool())
+        .await
+        .expect("reads denied detail");
+        assert_eq!(denied_detail["outcome"], "denied");
+        assert_eq!(denied_detail["reason"], "service_accounts.manage");
+        let (status, _) = send_json(
+            &env.state,
+            "GET",
+            &format!("/v1/secrets?owner={owner}"),
+            Some(&env.member_key),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        let (status, _) = send_json(
+            &env.state,
+            "GET",
+            "/v1/secrets?owner=org",
+            Some(&env.member_key),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _) = create_secret(
+            &env,
+            &env.member_key,
+            &other_owner,
+            &bearer_body("OTHER_DENIED", MARKER, &["api.example.com"]),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let denied_detail: Value = sqlx::query_scalar(
+            "SELECT detail FROM audit_events WHERE action = 'secret.created' ORDER BY id DESC LIMIT 1",
+        )
+        .fetch_one(env.db.pool())
+        .await
+        .expect("reads other minion denied detail");
+        assert_eq!(denied_detail["outcome"], "denied");
+        let (status, _) = send_json(
+            &env.state,
+            "PATCH",
+            &format!("/v1/secrets/{other_secret_id}"),
+            Some(&env.member_key),
+            Some(&json!({"hosts": ["other.example.com"]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let denied_detail: Value = sqlx::query_scalar(
+            "SELECT detail FROM audit_events WHERE action = 'secret.updated' ORDER BY id DESC LIMIT 1",
+        )
+        .fetch_one(env.db.pool())
+        .await
+        .expect("reads denied update detail");
+        assert_eq!(denied_detail["outcome"], "denied");
+        let (status, _) = send_json(
+            &env.state,
+            "DELETE",
+            &format!("/v1/secrets/{other_secret_id}"),
+            Some(&env.member_key),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let denied_detail: Value = sqlx::query_scalar(
+            "SELECT detail FROM audit_events WHERE action = 'secret.deleted' ORDER BY id DESC LIMIT 1",
+        )
+        .fetch_one(env.db.pool())
+        .await
+        .expect("reads denied delete detail");
+        assert_eq!(denied_detail["outcome"], "denied");
+
+        let (status, _) = create_secret(
+            &env,
+            &env.member_key,
+            &non_minion_owner,
+            &bearer_body("NON_MINION_DENIED", MARKER, &["api.example.com"]),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let denied_detail: Value = sqlx::query_scalar(
+            "SELECT detail FROM audit_events WHERE action = 'secret.created' ORDER BY id DESC LIMIT 1",
+        )
+        .fetch_one(env.db.pool())
+        .await
+        .expect("reads non-minion denied detail");
+        assert_eq!(denied_detail["outcome"], "denied");
+        assert_eq!(denied_detail["reason"], "secrets.manage");
+        let (status, _) = send_json(
+            &env.state,
+            "GET",
+            &format!("/v1/secrets?owner={non_minion_owner}"),
+            Some(&env.member_key),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        let (status, _) = send_json(
+            &env.state,
+            "GET",
+            &format!("/v1/secrets?owner={owner}"),
+            Some(&env.other_org_key),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _) = send_json(
+            &env.state,
+            "GET",
+            "/v1/members",
+            Some(&env.member_key),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        let (status, _) = send_json(
+            &env.state,
+            "PUT",
+            &format!("/v1/minions/{minion_id}/editors/{}", env.member_user),
+            Some(&env.owner_key),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+
+        let (status, empty) = send_json(
+            &env.state,
+            "GET",
+            &format!("/v1/secrets?owner={owner}"),
+            Some(&env.member_key),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "response was {empty}");
+        assert_eq!(empty, json!({"secrets": []}));
+
+        let (status, minion_secret) =
+            create_secret(&env, &env.member_key, &owner, &minion_body).await;
+        assert_eq!(status, StatusCode::CREATED, "response was {minion_secret}");
+        assert_eq!(minion_secret["owner_kind"], "service_account");
+        assert_eq!(minion_secret["owner_id"], service_account.to_string());
+        assert!(!response_text(&minion_secret).contains(MARKER));
+        let secret_id: SecretId = minion_secret["id"]
+            .as_str()
+            .expect("secret id")
+            .parse()
+            .expect("secret id parses");
+        let (status, listed) = send_json(
+            &env.state,
+            "GET",
+            &format!("/v1/secrets?owner={owner}"),
+            Some(&env.member_key),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            listed["secrets"].as_array().expect("secrets array").len(),
+            1
+        );
+        assert_eq!(listed["secrets"][0]["name"], "MINION_KEY");
+        assert!(!response_text(&listed).contains(MARKER));
+
+        let updated_marker = "MARKER-updated-minion-secret";
+        let (status, updated) = send_json(
+            &env.state,
+            "PATCH",
+            &format!("/v1/secrets/{secret_id}"),
+            Some(&env.member_key),
+            Some(&json!({
+                "value": updated_marker,
+                "hosts": ["updated.example.com"]
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "response was {updated}");
+        assert_eq!(updated["hosts"], json!(["updated.example.com"]));
+        assert!(!response_text(&updated).contains(updated_marker));
+        let response = request(
+            &env.state,
+            "DELETE",
+            &format!("/v1/secrets/{secret_id}"),
+            Some(&env.member_key),
+            None,
+            &[],
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+
+        let (status, locked) = send_json(
+            &env.state,
+            "PATCH",
+            &format!("/v1/minions/{minion_id}"),
+            Some(&env.owner_key),
+            Some(&json!({"locked": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "response was {locked}");
+        let locked_marker = "MARKER-locked-minion-secret";
+        let (status, locked_secret) = create_secret(
+            &env,
+            &env.member_key,
+            &owner,
+            &bearer_body("LOCKED_KEY", locked_marker, &["api.example.com"]),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "response was {locked_secret}");
+        assert!(!response_text(&locked_secret).contains(locked_marker));
+        let locked_secret_id: SecretId = locked_secret["id"]
+            .as_str()
+            .expect("locked secret id")
+            .parse()
+            .expect("locked secret id parses");
+        let (status, locked_updated) = send_json(
+            &env.state,
+            "PATCH",
+            &format!("/v1/secrets/{locked_secret_id}"),
+            Some(&env.member_key),
+            Some(&json!({"hosts": ["locked.example.com"]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "response was {locked_updated}");
+        let response = request(
+            &env.state,
+            "DELETE",
+            &format!("/v1/secrets/{locked_secret_id}"),
+            Some(&env.member_key),
+            None,
+            &[],
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+
+        let (status, _) = send_json(
+            &env.state,
+            "DELETE",
+            &format!("/v1/minions/{minion_id}/editors/{}", env.member_user),
+            Some(&env.owner_key),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (status, _) = create_secret(
+            &env,
+            &env.member_key,
+            &owner,
+            &bearer_body("LOCKED_DENIED", MARKER, &["api.example.com"]),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let denied_detail: Value = sqlx::query_scalar(
+            "SELECT detail FROM audit_events WHERE action = 'secret.created' ORDER BY id DESC LIMIT 1",
+        )
+        .fetch_one(env.db.pool())
+        .await
+        .expect("reads locked denied detail");
+        assert_eq!(denied_detail["outcome"], "denied");
+        assert_eq!(denied_detail["reason"], "minion.locked");
+        let (status, _) = send_json(
+            &env.state,
+            "GET",
+            &format!("/v1/secrets?owner={owner}"),
+            Some(&env.member_key),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        let (status, owner_secret) = create_secret(
+            &env,
+            &env.owner_key,
+            &owner,
+            &bearer_body("OWNER_KEY", MARKER, &["api.example.com"]),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "response was {owner_secret}");
+        let owner_secret_id: SecretId = owner_secret["id"]
+            .as_str()
+            .expect("owner secret id")
+            .parse()
+            .expect("owner secret id parses");
+        for (method, body) in [
+            ("PATCH", Some(json!({"hosts": ["cross.example.com"]}))),
+            ("DELETE", None),
+        ] {
+            let (status, _) = send_json(
+                &env.state,
+                method,
+                &format!("/v1/secrets/{owner_secret_id}"),
+                Some(&env.other_org_key),
+                body.as_ref(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{method} cross-org");
         }
     }
 
@@ -1458,26 +1886,23 @@ mod tests {
             .expect("secret id")
             .parse()
             .expect("secret id parses");
-        let delivered = recv_control(&mut node).await;
-        let rules = match delivered {
-            ControlMessage::SetComputerSecrets {
-                computer_id: delivered_id,
-                rules,
-            } => {
-                assert_eq!(delivered_id, computer);
-                rules
+        let mut non_empty_deliveries: i64 = 0;
+        loop {
+            match recv_control(&mut node).await {
+                ControlMessage::SetComputerSecrets {
+                    computer_id: delivered_id,
+                    rules,
+                } => {
+                    assert_eq!(delivered_id, computer);
+                    if !rules.is_empty() {
+                        assert_eq!(rules.len(), 1);
+                        non_empty_deliveries += 1;
+                        break;
+                    }
+                }
+                other => panic!("expected secrets delivery, got {other:?}"),
             }
-            other => panic!("expected secrets delivery, got {other:?}"),
-        };
-        assert_eq!(rules.len(), 1);
-        let delivered_count: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM audit_events WHERE action = 'secret.delivered' AND target = $1",
-        )
-        .bind(computer.to_string())
-        .fetch_one(env.db.pool())
-        .await
-        .expect("counts deliveries");
-        assert_eq!(delivered_count, 1);
+        }
 
         let response = request(
             &env.state,
@@ -1489,26 +1914,48 @@ mod tests {
         )
         .await;
         assert_eq!(response.status(), StatusCode::NO_CONTENT);
-        let delivered = recv_control(&mut node).await;
-        let rules = match delivered {
-            ControlMessage::SetComputerSecrets {
-                computer_id: delivered_id,
-                rules,
-            } => {
-                assert_eq!(delivered_id, computer);
-                rules
+        loop {
+            match recv_control(&mut node).await {
+                ControlMessage::SetComputerSecrets {
+                    computer_id: delivered_id,
+                    rules,
+                } => {
+                    assert_eq!(delivered_id, computer);
+                    if rules.is_empty() {
+                        break;
+                    }
+                    non_empty_deliveries += 1;
+                }
+                other => panic!("expected empty secrets delivery, got {other:?}"),
             }
-            other => panic!("expected empty secrets delivery, got {other:?}"),
-        };
-        assert!(rules.is_empty());
-        let delivered_count_after_empty: i64 = sqlx::query_scalar(
+        }
+        let db = env.db.clone();
+        wait_until(
+            || {
+                let db = db.clone();
+                async move {
+                    let recorded: i64 = sqlx::query_scalar(
+                        "SELECT count(*) FROM audit_events
+                         WHERE action = 'secret.delivered' AND target = $1",
+                    )
+                    .bind(computer.to_string())
+                    .fetch_one(db.pool())
+                    .await
+                    .expect("counts deliveries");
+                    recorded == non_empty_deliveries
+                }
+            },
+            WAIT_TIMEOUT,
+        )
+        .await;
+        let recorded: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM audit_events WHERE action = 'secret.delivered' AND target = $1",
         )
         .bind(computer.to_string())
         .fetch_one(env.db.pool())
         .await
         .expect("counts deliveries");
-        assert_eq!(delivered_count_after_empty, delivered_count);
+        assert_eq!(recorded, non_empty_deliveries);
     }
 
     #[tokio::test]

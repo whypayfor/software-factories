@@ -1,7 +1,11 @@
 import { useMutation } from '@tanstack/react-query'
 import { useState } from 'react'
 import { grantMinionAccess, revokeMinionAccess } from '../../api'
-import type { Member, MinionRecord, Team } from '../../types'
+import type {
+  MinionCandidateMember,
+  MinionCandidateTeam,
+  MinionRecord,
+} from '../../types'
 import { Badge } from '../ui/badge'
 import { Button } from '../ui/button'
 import { Card, CardContent } from '../ui/card'
@@ -10,9 +14,8 @@ import { errorMessage, useMinionCache } from './minionQueries'
 
 interface MinionAccessSectionProps {
   minion: MinionRecord
-  members: Member[]
-  teams: Team[]
-  canViewMembers: boolean
+  members: MinionCandidateMember[]
+  teams: MinionCandidateTeam[]
 }
 
 function subjectValue(kind: 'user' | 'team', id: string): string {
@@ -35,7 +38,6 @@ export function MinionAccessSection({
   minion,
   members,
   teams,
-  canViewMembers,
 }: MinionAccessSectionProps) {
   const cache = useMinionCache(minion.id)
   const [choice, setChoice] = useState('')
@@ -97,7 +99,7 @@ export function MinionAccessSection({
     ),
   )
   const availableMembers = members.filter(
-    (member) => !existingKeys.has(subjectValue('user', member.user)),
+    (member) => !existingKeys.has(subjectValue('user', member.id)),
   )
   const availableTeams = teams.filter(
     (team) => !existingKeys.has(subjectValue('team', team.id)),
@@ -155,7 +157,7 @@ export function MinionAccessSection({
           </ul>
         )}
 
-        {canEdit && canViewMembers ? (
+        {canEdit ? (
           <div className="space-y-2">
             <Label htmlFor="minion-access-subject">Add person or team</Label>
             <div className="flex flex-wrap items-center gap-2">
@@ -173,8 +175,8 @@ export function MinionAccessSection({
                   <optgroup label="People">
                     {availableMembers.map((member) => (
                       <option
-                        key={member.user}
-                        value={subjectValue('user', member.user)}
+                        key={member.id}
+                        value={subjectValue('user', member.id)}
                       >
                         {member.display_name || member.email}
                       </option>
@@ -207,12 +209,6 @@ export function MinionAccessSection({
               </Button>
             </div>
           </div>
-        ) : null}
-
-        {canEdit && !canViewMembers ? (
-          <p className="text-[11px] text-mut">
-            Listing people and teams requires members.view.
-          </p>
         ) : null}
 
         {accessError ? (

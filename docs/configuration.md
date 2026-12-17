@@ -103,7 +103,7 @@ Exit codes: 0 when the run completes with `end_turn`; 2 for other stop reasons (
 
 ### `sf minions`
 
-Minions are non-human identities inside the organisation, each backed by a service account. `sf minions list` shows the minions the caller may use (or all minions for holders of `service_accounts.manage`).
+Minions are non-human identities inside the organisation, each backed by a service account. `sf minions list` shows the minions the caller may use (or all minions for holders of `service_accounts.manage`). A minion's editors can change everything about it, including its access list, editors and secrets, without the admin permissions those actions otherwise require.
 
 | Command | Arguments and flags | Description |
 |---|---|---|
@@ -117,7 +117,7 @@ Minions are non-human identities inside the organisation, each backed by a servi
 
 ### `sf secrets`
 
-Secrets never enter a computer; the node's egress proxy attaches them to requests for their bound hosts. Secret values are write-only: no API response or CLI command prints a value. `--owner` accepts `me` (personal, the default), `org` or `service_account:<id>`. Organisation and service-account secrets require the `secrets.manage` permission.
+Secrets never enter a computer; the node's egress proxy attaches them to requests for their bound hosts. Secret values are write-only: no API response or CLI command prints a value. `--owner` accepts `me` (personal, the default), `org` or `service_account:<id>`. Organisation secrets and service-account secrets require the `secrets.manage` permission, except that a minion's service-account secrets can also be managed by anyone who can edit that minion.
 
 | Command | Arguments and flags | Description |
 |---|---|---|

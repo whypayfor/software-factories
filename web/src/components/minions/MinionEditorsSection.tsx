@@ -7,7 +7,7 @@ import {
 } from '../../api'
 import { useWhoami } from '../../hooks/useWhoami'
 import { canLockMinion } from '../../lib/minions'
-import type { Member, MinionRecord } from '../../types'
+import type { MinionCandidateMember, MinionRecord } from '../../types'
 import { Badge } from '../ui/badge'
 import { Button } from '../ui/button'
 import { Card, CardContent } from '../ui/card'
@@ -17,14 +17,12 @@ import { errorMessage, useMinionCache } from './minionQueries'
 
 interface MinionEditorsSectionProps {
   minion: MinionRecord
-  members: Member[]
-  canViewMembers: boolean
+  members: MinionCandidateMember[]
 }
 
 export function MinionEditorsSection({
   minion,
   members,
-  canViewMembers,
 }: MinionEditorsSectionProps) {
   const cache = useMinionCache(minion.id)
   const whoamiQuery = useWhoami()
@@ -72,7 +70,7 @@ export function MinionEditorsSection({
 
   const editorIds = new Set(minion.editors.map((editor) => editor.user))
   const availableMembers = members.filter(
-    (member) => !editorIds.has(member.user),
+    (member) => !editorIds.has(member.id),
   )
 
   const lockReason = !canEdit
@@ -163,7 +161,7 @@ export function MinionEditorsSection({
             </ul>
           )}
 
-          {canEdit && canViewMembers ? (
+          {canEdit ? (
             <div className="flex flex-wrap items-end gap-2 pt-1">
               <div className="min-w-0 space-y-1.5">
                 <Label htmlFor="minion-editor-user">Add editor</Label>
@@ -182,7 +180,7 @@ export function MinionEditorsSection({
                       : 'Choose a member...'}
                   </option>
                   {availableMembers.map((member) => (
-                    <option key={member.user} value={member.user}>
+                    <option key={member.id} value={member.id}>
                       {member.display_name || member.email}
                     </option>
                   ))}
@@ -199,12 +197,6 @@ export function MinionEditorsSection({
                 Add editor
               </Button>
             </div>
-          ) : null}
-
-          {canEdit && !canViewMembers ? (
-            <p className="text-[11px] text-mut">
-              Listing people requires members.view.
-            </p>
           ) : null}
         </div>
 

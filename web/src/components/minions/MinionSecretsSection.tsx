@@ -18,12 +18,13 @@ export function MinionSecretsSection({ minion }: { minion: MinionRecord }) {
     whoamiQuery.data,
     SETTINGS_PERMISSIONS.secretsManage,
   )
+  const canManage = minion.can_edit || canManageSecrets
   const owner = `service_account:${minion.service_account_id}` as SecretOwner
 
   const minionSecretsQuery = useQuery({
     queryKey: ['secrets', apiKey, 'service_account', minion.service_account_id],
     queryFn: () => listSecrets(apiKey ?? '', owner),
-    enabled: apiKey !== null && canManageSecrets,
+    enabled: apiKey !== null && canManage,
   })
 
   const orgSecretsQuery = useQuery({
@@ -40,9 +41,7 @@ export function MinionSecretsSection({ minion }: { minion: MinionRecord }) {
     minionNames.has(secret.name),
   )
 
-  const permissionMessage = !canManageSecrets
-    ? 'Managing minion secrets requires secrets.manage.'
-    : 'You can use this minion but not change its secrets.'
+  const permissionMessage = 'You can use this minion but not change its secrets.'
 
   return (
     <div className="space-y-3">
@@ -58,7 +57,7 @@ export function MinionSecretsSection({ minion }: { minion: MinionRecord }) {
         secrets={minionSecrets}
         pending={minionSecretsQuery.isPending}
         error={minionSecretsQuery.error}
-        canManage={minion.can_edit && canManageSecrets}
+        canManage={canManage}
         description="Secrets are added by the node to requests for their hosts."
         emptyText="No secrets for this minion yet."
         scopeLabel="Minion secret"

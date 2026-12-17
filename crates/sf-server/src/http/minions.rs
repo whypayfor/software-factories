@@ -145,6 +145,25 @@ pub(super) struct MinionsResponse {
     minions: Vec<MinionResponse>,
 }
 
+#[derive(Serialize)]
+pub(super) struct MinionCandidateMemberResponse {
+    id: UserId,
+    display_name: String,
+    email: String,
+}
+
+#[derive(Serialize)]
+pub(super) struct MinionCandidateTeamResponse {
+    id: TeamId,
+    name: String,
+}
+
+#[derive(Serialize)]
+pub(super) struct MinionCandidatesResponse {
+    members: Vec<MinionCandidateMemberResponse>,
+    teams: Vec<MinionCandidateTeamResponse>,
+}
+
 #[derive(Deserialize)]
 pub(super) struct CreateMinionRequest {
     name: String,
@@ -420,6 +439,40 @@ pub(super) async fn get(
         return Err(ApiError::Forbidden);
     }
     Ok(Json(MinionResponse::from_record(minion, can_edit)))
+}
+
+/// Lists members and teams that may be picked for a minion's access and editors.
+pub(super) async fn candidates(
+    State(state): State<AppState>,
+    auth: Auth,
+    Path(raw_id): Path<String>,
+) -> Result<Json<MinionCandidatesResponse>, ApiError> {
+    let (org, _id, minion) = load_minion(&state, &auth, &raw_id).await?;
+    if !can_edit_minion(&state, &auth, org, &minion).await? {
+        return Err(ApiError::Forbidden);
+    }
+    let members = state
+        .org_store()
+        .list_members(org)
+        .await?
+        .into_iter()
+        .map(|member| MinionCandidateMemberResponse {
+            id: member.user,
+            display_name: member.display_name,
+            email: member.email,
+        })
+        .collect();
+    let teams = state
+        .org_store()
+        .list_teams(org)
+        .await?
+        .into_iter()
+        .map(|team| MinionCandidateTeamResponse {
+            id: team.id,
+            name: team.name,
+        })
+        .collect();
+    Ok(Json(MinionCandidatesResponse { members, teams }))
 }
 
 /// Updates the provided fields of one minion.
@@ -1214,6 +1267,138 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::FORBIDDEN);
         let _ = admin;
+    }
+
+    #[tokio::test]
+    async fn minion_candidates_lists_only_active_members_and_teams_for_editors() {
+        let Some(env) = test_env().await else { return };
+        let id = create_minion(&env, &json!({"name": "candidate-minion"})).await;
+        let (status, team) = send_json(
+            &env.state,
+            "POST",
+            "/v1/teams",
+            Some(&env.owner_key),
+            Some(&json!({"name": "Platform"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "response was {team}");
+        let team_id: TeamId = team["id"]
+            .as_str()
+            .expect("team id")
+            .parse()
+            .expect("team id parses");
+
+        let (status, _) = send_json(
+            &env.state,
+            "GET",
+            &format!("/v1/minions/{id}/candidates"),
+            Some(&env.member_key),
+            None,
+        )
+        .await;
+        assert!(
+            status == StatusCode::FORBIDDEN || status == StatusCode::NOT_FOUND,
+            "non-editor member got {status}"
+        );
+        let (status, _) = send_json(
+            &env.state,
+            "GET",
+            &format!("/v1/minions/{id}/candidates"),
+            Some(&env.other_org_key),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        let (status, _) = send_json(
+            &env.state,
+            "PUT",
+            &format!("/v1/minions/{id}/editors/{}", env.member_user),
+            Some(&env.owner_key),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+
+        let (status, candidates) = send_json(
+            &env.state,
+            "GET",
+            &format!("/v1/minions/{id}/candidates"),
+            Some(&env.member_key),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "response was {candidates}");
+        let members = candidates["members"].as_array().expect("members array");
+        let member = members
+            .iter()
+            .find(|entry| entry["id"] == env.member_user.to_string())
+            .expect("member candidate present");
+        let mut member_keys: Vec<&str> = member
+            .as_object()
+            .expect("member object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        member_keys.sort_unstable();
+        assert_eq!(member_keys, vec!["display_name", "email", "id"]);
+        assert_eq!(member["display_name"], "Member");
+        assert_eq!(member["email"], "member@example.com");
+        let teams = candidates["teams"].as_array().expect("teams array");
+        let team_entry = teams
+            .iter()
+            .find(|entry| entry["id"] == team_id.to_string())
+            .expect("team candidate present");
+        let mut team_keys: Vec<&str> = team_entry
+            .as_object()
+            .expect("team object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        team_keys.sort_unstable();
+        assert_eq!(team_keys, vec!["id", "name"]);
+        assert_eq!(team_entry["name"], "Platform");
+
+        let (status, locked) = send_json(
+            &env.state,
+            "PATCH",
+            &format!("/v1/minions/{id}"),
+            Some(&env.owner_key),
+            Some(&json!({"locked": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "response was {locked}");
+        let (status, _) = send_json(
+            &env.state,
+            "GET",
+            &format!("/v1/minions/{id}/candidates"),
+            Some(&env.member_key),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, _) = send_json(
+            &env.state,
+            "DELETE",
+            &format!("/v1/minions/{id}/editors/{}", env.member_user),
+            Some(&env.owner_key),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (status, _) = send_json(
+            &env.state,
+            "GET",
+            &format!("/v1/minions/{id}/candidates"),
+            Some(&env.member_key),
+            None,
+        )
+        .await;
+        assert!(
+            status == StatusCode::FORBIDDEN || status == StatusCode::NOT_FOUND,
+            "removed editor got {status}"
+        );
     }
 
     #[tokio::test]

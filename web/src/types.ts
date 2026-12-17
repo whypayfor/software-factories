@@ -539,6 +539,22 @@ export interface MinionRecord {
   can_edit: boolean
 }
 
+export interface MinionCandidateMember {
+  id: string
+  display_name: string
+  email: string
+}
+
+export interface MinionCandidateTeam {
+  id: string
+  name: string
+}
+
+export interface MinionCandidates {
+  members: MinionCandidateMember[]
+  teams: MinionCandidateTeam[]
+}
+
 export interface CreateMinionRequest {
   name: string
   description?: string

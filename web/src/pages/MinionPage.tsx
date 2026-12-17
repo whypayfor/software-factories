@@ -1,6 +1,6 @@
 import { useQuery } from '@tanstack/react-query'
 import { Link, useParams } from '@tanstack/react-router'
-import { getMinion, listMembers, listTeams } from '../api'
+import { getMinion, getMinionCandidates } from '../api'
 import { useAuth } from '../auth'
 import { ActivitySection } from '../components/ActivitySection'
 import { MinionAccessSection } from '../components/minions/MinionAccessSection'
@@ -12,7 +12,6 @@ import { MinionSecretsSection } from '../components/minions/MinionSecretsSection
 import { Badge } from '../components/ui/badge'
 import { Card, CardContent } from '../components/ui/card'
 import { useWhoami } from '../hooks/useWhoami'
-import { SETTINGS_PERMISSIONS, hasPermission } from '../lib/settings'
 
 export function MinionPage() {
   const params = useParams({ strict: false }) as {
@@ -23,10 +22,6 @@ export function MinionPage() {
   const minionId = params.minionId ?? ''
   const { apiKey } = useAuth()
   const whoamiQuery = useWhoami()
-  const canViewMembers = hasPermission(
-    whoamiQuery.data,
-    SETTINGS_PERMISSIONS.membersView,
-  )
 
   const minionQuery = useQuery({
     queryKey: ['minion', apiKey, minionId],
@@ -35,18 +30,11 @@ export function MinionPage() {
   })
 
   const minion = minionQuery.data
-  const canListSubjects = Boolean(minion?.can_edit) && canViewMembers
 
-  const membersQuery = useQuery({
-    queryKey: ['members', apiKey],
-    queryFn: () => listMembers(apiKey ?? ''),
-    enabled: apiKey !== null && canListSubjects,
-  })
-
-  const teamsQuery = useQuery({
-    queryKey: ['teams', apiKey],
-    queryFn: () => listTeams(apiKey ?? ''),
-    enabled: apiKey !== null && canListSubjects,
+  const candidatesQuery = useQuery({
+    queryKey: ['minion-candidates', apiKey, minionId],
+    queryFn: () => getMinionCandidates(apiKey ?? '', minionId),
+    enabled: apiKey !== null && minionId !== '' && Boolean(minion?.can_edit),
   })
 
   const backLink = (
@@ -83,8 +71,8 @@ export function MinionPage() {
     )
   }
 
-  const members = membersQuery.data ?? []
-  const teams = teamsQuery.data ?? []
+  const members = candidatesQuery.data?.members ?? []
+  const teams = candidatesQuery.data?.teams ?? []
 
   return (
     <div className="space-y-5">
@@ -121,19 +109,10 @@ export function MinionPage() {
       ) : null}
 
       <MinionGeneralSection key={`general-${minion.id}`} minion={minion} />
-      <MinionAccessSection
-        minion={minion}
-        members={members}
-        teams={teams}
-        canViewMembers={canViewMembers}
-      />
+      <MinionAccessSection minion={minion} members={members} teams={teams} />
       <MinionComputersSection key={`computers-${minion.id}`} minion={minion} />
       <MinionSecretsSection minion={minion} />
-      <MinionEditorsSection
-        minion={minion}
-        members={members}
-        canViewMembers={canViewMembers}
-      />
+      <MinionEditorsSection minion={minion} members={members} />
       <ActivitySection
         target={{ kind: 'minion', id: minion.id, canEdit: minion.can_edit }}
         whoami={whoamiQuery.data}
