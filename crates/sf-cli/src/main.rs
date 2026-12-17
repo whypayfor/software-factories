@@ -28,7 +28,7 @@ use sf_db::MinionId;
 use tokio::io::AsyncReadExt;
 
 #[derive(Parser)]
-#[command(name = "sf", version, about = "Software Factories command line client")]
+#[command(name = "sf", version = env!("SF_BUILD_VERSION"), about = "Software Factories command line client")]
 struct Cli {
     /// API base URL
     #[arg(long, global = true)]
@@ -191,6 +191,8 @@ enum AuditCommand {
         #[command(flatten)]
         filters: AuditFilterArgs,
     },
+    /// Verify the organisation's audit hash chain
+    Verify,
 }
 
 #[derive(Subcommand)]
@@ -770,6 +772,11 @@ enum SessionsCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Show a session's manifest
+    Manifest {
+        /// Session id
+        id: SessionId,
+    },
     /// Render stored events for a session
     Logs {
         /// Session id
@@ -1145,6 +1152,10 @@ async fn run() -> Result<i32, CommandError> {
                 commands::sessions_show(&client, id, json, &mut stdout).await?;
                 Ok(0)
             }
+            SessionsCommand::Manifest { id } => {
+                commands::sessions_manifest(&client, id, &mut stdout).await?;
+                Ok(0)
+            }
             SessionsCommand::Logs { id, follow } => {
                 commands::sessions_logs(&client, id, follow, color, cli.verbose, &mut stdout)
                     .await?;
@@ -1299,6 +1310,7 @@ async fn run() -> Result<i32, CommandError> {
                 commands::audit_export(&client, &audit_filters(filters), &mut stdout).await?;
                 Ok(0)
             }
+            AuditCommand::Verify => commands::audit_verify(&client, &mut stdout).await,
         },
         Command::Members { command } => match command {
             MembersCommand::List { json } => {

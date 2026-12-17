@@ -61,6 +61,7 @@ struct AuditItem {
     id: i64,
     #[serde(with = "time::serde::rfc3339")]
     ts: OffsetDateTime,
+    org_id: Option<OrgId>,
     actor: ActorItem,
     on_behalf_of: Option<Principal>,
     credential: Option<CredentialItem>,
@@ -69,6 +70,31 @@ struct AuditItem {
     detail: Value,
     ip: Option<String>,
     user_agent: Option<String>,
+    session_id: Option<SessionId>,
+    computer_id: Option<ComputerId>,
+    chain_seq: Option<i64>,
+    prev_hash: Option<String>,
+    hash: Option<String>,
+}
+
+#[derive(Serialize)]
+pub(super) struct VerifyResponse {
+    events: i64,
+    sealed: i64,
+    unsealed: i64,
+    first_break: Option<ChainBreakItem>,
+}
+
+#[derive(Serialize)]
+pub(super) struct ChainBreakItem {
+    id: i64,
+    chain_seq: i64,
+}
+
+#[derive(Serialize)]
+pub(super) struct HeadResponse {
+    chain_seq: Option<i64>,
+    hash: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -92,6 +118,7 @@ fn item_from_row(row: AuditEventRow) -> AuditItem {
     AuditItem {
         id: row.id,
         ts: row.ts,
+        org_id: row.org_id,
         actor: ActorItem {
             kind: row.actor_kind,
             id: row.actor_id,
@@ -104,6 +131,11 @@ fn item_from_row(row: AuditEventRow) -> AuditItem {
         detail: row.detail,
         ip: row.ip,
         user_agent: row.user_agent,
+        session_id: row.session_id,
+        computer_id: row.computer_id,
+        chain_seq: row.chain_seq,
+        prev_hash: row.prev_hash.map(hex::encode),
+        hash: row.hash.map(hex::encode),
     }
 }
 
@@ -262,6 +294,37 @@ pub(super) async fn list(
     Ok(Json(AuditResponse {
         events: page.events.into_iter().map(item_from_row).collect(),
         next_cursor: page.next_cursor,
+    }))
+}
+
+/// Verifies the caller's org audit hash chain.
+pub(super) async fn verify(
+    State(state): State<AppState>,
+    auth: Auth,
+) -> Result<Json<VerifyResponse>, ApiError> {
+    let org = authorize(&state, &auth, AuditAction::AuditRead).await?;
+    let result = state.audit.verify(org).await?;
+    Ok(Json(VerifyResponse {
+        events: result.events,
+        sealed: result.sealed,
+        unsealed: result.unsealed,
+        first_break: result.first_break.map(|point| ChainBreakItem {
+            id: point.id,
+            chain_seq: point.chain_seq,
+        }),
+    }))
+}
+
+/// Returns the latest sealed audit chain position for the caller's org.
+pub(super) async fn head(
+    State(state): State<AppState>,
+    auth: Auth,
+) -> Result<Json<HeadResponse>, ApiError> {
+    let org = authorize(&state, &auth, AuditAction::AuditRead).await?;
+    let head = state.audit.head(org).await?;
+    Ok(Json(HeadResponse {
+        chain_seq: head.chain_seq,
+        hash: head.hash,
     }))
 }
 
@@ -1274,6 +1337,13 @@ mod tests {
         org: Option<OrgId>,
     }
 
+    async fn disable_audit_trigger(db: &Db) {
+        sqlx::query("ALTER TABLE audit_events DISABLE TRIGGER audit_events_append_only")
+            .execute(db.pool())
+            .await
+            .expect("disables audit append-only trigger in the test schema");
+    }
+
     async fn count_action(db: &Db, action: AuditAction) -> i64 {
         sqlx::query_scalar("SELECT count(*) FROM audit_events WHERE action = $1")
             .bind(action.as_str())
@@ -1810,8 +1880,40 @@ mod tests {
                             "computer_id",
                             "spend_cap_micros",
                             "existing_computer",
+                            "manifest_requested_sha256",
                         ],
                         Some("api_key"),
+                        Some(org),
+                    ),
+                )
+            }
+            AuditAction::SessionEnvironmentChanged => {
+                let session = env.create_recording_session().await;
+                env.env
+                    .state
+                    .sessions
+                    .resolve_manifest(
+                        session,
+                        json!({"node_id": "nod_first", "kernel_sha256": "aaa"}),
+                    )
+                    .await
+                    .expect("resolves manifest first");
+                env.env
+                    .state
+                    .sessions
+                    .resolve_manifest(
+                        session,
+                        json!({"node_id": "nod_second", "kernel_sha256": "bbb"}),
+                    )
+                    .await
+                    .expect("resolves manifest second");
+                (
+                    db,
+                    expected(
+                        AuditActor::System,
+                        session.to_string(),
+                        vec!["keys"],
+                        None,
                         Some(org),
                     ),
                 )
@@ -3848,6 +3950,135 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn goal_agent_session_gets_requested_manifest_with_goal_fields() {
+        let Some(env) = AuditEnv::start().await else {
+            return;
+        };
+        let (status, goal) = send_json(
+            &env.env.state,
+            "POST",
+            "/v1/projects/web/goals",
+            Some(&env.env.owner_key),
+            Some(&json!({"name": "Manifest goal", "visibility": "private"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "response was {goal}");
+        let goal_id = goal["id"].as_str().expect("goal id").to_owned();
+        let (status, agent) = send_json(
+            &env.env.state,
+            "POST",
+            &format!("/v1/goals/{goal_id}/agents"),
+            Some(&env.env.owner_key),
+            Some(&json!({"model": "test/model"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "response was {agent}");
+        let session_id = agent["id"].as_str().expect("session id");
+        let (status, manifest) = send_json(
+            &env.env.state,
+            "GET",
+            &format!("/v1/sessions/{session_id}/manifest"),
+            Some(&env.env.owner_key),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "response was {manifest}");
+        assert_eq!(manifest["requested"]["goal_id"], goal_id);
+        assert_eq!(manifest["requested"]["goal_role"], "agent");
+        assert_eq!(manifest["requested"]["model"], "test/model");
+        assert!(manifest["resolved"].is_null());
+    }
+
+    #[tokio::test]
+    async fn audit_verify_and_head_report_chain_state() {
+        let Some(env) = AuditEnv::start().await else {
+            return;
+        };
+        env.create_provider_http("verify-provider", "openai", None, "sk-verify")
+            .await;
+        let (status, verify) = send_json(
+            &env.env.state,
+            "GET",
+            "/v1/audit/verify",
+            Some(&env.env.owner_key),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "response was {verify}");
+        assert!(verify["events"].as_i64().is_some_and(|value| value > 0));
+        assert_eq!(verify["sealed"], 0);
+        assert_eq!(verify["unsealed"], verify["events"]);
+        assert!(verify["first_break"].is_null());
+        let (status, head) = send_json(
+            &env.env.state,
+            "GET",
+            "/v1/audit/head",
+            Some(&env.env.owner_key),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(head["chain_seq"].is_null());
+        assert!(head["hash"].is_null());
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        let mut sealed_total = 0;
+        loop {
+            sealed_total += env
+                .env
+                .state
+                .audit
+                .seal_pending()
+                .await
+                .expect("seals pending events");
+            let unsealed: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM audit_events WHERE org_id = $1 AND chain_seq IS NULL",
+            )
+            .bind(env.env.org.as_uuid())
+            .fetch_one(env.env.db.pool())
+            .await
+            .expect("counts unsealed events");
+            if unsealed == 0 {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(sealed_total > 0);
+        let (status, verify) = send_json(
+            &env.env.state,
+            "GET",
+            "/v1/audit/verify",
+            Some(&env.env.owner_key),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "response was {verify}");
+        assert!(verify["first_break"].is_null());
+        assert_eq!(verify["unsealed"], 0);
+        assert_eq!(verify["sealed"], verify["events"]);
+        let (status, head) = send_json(
+            &env.env.state,
+            "GET",
+            "/v1/audit/head",
+            Some(&env.env.owner_key),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(head["chain_seq"], verify["sealed"]);
+        assert!(head["hash"].as_str().is_some_and(|value| value.len() == 64));
+        let (status, _) = send_json(
+            &env.env.state,
+            "GET",
+            "/v1/audit/verify",
+            Some(&env.env.member_key),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
     async fn audit_detail_never_contains_secrets_and_exec_argv_is_truncated() {
         let Some(env) = AuditEnv::start().await else {
             return;
@@ -4191,6 +4422,7 @@ mod tests {
         let third = env
             .create_provider_http("filter-c", "openai", None, "sk-c")
             .await;
+        disable_audit_trigger(&env.env.db).await;
         let base = time::OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(1_700_000_000);
         let ids: Vec<i64> = sqlx::query_scalar(
             "SELECT id FROM audit_events WHERE action = 'provider.created' ORDER BY id ASC",
@@ -4961,6 +5193,13 @@ mod activity_tests {
 
     use crate::http::test_support::{RouteEnv, request, send_json, test_env};
 
+    async fn disable_audit_trigger(db: &sf_db::Db) {
+        sqlx::query("ALTER TABLE audit_events DISABLE TRIGGER audit_events_append_only")
+            .execute(db.pool())
+            .await
+            .expect("disables audit append-only trigger in the test schema");
+    }
+
     async fn create_user_with_role(
         env: &RouteEnv,
         email: &str,
@@ -5556,6 +5795,7 @@ mod activity_tests {
     #[tokio::test]
     async fn activity_paginates_newest_first_with_cursors() {
         let Some(env) = test_env().await else { return };
+        disable_audit_trigger(&env.db).await;
         sqlx::query("DELETE FROM audit_events")
             .execute(env.db.pool())
             .await
@@ -5647,6 +5887,7 @@ mod activity_tests {
         let Some(env) = test_env().await else { return };
         let (admin_id, admin_key) =
             create_user_with_role(&env, "admin@example.com", "Admin", BuiltinRole::Admin).await;
+        disable_audit_trigger(&env.db).await;
         sqlx::query("DELETE FROM audit_events")
             .execute(env.db.pool())
             .await

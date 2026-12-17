@@ -106,6 +106,7 @@ struct ComputerEntry {
     spec: ComputerSpec,
     process: Option<VmProcess>,
     listeners: Vec<VsockListener>,
+    resolved_digest: Option<String>,
 }
 
 struct VsockListener {
@@ -270,6 +271,33 @@ impl FirecrackerBackend {
             .lock()
             .expect("recovered mutex poisoned");
         std::mem::take(&mut *recovered)
+    }
+
+    /// Path to the guest kernel image the backend boots.
+    #[must_use]
+    pub fn kernel_path(&self) -> &Path {
+        &self.inner.config.kernel_path
+    }
+
+    /// Path to the base root filesystem image.
+    #[must_use]
+    pub fn rootfs_path(&self) -> &Path {
+        &self.inner.config.rootfs_path
+    }
+
+    /// Path to the read-only agent image, when one is configured.
+    #[must_use]
+    pub fn agent_image_path(&self) -> Option<&Path> {
+        self.inner.config.agent_image_path.as_deref()
+    }
+
+    /// Resolved digest of the OCI image a computer booted from, when known.
+    #[must_use]
+    pub fn resolved_boot_digest(&self, id: ComputerId) -> Option<String> {
+        self.lock()
+            .computers
+            .get(&id)
+            .and_then(|entry| entry.resolved_digest.clone())
     }
 
     /// Kills every running VM process and waits for each one to exit.
@@ -621,10 +649,11 @@ impl ComputeBackend for FirecrackerBackend {
                     spec: spec.clone(),
                     process: None,
                     listeners: Vec::new(),
+                    resolved_digest: None,
                 },
             );
         }
-        let result: BackendResult<()> = async {
+        let result: BackendResult<Option<String>> = async {
             tokio::fs::create_dir_all(&dir).await.map_err(|error| {
                 other(format!(
                     "failed to create computer directory {}: {error}",
@@ -700,14 +729,15 @@ impl ComputeBackend for FirecrackerBackend {
             if let Some(digest) = &image_digest {
                 tracing::info!(computer_id = %id, digest = %digest, "created computer from oci image");
             }
-            Ok(())
+            Ok(image_digest)
         }
         .await;
         match result {
-            Ok(()) => {
+            Ok(resolved_digest) => {
                 let mut state = self.lock();
                 if let Some(entry) = state.computers.get_mut(&id) {
                     entry.state = ComputerState::Stopped;
+                    entry.resolved_digest = resolved_digest;
                 }
                 Ok(())
             }

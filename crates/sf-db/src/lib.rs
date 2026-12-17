@@ -49,8 +49,9 @@ pub mod usage_ledger;
 
 pub use api_keys::ApiKeys;
 pub use audit::{
-    ActivityEntity, AuditAction, AuditActor, AuditContext, AuditCredential, AuditCursor,
-    AuditEventRow, AuditFilter, AuditLog, AuditPage, UnknownAuditAction,
+    ActivityEntity, AuditAction, AuditActor, AuditChainBreak, AuditContext, AuditCredential,
+    AuditCursor, AuditEventRow, AuditFilter, AuditHead, AuditLog, AuditPage, AuditVerify,
+    UnknownAuditAction, canonical_json, sha256_bytes, sha256_hex,
 };
 pub use blob_store::{FsBlobStore, S3BlobStore, S3BlobStoreConfig, S3BlobStoreError};
 pub use computers::{ComputerRow, Computers, NewComputer};
@@ -97,7 +98,7 @@ pub use secrets::{
     resolve_secret_materials, validate_secret, validate_secret_hosts, validate_secret_injection,
     validate_secret_name, validate_secret_value,
 };
-pub use sessions::{NewSession, SessionExtras, Sessions};
+pub use sessions::{NewSession, SessionExtras, SessionManifest, Sessions};
 pub use tenancy::{Bootstrap, Org, Project, SetPasswordError, Tenancy, User};
 pub use testing::{insert_test_node, insert_test_pool, insert_test_session, test_db};
 pub use usage_ledger::PgUsageLedger;

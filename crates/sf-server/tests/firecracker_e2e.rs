@@ -3,7 +3,7 @@
 use std::{
     collections::BTreeMap,
     future::Future,
-    path::PathBuf,
+    path::{Path, PathBuf},
     pin::Pin,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
@@ -31,18 +31,20 @@ use sf_core::{
         Resources, Retention, StopMode,
     },
     ids::{ComputerId, GoalId, NodeId, PoolId, ProjectId, SessionId, UserId},
+    policy::Policy,
     session::NewSessionEvent,
 };
 use sf_db::{
     AuditActor, AuditContext, Computers, Db, GoalStore, GoalVisibility, NewComputer, NewGoal,
-    Placement, Tenancy,
+    NewSession, Placement, Sessions, Tenancy, test_db,
 };
 use sf_firecracker::{FirecrackerBackend, FirecrackerConfig, ImageTools};
 use sf_node::{
     ca::CertificateAuthority,
     egress::{EgressTarget, run_egress_with_goal_files},
+    environment::NodeEnvironmentSource,
     goal_files::{ChunkCache, DEFAULT_GOAL_CACHE_BYTES, GoalFileRelay, GoalFileRelayConfig},
-    link::{LinkConfig, LinkError, run_with_ca},
+    link::{LinkConfig, LinkError, run_with_environment},
 };
 use sf_proto::{
     PROTOCOL_VERSION,
@@ -417,8 +419,17 @@ impl RestartableNode {
         let task_shutdown = shutdown.clone();
         let backend: Arc<dyn ComputeBackend> = self.backend.clone();
         let ca_pem = Some(self.ca_pem.clone());
+        let digest_backend = Arc::clone(&self.backend);
+        let environment = NodeEnvironmentSource::new(
+            Some(self.backend.kernel_path().to_path_buf()),
+            Some(self.backend.rootfs_path().to_path_buf()),
+            self.backend.agent_image_path().map(Path::to_path_buf),
+        )
+        .with_boot_digest_resolver(move |computer_id| {
+            digest_backend.resolved_boot_digest(computer_id)
+        });
         let task = tokio::spawn(async move {
-            run_with_ca(config, backend, task_shutdown, ca_pem)
+            run_with_environment(config, backend, task_shutdown, ca_pem, environment)
                 .await
                 .map(|_| ())
         });
@@ -505,11 +516,17 @@ fn spawn_node_with_token(
     let shutdown = CancellationToken::new();
     let task_shutdown = shutdown.clone();
     let egress_shutdown = shutdown.clone();
+    let digest_backend = Arc::clone(&backend);
+    let environment = NodeEnvironmentSource::new(
+        Some(backend.kernel_path().to_path_buf()),
+        Some(backend.rootfs_path().to_path_buf()),
+        backend.agent_image_path().map(Path::to_path_buf),
+    )
+    .with_boot_digest_resolver(move |computer_id| digest_backend.resolved_boot_digest(computer_id));
     let backend: Arc<dyn ComputeBackend> = backend;
-    let task =
-        tokio::spawn(
-            async move { run_with_ca(config, backend, task_shutdown, Some(ca_pem)).await },
-        );
+    let task = tokio::spawn(async move {
+        run_with_environment(config, backend, task_shutdown, Some(ca_pem), environment).await
+    });
     let egress = tokio::spawn(run_egress_with_goal_files(
         dials,
         egress_target,
@@ -2046,7 +2063,16 @@ async fn development_image_starts_a_session_with_agent_from_agent_image() {
     if harness.config.agent_image_path.is_none() {
         return;
     }
+    let Some(db) = test_db().await else {
+        return;
+    };
     let FcHarness { state, config } = harness;
+    let kernel_path = config.kernel_path.clone();
+    let rootfs_path = config.rootfs_path.clone();
+    let agent_image_path = config
+        .agent_image_path
+        .clone()
+        .expect("agent image configured");
     tokio::time::timeout(Duration::from_secs(120), async move {
         let identity_path = state.path.join("identity.json");
         let backend =
@@ -2066,7 +2092,35 @@ async fn development_image_starts_a_session_with_agent_from_agent_image() {
         };
         raw_create_running_with_spec(&mut control, 1, computer_id, session_spec).await;
 
-        let session_id = SessionId::new();
+        let tenancy = Tenancy::new(db.clone());
+        let org = tenancy
+            .create_org("fc-manifest", "FC Manifest")
+            .await
+            .expect("creates org");
+        let user = tenancy
+            .create_user("fc-manifest@example.test", "FC", false)
+            .await
+            .expect("creates user");
+        let project = tenancy
+            .create_project(org.id, "web", "Web")
+            .await
+            .expect("creates project");
+        let sessions = Sessions::new(db.clone());
+        let session = sessions
+            .create(NewSession {
+                org_id: org.id,
+                project_id: project.id,
+                created_by: Principal::User(user.id),
+                requested_by: None,
+                instructions: "always verify changes before finishing.".to_owned(),
+                agent: "opencode".to_owned(),
+                model: "test/model".to_owned(),
+                policy: Policy::default(),
+                title: "Firecracker manifest".to_owned(),
+            })
+            .await
+            .expect("creates session");
+        let session_id = session.id;
         control.send(ControlMessage::Command {
             command_id: 2,
             command: Command::StartSession {
@@ -2082,11 +2136,12 @@ async fn development_image_starts_a_session_with_agent_from_agent_image() {
                 goal_tools: false,
             },
         });
-        loop {
+        let environment = loop {
             match control.next_message().await {
                 NodeMessage::SessionEvents {
                     session_id: id,
                     events,
+                    environment,
                     ..
                 } if id == session_id => {
                     if events.iter().any(|event| {
@@ -2095,7 +2150,7 @@ async fn development_image_starts_a_session_with_agent_from_agent_image() {
                             sf_core::session::EventBody::SessionStarted { .. }
                         )
                     }) {
-                        break;
+                        break environment.expect("node reports session environment");
                     }
                 }
                 NodeMessage::CommandResult {
@@ -2106,7 +2161,68 @@ async fn development_image_starts_a_session_with_agent_from_agent_image() {
                 }
                 _ => {}
             }
-        }
+        };
+        let expected_kernel = file_sha256(&kernel_path);
+        let expected_rootfs = file_sha256(&rootfs_path);
+        let expected_agent_image = file_sha256(&agent_image_path);
+        assert_eq!(
+            environment.kernel_sha256.as_deref(),
+            Some(expected_kernel.as_str())
+        );
+        assert_eq!(
+            environment.rootfs_sha256.as_deref(),
+            Some(expected_rootfs.as_str())
+        );
+        assert_eq!(
+            environment.agent_image_sha256.as_deref(),
+            Some(expected_agent_image.as_str())
+        );
+        assert!(
+            environment
+                .guest_agent_version
+                .as_deref()
+                .is_some_and(|version| !version.is_empty())
+        );
+        let resolved = serde_json::json!({
+            "node_id": environment.node_id.map(|id| id.to_string()),
+            "node_agent_version": environment.node_agent_version,
+            "kernel_sha256": environment.kernel_sha256,
+            "rootfs_sha256": environment.rootfs_sha256,
+            "agent_image_sha256": environment.agent_image_sha256,
+            "boot_digest": environment.boot_digest,
+            "guest_agent_version": environment.guest_agent_version,
+            "acp_agent_name": environment.acp_agent_name,
+            "acp_agent_version": environment.acp_agent_version,
+        });
+        sessions
+            .resolve_manifest(session_id, resolved)
+            .await
+            .expect("resolves manifest");
+        let manifest = sessions
+            .manifest(session_id)
+            .await
+            .expect("reads manifest")
+            .expect("manifest exists");
+        let resolved = manifest.resolved.expect("manifest resolved");
+        assert_eq!(resolved["kernel_sha256"], expected_kernel);
+        assert_eq!(resolved["rootfs_sha256"], expected_rootfs);
+        assert_eq!(resolved["agent_image_sha256"], expected_agent_image);
+        assert!(
+            resolved["kernel_sha256"]
+                .as_str()
+                .is_some_and(|value| !value.is_empty())
+        );
+        assert!(
+            resolved["rootfs_sha256"]
+                .as_str()
+                .is_some_and(|value| !value.is_empty())
+        );
+        assert!(
+            resolved["agent_image_sha256"]
+                .as_str()
+                .is_some_and(|value| !value.is_empty())
+        );
+        assert!(manifest.sha256.is_some());
 
         raw_destroy(&mut control, 3, computer_id).await;
         node.stop().await.expect("node stops");
@@ -2114,6 +2230,11 @@ async fn development_image_starts_a_session_with_agent_from_agent_image() {
     })
     .await
     .expect("test timed out");
+}
+
+fn file_sha256(path: &Path) -> String {
+    let bytes = std::fs::read(path).expect("reads file for sha256");
+    hex::encode(Sha256::digest(&bytes))
 }
 
 #[tokio::test]

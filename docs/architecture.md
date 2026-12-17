@@ -88,6 +88,10 @@ Ephemeral and persistent computers differ only in `Retention`. A node advertises
 
 The control plane owns the transcript. Every event gets a gapless per-session `seq` when it is stored (`EventStore::append`). Clients read with `after_seq` and can reconnect without loss.
 
+Every session also has an immutable manifest in `session_manifests`. Its requested half is written in the same transaction that creates the session and records the control-plane version and git revision, model, agent, frozen policy, SHA-256 of the standing instructions (never their text), computer spec, who it runs as and who asked, and any goal, role and task. Its resolved half is written once when the session's agent first starts from what the node and guest report: node id and agent version, kernel, root filesystem and agent image SHA-256 digests, resolved OCI digest, guest agent version, and the ACP agent name and version from `initialize`. When the resolved half is written, `sha256` is set to the SHA-256 of the compact canonical JSON (object keys sorted recursively) of `{"requested": ..., "resolved": ...}`. A later start that reports different values never rewrites the manifest; it records `session.environment_changed` with the differing keys. The manifest is available at `GET /v1/sessions/{id}/manifest` with the same authorisation as the session, and `sf sessions manifest <id>` prints it.
+
+The audit log is append-only at the database level and hash-chained per organisation; the sealer, canonical encoding, verification endpoint `GET /v1/audit/verify`, head anchor `GET /v1/audit/head` and `sf audit verify` are described in [audit.md](audit.md).
+
 A minion session's standing instructions travel with `StartSession` and are given to that session's agent only through a per-session file named in its OpenCode process configuration, removed when the session ends.
 
 ```text

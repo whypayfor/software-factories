@@ -22,6 +22,8 @@ pub(super) fn router(state: AppState) -> Router {
         .route("/v1/whoami", get(whoami))
         .route("/v1/audit", get(audit::list))
         .route("/v1/audit/export", get(audit::export))
+        .route("/v1/audit/verify", get(audit::verify))
+        .route("/v1/audit/head", get(audit::head))
         .route("/v1/activity", get(audit::activity))
         .route("/v1/setup", get(setup::get))
         .route("/v1/models", get(models::list))
@@ -186,6 +188,7 @@ pub(super) fn router(state: AppState) -> Router {
             get(sessions::list).post(sessions::create),
         )
         .route("/v1/sessions/{id}", get(sessions::get))
+        .route("/v1/sessions/{id}/manifest", get(sessions::manifest))
         .route("/v1/sessions/{id}/inbox/dismiss", post(inbox::dismiss))
         .route("/v1/sessions/{id}/events", get(sessions::events))
         .route(

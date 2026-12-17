@@ -6,6 +6,7 @@ pub mod orchestrator;
 pub mod placement;
 pub mod reaper;
 pub mod scheduler;
+pub mod sealer;
 pub mod secrets;
 
 pub use goal_file_gc::GoalFileGc;
@@ -13,6 +14,7 @@ pub use orchestrator::{
     NewSessionRequest, OrchestratorConfig, OrchestratorError, SessionOrchestrator,
 };
 pub use reaper::Reaper;
+pub use sealer::AuditSealer;
 pub use secrets::SecretDeliverer;
 
 #[cfg(test)]

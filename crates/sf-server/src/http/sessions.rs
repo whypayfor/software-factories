@@ -70,6 +70,18 @@ impl SessionResponse {
     }
 }
 
+#[derive(Serialize)]
+pub(super) struct SessionManifestResponse {
+    session_id: SessionId,
+    requested: serde_json::Value,
+    #[serde(with = "time::serde::rfc3339")]
+    requested_at: OffsetDateTime,
+    resolved: Option<serde_json::Value>,
+    #[serde(with = "time::serde::rfc3339::option")]
+    resolved_at: Option<OffsetDateTime>,
+    sha256: Option<String>,
+}
+
 #[derive(Deserialize, Default)]
 pub(super) struct EventsQuery {
     after_seq: Option<u64>,
@@ -231,6 +243,28 @@ pub(super) async fn get(
 ) -> Result<Json<SessionResponse>, ApiError> {
     let (session, extras) = load_session(&state, &auth, &raw_id).await?;
     Ok(Json(SessionResponse::from_parts(session, extras)))
+}
+
+/// Returns the immutable manifest stored for a session.
+pub(super) async fn manifest(
+    State(state): State<AppState>,
+    auth: Auth,
+    Path(raw_id): Path<String>,
+) -> Result<Json<SessionManifestResponse>, ApiError> {
+    let (session, _extras) = load_session(&state, &auth, &raw_id).await?;
+    let manifest = state
+        .sessions
+        .manifest(session.id)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    Ok(Json(SessionManifestResponse {
+        session_id: manifest.session_id,
+        requested: manifest.requested,
+        requested_at: manifest.requested_at,
+        resolved: manifest.resolved,
+        resolved_at: manifest.resolved_at,
+        sha256: manifest.sha256.map(hex::encode),
+    }))
 }
 
 /// Returns stored events for a session after `after_seq`.
@@ -1718,6 +1752,61 @@ mod tests {
             &format!("/v1/sessions/{}/approvals/{approval}", session.id),
             Some(&env.owner_key),
             Some(&json!({"allowed": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn manifest_route_returns_both_halves_with_session_authorization() {
+        let Some(env) = test_env().await else { return };
+        let session = env
+            .create_session(env.org, env.project, env.owner_user, "Manifest")
+            .await;
+        env.state
+            .sessions
+            .resolve_manifest(
+                session.id,
+                json!({
+                    "node_id": "nod_manifest",
+                    "kernel_sha256": "abc",
+                }),
+            )
+            .await
+            .expect("resolves manifest");
+        let (status, body) = send_json(
+            &env.state,
+            "GET",
+            &format!("/v1/sessions/{}/manifest", session.id),
+            Some(&env.owner_key),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "body was {body}");
+        assert_eq!(body["session_id"], session.id.to_string());
+        assert_eq!(body["requested"]["model"], "anthropic/claude");
+        assert_eq!(body["resolved"]["node_id"], "nod_manifest");
+        assert!(body["resolved_at"].is_string());
+        assert!(
+            body["sha256"]
+                .as_str()
+                .is_some_and(|value| value.len() == 64)
+        );
+        let (status, _) = send_json(
+            &env.state,
+            "GET",
+            &format!("/v1/sessions/{}/manifest", session.id),
+            Some(&env.other_org_key),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _) = send_json(
+            &env.state,
+            "GET",
+            &format!("/v1/sessions/{}/manifest", session.id),
+            Some(&env.member_key),
+            None,
         )
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);

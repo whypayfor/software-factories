@@ -1,16 +1,81 @@
 //! Append-only audit log for security-relevant actions.
 
+use std::collections::HashMap;
+
 use serde_json::{Value, json};
 use sf_core::{
     authz::Principal,
     ids::{ApiKeyId, ComputerId, OrgId, ServiceAccountId, SessionId, UserId},
     store::{StoreError, StoreResult},
 };
+use sha2::{Digest, Sha256};
 use sqlx::{Postgres, QueryBuilder, Row, Transaction, postgres::PgRow};
-use time::OffsetDateTime;
+use time::{OffsetDateTime, UtcOffset};
 use uuid::Uuid;
 
 use crate::{goals::GoalId, minions::MinionId, pool::Db};
+
+const CHAIN_ENCODING_VERSION: u32 = 1;
+const CHAIN_BATCH_SIZE: i64 = 500;
+const SEALER_LOCK_KEY: i64 = 0x5346_4155_4449_5401;
+const GENESIS_PREV_HASH: [u8; 32] = [0_u8; 32];
+const EVENT_COLUMNS: &str = "id, org_id, ts, actor_kind, actor_user_id, actor_service_account_id, actor_session_id, actor_display, on_behalf_of_kind, on_behalf_of_id, credential_kind, credential_id, action, target, detail, client_ip, user_agent, session_id, computer_id, chain_seq, prev_hash, hash";
+
+/// Canonical JSON: no insignificant whitespace and object keys sorted
+/// recursively in byte order.
+#[must_use]
+pub fn canonical_json(value: &Value) -> String {
+    match value {
+        Value::Null => "null".to_owned(),
+        Value::Bool(boolean) => boolean.to_string(),
+        Value::Number(number) => number.to_string(),
+        Value::String(text) => {
+            serde_json::to_string(text).expect("serializing a JSON string cannot fail")
+        }
+        Value::Array(items) => {
+            let mut out = String::from("[");
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                out.push_str(&canonical_json(item));
+            }
+            out.push(']');
+            out
+        }
+        Value::Object(object) => {
+            let mut keys: Vec<&String> = object.keys().collect();
+            keys.sort_unstable();
+            let mut out = String::from("{");
+            for (index, key) in keys.into_iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                out.push_str(
+                    &serde_json::to_string(key).expect("serializing a JSON key cannot fail"),
+                );
+                out.push(':');
+                out.push_str(&canonical_json(
+                    object.get(key).expect("key came from the object"),
+                ));
+            }
+            out.push('}');
+            out
+        }
+    }
+}
+
+/// Lowercase hexadecimal SHA-256 of `bytes`.
+#[must_use]
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+/// Raw SHA-256 of `bytes`.
+#[must_use]
+pub fn sha256_bytes(bytes: &[u8]) -> Vec<u8> {
+    Sha256::digest(bytes).to_vec()
+}
 
 /// Every audited action, named `area.verb`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -55,6 +120,8 @@ pub enum AuditAction {
     SessionCancelled,
     /// A session ended.
     SessionEnded,
+    /// A session's resolved environment differed from its manifest on a later start.
+    SessionEnvironmentChanged,
     /// An approval was decided.
     ApprovalDecided,
     /// An agent run started.
@@ -212,6 +279,7 @@ impl AuditAction {
         Self::SessionCreated,
         Self::SessionCancelled,
         Self::SessionEnded,
+        Self::SessionEnvironmentChanged,
         Self::ApprovalDecided,
         Self::AgentRunStarted,
         Self::AgentRunEnded,
@@ -304,6 +372,7 @@ impl AuditAction {
             Self::SessionCreated => "session.created",
             Self::SessionCancelled => "session.cancelled",
             Self::SessionEnded => "session.ended",
+            Self::SessionEnvironmentChanged => "session.environment_changed",
             Self::ApprovalDecided => "approval.decided",
             Self::AgentRunStarted => "agent.run_started",
             Self::AgentRunEnded => "agent.run_ended",
@@ -577,6 +646,43 @@ pub struct AuditEventRow {
     pub session_id: Option<SessionId>,
     /// Related computer.
     pub computer_id: Option<ComputerId>,
+    /// Position in the organisation's hash chain, once sealed.
+    pub chain_seq: Option<i64>,
+    /// Hash of the preceding event in the chain, once sealed.
+    pub prev_hash: Option<Vec<u8>>,
+    /// Hash of this event, once sealed.
+    pub hash: Option<Vec<u8>>,
+}
+
+/// The latest sealed event in an organisation's chain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditHead {
+    /// Latest chain position, or `None` when nothing is sealed.
+    pub chain_seq: Option<i64>,
+    /// Latest hash in lowercase hex, or `None` when nothing is sealed.
+    pub hash: Option<String>,
+}
+
+/// The first event that breaks an organisation's chain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AuditChainBreak {
+    /// Event id.
+    pub id: i64,
+    /// Chain position stored on the event.
+    pub chain_seq: i64,
+}
+
+/// Result of walking an organisation's audit hash chain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditVerify {
+    /// Events in the organisation's audit log.
+    pub events: i64,
+    /// Events that have been sealed into the chain.
+    pub sealed: i64,
+    /// Events not yet sealed.
+    pub unsealed: i64,
+    /// First broken event, when the chain does not verify.
+    pub first_break: Option<AuditChainBreak>,
 }
 
 /// One page of audit events.
@@ -759,14 +865,9 @@ impl AuditLog {
         filter: &AuditFilter,
         limit: u32,
     ) -> StoreResult<AuditPage> {
-        let mut query = QueryBuilder::<Postgres>::new(
-            "SELECT id, org_id, ts, actor_kind, actor_user_id, actor_service_account_id,
-                    actor_session_id, actor_display, on_behalf_of_kind, on_behalf_of_id,
-                    credential_kind, credential_id, action, target, detail,
-                    client_ip, user_agent, session_id, computer_id
-             FROM audit_events
-             WHERE org_id = ",
-        );
+        let mut query = QueryBuilder::<Postgres>::new(format!(
+            "SELECT {EVENT_COLUMNS} FROM audit_events WHERE org_id = "
+        ));
         query.push_bind(org.as_uuid());
         if !filter.include_agents {
             query.push(" AND actor_kind <> 'agent'");
@@ -875,14 +976,9 @@ impl AuditLog {
         cursor: Option<AuditCursor>,
         limit: u32,
     ) -> StoreResult<AuditPage> {
-        let mut query = QueryBuilder::<Postgres>::new(
-            "SELECT id, org_id, ts, actor_kind, actor_user_id, actor_service_account_id,
-                    actor_session_id, actor_display, on_behalf_of_kind, on_behalf_of_id,
-                    credential_kind, credential_id, action, target, detail,
-                    client_ip, user_agent, session_id, computer_id
-             FROM audit_events
-             WHERE org_id = ",
-        );
+        let mut query = QueryBuilder::<Postgres>::new(format!(
+            "SELECT {EVENT_COLUMNS} FROM audit_events WHERE org_id = "
+        ));
         query.push_bind(org.as_uuid());
         if !include_agents {
             query.push(" AND actor_kind <> 'agent'");
@@ -979,6 +1075,276 @@ impl AuditLog {
         .map_err(store_err)?;
         Ok(exists)
     }
+
+    /// Returns the latest sealed event in `org`'s chain.
+    pub async fn head(&self, org: OrgId) -> StoreResult<AuditHead> {
+        let row = sqlx::query(
+            "SELECT chain_seq, hash
+             FROM audit_events
+             WHERE org_id = $1 AND chain_seq IS NOT NULL
+             ORDER BY chain_seq DESC
+             LIMIT 1",
+        )
+        .bind(org.as_uuid())
+        .fetch_optional(self.db.pool())
+        .await
+        .map_err(store_err)?;
+        match row {
+            Some(row) => {
+                let chain_seq: i64 = row.try_get("chain_seq").map_err(store_err)?;
+                let hash: Vec<u8> = row.try_get("hash").map_err(store_err)?;
+                Ok(AuditHead {
+                    chain_seq: Some(chain_seq),
+                    hash: Some(hex::encode(hash)),
+                })
+            }
+            None => Ok(AuditHead {
+                chain_seq: None,
+                hash: None,
+            }),
+        }
+    }
+
+    /// Seals every pending event whose inserting transaction has finished.
+    ///
+    /// Returns how many events were sealed.
+    pub async fn seal_pending(&self) -> StoreResult<usize> {
+        let mut total = 0;
+        loop {
+            let sealed = self.seal_batch().await?;
+            total += sealed;
+            if sealed < usize::try_from(CHAIN_BATCH_SIZE).unwrap_or(usize::MAX) {
+                break;
+            }
+        }
+        Ok(total)
+    }
+
+    async fn seal_batch(&self) -> StoreResult<usize> {
+        let mut tx = self.db.pool().begin().await.map_err(store_err)?;
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(SEALER_LOCK_KEY)
+            .execute(&mut *tx)
+            .await
+            .map_err(store_err)?;
+        let mut query = QueryBuilder::<Postgres>::new("SELECT ");
+        query.push(EVENT_COLUMNS);
+        query.push(
+            " FROM audit_events
+              WHERE chain_seq IS NULL
+                AND xmin::text::xid8 < pg_snapshot_xmin(pg_current_snapshot())
+              ORDER BY id ASC
+              LIMIT ",
+        );
+        query.push_bind(CHAIN_BATCH_SIZE);
+        let rows = query.build().fetch_all(&mut *tx).await.map_err(store_err)?;
+        if rows.is_empty() {
+            tx.commit().await.map_err(store_err)?;
+            return Ok(0);
+        }
+        let mut events = Vec::with_capacity(rows.len());
+        for row in &rows {
+            events.push(event_from_row(row)?);
+        }
+        let mut heads: HashMap<Option<Uuid>, (i64, Vec<u8>)> = HashMap::new();
+        for event in &events {
+            let key = event.org_id.map(|id| id.as_uuid());
+            if let std::collections::hash_map::Entry::Vacant(entry) = heads.entry(key) {
+                let head = chain_head_tx(&mut tx, key).await?;
+                entry.insert(head);
+            }
+        }
+        for event in &events {
+            let key = event.org_id.map(|id| id.as_uuid());
+            let (last_seq, last_hash) = heads
+                .get(&key)
+                .cloned()
+                .unwrap_or_else(|| (0, GENESIS_PREV_HASH.to_vec()));
+            let chain_seq = last_seq + 1;
+            let prev_hash = if last_seq == 0 {
+                GENESIS_PREV_HASH.to_vec()
+            } else {
+                last_hash
+            };
+            let canonical = canonical_event_bytes(event)?;
+            let hash = chain_hash(&prev_hash, &canonical);
+            sqlx::query(
+                "UPDATE audit_events
+                 SET chain_seq = $2, prev_hash = $3, hash = $4
+                 WHERE id = $1 AND chain_seq IS NULL",
+            )
+            .bind(event.id)
+            .bind(chain_seq)
+            .bind(&prev_hash)
+            .bind(&hash)
+            .execute(&mut *tx)
+            .await
+            .map_err(store_err)?;
+            heads.insert(key, (chain_seq, hash.to_vec()));
+        }
+        tx.commit().await.map_err(store_err)?;
+        Ok(events.len())
+    }
+
+    /// Walks `org`'s sealed chain in pages and reports the first break.
+    pub async fn verify(&self, org: OrgId) -> StoreResult<AuditVerify> {
+        let (sealed, unsealed): (i64, i64) = sqlx::query_as(
+            "SELECT count(*) FILTER (WHERE chain_seq IS NOT NULL)::bigint,
+                    count(*) FILTER (WHERE chain_seq IS NULL)::bigint
+             FROM audit_events
+             WHERE org_id = $1",
+        )
+        .bind(org.as_uuid())
+        .fetch_one(self.db.pool())
+        .await
+        .map_err(store_err)?;
+        let mut first_break = None;
+        let mut cursor = 0_i64;
+        let mut expected_seq = 1_i64;
+        let mut expected_prev = GENESIS_PREV_HASH.to_vec();
+        'pages: loop {
+            let mut query = QueryBuilder::<Postgres>::new("SELECT ");
+            query.push(EVENT_COLUMNS);
+            query.push(
+                " FROM audit_events
+                  WHERE org_id = ",
+            );
+            query.push_bind(org.as_uuid());
+            query.push(" AND chain_seq IS NOT NULL AND chain_seq > ");
+            query.push_bind(cursor);
+            query.push(" ORDER BY chain_seq ASC, id ASC LIMIT ");
+            query.push_bind(CHAIN_BATCH_SIZE);
+            let rows = query
+                .build()
+                .fetch_all(self.db.pool())
+                .await
+                .map_err(store_err)?;
+            if rows.is_empty() {
+                break;
+            }
+            let page_len = rows.len();
+            for row in &rows {
+                let event = event_from_row(row)?;
+                let chain_seq = event.chain_seq.unwrap_or(0);
+                cursor = chain_seq;
+                let stored_prev = event.prev_hash.clone().unwrap_or_default();
+                let stored_hash = event.hash.clone().unwrap_or_default();
+                let canonical = canonical_event_bytes(&event)?;
+                let computed = chain_hash(&expected_prev, &canonical);
+                if chain_seq != expected_seq
+                    || stored_prev != expected_prev
+                    || stored_hash != computed
+                {
+                    first_break = Some(AuditChainBreak {
+                        id: event.id,
+                        chain_seq,
+                    });
+                    break 'pages;
+                }
+                expected_prev = computed;
+                expected_seq += 1;
+            }
+            if page_len < usize::try_from(CHAIN_BATCH_SIZE).unwrap_or(usize::MAX) {
+                break;
+            }
+        }
+        Ok(AuditVerify {
+            events: sealed + unsealed,
+            sealed,
+            unsealed,
+            first_break,
+        })
+    }
+}
+
+async fn chain_head_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    org: Option<Uuid>,
+) -> StoreResult<(i64, Vec<u8>)> {
+    let row = sqlx::query(
+        "SELECT chain_seq, hash
+         FROM audit_events
+         WHERE org_id IS NOT DISTINCT FROM $1 AND chain_seq IS NOT NULL
+         ORDER BY chain_seq DESC
+         LIMIT 1",
+    )
+    .bind(org)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(store_err)?;
+    match row {
+        Some(row) => Ok((
+            row.try_get("chain_seq").map_err(store_err)?,
+            row.try_get("hash").map_err(store_err)?,
+        )),
+        None => Ok((0, GENESIS_PREV_HASH.to_vec())),
+    }
+}
+
+fn chain_hash(prev_hash: &[u8], canonical: &[u8]) -> Vec<u8> {
+    let mut hasher = Sha256::new();
+    hasher.update(prev_hash);
+    hasher.update(canonical);
+    hasher.finalize().to_vec()
+}
+
+fn canonical_timestamp(ts: OffsetDateTime) -> String {
+    let ts = ts.to_offset(UtcOffset::UTC);
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:06}Z",
+        ts.year(),
+        u8::from(ts.month()),
+        ts.day(),
+        ts.hour(),
+        ts.minute(),
+        ts.second(),
+        ts.microsecond()
+    )
+}
+
+fn canonical_credential(credential: Option<AuditCredential>) -> Value {
+    match credential {
+        Some(AuditCredential::ApiKey { id }) => json!({
+            "kind": "api_key",
+            "id": id.to_string(),
+        }),
+        Some(AuditCredential::LoginToken) => json!({
+            "kind": "login_token",
+            "id": null,
+        }),
+        Some(AuditCredential::Cli) => json!({
+            "kind": "cli",
+            "id": null,
+        }),
+        None => Value::Null,
+    }
+}
+
+fn canonical_event_value(event: &AuditEventRow) -> Value {
+    json!({
+        "v": CHAIN_ENCODING_VERSION,
+        "id": event.id,
+        "ts": canonical_timestamp(event.ts),
+        "org_id": event.org_id.map(|id| id.to_string()),
+        "actor": {
+            "kind": event.actor_kind,
+            "id": event.actor_id,
+            "display": event.actor_display,
+        },
+        "on_behalf_of": event.on_behalf_of,
+        "credential": canonical_credential(event.credential),
+        "action": event.action.as_str(),
+        "target": event.target,
+        "detail": event.detail,
+        "ip": event.ip,
+        "user_agent": event.user_agent,
+        "session_id": event.session_id.map(|id| id.to_string()),
+        "computer_id": event.computer_id.map(|id| id.to_string()),
+    })
+}
+
+fn canonical_event_bytes(event: &AuditEventRow) -> StoreResult<Vec<u8>> {
+    Ok(canonical_json(&canonical_event_value(event)).into_bytes())
 }
 
 fn page_from_rows(rows: Vec<PgRow>, limit: u32) -> StoreResult<AuditPage> {
@@ -1093,6 +1459,9 @@ fn event_from_row(row: &PgRow) -> StoreResult<AuditEventRow> {
             .try_get::<Option<Uuid>, _>("computer_id")
             .map_err(store_err)?
             .map(ComputerId::from_uuid),
+        chain_seq: row.try_get("chain_seq").map_err(store_err)?,
+        prev_hash: row.try_get("prev_hash").map_err(store_err)?,
+        hash: row.try_get("hash").map_err(store_err)?,
     })
 }
 
@@ -1118,4 +1487,416 @@ pub fn denied_detail(reason: &str) -> Value {
 #[must_use]
 pub fn failed_detail(reason: &str) -> Value {
     json!({"outcome": "failed", "reason": reason})
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use sf_core::ids::OrgId;
+    use sqlx::Row;
+
+    use super::*;
+    use crate::{pool::Db, testing::test_db};
+
+    async fn record_event(
+        log: &AuditLog,
+        db: &Db,
+        org: Option<OrgId>,
+        target: &str,
+        detail: Value,
+    ) -> i64 {
+        let mut tx = db.pool().begin().await.expect("begins tx");
+        let id = log
+            .record(
+                &mut tx,
+                org,
+                AuditActor::System,
+                AuditAction::ProviderUpdated,
+                target,
+                detail,
+                &AuditContext::default(),
+            )
+            .await
+            .expect("records event");
+        tx.commit().await.expect("commits");
+        id
+    }
+
+    async fn disable_trigger(db: &Db) {
+        sqlx::query("ALTER TABLE audit_events DISABLE TRIGGER audit_events_append_only")
+            .execute(db.pool())
+            .await
+            .expect("disables append-only trigger in the test schema");
+    }
+
+    async fn seal_all(db: &Db, log: &AuditLog) -> usize {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let mut total = 0;
+        loop {
+            total += log.seal_pending().await.expect("seals pending");
+            let unsealed: i64 =
+                sqlx::query_scalar("SELECT count(*) FROM audit_events WHERE chain_seq IS NULL")
+                    .fetch_one(db.pool())
+                    .await
+                    .expect("counts unsealed events");
+            if unsealed == 0 {
+                return total;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "sealing did not finish while {unsealed} events remained unsealed"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+
+    async fn chain_rows(db: &Db, org: OrgId) -> Vec<(i64, i64, Option<Vec<u8>>)> {
+        sqlx::query(
+            "SELECT id, chain_seq, hash
+             FROM audit_events
+             WHERE org_id = $1
+             ORDER BY id ASC",
+        )
+        .bind(org.as_uuid())
+        .fetch_all(db.pool())
+        .await
+        .expect("reads chain rows")
+        .iter()
+        .map(|row| {
+            (
+                row.try_get("id").expect("id"),
+                row.try_get("chain_seq").expect("chain_seq"),
+                row.try_get("hash").expect("hash"),
+            )
+        })
+        .collect()
+    }
+
+    #[test]
+    fn canonical_json_sorts_keys_and_compacts_whitespace() {
+        let value = json!({
+            "b": 1,
+            "a": {"d": [true, null, "x"], "c": 2},
+        });
+        assert_eq!(
+            canonical_json(&value),
+            r#"{"a":{"c":2,"d":[true,null,"x"]},"b":1}"#
+        );
+    }
+
+    #[tokio::test]
+    async fn trigger_refuses_delete_and_content_updates() {
+        let Some(db) = test_db().await else { return };
+        let log = AuditLog::new(db.clone());
+        let id = record_event(&log, &db, Some(OrgId::new()), "target", json!({"a": 1})).await;
+        let delete_error = sqlx::query("DELETE FROM audit_events WHERE id = $1")
+            .bind(id)
+            .execute(db.pool())
+            .await
+            .expect_err("delete must fail");
+        assert!(
+            delete_error.to_string().contains("append-only"),
+            "{delete_error}"
+        );
+        let update_error =
+            sqlx::query("UPDATE audit_events SET detail = '{\"a\": 2}' WHERE id = $1")
+                .bind(id)
+                .execute(db.pool())
+                .await
+                .expect_err("content update must fail");
+        assert!(
+            update_error.to_string().contains("append-only")
+                || update_error.to_string().contains("chain columns"),
+            "{update_error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn fifty_concurrent_writers_across_three_orgs_seal_one_chain_each() {
+        let Some(db) = test_db().await else { return };
+        let log = Arc::new(AuditLog::new(db.clone()));
+        let orgs = [OrgId::new(), OrgId::new(), OrgId::new()];
+        let mut tasks = Vec::new();
+        for index in 0..50_i64 {
+            let log = Arc::clone(&log);
+            let db = db.clone();
+            let org = orgs[(index as usize) % orgs.len()];
+            tasks.push(tokio::spawn(async move {
+                record_event(
+                    &log,
+                    &db,
+                    Some(org),
+                    &format!("target-{index}"),
+                    json!({"index": index}),
+                )
+                .await
+            }));
+        }
+        for task in tasks {
+            task.await.expect("writer task");
+        }
+        let sealed = seal_all(&db, &log).await;
+        assert_eq!(sealed, 50);
+        for org in orgs {
+            let result = log.verify(org).await.expect("verifies");
+            assert_eq!(result.events, result.sealed + result.unsealed);
+            assert_eq!(result.unsealed, 0);
+            assert_eq!(result.first_break, None);
+            let rows = chain_rows(&db, org).await;
+            assert!(!rows.is_empty());
+            for (index, (_id, seq, hash)) in rows.iter().enumerate() {
+                assert_eq!(*seq, i64::try_from(index).unwrap_or(0) + 1);
+                assert!(hash.is_some());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn open_transaction_row_holds_back_sealing_later_rows() {
+        let Some(db) = test_db().await else { return };
+        let log = AuditLog::new(db.clone());
+        let org = OrgId::new();
+        let mut tx = db.pool().begin().await.expect("begins open tx");
+        let open_id = log
+            .record(
+                &mut tx,
+                Some(org),
+                AuditActor::System,
+                AuditAction::ProviderUpdated,
+                "first",
+                json!({"which": "open"}),
+                &AuditContext::default(),
+            )
+            .await
+            .expect("records open row");
+        let later_id =
+            record_event(&log, &db, Some(org), "second", json!({"which": "later"})).await;
+        assert!(open_id < later_id);
+        let sealed_while_open = log.seal_pending().await.expect("seal attempt");
+        assert_eq!(sealed_while_open, 0);
+        let sealed_count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM audit_events WHERE org_id = $1 AND chain_seq IS NOT NULL",
+        )
+        .bind(org.as_uuid())
+        .fetch_one(db.pool())
+        .await
+        .expect("counts sealed");
+        assert_eq!(sealed_count, 0);
+        tx.commit().await.expect("commits open tx");
+        let sealed = seal_all(&db, &log).await;
+        assert_eq!(sealed, 2);
+        let rows = chain_rows(&db, org).await;
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].0, open_id);
+        assert_eq!(rows[0].1, 1);
+        assert_eq!(rows[1].0, later_id);
+        assert_eq!(rows[1].1, 2);
+        let verified = log.verify(org).await.expect("verifies");
+        assert_eq!(verified.first_break, None);
+        assert_eq!(verified.sealed, 2);
+    }
+
+    #[tokio::test]
+    async fn tampering_detail_delete_and_swap_are_reported_at_the_right_event() {
+        let Some(db) = test_db().await else { return };
+        let log = AuditLog::new(db.clone());
+
+        let detail_org = OrgId::new();
+        let mut detail_ids = Vec::new();
+        for index in 0..4 {
+            detail_ids.push(
+                record_event(
+                    &log,
+                    &db,
+                    Some(detail_org),
+                    &format!("detail-{index}"),
+                    json!({"index": index}),
+                )
+                .await,
+            );
+        }
+        seal_all(&db, &log).await;
+        disable_trigger(&db).await;
+        sqlx::query("UPDATE audit_events SET detail = '{\"index\": 99}' WHERE id = $1")
+            .bind(detail_ids[1])
+            .execute(db.pool())
+            .await
+            .expect("tampers detail");
+        let result = log.verify(detail_org).await.expect("verifies");
+        let point = result.first_break.expect("detail break");
+        assert_eq!(point.id, detail_ids[1]);
+        assert_eq!(point.chain_seq, 2);
+
+        let delete_org = OrgId::new();
+        let mut delete_ids = Vec::new();
+        for index in 0..4 {
+            delete_ids.push(
+                record_event(
+                    &log,
+                    &db,
+                    Some(delete_org),
+                    &format!("delete-{index}"),
+                    json!({"index": index}),
+                )
+                .await,
+            );
+        }
+        seal_all(&db, &log).await;
+        sqlx::query("DELETE FROM audit_events WHERE id = $1")
+            .bind(delete_ids[1])
+            .execute(db.pool())
+            .await
+            .expect("deletes middle event");
+        let result = log.verify(delete_org).await.expect("verifies");
+        let point = result.first_break.expect("delete break");
+        assert_eq!(point.id, delete_ids[2]);
+        assert_eq!(point.chain_seq, 3);
+
+        let swap_org = OrgId::new();
+        let mut swap_ids = Vec::new();
+        for index in 0..4 {
+            swap_ids.push(
+                record_event(
+                    &log,
+                    &db,
+                    Some(swap_org),
+                    &format!("swap-{index}"),
+                    json!({"index": index}),
+                )
+                .await,
+            );
+        }
+        seal_all(&db, &log).await;
+        sqlx::query(
+            "UPDATE audit_events
+             SET detail = CASE id WHEN $1 THEN '{\"index\": 2}'::jsonb
+                                  WHEN $2 THEN '{\"index\": 1}'::jsonb
+                                  ELSE detail END
+             WHERE id IN ($1, $2)",
+        )
+        .bind(swap_ids[1])
+        .bind(swap_ids[2])
+        .execute(db.pool())
+        .await
+        .expect("swaps details");
+        let result = log.verify(swap_org).await.expect("verifies");
+        let point = result.first_break.expect("swap break");
+        assert_eq!(point.id, swap_ids[1]);
+        assert_eq!(point.chain_seq, 2);
+    }
+
+    #[tokio::test]
+    async fn events_without_an_organisation_get_their_own_chain() {
+        let Some(db) = test_db().await else { return };
+        let log = AuditLog::new(db.clone());
+        record_event(&log, &db, None, "global-1", json!({"n": 1})).await;
+        record_event(&log, &db, None, "global-2", json!({"n": 2})).await;
+        seal_all(&db, &log).await;
+        let rows: Vec<(i64, i64, Vec<u8>)> = sqlx::query(
+            "SELECT id, chain_seq, hash
+             FROM audit_events
+             WHERE org_id IS NULL
+             ORDER BY id ASC",
+        )
+        .fetch_all(db.pool())
+        .await
+        .expect("reads global rows")
+        .iter()
+        .map(|row| {
+            (
+                row.try_get("id").expect("id"),
+                row.try_get("chain_seq").expect("chain_seq"),
+                row.try_get("hash").expect("hash"),
+            )
+        })
+        .collect();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].1, 1);
+        assert_eq!(rows[1].1, 2);
+        let prev: Vec<u8> = sqlx::query_scalar(
+            "SELECT prev_hash FROM audit_events WHERE org_id IS NULL ORDER BY id ASC LIMIT 1",
+        )
+        .fetch_one(db.pool())
+        .await
+        .expect("reads genesis prev hash");
+        assert_eq!(prev, vec![0_u8; 32]);
+        let second_prev: Vec<u8> = sqlx::query_scalar(
+            "SELECT prev_hash FROM audit_events WHERE org_id IS NULL ORDER BY id DESC LIMIT 1",
+        )
+        .fetch_one(db.pool())
+        .await
+        .expect("reads second prev hash");
+        assert_eq!(second_prev, rows[0].2);
+    }
+
+    #[tokio::test]
+    async fn events_without_an_org_share_one_chain() {
+        let Some(db) = test_db().await else { return };
+        let log = AuditLog::new(db.clone());
+        let first = record_event(&log, &db, None, "global-a", json!({"n": 1})).await;
+        let second = record_event(&log, &db, None, "global-b", json!({"n": 2})).await;
+        seal_all(&db, &log).await;
+        let rows = sqlx::query(
+            "SELECT id, chain_seq, prev_hash
+             FROM audit_events
+             WHERE org_id IS NULL
+             ORDER BY chain_seq ASC",
+        )
+        .fetch_all(db.pool())
+        .await
+        .expect("reads global chain");
+        assert_eq!(rows.len(), 2);
+        let first_id: i64 = rows[0].try_get("id").expect("id");
+        let second_id: i64 = rows[1].try_get("id").expect("id");
+        let first_seq: i64 = rows[0].try_get("chain_seq").expect("seq");
+        let second_seq: i64 = rows[1].try_get("chain_seq").expect("seq");
+        assert_eq!((first_id, first_seq), (first, 1));
+        assert_eq!((second_id, second_seq), (second, 2));
+        let first_prev: Vec<u8> = rows[0].try_get("prev_hash").expect("prev");
+        assert_eq!(first_prev, vec![0_u8; 32]);
+    }
+
+    #[tokio::test]
+    async fn racing_sealers_produce_one_consistent_chain() {
+        let Some(db) = test_db().await else { return };
+        let log = Arc::new(AuditLog::new(db.clone()));
+        let org = OrgId::new();
+        for index in 0..30 {
+            record_event(
+                &log,
+                &db,
+                Some(org),
+                &format!("race-{index}"),
+                json!({"index": index}),
+            )
+            .await;
+        }
+        let (left, right) = tokio::join!(
+            tokio::spawn({
+                let log = Arc::clone(&log);
+                async move { log.seal_pending().await }
+            }),
+            tokio::spawn({
+                let log = Arc::clone(&log);
+                async move { log.seal_pending().await }
+            }),
+        );
+        let left = left.expect("left task").expect("left seals");
+        let right = right.expect("right task").expect("right seals");
+        let rest = seal_all(&db, &log).await;
+        assert_eq!(left + right + rest, 30);
+        let result = log.verify(org).await.expect("verifies");
+        assert_eq_verified(&result, 30);
+        let head = log.head(org).await.expect("reads head");
+        assert_eq!(head.chain_seq, Some(30));
+        assert!(head.hash.is_some_and(|hash| hash.len() == 64));
+    }
+
+    fn assert_eq_verified(result: &AuditVerify, events: i64) {
+        assert_eq!(result.events, events);
+        assert_eq!(result.sealed, events);
+        assert_eq!(result.unsealed, 0);
+        assert_eq!(result.first_break, None);
+    }
 }

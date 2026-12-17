@@ -46,6 +46,21 @@ pub trait NodeEvents: Send + Sync + 'static {
         events: Vec<NewSessionEvent>,
     ) -> Option<u64>;
 
+    /// Session events arrived with optional environment details reported by
+    /// the node. The default forwards to [`Self::session_events`].
+    async fn session_events_with_environment(
+        &self,
+        node: NodeId,
+        session: SessionId,
+        first_local_seq: u64,
+        events: Vec<NewSessionEvent>,
+        environment: Option<sf_proto::SessionEnvironment>,
+    ) -> Option<u64> {
+        let _ = environment;
+        self.session_events(node, session, first_local_seq, events)
+            .await
+    }
+
     /// A node relayed a live-only session event (a message delta). It is not
     /// stored and needs no acknowledgement.
     async fn session_live(&self, node: NodeId, session: SessionId, event: NewSessionEvent);

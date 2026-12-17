@@ -28,6 +28,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     dispatch::Dispatcher,
+    environment::NodeEnvironmentSource,
     guest::{GuestConnections, GuestUpdate},
     identity::Identity,
     tunnels::Tunnels,
@@ -39,6 +40,7 @@ const MAX_BACKOFF: Duration = Duration::from_secs(30);
 
 type NodeWebSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum LinkOutgoing {
     Message(NodeMessage),
     Binary(Bytes),
@@ -50,10 +52,12 @@ pub(crate) fn guest_update_to_message(update: GuestUpdate) -> Option<NodeMessage
             session_id,
             first_local_seq,
             events,
+            ..
         } => Some(NodeMessage::SessionEvents {
             session_id,
             first_local_seq,
             events,
+            environment: None,
         }),
         GuestUpdate::SessionLive { session_id, event } => {
             Some(NodeMessage::SessionLive { session_id, event })
@@ -113,7 +117,14 @@ pub async fn run(
     backend: Arc<dyn ComputeBackend>,
     shutdown: CancellationToken,
 ) -> Result<(), LinkError> {
-    run_with_ca(config, backend, shutdown, None).await
+    run_with_environment(
+        config,
+        backend,
+        shutdown,
+        None,
+        NodeEnvironmentSource::default(),
+    )
+    .await
 }
 
 /// Runs the node link with the node certificate authority certificate passed in memory.
@@ -122,6 +133,25 @@ pub async fn run_with_ca(
     backend: Arc<dyn ComputeBackend>,
     shutdown: CancellationToken,
     ca_pem: Option<String>,
+) -> Result<(), LinkError> {
+    run_with_environment(
+        config,
+        backend,
+        shutdown,
+        ca_pem,
+        NodeEnvironmentSource::default(),
+    )
+    .await
+}
+
+/// Runs the node link with the certificate authority and the sources for the
+/// environment it reports when a session's agent starts.
+pub async fn run_with_environment(
+    config: LinkConfig,
+    backend: Arc<dyn ComputeBackend>,
+    shutdown: CancellationToken,
+    ca_pem: Option<String>,
+    environment: NodeEnvironmentSource,
 ) -> Result<(), LinkError> {
     let mut identity = Identity::load(&config.identity_path)?;
     let (updates_tx, mut updates_rx) = mpsc::channel::<GuestUpdate>(OUTGOING_CHANNEL_CAPACITY);
@@ -189,6 +219,7 @@ pub async fn run_with_ca(
             &backend,
             &guests,
             &dispatcher,
+            &environment,
             &mut identity,
             hello,
             &mut backend_events,
@@ -227,6 +258,7 @@ async fn run_connection(
     backend: &Arc<dyn ComputeBackend>,
     guests: &Arc<GuestConnections>,
     dispatcher: &Arc<Dispatcher>,
+    environment: &NodeEnvironmentSource,
     identity: &mut Option<Identity>,
     hello: NodeMessage,
     backend_events: &mut BoxStream<'static, BackendEvent>,
@@ -333,6 +365,8 @@ async fn run_connection(
     heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut secrets_tick = tokio::time::interval(Duration::from_secs(1));
     secrets_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let (prepared_tx, mut prepared_rx) = mpsc::channel::<NodeMessage>(1);
+    let mut preparing_environment = false;
 
     let end = loop {
         tokio::select! {
@@ -488,14 +522,70 @@ async fn run_connection(
                     None => *events_open = false,
                 }
             }
-            Some(update) = updates_rx.recv() => {
-                if let Some(message) = guest_update_to_message(update)
+            prepared = prepared_rx.recv(), if preparing_environment => {
+                preparing_environment = false;
+                if let Some(message) = prepared
                     && out_tx
                         .send(LinkOutgoing::Message(message))
                         .await
                         .is_err()
                 {
                     break ConnectionEnd::Disconnected;
+                }
+            }
+            Some(update) = updates_rx.recv(), if !preparing_environment => {
+                match update {
+                    GuestUpdate::SessionEvents {
+                        session_id,
+                        first_local_seq,
+                        events,
+                        acp_agent,
+                    } if events.iter().any(|event| {
+                        matches!(event.body, sf_core::session::EventBody::SessionStarted { .. })
+                    }) => {
+                        let computer_id = dispatcher.session_computer(session_id);
+                        let guest_version =
+                            computer_id.and_then(|id| guests.guest_agent_version(id));
+                        let fallback_boot_digest =
+                            computer_id.and_then(|id| dispatcher.boot_digest(id));
+                        let environment = environment.clone();
+                        let prepared_tx = prepared_tx.clone();
+                        tokio::spawn(async move {
+                            let report = tokio::task::spawn_blocking(move || {
+                                let mut report = environment.environment(
+                                    node_id,
+                                    computer_id,
+                                    guest_version,
+                                    acp_agent.as_ref(),
+                                );
+                                if report.boot_digest.is_none() {
+                                    report.boot_digest = fallback_boot_digest;
+                                }
+                                report
+                            })
+                            .await
+                            .ok();
+                            let _ = prepared_tx
+                                .send(NodeMessage::SessionEvents {
+                                    session_id,
+                                    first_local_seq,
+                                    events,
+                                    environment: report,
+                                })
+                                .await;
+                        });
+                        preparing_environment = true;
+                    }
+                    other => {
+                        if let Some(message) = guest_update_to_message(other)
+                            && out_tx
+                                .send(LinkOutgoing::Message(message))
+                                .await
+                                .is_err()
+                        {
+                            break ConnectionEnd::Disconnected;
+                        }
+                    }
                 }
             }
             _ = heartbeat.tick() => {
@@ -2256,6 +2346,7 @@ mod tests {
                                         session_id,
                                         first_local_seq: 3,
                                         events: vec![event],
+                                        acp_agent: None,
                                     })
                                     .await
                                     .expect("send events");
@@ -2311,6 +2402,7 @@ mod tests {
                         session_id: id,
                         first_local_seq,
                         events: session_events,
+                        ..
                     } => {
                         assert_eq!(id, session_id);
                         events = Some((first_local_seq, session_events));

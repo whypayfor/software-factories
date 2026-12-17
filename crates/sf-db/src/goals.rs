@@ -1736,6 +1736,37 @@ impl GoalStore {
         .await
         .store()?;
         let created_at: OffsetDateTime = row.try_get("created_at").store()?;
+        let spec_value: Value = sqlx::query_scalar("SELECT spec FROM computers WHERE id = $1")
+            .bind(computer_id.as_uuid())
+            .fetch_one(&mut *tx)
+            .await
+            .store()?;
+        let spec: ComputerSpec = serde_json::from_value(spec_value)
+            .map_err(|error| StoreError::Backend(Box::new(error)))?;
+        let manifest_new = crate::sessions::NewSession {
+            org_id: org,
+            project_id,
+            created_by: request.created_by,
+            requested_by: request.requested_by,
+            instructions: request.instructions.clone(),
+            agent: request.agent.clone(),
+            model: request.model.clone(),
+            policy: policy.clone(),
+            title: request.title.clone(),
+        };
+        let manifest_sha = crate::sessions::insert_requested_manifest_tx(
+            &mut tx,
+            session_id,
+            &manifest_new,
+            Some(&spec),
+            Some(crate::sessions::ManifestGoalInfo {
+                goal_id: Some(goal_id),
+                goal_role: Some(GoalRole::Agent),
+                goal_task_id: task_id,
+                goal_task_number: request.task_number,
+            }),
+        )
+        .await?;
         let mut session_context = context.clone();
         session_context.session_id = Some(session_id);
         session_context.computer_id = Some(computer_id);
@@ -1744,6 +1775,7 @@ impl GoalStore {
             "computer_id": computer_id.to_string(),
             "spend_cap_micros": policy.max_session_cost_micros,
             "existing_computer": existing_computer,
+            "manifest_requested_sha256": manifest_sha,
         });
         if let Some(user) = request.requested_by {
             session_detail["requested_by"] = json!(user.to_string());
@@ -1944,6 +1976,37 @@ impl GoalStore {
             .await
             .store()?;
             let created_at: OffsetDateTime = row.try_get("created_at").store()?;
+            let spec_value: Value = sqlx::query_scalar("SELECT spec FROM computers WHERE id = $1")
+                .bind(computer_id.as_uuid())
+                .fetch_one(&mut *tx)
+                .await
+                .store()?;
+            let spec: ComputerSpec = serde_json::from_value(spec_value)
+                .map_err(|error| StoreError::Backend(Box::new(error)))?;
+            let manifest_new = crate::sessions::NewSession {
+                org_id: org,
+                project_id,
+                created_by: request.created_by,
+                requested_by: request.requested_by,
+                instructions: request.instructions.clone(),
+                agent: request.agent.clone(),
+                model: request.model.clone(),
+                policy: policy.clone(),
+                title: request.title.clone(),
+            };
+            let manifest_sha = crate::sessions::insert_requested_manifest_tx(
+                &mut tx,
+                session_id,
+                &manifest_new,
+                Some(&spec),
+                Some(crate::sessions::ManifestGoalInfo {
+                    goal_id: Some(goal_id),
+                    goal_role: Some(GoalRole::Orchestrator),
+                    goal_task_id: None,
+                    goal_task_number: None,
+                }),
+            )
+            .await?;
             start_context.session_id = Some(session_id);
             start_context.computer_id = Some(computer_id);
             let mut session_detail = json!({
@@ -1951,6 +2014,7 @@ impl GoalStore {
                 "computer_id": computer_id.to_string(),
                 "spend_cap_micros": policy.max_session_cost_micros,
                 "existing_computer": existing_computer,
+                "manifest_requested_sha256": manifest_sha,
             });
             if let Some(user) = request.requested_by {
                 session_detail["requested_by"] = json!(user.to_string());

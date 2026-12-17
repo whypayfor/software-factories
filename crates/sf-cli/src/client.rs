@@ -917,6 +917,9 @@ pub struct AuditItem {
     /// When the event was recorded.
     #[serde(with = "time::serde::rfc3339")]
     pub ts: OffsetDateTime,
+    /// Owning org, when the event belongs to one.
+    #[serde(default)]
+    pub org_id: Option<OrgId>,
     /// Who performed the action.
     pub actor: AuditActor,
     /// Principal an agent acted on behalf of.
@@ -933,6 +936,62 @@ pub struct AuditItem {
     pub ip: Option<String>,
     /// Client user agent.
     pub user_agent: Option<String>,
+    /// Related session, when there is one.
+    #[serde(default)]
+    pub session_id: Option<SessionId>,
+    /// Related computer, when there is one.
+    #[serde(default)]
+    pub computer_id: Option<ComputerId>,
+    /// Position in the organisation's hash chain, once sealed.
+    #[serde(default)]
+    pub chain_seq: Option<i64>,
+    /// Previous hash in lowercase hex, once sealed.
+    #[serde(default)]
+    pub prev_hash: Option<String>,
+    /// This event's hash in lowercase hex, once sealed.
+    #[serde(default)]
+    pub hash: Option<String>,
+}
+
+/// Result of `GET /v1/audit/verify`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditVerifyResponse {
+    /// Events in the organisation's audit log.
+    pub events: i64,
+    /// Events sealed into the hash chain.
+    pub sealed: i64,
+    /// Events not yet sealed.
+    pub unsealed: i64,
+    /// First broken event, when the chain does not verify.
+    pub first_break: Option<AuditChainBreak>,
+}
+
+/// The first event that breaks an organisation's audit hash chain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditChainBreak {
+    /// Event id.
+    pub id: i64,
+    /// Chain position stored on the event.
+    pub chain_seq: i64,
+}
+
+/// Manifest returned by `GET /v1/sessions/{id}/manifest`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionManifestResponse {
+    /// The session.
+    pub session_id: SessionId,
+    /// What was requested when the session was created.
+    pub requested: serde_json::Value,
+    /// When the requested half was written.
+    #[serde(with = "time::serde::rfc3339")]
+    pub requested_at: OffsetDateTime,
+    /// What the node and guest resolved when the agent first started.
+    pub resolved: Option<serde_json::Value>,
+    /// When the resolved half was written.
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub resolved_at: Option<OffsetDateTime>,
+    /// SHA-256 of the canonical JSON of both halves, once resolved.
+    pub sha256: Option<String>,
 }
 
 /// Response from `GET /v1/audit`.
@@ -1247,6 +1306,24 @@ impl Client {
     /// Fetches one session.
     pub async fn get_session(&self, session: SessionId) -> Result<SessionResponse, ClientError> {
         let response = self.get(&format!("/v1/sessions/{session}")).send().await?;
+        Self::decode(response).await
+    }
+
+    /// Returns the immutable manifest for a session.
+    pub async fn get_session_manifest(
+        &self,
+        session: SessionId,
+    ) -> Result<SessionManifestResponse, ClientError> {
+        let response = self
+            .get(&format!("/v1/sessions/{session}/manifest"))
+            .send()
+            .await?;
+        Self::decode(response).await
+    }
+
+    /// Verifies the caller's organisation audit hash chain.
+    pub async fn verify_audit(&self) -> Result<AuditVerifyResponse, ClientError> {
+        let response = self.get("/v1/audit/verify").send().await?;
         Self::decode(response).await
     }
 

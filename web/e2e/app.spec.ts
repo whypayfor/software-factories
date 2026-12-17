@@ -173,6 +173,33 @@ test.describe('web UI end to end', () => {
     await page.setViewportSize(originalViewport)
   }
 
+  async function saveManifestShots(page: Page, name: string): Promise<void> {
+    await mkdir('/tmp/sf-shots/manifest', { recursive: true })
+    const originalViewport = page.viewportSize() ?? {
+      width: 1280,
+      height: 900,
+    }
+    await page.evaluate(() => {
+      window.scrollTo(0, 0)
+    })
+    for (const scheme of ['dark', 'light'] as const) {
+      await page.emulateMedia({ colorScheme: scheme })
+      for (const width of [1280, 380]) {
+        await page.setViewportSize({
+          width,
+          height: width === 380 ? 800 : 900,
+        })
+        await page.waitForTimeout(120)
+        await page.screenshot({
+          path: `/tmp/sf-shots/manifest/${name}-${scheme}-${width}.png`,
+          fullPage: true,
+        })
+      }
+    }
+    await page.emulateMedia({ colorScheme: null })
+    await page.setViewportSize(originalViewport)
+  }
+
   async function saveNodesShots(page: Page, name: string): Promise<void> {
     await mkdir('/tmp/sf-shots/nodes', { recursive: true })
     const originalViewport = page.viewportSize() ?? {
@@ -852,6 +879,53 @@ test.describe('web UI end to end', () => {
     const row = page.getByRole('main').locator('a', { hasText: prompt })
     await expect(row).toBeVisible()
     await expect(row.getByText(/^(idle|completed)$/)).toBeVisible()
+  })
+
+  test('run details show the manifest and the audit page verifies the chain', async ({
+    page,
+    request,
+  }) => {
+    const cfg = stack()
+    await ensureProvider(request)
+    await signInWithApiKey(page)
+    await createSessionFromComposer(
+      page,
+      'Say hello for the run details manifest test',
+    )
+    await expect(
+      page
+        .getByRole('main')
+        .getByText('Hello from the fake provider.', { exact: true }),
+    ).toBeVisible()
+    const panel = page.getByRole('complementary', { name: 'Workspace panel' })
+    const showPanel = page.getByRole('button', { name: 'Show panel' })
+    if (await showPanel.isVisible()) await showPanel.click()
+    await expect(panel).toBeVisible()
+    await panel.getByRole('tab', { name: 'Run details' }).click()
+    await expect(panel.getByRole('heading', { name: 'Requested' })).toBeVisible()
+    await expect(panel.getByText('control plane version')).toBeVisible()
+    await expect(panel.getByText('kernel sha256')).toBeVisible({
+      timeout: 120_000,
+    })
+    await expect(
+      panel.getByText(/^[0-9a-f]{64}$/).first(),
+    ).toBeVisible()
+    await saveManifestShots(page, 'run-details')
+
+    await page.goto(`${cfg.baseURL}/p/default/settings/audit`)
+    await expect(
+      page.getByRole('heading', { name: 'Audit log', exact: true }),
+    ).toBeVisible()
+    await page.getByRole('button', { name: 'Verify', exact: true }).click()
+    const result = page.getByRole('status', {
+      name: 'Chain verification result',
+    })
+    await expect(result).toBeVisible()
+    await expect(result).toContainText('events')
+    await expect(result).toContainText('sealed')
+    await expect(result).toContainText('unsealed')
+    await expect(result.getByText('Broken')).toHaveCount(0)
+    await saveManifestShots(page, 'audit-verify')
   })
 
   test('a shell tool call folds into a group and expands to its output', async ({

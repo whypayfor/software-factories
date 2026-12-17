@@ -24,7 +24,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     control::{
-        GoalFileGc, OrchestratorConfig, Reaper, SecretDeliverer, SessionOrchestrator,
+        AuditSealer, GoalFileGc, OrchestratorConfig, Reaper, SecretDeliverer, SessionOrchestrator,
         ingest::ControlEvents, scheduler::Scheduler,
     },
     goals::{GoalMcpState, WakeupDeliverer, router as goal_router},
@@ -131,6 +131,7 @@ pub struct Server {
     wakeup_deliverer: WakeupDeliverer,
     goal_file_gc: GoalFileGc,
     secret_delivery: Arc<SecretDeliverer>,
+    audit_sealer: AuditSealer,
     _blob_store: Arc<dyn BlobStore>,
 }
 
@@ -184,6 +185,11 @@ impl Server {
                 .run_github_token_refresh(refresh_shutdown)
                 .await;
         });
+        let sealer_shutdown = shutdown.clone();
+        let audit_sealer = self.audit_sealer;
+        let sealer_task = tokio::spawn(async move {
+            audit_sealer.run(sealer_shutdown).await;
+        });
         let serve_shutdown = shutdown.clone();
         let serve = axum::serve(
             listener,
@@ -199,6 +205,7 @@ impl Server {
         let _ = wakeups_task.await;
         let _ = gc_task.await;
         let _ = refresh_task.await;
+        let _ = sealer_task.await;
         serve.map_err(AppError::Io)
     }
 }
@@ -402,6 +409,7 @@ pub async fn build(config: ServerConfig) -> Result<Server, AppError> {
     let wakeup_deliverer = WakeupDeliverer::new(db.clone());
     let authenticator: Arc<dyn Authenticator> = Arc::new(PgAuthenticator::new(db.clone()));
     let goal_file_gc = GoalFileGc::new(GoalFileStore::new(db.clone(), Arc::clone(&blob_store)));
+    let audit_sealer = AuditSealer::new(AuditLog::new(db.clone()));
     let state = AppState {
         authenticator,
         db: db.clone(),
@@ -447,6 +455,7 @@ pub async fn build(config: ServerConfig) -> Result<Server, AppError> {
         wakeup_deliverer,
         goal_file_gc,
         secret_delivery,
+        audit_sealer,
         _blob_store: blob_store,
     })
 }

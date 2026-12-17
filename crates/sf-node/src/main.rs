@@ -13,8 +13,9 @@ use sf_firecracker::{FirecrackerBackend, FirecrackerConfig, ImageTools};
 use sf_node::{
     ca::CertificateAuthority,
     egress::{EgressTarget, run_egress_with_goal_files},
+    environment::NodeEnvironmentSource,
     goal_files::{DEFAULT_GOAL_CACHE_BYTES, GoalFileRelay, GoalFileRelayConfig},
-    link::{LinkConfig, run_with_ca},
+    link::{LinkConfig, run_with_environment},
 };
 use sf_proto::node::Capacity;
 use tokio_util::sync::CancellationToken;
@@ -126,6 +127,7 @@ async fn main() -> anyhow::Result<()> {
     let disk_gib = args.disk_gib;
 
     let mut firecracker_backend: Option<Arc<FirecrackerBackend>> = None;
+    let mut environment_source = NodeEnvironmentSource::default();
     let backend: Arc<dyn ComputeBackend> = match args.backend {
         BackendKind::Fake => {
             let guest: sf_compute::fake::GuestHandler = Arc::new(|_id, stream| drop(stream));
@@ -171,6 +173,19 @@ async fn main() -> anyhow::Result<()> {
                 FirecrackerBackend::new_with_oci(config, tools)
                     .context("failed to create the firecracker backend")?,
             );
+            let digest_backend = Arc::clone(&backend);
+            environment_source = NodeEnvironmentSource::new(
+                Some(backend.kernel_path().to_path_buf()),
+                Some(backend.rootfs_path().to_path_buf()),
+                backend.agent_image_path().map(Path::to_path_buf),
+            )
+            .with_boot_digest_resolver(move |computer_id| {
+                digest_backend.resolved_boot_digest(computer_id)
+            });
+            let warm_source = environment_source.clone();
+            tokio::spawn(async move {
+                let _ = tokio::task::spawn_blocking(move || warm_source.warm()).await;
+            });
             for computer_id in backend.take_recovered() {
                 tracing::warn!(
                     computer_id = %computer_id,
@@ -236,7 +251,14 @@ async fn main() -> anyhow::Result<()> {
         Some(goal_files),
     ));
     let link_shutdown = shutdown.clone();
-    let link_result = run_with_ca(config, backend, link_shutdown, Some(ca_pem)).await;
+    let link_result = run_with_environment(
+        config,
+        backend,
+        link_shutdown,
+        Some(ca_pem),
+        environment_source,
+    )
+    .await;
     shutdown.cancel();
     let egress_result = egress_task.await;
     if let Some(backend) = firecracker_backend {

@@ -646,6 +646,7 @@ export interface AuditCredential {
 export interface AuditEvent {
   id: number
   ts: string
+  org_id?: string | null
   actor: AuditActor
   on_behalf_of: Principal | null
   credential: AuditCredential | null
@@ -654,6 +655,32 @@ export interface AuditEvent {
   detail: unknown
   ip: string | null
   user_agent: string | null
+  session_id?: string | null
+  computer_id?: string | null
+  chain_seq?: number | null
+  prev_hash?: string | null
+  hash?: string | null
+}
+
+export interface AuditChainBreak {
+  id: number
+  chain_seq: number
+}
+
+export interface AuditVerifyResponse {
+  events: number
+  sealed: number
+  unsealed: number
+  first_break: AuditChainBreak | null
+}
+
+export interface SessionManifest {
+  session_id: string
+  requested: Record<string, unknown>
+  requested_at: string
+  resolved: Record<string, unknown> | null
+  resolved_at: string | null
+  sha256: string | null
 }
 
 export interface AuditResponse {

@@ -1,7 +1,11 @@
 //! Postgres-backed session repository.
 
+use std::collections::BTreeSet;
+
+use serde_json::{Value, json};
 use sf_core::{
     authz::Principal,
+    compute::{BootSource, ComputerSpec},
     ids::{
         ApprovalId, ArtifactId, ComputerId, OrgId, ProjectId, ServiceAccountId, SessionId, UserId,
     },
@@ -9,12 +13,14 @@ use sf_core::{
     session::{ArtifactKind, Session, SessionStatus},
     store::{StoreError, StoreResult},
 };
-use sqlx::{Row, postgres::PgRow};
+use sqlx::{Postgres, Row, Transaction, postgres::PgRow};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::{
-    audit::{AuditAction, AuditActor, AuditContext, AuditLog},
+    audit::{
+        AuditAction, AuditActor, AuditContext, AuditLog, canonical_json, sha256_bytes, sha256_hex,
+    },
     goals::{GoalId, GoalRole, GoalTaskId},
     inbox::InboxListing,
     pool::{Db, store_error},
@@ -82,6 +88,36 @@ pub struct SessionExtras {
     pub goal_task_number: Option<i32>,
 }
 
+/// Goal fields recorded in a session manifest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ManifestGoalInfo {
+    /// Goal the session belongs to.
+    pub goal_id: Option<GoalId>,
+    /// Role the session holds on its goal.
+    pub goal_role: Option<GoalRole>,
+    /// Task the session is working on.
+    pub goal_task_id: Option<GoalTaskId>,
+    /// Number of the task.
+    pub goal_task_number: Option<i32>,
+}
+
+/// One session's immutable manifest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionManifest {
+    /// The session.
+    pub session_id: SessionId,
+    /// What was requested when the session was created.
+    pub requested: Value,
+    /// When the requested half was written.
+    pub requested_at: OffsetDateTime,
+    /// What the node and guest resolved when the agent first started.
+    pub resolved: Option<Value>,
+    /// When the resolved half was written.
+    pub resolved_at: Option<OffsetDateTime>,
+    /// SHA-256 of the canonical JSON of both halves, once resolved.
+    pub sha256: Option<Vec<u8>>,
+}
+
 /// A Postgres-backed repository for sessions, approvals and artifacts.
 pub struct Sessions {
     db: Db,
@@ -125,13 +161,6 @@ impl Sessions {
         let policy_value =
             serde_json::to_value(&new.policy).map_err(|err| StoreError::Backend(Box::new(err)))?;
         let (user_id, service_account_id) = principal_columns(new.created_by);
-        let detail = session_created_detail(
-            &new.model,
-            None,
-            &new.policy,
-            existing_computer,
-            new.requested_by,
-        );
         let mut tx = self.db.pool().begin().await.store()?;
         let row = sqlx::query(
             "INSERT INTO sessions
@@ -155,6 +184,15 @@ impl Sessions {
         .fetch_one(&mut *tx)
         .await
         .store()?;
+        let manifest_sha = insert_requested_manifest_tx(&mut tx, id, &new, None, None).await?;
+        let detail = session_created_detail(
+            &new.model,
+            None,
+            &new.policy,
+            existing_computer,
+            new.requested_by,
+            &manifest_sha,
+        );
         let mut audit_context = context.clone();
         audit_context.session_id = Some(id);
         AuditLog::new(self.db.clone())
@@ -219,22 +257,18 @@ impl Sessions {
         let policy_value =
             serde_json::to_value(&new.policy).map_err(|err| StoreError::Backend(Box::new(err)))?;
         let (user_id, service_account_id) = principal_columns(new.created_by);
-        let detail = session_created_detail(
-            &new.model,
-            Some(computer),
-            &new.policy,
-            existing_computer,
-            new.requested_by,
-        );
         let mut tx = self.db.pool().begin().await.store()?;
-        let locked = sqlx::query("SELECT id FROM computers WHERE id = $1 FOR UPDATE")
+        let locked = sqlx::query("SELECT id, spec FROM computers WHERE id = $1 FOR UPDATE")
             .bind(computer.as_uuid())
             .fetch_optional(&mut *tx)
             .await
             .store()?;
-        if locked.is_none() {
+        let Some(locked) = locked else {
             return Err(StoreError::NotFound);
-        }
+        };
+        let spec_value: Value = locked.try_get("spec").store()?;
+        let spec: ComputerSpec =
+            serde_json::from_value(spec_value).map_err(|err| StoreError::Backend(Box::new(err)))?;
         let busy: bool = sqlx::query_scalar(
             "SELECT EXISTS(
                  SELECT 1
@@ -274,6 +308,16 @@ impl Sessions {
         .fetch_one(&mut *tx)
         .await
         .store()?;
+        let manifest_sha =
+            insert_requested_manifest_tx(&mut tx, id, &new, Some(&spec), None).await?;
+        let detail = session_created_detail(
+            &new.model,
+            Some(computer),
+            &new.policy,
+            existing_computer,
+            new.requested_by,
+            &manifest_sha,
+        );
         let mut audit_context = context.clone();
         audit_context.session_id = Some(id);
         audit_context.computer_id = Some(computer);
@@ -319,6 +363,98 @@ impl Sessions {
         .await
         .store()?;
         row.as_ref().map(session_from_row).transpose()
+    }
+
+    /// Returns the manifest stored for session `id`.
+    pub async fn manifest(&self, id: SessionId) -> StoreResult<Option<SessionManifest>> {
+        let row = sqlx::query(
+            "SELECT session_id, requested, requested_at, resolved, resolved_at, sha256
+             FROM session_manifests
+             WHERE session_id = $1",
+        )
+        .bind(id.as_uuid())
+        .fetch_optional(self.db.pool())
+        .await
+        .store()?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        Ok(Some(SessionManifest {
+            session_id: SessionId::from_uuid(row.try_get::<Uuid, _>("session_id").store()?),
+            requested: row.try_get("requested").store()?,
+            requested_at: row.try_get("requested_at").store()?,
+            resolved: row.try_get("resolved").store()?,
+            resolved_at: row.try_get("resolved_at").store()?,
+            sha256: row.try_get("sha256").store()?,
+        }))
+    }
+
+    /// Records the resolved environment the first time a session's agent starts.
+    ///
+    /// A later resolve never overwrites the stored manifest; if its values
+    /// differ it records `session.environment_changed` with the differing keys.
+    pub async fn resolve_manifest(&self, id: SessionId, resolved: Value) -> StoreResult<()> {
+        let mut tx = self.db.pool().begin().await.store()?;
+        let row = sqlx::query(
+            "SELECT m.requested, m.resolved, s.org_id, s.computer_id
+             FROM sessions s
+             JOIN session_manifests m ON m.session_id = s.id
+             WHERE s.id = $1
+             FOR UPDATE OF m",
+        )
+        .bind(id.as_uuid())
+        .fetch_optional(&mut *tx)
+        .await
+        .store()?;
+        let Some(row) = row else {
+            return Ok(());
+        };
+        let org = OrgId::from_uuid(row.try_get::<Uuid, _>("org_id").store()?);
+        let computer_id = row
+            .try_get::<Option<Uuid>, _>("computer_id")
+            .store()?
+            .map(ComputerId::from_uuid);
+        let requested: Value = row.try_get("requested").store()?;
+        let existing: Option<Value> = row.try_get("resolved").store()?;
+        if let Some(existing) = existing {
+            let keys = differing_keys(&existing, &resolved);
+            if !keys.is_empty() {
+                let context = AuditContext {
+                    session_id: Some(id),
+                    computer_id,
+                    ..AuditContext::default()
+                };
+                AuditLog::new(self.db.clone())
+                    .record(
+                        &mut tx,
+                        Some(org),
+                        AuditActor::System,
+                        AuditAction::SessionEnvironmentChanged,
+                        &id.to_string(),
+                        json!({"keys": keys}),
+                        &context,
+                    )
+                    .await?;
+                tx.commit().await.store()?;
+            }
+            return Ok(());
+        }
+        let both = json!({"requested": requested, "resolved": resolved});
+        let canonical = canonical_json(&both);
+        let sha = sha256_bytes(canonical.as_bytes());
+        sqlx::query(
+            "UPDATE session_manifests
+             SET resolved = $2, resolved_at = now(), sha256 = $3
+             WHERE session_id = $1 AND resolved IS NULL",
+        )
+        .bind(id.as_uuid())
+        .bind(&resolved)
+        .bind(sha)
+        .execute(&mut *tx)
+        .await
+        .store()?;
+        tx.commit().await.store()?;
+        Ok(())
     }
 
     /// Returns the extra fields stored for session `id`.
@@ -915,17 +1051,122 @@ fn session_created_detail(
     policy: &Policy,
     existing_computer: bool,
     requested_by: Option<UserId>,
+    manifest_requested_sha256: &str,
 ) -> serde_json::Value {
     let mut detail = serde_json::json!({
         "model": model,
         "computer_id": computer.map(|id| id.to_string()),
         "spend_cap_micros": policy.max_session_cost_micros,
         "existing_computer": existing_computer,
+        "manifest_requested_sha256": manifest_requested_sha256,
     });
     if let Some(user) = requested_by {
         detail["requested_by"] = serde_json::json!(user.to_string());
     }
     detail
+}
+
+fn differing_keys(left: &Value, right: &Value) -> Vec<String> {
+    let (Some(left_object), Some(right_object)) = (left.as_object(), right.as_object()) else {
+        return if left == right {
+            Vec::new()
+        } else {
+            vec!["resolved".to_owned()]
+        };
+    };
+    let keys: BTreeSet<&String> = left_object.keys().chain(right_object.keys()).collect();
+    keys.into_iter()
+        .filter(|key| left_object.get(*key) != right_object.get(*key))
+        .map(Clone::clone)
+        .collect()
+}
+
+fn control_plane_build() -> (&'static str, &'static str) {
+    let full = env!("SF_BUILD_VERSION");
+    match full.split_once('+') {
+        Some((version, revision)) => (version, revision),
+        None => (full, ""),
+    }
+}
+
+fn manifest_computer(spec: &ComputerSpec) -> StoreResult<Value> {
+    let boot = match &spec.boot {
+        BootSource::Oci { reference, digest } => json!({
+            "kind": "oci",
+            "reference": reference,
+            "digest": digest,
+        }),
+        BootSource::Snapshot { id } => json!({
+            "kind": "snapshot",
+            "id": id.to_string(),
+        }),
+    };
+    let isolation = serde_json::to_value(spec.min_isolation)
+        .map_err(|err| StoreError::Backend(Box::new(err)))?;
+    let egress =
+        serde_json::to_value(&spec.egress).map_err(|err| StoreError::Backend(Box::new(err)))?;
+    let retention =
+        serde_json::to_value(spec.retention).map_err(|err| StoreError::Backend(Box::new(err)))?;
+    let resources =
+        serde_json::to_value(spec.resources).map_err(|err| StoreError::Backend(Box::new(err)))?;
+    Ok(json!({
+        "boot": boot,
+        "resources": resources,
+        "isolation": isolation,
+        "egress": egress,
+        "retention": retention,
+    }))
+}
+
+fn manifest_requested_value(
+    new: &NewSession,
+    computer: Option<&ComputerSpec>,
+    goal: Option<ManifestGoalInfo>,
+) -> StoreResult<Value> {
+    let (version, revision) = control_plane_build();
+    let policy =
+        serde_json::to_value(&new.policy).map_err(|err| StoreError::Backend(Box::new(err)))?;
+    let runs_as =
+        serde_json::to_value(new.created_by).map_err(|err| StoreError::Backend(Box::new(err)))?;
+    let computer_value = computer.map(manifest_computer).transpose()?;
+    Ok(json!({
+        "control_plane_version": version,
+        "git_revision": revision,
+        "model": new.model,
+        "agent": new.agent,
+        "policy": policy,
+        "instructions_sha256": sha256_hex(new.instructions.as_bytes()),
+        "computer": computer_value,
+        "runs_as": runs_as,
+        "requested_by": new.requested_by.map(|id| id.to_string()),
+        "goal_id": goal.and_then(|goal| goal.goal_id).map(|id| id.to_string()),
+        "goal_role": goal.and_then(|goal| goal.goal_role).map(GoalRole::as_str),
+        "goal_task_id": goal.and_then(|goal| goal.goal_task_id).map(|id| id.to_string()),
+        "goal_task_number": goal.and_then(|goal| goal.goal_task_number),
+    }))
+}
+
+/// Inserts the requested half of a session manifest inside `tx` and returns
+/// the SHA-256 hex of its canonical JSON.
+pub(crate) async fn insert_requested_manifest_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    session_id: SessionId,
+    new: &NewSession,
+    computer: Option<&ComputerSpec>,
+    goal: Option<ManifestGoalInfo>,
+) -> StoreResult<String> {
+    let requested = manifest_requested_value(new, computer, goal)?;
+    let sha = sha256_hex(canonical_json(&requested).as_bytes());
+    sqlx::query(
+        "INSERT INTO session_manifests (session_id, requested, requested_at)
+         VALUES ($1, $2, now())",
+    )
+    .bind(session_id.as_uuid())
+    .bind(&requested)
+    .execute(&mut **tx)
+    .await
+    .store()?;
+    Ok(sha)
 }
 
 fn session_from_row(row: &PgRow) -> StoreResult<Session> {
@@ -1526,6 +1767,177 @@ mod tests {
                 .expect("lists artifacts"),
             expected
         );
+    }
+
+    #[tokio::test]
+    async fn create_writes_requested_manifest_and_hashes_instructions_without_storing_them() {
+        let Some(db) = test_db().await else { return };
+        let (org, project, user) = fixtures(&db).await;
+        let sessions = Sessions::new(db.clone());
+        let computer = create_computer(&db, org, project, user).await;
+        let marker = "INSTRUCTIONS-MARKER-never-store-this-text";
+        let new = NewSession {
+            org_id: org,
+            project_id: project,
+            created_by: Principal::User(user),
+            requested_by: Some(user),
+            instructions: marker.to_owned(),
+            agent: "opencode".into(),
+            model: "anthropic/claude".into(),
+            policy: test_policy(),
+            title: "Manifest test".into(),
+        };
+        let expected_instructions_sha = crate::audit::sha256_hex(marker.as_bytes());
+        let session = sessions
+            .create_attached(new, computer)
+            .await
+            .expect("creates attached session")
+            .expect("computer is free");
+        let manifest = sessions
+            .manifest(session.id)
+            .await
+            .expect("reads manifest")
+            .expect("manifest exists");
+        assert_eq!(manifest.resolved, None);
+        assert_eq!(manifest.sha256, None);
+        assert_eq!(manifest.resolved_at, None);
+        let requested = &manifest.requested;
+        assert_eq!(requested["model"], "anthropic/claude");
+        assert_eq!(requested["agent"], "opencode");
+        assert_eq!(requested["instructions_sha256"], expected_instructions_sha);
+        assert_eq!(requested["requested_by"], user.to_string());
+        assert!(
+            requested["runs_as"]["id"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("usr_"))
+        );
+        assert_eq!(
+            requested["computer"]["boot"]["reference"],
+            "ghcr.io/acme/dev"
+        );
+        assert_eq!(requested["computer"]["resources"]["vcpus"], 1);
+        assert_eq!(requested["computer"]["isolation"], "micro_vm");
+        assert_eq!(requested["computer"]["egress"]["default"], "deny");
+        assert!(
+            !requested["control_plane_version"]
+                .as_str()
+                .unwrap_or_default()
+                .is_empty()
+        );
+        assert!(!requested.to_string().contains(marker));
+        let stored: Value =
+            sqlx::query_scalar("SELECT requested FROM session_manifests WHERE session_id = $1")
+                .bind(session.id.as_uuid())
+                .fetch_one(db.pool())
+                .await
+                .expect("reads stored requested manifest");
+        assert!(!stored.to_string().contains(marker));
+        let detail: Value = sqlx::query_scalar(
+            "SELECT detail FROM audit_events
+             WHERE action = 'session.created' AND target = $1",
+        )
+        .bind(session.id.to_string())
+        .fetch_one(db.pool())
+        .await
+        .expect("reads session.created detail");
+        assert_eq!(
+            detail["manifest_requested_sha256"],
+            crate::audit::sha256_hex(crate::audit::canonical_json(&manifest.requested).as_bytes())
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_session_creation_leaves_no_manifest() {
+        let Some(db) = test_db().await else { return };
+        let (org, project, user) = fixtures(&db).await;
+        let sessions = Sessions::new(db.clone());
+        let before: i64 = sqlx::query_scalar("SELECT count(*) FROM session_manifests")
+            .fetch_one(db.pool())
+            .await
+            .expect("counts manifests");
+        let result = sessions
+            .create_attached(new_session(org, project, user), ComputerId::new())
+            .await;
+        assert!(matches!(result, Err(StoreError::NotFound)));
+        let after: i64 = sqlx::query_scalar("SELECT count(*) FROM session_manifests")
+            .fetch_one(db.pool())
+            .await
+            .expect("counts manifests");
+        assert_eq!(after, before);
+    }
+
+    #[tokio::test]
+    async fn resolve_manifest_writes_once_and_records_differing_keys() {
+        let Some(db) = test_db().await else { return };
+        let (org, project, user) = fixtures(&db).await;
+        let sessions = Sessions::new(db.clone());
+        let session = sessions
+            .create(new_session(org, project, user))
+            .await
+            .expect("creates session");
+        let first = json!({
+            "node_id": "nod_first",
+            "kernel_sha256": "aaa",
+        });
+        sessions
+            .resolve_manifest(session.id, first.clone())
+            .await
+            .expect("resolves first time");
+        let manifest = sessions
+            .manifest(session.id)
+            .await
+            .expect("reads manifest")
+            .expect("manifest exists");
+        assert_eq!(manifest.resolved, Some(first.clone()));
+        assert!(manifest.resolved_at.is_some());
+        let both = json!({"requested": manifest.requested, "resolved": first});
+        let expected_sha =
+            crate::audit::sha256_bytes(crate::audit::canonical_json(&both).as_bytes());
+        assert_eq!(manifest.sha256, Some(expected_sha));
+        let changed_before: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM audit_events WHERE action = 'session.environment_changed'",
+        )
+        .fetch_one(db.pool())
+        .await
+        .expect("counts change events");
+        sessions
+            .resolve_manifest(session.id, manifest.resolved.clone().expect("resolved"))
+            .await
+            .expect("same resolved value is ignored");
+        let changed_after_same: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM audit_events WHERE action = 'session.environment_changed'",
+        )
+        .fetch_one(db.pool())
+        .await
+        .expect("counts change events");
+        assert_eq!(changed_after_same, changed_before);
+        sessions
+            .resolve_manifest(
+                session.id,
+                json!({
+                    "kernel_sha256": "bbb",
+                    "node_id": "nod_second",
+                    "extra": "new",
+                }),
+            )
+            .await
+            .expect("records changed environment");
+        let unchanged = sessions
+            .manifest(session.id)
+            .await
+            .expect("reads manifest")
+            .expect("manifest exists");
+        assert_eq!(unchanged.resolved, manifest.resolved);
+        assert_eq!(unchanged.sha256, manifest.sha256);
+        let detail: Value = sqlx::query_scalar(
+            "SELECT detail FROM audit_events
+             WHERE action = 'session.environment_changed' AND target = $1",
+        )
+        .bind(session.id.to_string())
+        .fetch_one(db.pool())
+        .await
+        .expect("reads environment_changed detail");
+        assert_eq!(detail["keys"], json!(["extra", "kernel_sha256", "node_id"]));
     }
 
     #[test]
