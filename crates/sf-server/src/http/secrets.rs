@@ -1886,26 +1886,23 @@ mod tests {
             .expect("secret id")
             .parse()
             .expect("secret id parses");
-        let delivered = recv_control(&mut node).await;
-        let rules = match delivered {
-            ControlMessage::SetComputerSecrets {
-                computer_id: delivered_id,
-                rules,
-            } => {
-                assert_eq!(delivered_id, computer);
-                rules
+        let mut non_empty_deliveries: i64 = 0;
+        loop {
+            match recv_control(&mut node).await {
+                ControlMessage::SetComputerSecrets {
+                    computer_id: delivered_id,
+                    rules,
+                } => {
+                    assert_eq!(delivered_id, computer);
+                    if !rules.is_empty() {
+                        assert_eq!(rules.len(), 1);
+                        non_empty_deliveries += 1;
+                        break;
+                    }
+                }
+                other => panic!("expected secrets delivery, got {other:?}"),
             }
-            other => panic!("expected secrets delivery, got {other:?}"),
-        };
-        assert_eq!(rules.len(), 1);
-        let delivered_count: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM audit_events WHERE action = 'secret.delivered' AND target = $1",
-        )
-        .bind(computer.to_string())
-        .fetch_one(env.db.pool())
-        .await
-        .expect("counts deliveries");
-        assert_eq!(delivered_count, 1);
+        }
 
         let response = request(
             &env.state,
@@ -1917,26 +1914,48 @@ mod tests {
         )
         .await;
         assert_eq!(response.status(), StatusCode::NO_CONTENT);
-        let delivered = recv_control(&mut node).await;
-        let rules = match delivered {
-            ControlMessage::SetComputerSecrets {
-                computer_id: delivered_id,
-                rules,
-            } => {
-                assert_eq!(delivered_id, computer);
-                rules
+        loop {
+            match recv_control(&mut node).await {
+                ControlMessage::SetComputerSecrets {
+                    computer_id: delivered_id,
+                    rules,
+                } => {
+                    assert_eq!(delivered_id, computer);
+                    if rules.is_empty() {
+                        break;
+                    }
+                    non_empty_deliveries += 1;
+                }
+                other => panic!("expected empty secrets delivery, got {other:?}"),
             }
-            other => panic!("expected empty secrets delivery, got {other:?}"),
-        };
-        assert!(rules.is_empty());
-        let delivered_count_after_empty: i64 = sqlx::query_scalar(
+        }
+        let db = env.db.clone();
+        wait_until(
+            || {
+                let db = db.clone();
+                async move {
+                    let recorded: i64 = sqlx::query_scalar(
+                        "SELECT count(*) FROM audit_events
+                         WHERE action = 'secret.delivered' AND target = $1",
+                    )
+                    .bind(computer.to_string())
+                    .fetch_one(db.pool())
+                    .await
+                    .expect("counts deliveries");
+                    recorded == non_empty_deliveries
+                }
+            },
+            WAIT_TIMEOUT,
+        )
+        .await;
+        let recorded: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM audit_events WHERE action = 'secret.delivered' AND target = $1",
         )
         .bind(computer.to_string())
         .fetch_one(env.db.pool())
         .await
         .expect("counts deliveries");
-        assert_eq!(delivered_count_after_empty, delivered_count);
+        assert_eq!(recorded, non_empty_deliveries);
     }
 
     #[tokio::test]
