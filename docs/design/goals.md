@@ -17,6 +17,8 @@ People ── one shared thread ──► Orchestrator (a session)
 
 The orchestrator is an agent that people talk to. It decides what to do, but it holds no state of its own: tasks, agents and pull requests are records in the control plane, and the orchestrator's tools are requests to change them. The server checks every request against the goal's limits and writes the audit log. A restarted orchestrator reads the board and carries on. People can change the board directly too.
 
+A goal has at most one live orchestrator, a session with `goal_role = 'orchestrator'`. The first message to the goal thread creates it, and the next message after it ended or failed creates a new one. It runs as the goal runs, on the goal's shared computer in `/workspace/orchestrator`, with its own working directory. Its model is the goal's `orchestrator_model` when set, otherwise the minion's default model for a shared goal or the first available model for a private goal; if none can be resolved the message is refused with a reason. The server writes its standing brief and appends the minion's instructions. The orchestrator does not count towards `max_agents`, is not ended by the 30 minute idle rule, and its cost counts towards the goal's spend cap. When a goal becomes `done` or `archived`, the server ends its orchestrator and every live agent and discards undelivered wake-ups.
+
 ## Records
 
 | Record | What it is |
@@ -82,9 +84,11 @@ A tool failure is a successful JSON-RPC response with `isError: true` and a plai
 
 ## Wake-ups
 
-The server queues a wake-up row in `goal_wakeups` when a goal agent finishes a turn and becomes idle, ends (with how it ended), calls `task_report` or `ask_orchestrator`, or when a person changes a task or the goal's status or limits through the HTTP API.
+The server queues a wake-up row in `goal_wakeups` when a goal agent finishes a turn and becomes idle, ends (with how it ended), calls `task_report` or `ask_orchestrator`, when a person changes a task or the goal's status or limits through the HTTP API, or when a person sends a message to the goal thread.
 
-A deliverer sends all undelivered wake-ups of a goal as one prompt to the goal's idle orchestrator session, oldest first, as a `[board update]` list. They wait while the orchestrator is running a turn, while the goal is paused, and while there is no orchestrator. Results are truncated to 2,000 characters with a pointer to `board_read`. The wake-ups are marked delivered in the same transaction that records the prompt, so each is delivered once even across restarts and concurrent deliverers.
+People post messages to `POST /v1/goals/{id}/messages`; the message is stored as a `message` wake-up with its author and limited to 32 KiB. `GET /v1/goals/{id}/thread` returns the goal's orchestrator sessions oldest first and the messages not yet delivered. `POST /v1/goals/{id}/thread/cancel` cancels the orchestrator's current turn without ending the session. Members can read and stream every orchestrator session.
+
+A deliverer sends all undelivered wake-ups of a goal as one prompt to the goal's idle orchestrator session, oldest first. Messages from people arrive prefixed with their name, followed by a `[board update]` list of board wake-ups. They wait while the orchestrator is running a turn and while there is no orchestrator; board updates also wait while the goal is paused, but messages from people are still delivered. Results are truncated to 2,000 characters with a pointer to `board_read`. The wake-ups are marked delivered in the same transaction that records the prompt, so each is delivered once even across restarts and concurrent deliverers. The delivered prompt's stored event records the author of each part.
 
 ## GitHub
 

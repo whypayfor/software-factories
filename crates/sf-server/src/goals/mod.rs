@@ -1,6 +1,7 @@
 //! Goal board tools over MCP, shared start path and wake-up delivery.
 
 mod mcp;
+pub(crate) mod orchestrator;
 pub(crate) mod start;
 #[cfg(test)]
 mod tests;
@@ -12,6 +13,7 @@ use std::sync::Arc;
 use axum::{Router, routing::post};
 use sf_gateway::token::TokenSigner;
 
+pub(crate) use orchestrator::{cancel_turn, post_message};
 pub(crate) use start::{GoalRunIdentity, GoalStartRequest, start_goal_agent};
 
 /// Standing instructions paragraph describing how agents use the goal file mount.

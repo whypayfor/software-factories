@@ -83,6 +83,40 @@ describe('transcript reducer', () => {
     expect(done.lastSeq).toBe(2)
   })
 
+  it('turns a combined goal prompt into named messages and a board notice', () => {
+    const state = applyEvent(initialTranscript(), {
+      ...base(7),
+      type: 'message.user',
+      payload: {
+        text: 'Ana: hello\n\n[board update]\n- done',
+        parts: [
+          { author: 'Ana', text: 'hello' },
+          { text: '[board update]\n- done' },
+        ],
+      },
+    })
+    expect(state.items).toEqual([
+      {
+        kind: 'message',
+        id: 'message-7-0',
+        role: 'user',
+        channel: 'text',
+        text: 'hello',
+        streaming: false,
+        runId: null,
+        ts: '2026-01-01T00:00:00Z',
+        author: 'Ana',
+      },
+      {
+        kind: 'notice',
+        id: 'notice-7-1',
+        tone: 'info',
+        text: '[board update]\n- done',
+        runId: null,
+      },
+    ])
+  })
+
   it('merges tool call updates by tool call id', () => {
     const state = applyEvents(initialTranscript(), [
       toolCall(1, 'call_1', 'pending', null, 'Run tests'),

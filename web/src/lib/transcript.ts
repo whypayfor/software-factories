@@ -20,6 +20,7 @@ export interface MessageItem {
   streaming: boolean
   runId: string | null
   ts: string
+  author?: string | null
 }
 
 export interface ToolCallItem {
@@ -204,6 +205,65 @@ export function applyEvent(
         streaming: false,
         runId,
         ts: event.ts,
+      })
+      return { ...next, items }
+    }
+    case 'message.user': {
+      const parts = event.payload.parts
+      if (parts.length === 0) {
+        const items = next.items.filter(
+          (item) =>
+            !(
+              item.kind === 'message' &&
+              item.streaming &&
+              item.role === 'user' &&
+              item.channel === 'text'
+            ),
+        )
+        items.push({
+          kind: 'message',
+          id: `message-${event.seq}`,
+          role: 'user',
+          channel: 'text',
+          text: event.payload.text,
+          streaming: false,
+          runId,
+          ts: event.ts,
+          author: null,
+        })
+        return { ...next, items }
+      }
+      const items = next.items.filter(
+        (item) =>
+          !(
+            item.kind === 'message' &&
+            item.streaming &&
+            item.role === 'user' &&
+            item.channel === 'text'
+          ),
+      )
+      parts.forEach((part, index) => {
+        if (part.author) {
+          items.push({
+            kind: 'message',
+            id: `message-${event.seq}-${index}`,
+            role: 'user',
+            channel: 'text',
+            text: part.text,
+            streaming: false,
+            runId,
+            ts: event.ts,
+            author: part.author,
+          })
+        } else {
+          items.push({
+            kind: 'notice',
+            id: `notice-${event.seq}-${index}`,
+            tone: 'info',
+            text: part.text,
+            runId,
+          })
+        }
       })
       return { ...next, items }
     }

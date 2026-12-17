@@ -19,7 +19,10 @@ use sf_db::{
 use time::OffsetDateTime;
 
 use super::{AppState, auth::Auth, error::ApiError, minions};
-use crate::goals::{GoalRunIdentity, GoalStartRequest, actor_display_name, start_goal_agent};
+use crate::goals::{
+    GoalRunIdentity, GoalStartRequest, actor_display_name, cancel_turn, post_message,
+    start_goal_agent,
+};
 
 impl From<GoalError> for ApiError {
     fn from(error: GoalError) -> Self {
@@ -69,6 +72,7 @@ pub(super) struct GoalResponse {
     minion_id: Option<String>,
     status: &'static str,
     image: Option<String>,
+    orchestrator_model: Option<String>,
     default_placement: &'static str,
     max_agents: i32,
     max_cost_micros: Option<i64>,
@@ -96,6 +100,7 @@ impl GoalResponse {
             minion_id: record.minion_id.map(|id| id.to_string()),
             status: record.status.as_str(),
             image: record.image,
+            orchestrator_model: record.orchestrator_model,
             default_placement: record.default_placement.as_str(),
             max_agents: record.max_agents,
             max_cost_micros: record.max_cost_micros,
@@ -251,6 +256,8 @@ pub(super) struct CreateGoalRequest {
     #[serde(default)]
     image: Option<String>,
     #[serde(default)]
+    orchestrator_model: Option<String>,
+    #[serde(default)]
     default_placement: Option<String>,
     #[serde(default)]
     max_agents: Option<i32>,
@@ -280,6 +287,8 @@ pub(super) struct UpdateGoalRequest {
     max_cost_micros: Option<Option<i64>>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     image: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    orchestrator_model: Option<Option<String>>,
     #[serde(default)]
     visibility: Option<String>,
     #[serde(default)]
@@ -337,6 +346,51 @@ pub(super) struct StartAgentRequest {
     placement: Option<String>,
     #[serde(default)]
     instructions: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct GoalMessageRequest {
+    text: String,
+}
+
+#[derive(Serialize)]
+pub(super) struct GoalMessageResponse {
+    id: i64,
+    author: Option<UserId>,
+    author_name: String,
+    text: String,
+    state: &'static str,
+    #[serde(with = "time::serde::rfc3339")]
+    created_at: OffsetDateTime,
+}
+
+impl GoalMessageResponse {
+    fn from_record(record: sf_db::GoalMessageRecord) -> Self {
+        Self {
+            id: record.id,
+            author: record.author,
+            author_name: record.author_name,
+            text: record.text,
+            state: "pending",
+            created_at: record.created_at,
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub(super) struct ThreadSessionResponse {
+    id: SessionId,
+    status: SessionStatus,
+    #[serde(with = "time::serde::rfc3339")]
+    started_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339::option")]
+    ended_at: Option<OffsetDateTime>,
+}
+
+#[derive(Serialize)]
+pub(super) struct GoalThreadResponse {
+    sessions: Vec<ThreadSessionResponse>,
+    pending_messages: Vec<GoalMessageResponse>,
 }
 
 fn parse_visibility(raw: &str) -> Result<GoalVisibility, ApiError> {
@@ -532,6 +586,7 @@ pub(super) async fn create(
                 visibility,
                 minion_id,
                 image,
+                orchestrator_model: request.orchestrator_model,
                 default_placement,
                 max_agents: request.max_agents.unwrap_or(5),
                 max_cost_micros: request.max_cost_micros,
@@ -577,6 +632,7 @@ pub(super) async fn update(
         && request.max_agents.is_none()
         && request.max_cost_micros.is_none()
         && request.image.is_none()
+        && request.orchestrator_model.is_none()
     {
         return Err(ApiError::BadRequest(
             "at least one field is required".to_owned(),
@@ -611,6 +667,7 @@ pub(super) async fn update(
                 max_agents: request.max_agents,
                 max_cost_micros: request.max_cost_micros,
                 image,
+                orchestrator_model: request.orchestrator_model,
             },
             &auth.audit_context(None, None),
         )
@@ -642,7 +699,44 @@ pub(super) async fn update(
             .enqueue_wakeup(goal.id, WakeupKind::GoalChanged, None, None, &text)
             .await?;
     }
+    if matches!(updated.status, GoalStatus::Done | GoalStatus::Archived)
+        && updated.status != goal.status
+    {
+        close_goal_sessions(
+            &state,
+            org,
+            &updated,
+            actor,
+            &auth.audit_context(None, None),
+        )
+        .await?;
+    }
     Ok(Json(GoalResponse::from_record(updated)))
+}
+
+async fn close_goal_sessions(
+    state: &AppState,
+    org: OrgId,
+    goal: &GoalRecord,
+    actor: AuditActor,
+    context: &sf_db::AuditContext,
+) -> Result<(), ApiError> {
+    let agents = state.goal_store().list_agents(org, goal.id).await?;
+    for agent in agents
+        .into_iter()
+        .filter(|agent| !agent.status.is_terminal())
+    {
+        state
+            .orchestrator
+            .stop_goal_session_audited(agent.id, actor, context)
+            .await
+            .map_err(|error| match error {
+                crate::control::OrchestratorError::Store(error) => ApiError::from(error),
+                other => ApiError::Conflict(other.to_string()),
+            })?;
+    }
+    state.goal_store().discard_goal_wakeups(goal.id).await?;
+    Ok(())
 }
 
 /// Lists the members of a shared goal.
@@ -1019,6 +1113,100 @@ pub(super) async fn start_agent(
         ended_at: None,
     };
     Ok((StatusCode::CREATED, Json(response)))
+}
+
+/// Posts a message to the goal thread.
+pub(super) async fn post_goal_message(
+    State(state): State<AppState>,
+    auth: Auth,
+    Path(raw_id): Path<String>,
+    payload: Result<Json<GoalMessageRequest>, JsonRejection>,
+) -> Result<(StatusCode, Json<GoalMessageResponse>), ApiError> {
+    let (org, goal) = load_goal(&state, &auth, &raw_id).await?;
+    if !can_change_goal(&goal, &auth) {
+        return Err(ApiError::Forbidden);
+    }
+    let Json(request) =
+        payload.map_err(|_| ApiError::BadRequest("invalid request body".to_owned()))?;
+    let Principal::User(author) = auth.0.principal else {
+        return Err(ApiError::Forbidden);
+    };
+    let minion = match goal.minion_id {
+        Some(id) => Some(
+            state
+                .minion_store()
+                .get(org, id)
+                .await?
+                .ok_or(ApiError::NotFound)?,
+        ),
+        None => None,
+    };
+    let actor = AuditActor::from_principal(auth.0.principal);
+    let posted = post_message(
+        &state,
+        org,
+        &goal,
+        minion.as_ref(),
+        author,
+        actor,
+        &request.text,
+        &auth.audit_context(None, None),
+    )
+    .await
+    .map_err(ApiError::from)?;
+    Ok((
+        StatusCode::CREATED,
+        Json(GoalMessageResponse::from_record(posted.message)),
+    ))
+}
+
+/// Returns the orchestrator sessions and pending messages of a goal thread.
+pub(super) async fn get_thread(
+    State(state): State<AppState>,
+    auth: Auth,
+    Path(raw_id): Path<String>,
+) -> Result<Json<GoalThreadResponse>, ApiError> {
+    let (org, goal) = load_goal(&state, &auth, &raw_id).await?;
+    let sessions = state
+        .goal_store()
+        .list_thread_sessions(org, goal.id)
+        .await?
+        .into_iter()
+        .map(|session| ThreadSessionResponse {
+            id: session.id,
+            status: session.status,
+            started_at: session.started_at,
+            ended_at: session.ended_at,
+        })
+        .collect();
+    let pending_messages = state
+        .goal_store()
+        .list_pending_messages(org, goal.id)
+        .await?
+        .into_iter()
+        .map(GoalMessageResponse::from_record)
+        .collect();
+    Ok(Json(GoalThreadResponse {
+        sessions,
+        pending_messages,
+    }))
+}
+
+/// Cancels the orchestrator's current turn without ending its session.
+pub(super) async fn cancel_thread(
+    State(state): State<AppState>,
+    auth: Auth,
+    Path(raw_id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    let (org, goal) = load_goal(&state, &auth, &raw_id).await?;
+    if !can_change_goal(&goal, &auth) {
+        return Err(ApiError::Forbidden);
+    }
+    let actor = AuditActor::from_principal(auth.0.principal);
+    cancel_turn(&state, org, goal.id, actor, &auth.audit_context(None, None))
+        .await
+        .map_err(ApiError::from)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[cfg(test)]

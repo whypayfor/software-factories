@@ -117,7 +117,7 @@ fn append_instructions(base: &str, extra: Option<&str>) -> String {
     }
 }
 
-fn resolve_resources(
+pub(crate) fn resolve_resources(
     minion: Option<&MinionRecord>,
     request: Option<Resources>,
 ) -> Result<Resources, GoalStartError> {
@@ -168,7 +168,7 @@ fn resolve_resources(
     })
 }
 
-fn goal_boot(goal: &GoalRecord) -> BootSource {
+pub(crate) fn goal_boot(goal: &GoalRecord) -> BootSource {
     match goal.image.as_deref() {
         Some(image) => match image.split_once('@') {
             Some((reference, digest)) => BootSource::Oci {
@@ -300,6 +300,130 @@ fn shared_cwd(session_id: SessionId) -> String {
     format!("/workspace/agents/{short}")
 }
 
+/// Starts the goal's shared computer when it is stopped.
+pub(crate) async fn ensure_shared_computer_running(
+    state: &AppState,
+    org: OrgId,
+    computer_id: sf_core::ids::ComputerId,
+    actor: AuditActor,
+    context: &AuditContext,
+) -> Result<(), GoalStartError> {
+    if let Some(computer) = state.computers.get(computer_id).await?
+        && computer.state == ComputerState::Stopped
+    {
+        let node = computer
+            .node_id
+            .ok_or_else(|| GoalStartError::Conflict("computer has no node".to_owned()))?;
+        let outcome = state
+            .hub
+            .send_command(
+                node,
+                Command::StartComputer {
+                    computer_id: computer.id,
+                },
+                START_COMPUTER_TIMEOUT,
+            )
+            .await
+            .map_err(|error| GoalStartError::Conflict(error.to_string()))?;
+        match outcome {
+            CommandOutcome::Ok => {
+                let mut run_context = context.clone();
+                run_context.computer_id = Some(computer.id);
+                crate::audit::record_now(
+                    &state.audit,
+                    Some(org),
+                    actor,
+                    AuditAction::ComputerStarted,
+                    &computer.id.to_string(),
+                    serde_json::json!({}),
+                    &run_context,
+                )
+                .await?;
+            }
+            CommandOutcome::Error { message, .. } => {
+                return Err(GoalStartError::Conflict(message));
+            }
+            CommandOutcome::Snapshot(_) => {
+                return Err(GoalStartError::Conflict(
+                    "unexpected snapshot outcome".to_owned(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Builds the standing start record for a goal's orchestrator.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn build_orchestrator_start(
+    state: &AppState,
+    org: OrgId,
+    goal: &GoalRecord,
+    minion: Option<&MinionRecord>,
+    model: String,
+    author: UserId,
+    actor: AuditActor,
+    context: &AuditContext,
+) -> Result<StartGoalAgent, GoalStartError> {
+    let mut policy = Policy {
+        min_isolation: Some(state.default_min_isolation),
+        max_session_cost_micros: None,
+        ..Policy::default()
+    };
+    if !policy.allows_model(&model) {
+        crate::audit::record_denied(
+            &state.audit,
+            Some(org),
+            actor,
+            AuditAction::GoalOrchestratorStarted,
+            &goal.id.to_string(),
+            context,
+            "model_not_allowed",
+        )
+        .await?;
+        return Err(GoalStartError::Conflict(
+            "the orchestrator model is not allowed by policy; set another orchestrator model"
+                .to_owned(),
+        ));
+    }
+    let created_by = match minion {
+        Some(record) => Principal::ServiceAccount(record.service_account_id),
+        None => Principal::User(goal.created_by),
+    };
+    let requested_by = minion.map(|_| author);
+    let resources = resolve_resources(minion, None)?;
+    let boot = goal_boot(goal);
+    let egress = minion
+        .and_then(|record| record.computer.egress.clone())
+        .unwrap_or_else(|| EgressPolicy {
+            default: state.default_egress,
+            allow_hosts: Vec::new(),
+            deny_hosts: Vec::new(),
+        });
+    let brief = super::orchestrator::ORCHESTRATOR_BRIEF;
+    let instructions = match minion.map(|record| record.instructions.as_str()) {
+        Some(extra) if !extra.is_empty() => format!("{brief}\n\n{extra}"),
+        _ => brief.to_owned(),
+    };
+    policy.max_session_cost_micros = None;
+    Ok(StartGoalAgent {
+        placement: Placement::Shared,
+        created_by,
+        requested_by,
+        instructions,
+        agent: "opencode".to_owned(),
+        model,
+        title: "Orchestrator".to_owned(),
+        policy,
+        prompt: None,
+        task_number: None,
+        boot,
+        resources,
+        egress,
+        min_isolation: state.default_min_isolation,
+    })
+}
+
 /// Starts a goal agent through the shared HTTP and tool path.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn start_goal_agent(
@@ -367,48 +491,8 @@ pub(crate) async fn start_goal_agent(
         Placement::Shared => Some(shared_cwd(started.session.id)),
         Placement::Fresh => None,
     };
-    if placement == Placement::Shared
-        && let Some(computer) = state.computers.get(started.computer_id).await?
-        && computer.state == ComputerState::Stopped
-    {
-        let node = computer
-            .node_id
-            .ok_or_else(|| GoalStartError::Conflict("computer has no node".to_owned()))?;
-        let outcome = state
-            .hub
-            .send_command(
-                node,
-                Command::StartComputer {
-                    computer_id: computer.id,
-                },
-                START_COMPUTER_TIMEOUT,
-            )
-            .await
-            .map_err(|error| GoalStartError::Conflict(error.to_string()))?;
-        match outcome {
-            CommandOutcome::Ok => {
-                let mut run_context = context.clone();
-                run_context.computer_id = Some(computer.id);
-                crate::audit::record_now(
-                    &state.audit,
-                    Some(org),
-                    actor,
-                    AuditAction::ComputerStarted,
-                    &computer.id.to_string(),
-                    serde_json::json!({}),
-                    &run_context,
-                )
-                .await?;
-            }
-            CommandOutcome::Error { message, .. } => {
-                return Err(GoalStartError::Conflict(message));
-            }
-            CommandOutcome::Snapshot(_) => {
-                return Err(GoalStartError::Conflict(
-                    "unexpected snapshot outcome".to_owned(),
-                ));
-            }
-        }
+    if placement == Placement::Shared {
+        ensure_shared_computer_running(state, org, started.computer_id, actor, context).await?;
     }
     let jobs = PgJobQueue::new(state.db.clone());
     jobs.enqueue(

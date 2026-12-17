@@ -4,6 +4,10 @@ import {
   goalVisibilityDescription,
   goalWaitingCount,
 } from '../../lib/goals'
+import {
+  orchestratorStatusLabel,
+  type OrchestratorState,
+} from '../../lib/goalThread'
 import { formatCost } from '../../lib/money'
 import { cn } from '../../lib/utils'
 import type { Goal, GoalStatus, MinionRecord } from '../../types'
@@ -16,6 +20,10 @@ interface GoalStatusStripProps {
   minions: readonly MinionRecord[]
   statusPending: boolean
   error: string | null
+  orchestrator: OrchestratorState
+  stoppingOrchestrator: boolean
+  onStopOrchestrator: () => void
+  onOpenPanel: () => void
   onStatusChange: (status: GoalStatus) => void
   onReview: () => void
 }
@@ -90,6 +98,10 @@ export function GoalStatusStrip({
   minions,
   statusPending,
   error,
+  orchestrator,
+  stoppingOrchestrator,
+  onStopOrchestrator,
+  onOpenPanel,
   onStatusChange,
   onReview,
 }: GoalStatusStripProps) {
@@ -186,6 +198,28 @@ export function GoalStatusStrip({
               Nothing waiting
             </span>
           )}
+
+          <span className="font-mono text-[10.5px] whitespace-nowrap text-mut">
+            {orchestratorStatusLabel(orchestrator)}
+          </span>
+          {orchestrator === 'working' ? (
+            <button
+              type="button"
+              disabled={stoppingOrchestrator}
+              onClick={onStopOrchestrator}
+              className="rounded-[3px] border border-line px-1.5 py-0.5 font-mono text-[10.5px] text-mut transition-colors outline-none hover:bg-panel2 hover:text-fg focus-visible:ring-1 focus-visible:ring-acc disabled:opacity-50"
+            >
+              {stoppingOrchestrator ? 'Stopping...' : 'Stop'}
+            </button>
+          ) : null}
+
+          <button
+            type="button"
+            onClick={onOpenPanel}
+            className="rounded-[3px] border border-line px-1.5 py-0.5 font-mono text-[10.5px] text-mut transition-colors outline-none hover:bg-panel2 hover:text-fg focus-visible:ring-1 focus-visible:ring-acc lg:hidden"
+          >
+            Goal panel
+          </button>
         </div>
       </div>
       {error ? (

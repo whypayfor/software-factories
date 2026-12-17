@@ -22,7 +22,9 @@ import type {
   Goal,
   GoalAgent,
   GoalMember,
+  GoalMessage,
   GoalTask,
+  GoalThread,
   JoinTokenRecord,
   NodesResponse,
   EffectiveAccess,
@@ -1094,6 +1096,39 @@ export function startGoalAgent(
     apiKey,
     `/v1/goals/${encodeURIComponent(goalId)}/agents`,
     { method: 'POST', body: JSON.stringify(body) },
+  )
+}
+
+export function getGoalThread(
+  apiKey: string,
+  goalId: string,
+): Promise<GoalThread> {
+  return request<GoalThread>(
+    apiKey,
+    `/v1/goals/${encodeURIComponent(goalId)}/thread`,
+  )
+}
+
+export function postGoalMessage(
+  apiKey: string,
+  goalId: string,
+  text: string,
+): Promise<GoalMessage> {
+  return request<GoalMessage>(
+    apiKey,
+    `/v1/goals/${encodeURIComponent(goalId)}/messages`,
+    { method: 'POST', body: JSON.stringify({ text }) },
+  )
+}
+
+export function cancelGoalThread(
+  apiKey: string,
+  goalId: string,
+): Promise<void> {
+  return request<void>(
+    apiKey,
+    `/v1/goals/${encodeURIComponent(goalId)}/thread/cancel`,
+    { method: 'POST' },
   )
 }
 

@@ -8,24 +8,33 @@ use axum::{
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use sf_core::{
-    ids::{GoalId, GoalTaskId, SessionId},
-    session::{EventBody, NewSessionEvent, SessionStatus, StopReason},
+    authz::{BuiltinRole, Principal},
+    compute::ComputerState,
+    ids::{ComputerId, GoalId, GoalTaskId, PoolId, ServiceAccountId, SessionId},
+    session::{
+        Channel, EventBody, NewSessionEvent, Role, SessionStatus, StopReason, UserMessagePart,
+    },
 };
-use sf_db::{Computers, GoalStore, Sessions, insert_test_node, insert_test_pool};
+use sf_db::{
+    ApiKeys, Computers, GoalPromptPart, GoalStore, MinionId, Sessions, WakeupKind,
+    insert_test_node, insert_test_pool,
+};
 use sf_gateway::token::TokenSigner;
+use sf_proto::node::{Command, CommandOutcome, ControlMessage};
+use sqlx::Row;
 use time::{Duration, OffsetDateTime};
 use tower::ServiceExt;
 use uuid::Uuid;
 
-use super::{GoalMcpState, WakeupDeliverer, router};
+use super::{GoalMcpState, WakeupDeliverer, orchestrator::ORCHESTRATOR_BRIEF, router};
 use crate::{
     control::{
         Reaper,
         ingest::ControlEvents,
         test_support::{create_computer, test_spec},
     },
-    http::test_support::{RouteEnv, send_json, test_env},
-    nodes::NodeEvents,
+    http::test_support::{RouteEnv, request, send_json, test_env},
+    nodes::{NodeEvents, hub::LinkOutgoing},
 };
 
 const TOKEN_SECRET: &[u8] = b"0123456789abcdef0123456789abcdef";
@@ -58,12 +67,12 @@ fn session_status_db(status: SessionStatus) -> &'static str {
     }
 }
 
-async fn create_pool(env: &RouteEnv) {
+async fn create_pool(env: &RouteEnv) -> PoolId {
     env.state
         .pools
         .create_pool(None, "default")
         .await
-        .expect("creates pool");
+        .expect("creates pool")
 }
 
 async fn create_goal(env: &RouteEnv, body: Value) -> GoalId {
@@ -1220,4 +1229,948 @@ async fn idle_limit_ends_agent_completed_and_reaps_fresh_computer() {
         .await
         .expect("reads computer state");
     assert_eq!(computer_state, "destroyed");
+}
+
+async fn create_minion(env: &RouteEnv, body: Value) -> (MinionId, ServiceAccountId) {
+    let (status, minion) = send_json(
+        &env.state,
+        "POST",
+        "/v1/minions",
+        Some(&env.owner_key),
+        Some(&body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "response was {minion}");
+    (
+        minion["id"]
+            .as_str()
+            .expect("minion id")
+            .parse()
+            .expect("parses"),
+        minion["service_account_id"]
+            .as_str()
+            .expect("service account id")
+            .parse()
+            .expect("parses"),
+    )
+}
+
+async fn add_member(env: &RouteEnv, goal: GoalId, user: sf_core::ids::UserId) -> StatusCode {
+    send_json(
+        &env.state,
+        "POST",
+        &format!("/v1/goals/{goal}/members"),
+        Some(&env.owner_key),
+        Some(&json!({"user": user.to_string()})),
+    )
+    .await
+    .0
+}
+
+async fn post_message(
+    env: &RouteEnv,
+    token: &str,
+    goal: GoalId,
+    text: &str,
+) -> (StatusCode, Value) {
+    send_json(
+        &env.state,
+        "POST",
+        &format!("/v1/goals/{goal}/messages"),
+        Some(token),
+        Some(&json!({"text": text})),
+    )
+    .await
+}
+
+async fn thread(env: &RouteEnv, token: &str, goal: GoalId) -> (StatusCode, Value) {
+    send_json(
+        &env.state,
+        "GET",
+        &format!("/v1/goals/{goal}/thread"),
+        Some(token),
+        None,
+    )
+    .await
+}
+
+async fn orchestrator_ids(env: &RouteEnv, goal: GoalId) -> Vec<SessionId> {
+    let rows: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM sessions
+         WHERE goal_id = $1 AND goal_role = 'orchestrator'
+         ORDER BY created_at ASC, id ASC",
+    )
+    .bind(goal.as_uuid())
+    .fetch_all(env.db.pool())
+    .await
+    .expect("reads orchestrators");
+    rows.into_iter().map(SessionId::from_uuid).collect()
+}
+
+async fn orchestrator_for_goal(env: &RouteEnv, goal: GoalId) -> SessionId {
+    orchestrator_ids(env, goal)
+        .await
+        .into_iter()
+        .last()
+        .expect("orchestrator exists")
+}
+
+async fn session_prompt_jobs(env: &RouteEnv, session: SessionId) -> Vec<Value> {
+    sqlx::query_scalar(
+        "SELECT payload FROM jobs
+         WHERE queue = 'session_prompt' AND payload->>'session_id' = $1
+         ORDER BY id ASC",
+    )
+    .bind(session.to_string())
+    .fetch_all(env.db.pool())
+    .await
+    .expect("reads prompt jobs")
+}
+
+async fn clear_prompt_jobs(env: &RouteEnv, session: SessionId) {
+    sqlx::query(
+        "DELETE FROM jobs
+         WHERE queue = 'session_prompt' AND payload->>'session_id' = $1",
+    )
+    .bind(session.to_string())
+    .execute(env.db.pool())
+    .await
+    .expect("clears prompt jobs");
+}
+
+#[tokio::test]
+async fn first_message_starts_orchestrator_with_brief_identity_and_goal_tools() {
+    let Some(env) = test_env().await else { return };
+    let pool = create_pool(&env).await;
+    let (minion, service_account) = create_minion(
+        &env,
+        json!({
+            "name": "orchestrator-minion",
+            "default_model": "test/model",
+            "instructions": "MINION-INSTR",
+        }),
+    )
+    .await;
+    let goal = create_goal(
+        &env,
+        json!({
+            "name": "Thread",
+            "visibility": "shared",
+            "minion": minion.to_string(),
+        }),
+    )
+    .await;
+    let (status, posted) =
+        post_message(&env, &env.owner_key, goal, "plan the billing migration").await;
+    assert_eq!(status, StatusCode::CREATED, "response was {posted}");
+    assert_eq!(posted["text"], "plan the billing migration");
+    assert_eq!(posted["author"], env.owner_user.to_string());
+    assert_eq!(posted["author_name"], "Owner");
+    assert_eq!(posted["state"], "pending");
+
+    let orchestrator = orchestrator_for_goal(&env, goal).await;
+    let row = sqlx::query(
+        "SELECT created_by_user_id, created_by_service_account_id,
+                requested_by_user_id, model, instructions, status,
+                goal_id, goal_role
+         FROM sessions WHERE id = $1",
+    )
+    .bind(orchestrator.as_uuid())
+    .fetch_one(env.db.pool())
+    .await
+    .expect("reads orchestrator");
+    assert_eq!(
+        row.try_get::<Option<Uuid>, _>("created_by_user_id")
+            .expect("created_by_user_id"),
+        None
+    );
+    assert_eq!(
+        row.try_get::<Option<Uuid>, _>("created_by_service_account_id")
+            .expect("created_by_service_account_id"),
+        Some(service_account.as_uuid())
+    );
+    assert_eq!(
+        row.try_get::<Option<Uuid>, _>("requested_by_user_id")
+            .expect("requested_by_user_id"),
+        Some(env.owner_user.as_uuid())
+    );
+    assert_eq!(
+        row.try_get::<String, _>("model").expect("model"),
+        "test/model"
+    );
+    assert_eq!(
+        row.try_get::<String, _>("instructions")
+            .expect("instructions"),
+        format!("{ORCHESTRATOR_BRIEF}\n\nMINION-INSTR")
+    );
+    assert_eq!(
+        row.try_get::<String, _>("status").expect("status"),
+        "starting"
+    );
+    assert_eq!(
+        row.try_get::<Uuid, _>("goal_id").expect("goal_id"),
+        goal.as_uuid()
+    );
+    assert_eq!(
+        row.try_get::<String, _>("goal_role").expect("goal_role"),
+        "orchestrator"
+    );
+
+    let (persistent, computer_goal, shared_computer): (bool, Option<Uuid>, Option<Uuid>) =
+        sqlx::query_as(
+            "SELECT c.persistent, c.goal_id, g.shared_computer_id
+         FROM computers c JOIN goals g ON g.id = c.goal_id
+         WHERE g.id = $1",
+        )
+        .bind(goal.as_uuid())
+        .fetch_one(env.db.pool())
+        .await
+        .expect("reads shared computer");
+    assert!(persistent);
+    assert_eq!(computer_goal, Some(goal.as_uuid()));
+    assert!(shared_computer.is_some());
+
+    let payload: Value = sqlx::query_scalar(
+        "SELECT payload FROM jobs
+         WHERE queue = 'session_start' AND payload->>'session_id' = $1",
+    )
+    .bind(orchestrator.to_string())
+    .fetch_one(env.db.pool())
+    .await
+    .expect("reads start job");
+    assert_eq!(payload["cwd"], "/workspace/orchestrator");
+
+    let computer_id: Uuid = sqlx::query_scalar("SELECT computer_id FROM sessions WHERE id = $1")
+        .bind(orchestrator.as_uuid())
+        .fetch_one(env.db.pool())
+        .await
+        .expect("reads computer id");
+    let computer = ComputerId::from_uuid(computer_id);
+    let node = insert_test_node(&env.db, pool).await;
+    assert!(
+        env.state
+            .computers
+            .assign_node(computer, node)
+            .await
+            .expect("assigns node")
+    );
+    env.state
+        .computers
+        .set_state(computer, &ComputerState::Running)
+        .await
+        .expect("sets running");
+    let (connection_id, mut rx, _cancel) = env.state.hub.connect(node);
+    let hub = env.state.hub.clone();
+    let (command_tx, command_rx) = tokio::sync::oneshot::channel();
+    let responder = tokio::spawn(async move {
+        if let Some(LinkOutgoing::Message(ControlMessage::Command {
+            command_id,
+            command,
+        })) = rx.recv().await
+        {
+            let _ = command_tx.send(command);
+            hub.complete_command(node, connection_id, command_id, CommandOutcome::Ok);
+        }
+    });
+    env.state
+        .orchestrator
+        .run_once()
+        .await
+        .expect("orchestrator runs");
+    let command = tokio::time::timeout(std::time::Duration::from_secs(5), command_rx)
+        .await
+        .expect("start command arrives")
+        .expect("command captured");
+    responder.await.expect("responder joins");
+    let Command::StartSession {
+        instructions,
+        model,
+        cwd,
+        goal_tools,
+        ..
+    } = command
+    else {
+        panic!("expected a session start command");
+    };
+    assert!(goal_tools);
+    assert_eq!(model, "test/model");
+    assert_eq!(cwd, "/workspace/orchestrator");
+    assert_eq!(
+        instructions,
+        format!(
+            "{ORCHESTRATOR_BRIEF}\n\nMINION-INSTR\n\n{}",
+            crate::goals::GOAL_FILES_INSTRUCTIONS
+        )
+    );
+
+    let mut handles = Vec::new();
+    for _ in 0..20 {
+        let state = env.state.clone();
+        let token = env.owner_key.clone();
+        let path = format!("/v1/goals/{goal}/messages");
+        let body = json!({"text": "race message"});
+        handles.push(tokio::spawn(async move {
+            send_json(&state, "POST", &path, Some(&token), Some(&body)).await
+        }));
+    }
+    for handle in handles {
+        let (status, body) = handle.await.expect("joins");
+        assert_eq!(status, StatusCode::CREATED, "response was {body}");
+    }
+    let orchestrators: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM sessions WHERE goal_id = $1 AND goal_role = 'orchestrator'",
+    )
+    .bind(goal.as_uuid())
+    .fetch_one(env.db.pool())
+    .await
+    .expect("counts orchestrators");
+    assert_eq!(orchestrators, 1);
+    let computers: i64 = sqlx::query_scalar("SELECT count(*) FROM computers WHERE goal_id = $1")
+        .bind(goal.as_uuid())
+        .fetch_one(env.db.pool())
+        .await
+        .expect("counts computers");
+    assert_eq!(computers, 1);
+    let messages: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM goal_wakeups WHERE goal_id = $1 AND kind = 'message'",
+    )
+    .bind(goal.as_uuid())
+    .fetch_one(env.db.pool())
+    .await
+    .expect("counts messages");
+    assert_eq!(messages, 21);
+}
+
+#[tokio::test]
+async fn messages_are_delivered_in_order_with_authors_and_board_updates_once() {
+    let Some(env) = test_env().await else { return };
+    create_pool(&env).await;
+    let (minion, _) = create_minion(
+        &env,
+        json!({"name": "delivery-minion", "default_model": "test/model"}),
+    )
+    .await;
+    let goal = create_goal(
+        &env,
+        json!({
+            "name": "Ordered thread",
+            "visibility": "shared",
+            "minion": minion.to_string(),
+        }),
+    )
+    .await;
+    assert_eq!(
+        add_member(&env, goal, env.member_user).await,
+        StatusCode::CREATED
+    );
+    let (status, _) = post_message(
+        &env,
+        &env.owner_key,
+        goal,
+        "please also cover the EU invoices",
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, _) =
+        post_message(&env, &env.member_key, goal, "and skip the legacy exporter").await;
+    assert_eq!(status, StatusCode::CREATED);
+    let orchestrator = orchestrator_for_goal(&env, goal).await;
+    env.state
+        .sessions
+        .set_status(orchestrator, SessionStatus::Idle)
+        .await
+        .expect("sets idle");
+    let store = GoalStore::new(env.db.clone());
+    store
+        .enqueue_wakeup(
+            goal,
+            WakeupKind::TaskChanged,
+            None,
+            None,
+            "agent ses_x (T-3 \"Add retry\") finished a turn and is idle.",
+        )
+        .await
+        .expect("queues board update");
+    let deliverer = WakeupDeliverer::new(env.db.clone());
+    assert_eq!(deliverer.run_once().await.expect("delivers"), 1);
+    assert_eq!(deliverer.run_once().await.expect("delivers"), 0);
+    let jobs = session_prompt_jobs(&env, orchestrator).await;
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(
+        jobs[0]["text"],
+        "Owner: please also cover the EU invoices\nMember: and skip the legacy exporter\n\n[board update]\n- agent ses_x (T-3 \"Add retry\") finished a turn and is idle."
+    );
+    let parts = jobs[0]["parts"].as_array().expect("parts array");
+    assert_eq!(parts.len(), 3);
+    assert_eq!(parts[0]["author"], "Owner");
+    assert_eq!(parts[0]["text"], "please also cover the EU invoices");
+    assert_eq!(parts[1]["author"], "Member");
+    assert_eq!(parts[2].get("author"), None);
+    assert!(
+        parts[2]["text"]
+            .as_str()
+            .expect("board text")
+            .starts_with("[board update]")
+    );
+    clear_prompt_jobs(&env, orchestrator).await;
+    let undelivered: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM goal_wakeups WHERE goal_id = $1 AND delivered_at IS NULL",
+    )
+    .bind(goal.as_uuid())
+    .fetch_one(env.db.pool())
+    .await
+    .expect("counts undelivered");
+    assert_eq!(undelivered, 0);
+
+    env.state
+        .sessions
+        .set_status(orchestrator, SessionStatus::Running)
+        .await
+        .expect("sets running");
+    let (status, _) = post_message(&env, &env.owner_key, goal, "one more thing").await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(deliverer.run_once().await.expect("waits"), 0);
+    let (status, body) = thread(&env, &env.owner_key, goal).await;
+    assert_eq!(status, StatusCode::OK, "response was {body}");
+    assert_eq!(body["sessions"].as_array().expect("sessions").len(), 1);
+    let pending = body["pending_messages"].as_array().expect("pending");
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0]["text"], "one more thing");
+    assert_eq!(pending[0]["author_name"], "Owner");
+    assert_eq!(pending[0]["state"], "pending");
+    env.state
+        .sessions
+        .set_status(orchestrator, SessionStatus::Idle)
+        .await
+        .expect("sets idle");
+    assert_eq!(deliverer.run_once().await.expect("delivers"), 1);
+    let (_, body) = thread(&env, &env.owner_key, goal).await;
+    assert!(
+        body["pending_messages"]
+            .as_array()
+            .expect("pending")
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn paused_goal_delivers_messages_but_not_board_updates() {
+    let Some(env) = test_env().await else { return };
+    create_pool(&env).await;
+    let goal = create_goal(
+        &env,
+        json!({
+            "name": "Paused thread",
+            "visibility": "private",
+            "orchestrator_model": "test/model",
+        }),
+    )
+    .await;
+    let (status, _) = post_message(&env, &env.owner_key, goal, "first").await;
+    assert_eq!(status, StatusCode::CREATED);
+    let orchestrator = orchestrator_for_goal(&env, goal).await;
+    env.state
+        .sessions
+        .set_status(orchestrator, SessionStatus::Idle)
+        .await
+        .expect("sets idle");
+    let (status, _) = send_json(
+        &env.state,
+        "PATCH",
+        &format!("/v1/goals/{goal}"),
+        Some(&env.owner_key),
+        Some(&json!({"status": "paused"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = post_message(&env, &env.owner_key, goal, "still here").await;
+    assert_eq!(status, StatusCode::CREATED);
+    let deliverer = WakeupDeliverer::new(env.db.clone());
+    assert_eq!(deliverer.run_once().await.expect("delivers"), 1);
+    let jobs = session_prompt_jobs(&env, orchestrator).await;
+    assert_eq!(jobs.len(), 1);
+    let text = jobs[0]["text"].as_str().expect("text");
+    assert_eq!(text, "Owner: first\nOwner: still here");
+    assert!(!text.contains("[board update]"));
+    clear_prompt_jobs(&env, orchestrator).await;
+    let undelivered: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM goal_wakeups
+         WHERE goal_id = $1 AND delivered_at IS NULL",
+    )
+    .bind(goal.as_uuid())
+    .fetch_one(env.db.pool())
+    .await
+    .expect("counts undelivered");
+    assert!(undelivered > 0);
+    assert_eq!(deliverer.run_once().await.expect("waits"), 0);
+    sqlx::query("UPDATE goals SET status = 'active' WHERE id = $1")
+        .bind(goal.as_uuid())
+        .execute(env.db.pool())
+        .await
+        .expect("activates goal");
+    assert_eq!(deliverer.run_once().await.expect("delivers"), 1);
+    let jobs = session_prompt_jobs(&env, orchestrator).await;
+    assert_eq!(jobs.len(), 1);
+    assert!(
+        jobs[0]["text"]
+            .as_str()
+            .expect("text")
+            .contains("[board update]")
+    );
+}
+
+#[tokio::test]
+async fn next_message_after_failed_orchestrator_starts_a_new_one_in_order() {
+    let Some(env) = test_env().await else { return };
+    create_pool(&env).await;
+    let goal = create_goal(
+        &env,
+        json!({
+            "name": "Restart thread",
+            "visibility": "private",
+            "orchestrator_model": "test/model",
+        }),
+    )
+    .await;
+    let (status, _) = post_message(&env, &env.owner_key, goal, "first").await;
+    assert_eq!(status, StatusCode::CREATED);
+    let first = orchestrator_for_goal(&env, goal).await;
+    env.state
+        .sessions
+        .set_status_ended(first, SessionStatus::Failed, Some("boom"))
+        .await
+        .expect("fails orchestrator");
+    sqlx::query("UPDATE sessions SET created_at = now() - interval '1 minute' WHERE id = $1")
+        .bind(first.as_uuid())
+        .execute(env.db.pool())
+        .await
+        .expect("backdates first orchestrator");
+    let (status, _) = post_message(&env, &env.owner_key, goal, "second").await;
+    assert_eq!(status, StatusCode::CREATED);
+    let second = orchestrator_for_goal(&env, goal).await;
+    assert_ne!(first, second);
+    let (status, body) = thread(&env, &env.owner_key, goal).await;
+    assert_eq!(status, StatusCode::OK, "response was {body}");
+    let sessions = body["sessions"].as_array().expect("sessions");
+    assert_eq!(sessions.len(), 2);
+    assert_eq!(sessions[0]["id"], first.to_string());
+    assert_eq!(sessions[0]["status"], "failed");
+    assert_eq!(sessions[1]["id"], second.to_string());
+    assert_eq!(sessions[1]["status"], "starting");
+    assert_eq!(
+        body["pending_messages"].as_array().expect("pending").len(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn orchestrator_skips_idle_rule_and_agent_slots_and_respects_spend_cap() {
+    let Some(env) = test_env().await else { return };
+    create_pool(&env).await;
+    let goal = create_goal(
+        &env,
+        json!({
+            "name": "Limits thread",
+            "visibility": "private",
+            "max_agents": 1,
+            "orchestrator_model": "test/model",
+        }),
+    )
+    .await;
+    let (status, _) = post_message(&env, &env.owner_key, goal, "start").await;
+    assert_eq!(status, StatusCode::CREATED);
+    let orchestrator = orchestrator_for_goal(&env, goal).await;
+    let (status, agent) = send_json(
+        &env.state,
+        "POST",
+        &format!("/v1/goals/{goal}/agents"),
+        Some(&env.owner_key),
+        Some(&json!({"model": "test/model"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "response was {agent}");
+    let agent_id: SessionId = agent["id"].as_str().expect("id").parse().expect("parses");
+    let (status, refused) = send_json(
+        &env.state,
+        "POST",
+        &format!("/v1/goals/{goal}/agents"),
+        Some(&env.owner_key),
+        Some(&json!({"model": "test/model"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "response was {refused}");
+    let (status, _) = post_message(&env, &env.owner_key, goal, "still fits").await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (_, goal_body) = send_json(
+        &env.state,
+        "GET",
+        &format!("/v1/goals/{goal}"),
+        Some(&env.owner_key),
+        None,
+    )
+    .await;
+    assert_eq!(goal_body["counts"]["agents_running"], 1);
+
+    env.state
+        .sessions
+        .set_status(orchestrator, SessionStatus::Idle)
+        .await
+        .expect("sets orchestrator idle");
+    env.state
+        .sessions
+        .set_status(agent_id, SessionStatus::Idle)
+        .await
+        .expect("sets agent idle");
+    let old = OffsetDateTime::now_utc() - Duration::minutes(31);
+    for id in [orchestrator, agent_id] {
+        sqlx::query("UPDATE sessions SET idle_since = $2 WHERE id = $1")
+            .bind(id.as_uuid())
+            .bind(old)
+            .execute(env.db.pool())
+            .await
+            .expect("sets idle_since");
+    }
+    let reaper = Reaper::new(
+        Computers::new(env.db.clone()),
+        Sessions::new(env.db.clone()),
+        Arc::clone(&env.state.events),
+        Arc::clone(&env.state.bus),
+        env.state.hub.clone(),
+    );
+    reaper.run_once().await.expect("reaps");
+    assert_eq!(
+        env.state
+            .sessions
+            .get(orchestrator)
+            .await
+            .expect("gets orchestrator")
+            .expect("exists")
+            .status,
+        SessionStatus::Idle
+    );
+    assert_eq!(
+        env.state
+            .sessions
+            .get(agent_id)
+            .await
+            .expect("gets agent")
+            .expect("exists")
+            .status,
+        SessionStatus::Completed
+    );
+
+    let cost_goal = create_goal(
+        &env,
+        json!({
+            "name": "Capped thread",
+            "visibility": "private",
+            "max_cost_micros": 1000,
+            "orchestrator_model": "test/model",
+        }),
+    )
+    .await;
+    let (status, _) = post_message(&env, &env.owner_key, cost_goal, "first").await;
+    assert_eq!(status, StatusCode::CREATED);
+    let cost_orchestrator = orchestrator_for_goal(&env, cost_goal).await;
+    let policy: Value = sqlx::query_scalar("SELECT policy FROM sessions WHERE id = $1")
+        .bind(cost_orchestrator.as_uuid())
+        .fetch_one(env.db.pool())
+        .await
+        .expect("reads policy");
+    assert_eq!(policy["max_session_cost_micros"], 1000);
+    sqlx::query("UPDATE sessions SET cost_micros = 1000 WHERE id = $1")
+        .bind(cost_orchestrator.as_uuid())
+        .execute(env.db.pool())
+        .await
+        .expect("sets orchestrator cost");
+    let (_, shown) = send_json(
+        &env.state,
+        "GET",
+        &format!("/v1/goals/{cost_goal}"),
+        Some(&env.owner_key),
+        None,
+    )
+    .await;
+    assert_eq!(shown["counts"]["cost_micros"], 1000);
+    let (status, refused) = post_message(&env, &env.owner_key, cost_goal, "over cap").await;
+    assert_eq!(status, StatusCode::CONFLICT, "response was {refused}");
+    assert!(
+        refused["error"]["message"]
+            .as_str()
+            .expect("message")
+            .contains("max_cost_micros limit reached")
+    );
+    let empty_goal = create_goal(
+        &env,
+        json!({
+            "name": "No budget thread",
+            "visibility": "private",
+            "max_cost_micros": 0,
+            "orchestrator_model": "test/model",
+        }),
+    )
+    .await;
+    let (status, refused) = post_message(&env, &env.owner_key, empty_goal, "no budget").await;
+    assert_eq!(status, StatusCode::CONFLICT, "response was {refused}");
+    assert!(
+        refused["error"]["message"]
+            .as_str()
+            .expect("message")
+            .contains("max_cost_micros limit reached")
+    );
+}
+
+#[tokio::test]
+async fn done_and_archived_end_orchestrator_agents_and_discard_wakeups() {
+    let Some(env) = test_env().await else { return };
+    create_pool(&env).await;
+    for (status_name, expected_status) in [("done", "cancelled"), ("archived", "cancelled")] {
+        let goal = create_goal(
+            &env,
+            json!({
+                "name": format!("Closing {status_name}"),
+                "visibility": "private",
+                "orchestrator_model": "test/model",
+            }),
+        )
+        .await;
+        let (status, _) = post_message(&env, &env.owner_key, goal, "start").await;
+        assert_eq!(status, StatusCode::CREATED);
+        let orchestrator = orchestrator_for_goal(&env, goal).await;
+        let (status, agent) = send_json(
+            &env.state,
+            "POST",
+            &format!("/v1/goals/{goal}/agents"),
+            Some(&env.owner_key),
+            Some(&json!({"model": "test/model"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "response was {agent}");
+        let agent_id: SessionId = agent["id"].as_str().expect("id").parse().expect("parses");
+        GoalStore::new(env.db.clone())
+            .enqueue_wakeup(goal, WakeupKind::TaskChanged, None, None, "pending update")
+            .await
+            .expect("queues wakeup");
+        let (status, updated) = send_json(
+            &env.state,
+            "PATCH",
+            &format!("/v1/goals/{goal}"),
+            Some(&env.owner_key),
+            Some(&json!({"status": status_name})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "response was {updated}");
+        for id in [orchestrator, agent_id] {
+            let status: String = sqlx::query_scalar("SELECT status FROM sessions WHERE id = $1")
+                .bind(id.as_uuid())
+                .fetch_one(env.db.pool())
+                .await
+                .expect("reads status");
+            assert_eq!(status, expected_status);
+        }
+        let undelivered: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM goal_wakeups
+             WHERE goal_id = $1 AND delivered_at IS NULL",
+        )
+        .bind(goal.as_uuid())
+        .fetch_one(env.db.pool())
+        .await
+        .expect("counts wakeups");
+        assert_eq!(undelivered, 0);
+    }
+}
+
+#[tokio::test]
+async fn goal_member_can_read_and_stream_orchestrator_while_non_member_gets_404() {
+    let Some(env) = test_env().await else { return };
+    create_pool(&env).await;
+    let (minion, _) = create_minion(
+        &env,
+        json!({"name": "access-minion", "default_model": "test/model"}),
+    )
+    .await;
+    let goal = create_goal(
+        &env,
+        json!({
+            "name": "Member thread",
+            "visibility": "shared",
+            "minion": minion.to_string(),
+        }),
+    )
+    .await;
+    assert_eq!(
+        add_member(&env, goal, env.member_user).await,
+        StatusCode::CREATED
+    );
+    let (status, _) = post_message(&env, &env.owner_key, goal, "hello").await;
+    assert_eq!(status, StatusCode::CREATED);
+    let orchestrator = orchestrator_for_goal(&env, goal).await;
+    let outsider = env
+        .state
+        .tenancy
+        .create_user("outsider@example.com", "Outsider", false)
+        .await
+        .expect("creates outsider");
+    env.state
+        .tenancy
+        .bind_role(
+            env.org,
+            None,
+            Principal::User(outsider.id),
+            BuiltinRole::Member,
+        )
+        .await
+        .expect("binds outsider");
+    let (_, outsider_key) = ApiKeys::new(env.db.clone())
+        .create(
+            env.org,
+            Principal::User(outsider.id),
+            "outsider",
+            None,
+            None,
+        )
+        .await
+        .expect("creates outsider key");
+    for path in [
+        format!("/v1/sessions/{orchestrator}"),
+        format!("/v1/sessions/{orchestrator}/events"),
+        format!("/v1/sessions/{orchestrator}/events/stream"),
+    ] {
+        let response = request(&env.state, "GET", &path, Some(&env.member_key), None, &[]).await;
+        assert_eq!(response.status(), StatusCode::OK, "path {path}");
+        drop(response);
+        let response = request(&env.state, "GET", &path, Some(&outsider_key), None, &[]).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "path {path}");
+    }
+    let (status, _) = thread(&env, &env.member_key, goal).await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn delivered_goal_prompt_event_records_each_author() {
+    let Some(env) = test_env().await else { return };
+    let pool = insert_test_pool(&env.db, Some(env.org)).await;
+    let node = insert_test_node(&env.db, pool).await;
+    let computer = create_computer(
+        &env.db,
+        pool,
+        env.org,
+        env.project,
+        env.owner_user,
+        test_spec(),
+    )
+    .await;
+    let session = env
+        .create_session(env.org, env.project, env.owner_user, "Goal orchestrator")
+        .await;
+    assert!(
+        env.state
+            .computers
+            .assign_node(computer.id, node)
+            .await
+            .expect("assigns node")
+    );
+    assert!(
+        env.state
+            .sessions
+            .attach_computer(session.id, computer.id)
+            .await
+            .expect("attaches computer")
+    );
+    let run_id = sf_core::ids::RunId::new();
+    GoalStore::new(env.db.clone())
+        .store_prompt_parts(
+            session.id,
+            run_id,
+            &[GoalPromptPart {
+                author: Some("Ana".to_owned()),
+                text: "please cover EU".to_owned(),
+            }],
+        )
+        .await
+        .expect("stores parts");
+    let events = ControlEvents::new(
+        Computers::new(env.db.clone()),
+        Sessions::new(env.db.clone()),
+        Arc::clone(&env.state.events),
+        Arc::clone(&env.state.bus),
+        std::time::Duration::from_millis(200),
+    );
+    let ack = events
+        .session_events(
+            node,
+            session.id,
+            1,
+            vec![NewSessionEvent {
+                run_id: Some(run_id),
+                ts: OffsetDateTime::now_utc(),
+                body: EventBody::MessageCompleted {
+                    role: Role::User,
+                    channel: Channel::Text,
+                    text: "Ana: please cover EU".to_owned(),
+                },
+            }],
+        )
+        .await;
+    assert_eq!(ack, Some(1));
+    let stored = env
+        .state
+        .events
+        .read(session.id, 0, 10)
+        .await
+        .expect("reads events");
+    assert_eq!(
+        stored[0].body,
+        EventBody::UserMessage {
+            text: "Ana: please cover EU".to_owned(),
+            parts: vec![UserMessagePart {
+                author: Some("Ana".to_owned()),
+                text: "please cover EU".to_owned(),
+            }],
+        }
+    );
+    let remaining: i64 = sqlx::query_scalar("SELECT count(*) FROM session_prompt_meta")
+        .fetch_one(env.db.pool())
+        .await
+        .expect("counts meta");
+    assert_eq!(remaining, 0);
+}
+
+#[tokio::test]
+async fn messages_refuse_when_no_model_resolves_and_limit_text_size() {
+    let Some(env) = test_env().await else { return };
+    let no_model_goal = create_goal(
+        &env,
+        json!({"name": "No model thread", "visibility": "private"}),
+    )
+    .await;
+    let (status, refused) = post_message(&env, &env.owner_key, no_model_goal, "hello").await;
+    assert_eq!(status, StatusCode::CONFLICT, "response was {refused}");
+    let reason = refused["error"]["message"].as_str().expect("message");
+    assert!(reason.contains("set"), "reason was {reason}");
+    assert!(reason.contains("model"), "reason was {reason}");
+
+    create_pool(&env).await;
+    let goal = create_goal(
+        &env,
+        json!({
+            "name": "Large thread",
+            "visibility": "private",
+            "orchestrator_model": "test/model",
+        }),
+    )
+    .await;
+    let (status, refused) =
+        post_message(&env, &env.owner_key, goal, &"a".repeat(32 * 1024 + 1)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "response was {refused}");
+    assert!(
+        refused["error"]["message"]
+            .as_str()
+            .expect("message")
+            .contains("32768")
+    );
+    let (status, refused) = post_message(&env, &env.owner_key, goal, "   ").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "response was {refused}");
+    let (status, _) = post_message(&env, &env.owner_key, goal, &"a".repeat(32 * 1024)).await;
+    assert_eq!(status, StatusCode::CREATED);
 }

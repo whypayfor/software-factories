@@ -17,6 +17,8 @@ use super::{
 };
 
 const SUPPORTED_PROTOCOL_VERSIONS: [&str; 3] = ["2025-11-25", "2025-06-18", "2025-03-26"];
+const HEADER_PROTOCOL_VERSIONS: [&str; 4] =
+    ["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26"];
 const LATEST_PROTOCOL_VERSION: &str = "2025-11-25";
 
 fn json_response(status: StatusCode, value: &Value) -> Response {
@@ -217,7 +219,7 @@ pub(crate) async fn post(
         let valid = value
             .to_str()
             .ok()
-            .is_some_and(|version| SUPPORTED_PROTOCOL_VERSIONS.contains(&version));
+            .is_some_and(|version| HEADER_PROTOCOL_VERSIONS.contains(&version));
         if !valid {
             return rpc_error(
                 StatusCode::BAD_REQUEST,

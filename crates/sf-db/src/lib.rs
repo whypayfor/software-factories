@@ -67,10 +67,11 @@ pub use goal_files::{
     NewGoalUpload, PRESIGN_TTL, StartedUpload, goal_file_object_key, validate_goal_file_path,
 };
 pub use goals::{
-    GoalAgentRecord, GoalCounts, GoalError, GoalId, GoalMemberRecord, GoalRecord, GoalRole,
-    GoalStatus, GoalStore, GoalTaskId, GoalTaskRecord, GoalVisibility, NewGoal, NewGoalTask,
-    Placement, StartGoalAgent, StartedAgent, TaskAgentRecord, TaskCounts, TaskStatus, UpdateGoal,
-    UpdateGoalTask, WakeupKind, truncate_wakeup_result,
+    GoalAgentRecord, GoalCounts, GoalError, GoalId, GoalMemberRecord, GoalMessageRecord,
+    GoalPromptPart, GoalRecord, GoalRole, GoalStatus, GoalStore, GoalTaskId, GoalTaskRecord,
+    GoalThreadSession, GoalVisibility, NewGoal, NewGoalTask, Placement, PostedGoalMessage,
+    StartGoalAgent, StartedAgent, StartedOrchestrator, TaskAgentRecord, TaskCounts, TaskStatus,
+    UpdateGoal, UpdateGoalTask, WakeupKind, truncate_wakeup_result,
 };
 pub use inbox::{InboxItem, InboxKind, InboxListing};
 pub use job_queue::PgJobQueue;

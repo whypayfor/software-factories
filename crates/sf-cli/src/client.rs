@@ -523,6 +523,9 @@ pub struct GoalResponse {
     pub status: String,
     /// Prebuilt image reference.
     pub image: Option<String>,
+    /// Orchestrator model override.
+    #[serde(default)]
+    pub orchestrator_model: Option<String>,
     /// Default placement.
     pub default_placement: String,
     /// Maximum live agents.
@@ -701,6 +704,48 @@ pub struct GoalAgentResponse {
     /// End time.
     #[serde(with = "time::serde::rfc3339::option")]
     pub ended_at: Option<OffsetDateTime>,
+}
+
+/// A message posted to a goal thread.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoalMessageResponse {
+    /// Message id.
+    pub id: i64,
+    /// Author user id.
+    pub author: Option<UserId>,
+    /// Author display name.
+    pub author_name: String,
+    /// Message text.
+    pub text: String,
+    /// Delivery state.
+    pub state: String,
+    /// Creation time.
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+}
+
+/// An orchestrator session in a goal thread.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoalThreadSessionResponse {
+    /// Session id.
+    pub id: SessionId,
+    /// Session status.
+    pub status: SessionStatus,
+    /// Start time.
+    #[serde(with = "time::serde::rfc3339")]
+    pub started_at: OffsetDateTime,
+    /// End time.
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub ended_at: Option<OffsetDateTime>,
+}
+
+/// Response from `GET /v1/goals/{id}/thread`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoalThreadResponse {
+    /// Orchestrator sessions, oldest first.
+    pub sessions: Vec<GoalThreadSessionResponse>,
+    /// Messages not yet delivered.
+    pub pending_messages: Vec<GoalMessageResponse>,
 }
 
 /// Body for `POST /v1/goals/{id}/agents`.
@@ -1949,6 +1994,30 @@ impl Client {
             .json(request)
             .send()
             .await?;
+        Self::decode(response).await
+    }
+
+    /// Posts a message to a goal thread.
+    pub async fn post_goal_message(
+        &self,
+        goal: GoalId,
+        text: &str,
+    ) -> Result<GoalMessageResponse, ClientError> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            text: &'a str,
+        }
+        let response = self
+            .post(&format!("/v1/goals/{goal}/messages"))
+            .json(&Body { text })
+            .send()
+            .await?;
+        Self::decode(response).await
+    }
+
+    /// Fetches a goal thread.
+    pub async fn get_goal_thread(&self, goal: GoalId) -> Result<GoalThreadResponse, ClientError> {
+        let response = self.get(&format!("/v1/goals/{goal}/thread")).send().await?;
         Self::decode(response).await
     }
 

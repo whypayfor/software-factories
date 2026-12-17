@@ -261,6 +261,9 @@ const server = http.createServer((req, res) => {
       !titleRequest &&
       (prompt.includes('edit-file') || prompt.includes('make-edit'))
     const wantsSlow = !titleRequest && prompt.includes('slow-response')
+    const wantsGoalPlan = !titleRequest && prompt.includes('plan-goal')
+    const agentModel =
+      process.env.FAKE_PROVIDER_AGENT_MODEL ?? 'fake/fake-model'
     const stream = body.stream !== false
     let replyText = titleRequest
       ? 'E2E test session'
@@ -314,6 +317,28 @@ const server = http.createServer((req, res) => {
       replyText = wantsSlow
         ? 'Slow response from the fake provider. '.repeat(24)
         : 'The shell command finished.'
+    } else if (wantsGoalPlan && !hasToolResultFor(messages, 'call_goal_task_create')) {
+      toolCall = {
+        name: pickNamedTool(body, ['task_create', 'goal_task_create'], 'task_create'),
+        args: {
+          title: 'Add retry to uploader',
+          description: 'Retry uploads with backoff',
+        },
+        id: 'call_goal_task_create',
+      }
+    } else if (wantsGoalPlan && !hasToolResultFor(messages, 'call_goal_agent_start')) {
+      toolCall = {
+        name: pickNamedTool(body, ['agent_start', 'goal_agent_start'], 'agent_start'),
+        args: {
+          task: 1,
+          prompt: 'Add retry to uploader with backoff',
+          placement: 'shared',
+          model: agentModel,
+        },
+        id: 'call_goal_agent_start',
+      }
+    } else if (wantsGoalPlan) {
+      replyText = 'I created T-1 "Add retry to uploader" and started an agent on it.'
     }
 
     if (!stream) {

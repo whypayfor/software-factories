@@ -118,6 +118,12 @@ const goalSetupRoute = createRoute({
 const goalRoute = createRoute({
   getParentRoute: () => projectRoute,
   path: '/goals/$goalId',
+  validateSearch: (search: Record<string, unknown>): { agent?: string } => {
+    if (typeof search.agent === 'string' && search.agent !== '') {
+      return { agent: search.agent }
+    }
+    return {}
+  },
   component: GoalPage,
 })
 

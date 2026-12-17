@@ -20,6 +20,7 @@ interface ChatTranscriptProps {
   onToggleCall: (id: string) => void
   onOpenFile: (path: string) => void
   onDecide: (approvalId: string, allowed: boolean) => void
+  compactToolLabel?: (call: ToolCallItem) => string | null
 }
 
 function principalLabel(principal: Principal): string {
@@ -170,6 +171,7 @@ export function ChatTranscript({
   onToggleCall,
   onOpenFile,
   onDecide,
+  compactToolLabel,
 }: ChatTranscriptProps) {
   if (entries.length === 0) {
     return (
@@ -186,7 +188,12 @@ export function ChatTranscript({
           case 'message':
             if (entry.role === 'user') {
               return (
-                <div key={entry.id} className="flex justify-end">
+                <div key={entry.id} className="flex flex-col items-end gap-1">
+                  {entry.author ? (
+                    <span className="font-mono text-[10px] text-mut">
+                      {entry.author}
+                    </span>
+                  ) : null}
                   <div className="max-w-[85%] rounded-[6px] bg-panel2 px-3 py-2 text-[13px] whitespace-pre-wrap break-words">
                     {entry.text}
                   </div>
@@ -208,6 +215,43 @@ export function ChatTranscript({
               </div>
             )
           case 'tool_group': {
+            if (compactToolLabel) {
+              const labels = entry.calls.map((call) => compactToolLabel(call))
+              if (labels.some((label) => label !== null)) {
+                return (
+                  <div key={entry.id} data-group-id={entry.id} className="space-y-1">
+                    {entry.calls.map((call, index) => {
+                      const label = labels[index]
+                      if (label === null || label === undefined) {
+                        return (
+                          <ToolCallRow
+                            key={call.toolCallId}
+                            call={call}
+                            expanded={expandedCalls[call.toolCallId] === true}
+                            onToggle={() => onToggleCall(call.toolCallId)}
+                            onOpenFile={onOpenFile}
+                          />
+                        )
+                      }
+                      return (
+                        <div
+                          key={call.toolCallId}
+                          data-tool-call-id={call.toolCallId}
+                          className="flex min-w-0 items-center gap-2 rounded-[4px] border border-line bg-panel px-2.5 py-1 font-mono text-[11px]"
+                        >
+                          <span className={cn('shrink-0', statusClass(call.status))}>
+                            {statusMark(call.status)}
+                          </span>
+                          <span className="min-w-0 flex-1 truncate">
+                            {label}
+                          </span>
+                        </div>
+                      )
+                    })}
+                  </div>
+                )
+              }
+            }
             const expanded = expandedGroups[entry.id] === true
             return (
               <div

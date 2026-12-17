@@ -428,6 +428,27 @@ enum GoalsCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Post a message to the goal thread
+    Say {
+        /// Goal id
+        goal: GoalId,
+        /// Message text
+        text: String,
+        /// Print raw JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print the goal thread and its orchestrator transcripts
+    Thread {
+        /// Goal id
+        goal: GoalId,
+        /// Keep streaming new orchestrator output
+        #[arg(long)]
+        follow: bool,
+        /// Print raw JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Manage goal tasks
     Tasks {
         #[command(subcommand)]
@@ -1445,6 +1466,14 @@ async fn run() -> Result<i32, CommandError> {
                 commands::goals_show(&client, id, json, &mut stdout).await?;
                 Ok(0)
             }
+            GoalsCommand::Say { goal, text, json } => {
+                commands::goals_say(&client, goal, &text, json, &mut stdout).await?;
+                Ok(0)
+            }
+            GoalsCommand::Thread { goal, follow, json } => {
+                commands::goals_thread(&client, goal, follow, json, &mut stdout).await?;
+                Ok(0)
+            }
             GoalsCommand::Tasks { command } => match command {
                 GoalTasksCommand::Add {
                     goal,
@@ -2120,6 +2149,33 @@ mod cli_tests {
             },
             _ => panic!("expected goals agents start"),
         }
+        let cli = Cli::try_parse_from(["sf", "goals", "say", &goal.to_string(), "hi there"])
+            .expect("parses");
+        let Command::Goals {
+            command: GoalsCommand::Say {
+                goal: parsed, text, ..
+            },
+        } = cli.command
+        else {
+            panic!("expected goals say");
+        };
+        assert_eq!(parsed, goal);
+        assert_eq!(text, "hi there");
+        let cli = Cli::try_parse_from(["sf", "goals", "thread", &goal.to_string(), "--follow"])
+            .expect("parses");
+        let Command::Goals {
+            command:
+                GoalsCommand::Thread {
+                    goal: parsed,
+                    follow,
+                    ..
+                },
+        } = cli.command
+        else {
+            panic!("expected goals thread");
+        };
+        assert_eq!(parsed, goal);
+        assert!(follow);
     }
 
     #[test]
