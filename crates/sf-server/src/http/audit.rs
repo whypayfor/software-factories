@@ -583,7 +583,8 @@ mod tests {
     };
     use sf_db::{
         ApiKeys, AuditAction, AuditActor, AuditContext, AuditCredential, Computers, Db,
-        ModelPriceRow, ProviderKind, Sessions, Tenancy, test_db,
+        GithubAccountKind, ModelPriceRow, NewGithubApp, NewGithubInstallation, ProviderKind,
+        Sessions, Tenancy, test_db,
     };
     use sf_proto::{
         GatewayApi, PROTOCOL_VERSION,
@@ -609,6 +610,10 @@ mod tests {
             test_support::{
                 IdentityFile, RunningNode, WAIT_TIMEOUT, spawn_node, test_spec, wait_until,
             },
+        },
+        github::{
+            TEST_PRIVATE_KEY_PEM,
+            fake::{FakeInstallation, FakeServer},
         },
         http::test_support::{RouteEnv, request, send_json, test_env},
         nodes::{NodeEvents, NodeRegistry, router as node_router},
@@ -3686,6 +3691,82 @@ mod tests {
                         goal_id,
                         vec!["session_id", "model"],
                         Some("api_key"),
+                        Some(org),
+                    ),
+                )
+            }
+            AuditAction::GithubTokenIssued => {
+                let fake = FakeServer::start().await;
+                fake.fake
+                    .add_installation(FakeInstallation::org(7101, 601, "acme-audit", None));
+                sqlx::query("DELETE FROM github_installations")
+                    .execute(env.env.db.pool())
+                    .await
+                    .expect("clears installations");
+                sqlx::query("DELETE FROM github_app")
+                    .execute(env.env.db.pool())
+                    .await
+                    .expect("clears app");
+                env.env
+                    .state
+                    .github_store()
+                    .create_app_audited(
+                        NewGithubApp {
+                            app_id: 9101,
+                            slug: "audit-app".to_owned(),
+                            client_id: "Iv1.audit".to_owned(),
+                            bot_user_id: 9102,
+                            web_url: "https://github.com".to_owned(),
+                            api_url: format!("{}/api/v3", fake.base_url),
+                            private_key: TEST_PRIVATE_KEY_PEM.to_owned(),
+                            client_secret: "audit-client-secret".to_owned(),
+                            webhook_secret: "audit-webhook-secret".to_owned(),
+                            webhooks_enabled: false,
+                            created_by: owner,
+                        },
+                        AuditActor::User(owner),
+                        &AuditContext::default(),
+                    )
+                    .await
+                    .expect("creates token test app");
+                env.env
+                    .state
+                    .github_store()
+                    .link_installation_audited(
+                        NewGithubInstallation {
+                            installation_id: 7101,
+                            org_id: org,
+                            account_id: 601,
+                            account_login: "acme-audit".to_owned(),
+                            account_kind: GithubAccountKind::Organization,
+                            suspended_at: None,
+                            linked_by: owner,
+                        },
+                        AuditActor::User(owner),
+                        &AuditContext::default(),
+                    )
+                    .await
+                    .expect("links token test installation");
+                fake.fake.set_token_responses(vec![(
+                    "ghs-audit-token-marker".to_owned(),
+                    "2026-12-17T01:00:00Z".to_owned(),
+                )]);
+                let (status, body) = send_json(
+                    &env.env.state,
+                    "GET",
+                    "/v1/github/repositories",
+                    Some(&env.env.owner_key),
+                    None,
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK, "response was {body}");
+                (
+                    db,
+                    expected(
+                        AuditActor::System,
+                        "7101".to_owned(),
+                        vec!["installation_id", "permissions", "expires_at"],
+                        None,
                         Some(org),
                     ),
                 )

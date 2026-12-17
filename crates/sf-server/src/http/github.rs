@@ -2,7 +2,10 @@
 
 use axum::{
     Json,
-    extract::{State, rejection::JsonRejection},
+    extract::{
+        Query, State,
+        rejection::{JsonRejection, QueryRejection},
+    },
     http::StatusCode,
     response::{IntoResponse, Response},
 };
@@ -90,6 +93,31 @@ pub(super) struct GithubInstallationSummary {
 pub(super) struct GithubStatusResponse {
     app: Option<GithubAppSummary>,
     installation: Option<GithubInstallationSummary>,
+}
+
+/// Query parameters for listing installation repositories.
+#[derive(Debug, Deserialize)]
+pub(super) struct RepositoriesQuery {
+    page: Option<u32>,
+    per_page: Option<u32>,
+}
+
+/// One repository covered by the installation.
+#[derive(Debug, Serialize)]
+pub(super) struct RepositoryResponse {
+    full_name: String,
+    default_branch: String,
+    private: bool,
+}
+
+/// Response for the installation repositories route.
+#[derive(Debug, Serialize)]
+pub(super) struct RepositoriesResponse {
+    repositories: Vec<RepositoryResponse>,
+    total_count: i64,
+    page: u32,
+    per_page: u32,
+    next_page: Option<u32>,
 }
 
 enum LinkOutcome {
@@ -739,6 +767,84 @@ fn link_refused(reason: &'static str, installation_id: Option<i64>) -> LinkOutco
     }
 }
 
+/// Lists the repositories covered by the caller org's installation.
+pub(super) async fn repositories(
+    State(state): State<AppState>,
+    auth: Auth,
+    query: Result<Query<RepositoriesQuery>, QueryRejection>,
+) -> Result<Json<RepositoriesResponse>, ApiError> {
+    let org = auth.0.org.ok_or(ApiError::NotFound)?;
+    if !auth.0.can(Permission::GithubManage, None) {
+        let allowed = match auth.0.principal {
+            Principal::User(user) => {
+                state
+                    .github_store()
+                    .user_is_goal_member_in_org(org, user)
+                    .await?
+            }
+            Principal::ServiceAccount(_) => false,
+        };
+        if !allowed {
+            return Err(ApiError::Forbidden);
+        }
+    }
+    let Query(query) =
+        query.map_err(|_| ApiError::BadRequest("invalid query parameters".to_owned()))?;
+    let page = query.page.unwrap_or(1);
+    let per_page = query.per_page.unwrap_or(100);
+    if page == 0 || !(1..=100).contains(&per_page) {
+        return Err(ApiError::BadRequest(
+            "page must be at least 1 and per_page must be between 1 and 100".to_owned(),
+        ));
+    }
+    let github = state.github_store();
+    let app = github.app().await?.ok_or(ApiError::NotFound)?;
+    let installation = github
+        .installation_for_org(org)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    if installation.suspended_at.is_some() {
+        return Err(ApiError::Conflict(
+            "github installation is suspended".to_owned(),
+        ));
+    }
+    let Some(token) = state
+        .secret_delivery
+        .github_token_for_repositories(org, installation.installation_id)
+        .await
+    else {
+        return Err(ApiError::Conflict(
+            "failed to mint github installation token".to_owned(),
+        ));
+    };
+    let client = GithubClient::new(&app.web_url, &app.api_url)
+        .map_err(|error| ApiError::Internal(Box::new(error)))?;
+    let result = client
+        .list_installation_repositories(token.token(), page, per_page)
+        .await
+        .map_err(|error| ApiError::Internal(Box::new(error)))?;
+    let next_page = if i64::from(page) * i64::from(per_page) < result.total_count {
+        Some(page + 1)
+    } else {
+        None
+    };
+    Ok(Json(RepositoriesResponse {
+        repositories: result
+            .repositories
+            .into_iter()
+            .map(|repository| RepositoryResponse {
+                full_name: repository.full_name,
+                default_branch: repository.default_branch,
+                private: repository.private,
+            })
+            .collect(),
+        total_count: result.total_count,
+        page,
+        per_page,
+        next_page,
+    }))
+}
+
 /// Unlinks the caller org's GitHub App installation.
 pub(super) async fn unlink_installation(
     State(state): State<AppState>,
@@ -747,499 +853,38 @@ pub(super) async fn unlink_installation(
     let org = auth.0.org.ok_or(ApiError::NotFound)?;
     auth.require(Permission::GithubManage, None)?;
     let actor = AuditActor::from_principal(auth.0.principal);
-    state
+    let installation = state
         .github_store()
         .unlink_installation_audited(org, actor, &auth.audit_context(None, None))
         .await?;
+    state
+        .secret_delivery
+        .github_installation_removed(org, installation.installation_id)
+        .await;
     Ok(StatusCode::NO_CONTENT)
 }
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        collections::BTreeMap,
-        sync::{Arc, Mutex},
-    };
-
-    use axum::{
-        Json, Router,
-        extract::{Path, State},
-        http::{HeaderMap, StatusCode, header},
-        routing::{get, post},
-    };
+    use axum::http::StatusCode;
     use serde_json::{Value, json};
     use sf_core::{
         authz::{BuiltinRole, Principal},
         ids::UserId,
     };
-    use sf_db::{ApiKeys, GithubAccountKind};
+    use sf_db::{
+        ApiKeys, AuditActor, AuditContext, GithubAccountKind, NewGithubApp, NewGithubInstallation,
+    };
     use sqlx::Row;
-    use tokio::{net::TcpListener, task::JoinHandle};
+    use time::macros::datetime;
 
     use crate::{
-        github::TEST_PRIVATE_KEY_PEM,
+        github::{
+            TEST_PRIVATE_KEY_PEM,
+            fake::{FakeInstallation, FakeServer, LogCapture},
+        },
         http::test_support::{RouteEnv, request, send_json, test_env},
     };
-
-    #[derive(Clone)]
-    struct FakeGithub {
-        inner: Arc<Mutex<FakeState>>,
-    }
-
-    #[derive(Default)]
-    struct FakeState {
-        users: BTreeMap<String, FakeUser>,
-        installations: BTreeMap<i64, FakeInstallation>,
-        token_installations: BTreeMap<String, Vec<i64>>,
-        memberships: BTreeMap<(String, String), String>,
-        requests: Vec<RecordedRequest>,
-    }
-
-    #[derive(Clone)]
-    struct FakeUser {
-        id: i64,
-        login: String,
-    }
-
-    #[derive(Clone)]
-    struct FakeInstallation {
-        id: i64,
-        account_id: i64,
-        account_login: String,
-        kind: GithubAccountKind,
-        suspended_at: Option<String>,
-    }
-
-    struct RecordedRequest {
-        path: String,
-        accept: Option<String>,
-        api_version: Option<String>,
-        user_agent: Option<String>,
-    }
-
-    impl FakeGithub {
-        fn new() -> Self {
-            Self {
-                inner: Arc::new(Mutex::new(FakeState::default())),
-            }
-        }
-
-        fn record(&self, path: &str, headers: &HeaderMap) {
-            let value = |name: &str| {
-                headers
-                    .get(name)
-                    .and_then(|value| value.to_str().ok())
-                    .map(str::to_owned)
-            };
-            self.inner
-                .lock()
-                .expect("fake lock")
-                .requests
-                .push(RecordedRequest {
-                    path: path.to_owned(),
-                    accept: value("accept"),
-                    api_version: value("x-github-api-version"),
-                    user_agent: value("user-agent"),
-                });
-        }
-
-        fn add_user(&self, token: &str, id: i64, login: &str) {
-            self.inner.lock().expect("fake lock").users.insert(
-                token.to_owned(),
-                FakeUser {
-                    id,
-                    login: login.to_owned(),
-                },
-            );
-        }
-
-        fn add_installation(&self, installation: FakeInstallation) {
-            self.inner
-                .lock()
-                .expect("fake lock")
-                .installations
-                .insert(installation.id, installation);
-        }
-
-        fn set_token_installations(&self, token: &str, ids: Vec<i64>) {
-            self.inner
-                .lock()
-                .expect("fake lock")
-                .token_installations
-                .insert(token.to_owned(), ids);
-        }
-
-        fn set_membership(&self, org: &str, username: &str, role: &str) {
-            self.inner
-                .lock()
-                .expect("fake lock")
-                .memberships
-                .insert((org.to_owned(), username.to_owned()), role.to_owned());
-        }
-
-        fn requests(&self) -> Vec<RecordedRequest> {
-            let inner = self.inner.lock().expect("fake lock");
-            inner
-                .requests
-                .iter()
-                .map(|request| RecordedRequest {
-                    path: request.path.clone(),
-                    accept: request.accept.clone(),
-                    api_version: request.api_version.clone(),
-                    user_agent: request.user_agent.clone(),
-                })
-                .collect()
-        }
-    }
-
-    impl FakeInstallation {
-        fn org(id: i64, account_id: i64, login: &str, suspended_at: Option<&str>) -> Self {
-            Self {
-                id,
-                account_id,
-                account_login: login.to_owned(),
-                kind: GithubAccountKind::Organization,
-                suspended_at: suspended_at.map(str::to_owned),
-            }
-        }
-
-        fn user(id: i64, account_id: i64, login: &str) -> Self {
-            Self {
-                id,
-                account_id,
-                account_login: login.to_owned(),
-                kind: GithubAccountKind::User,
-                suspended_at: None,
-            }
-        }
-    }
-
-    fn installation_json(installation: &FakeInstallation) -> Value {
-        let target_type = match installation.kind {
-            GithubAccountKind::Organization => "Organization",
-            GithubAccountKind::User => "User",
-        };
-        json!({
-            "id": installation.id,
-            "account": {
-                "id": installation.account_id,
-                "login": installation.account_login,
-            },
-            "target_type": target_type,
-            "suspended_at": installation.suspended_at,
-        })
-    }
-
-    fn bearer_token(headers: &HeaderMap) -> Option<String> {
-        headers
-            .get(header::AUTHORIZATION)?
-            .to_str()
-            .ok()?
-            .strip_prefix("Bearer ")
-            .map(str::to_owned)
-    }
-
-    fn fake_router(fake: FakeGithub) -> Router {
-        async fn oauth_token(
-            State(fake): State<FakeGithub>,
-            headers: HeaderMap,
-            Json(body): Json<Value>,
-        ) -> (StatusCode, Json<Value>) {
-            fake.record("/login/oauth/access_token", &headers);
-            let code = body["code"].as_str().unwrap_or_default();
-            if code == "bad-code" {
-                return (
-                    StatusCode::OK,
-                    Json(json!({"error": "bad_verification_code"})),
-                );
-            }
-            let token = format!("tok-{code}");
-            (
-                StatusCode::OK,
-                Json(json!({
-                    "access_token": token,
-                    "token_type": "bearer",
-                    "scope": "",
-                })),
-            )
-        }
-
-        async fn convert_manifest(
-            State(fake): State<FakeGithub>,
-            Path(code): Path<String>,
-            headers: HeaderMap,
-        ) -> (StatusCode, Json<Value>) {
-            fake.record(
-                &format!("/api/v3/app-manifests/{code}/conversions"),
-                &headers,
-            );
-            (
-                StatusCode::CREATED,
-                Json(json!({
-                    "id": 4242,
-                    "slug": "software-factory",
-                    "node_id": "MDM6QXBwNDI0Mg==",
-                    "client_id": "Iv1.fake-client",
-                    "client_secret": "client-secret",
-                    "webhook_secret": "webhook-secret",
-                    "pem": TEST_PRIVATE_KEY_PEM,
-                    "name": "software-factory",
-                    "owner": {"id": 1, "login": "octoadmin"},
-                    "html_url": "https://github.com/apps/software-factory",
-                    "created_at": "2026-01-01T00:00:00Z",
-                    "updated_at": "2026-01-01T00:00:00Z",
-                    "permissions": {"contents": "write"},
-                    "events": ["pull_request"],
-                })),
-            )
-        }
-
-        async fn get_user_by_login(
-            State(fake): State<FakeGithub>,
-            Path(login): Path<String>,
-            headers: HeaderMap,
-        ) -> (StatusCode, Json<Value>) {
-            fake.record(&format!("/api/v3/users/{login}"), &headers);
-            if login == "software-factory[bot]" {
-                (StatusCode::OK, Json(json!({"id": 777, "login": login})))
-            } else {
-                (StatusCode::NOT_FOUND, Json(json!({"message": "Not Found"})))
-            }
-        }
-
-        async fn authenticated_user(
-            State(fake): State<FakeGithub>,
-            headers: HeaderMap,
-        ) -> (StatusCode, Json<Value>) {
-            fake.record("/api/v3/user", &headers);
-            let Some(token) = bearer_token(&headers) else {
-                return (
-                    StatusCode::UNAUTHORIZED,
-                    Json(json!({"message": "Requires authentication"})),
-                );
-            };
-            let user = fake
-                .inner
-                .lock()
-                .expect("fake lock")
-                .users
-                .get(&token)
-                .cloned();
-            match user {
-                Some(user) => (
-                    StatusCode::OK,
-                    Json(json!({"id": user.id, "login": user.login})),
-                ),
-                None => (
-                    StatusCode::UNAUTHORIZED,
-                    Json(json!({"message": "Bad credentials"})),
-                ),
-            }
-        }
-
-        async fn user_installations(
-            State(fake): State<FakeGithub>,
-            headers: HeaderMap,
-        ) -> (StatusCode, Json<Value>) {
-            fake.record("/api/v3/user/installations", &headers);
-            let Some(token) = bearer_token(&headers) else {
-                return (
-                    StatusCode::UNAUTHORIZED,
-                    Json(json!({"message": "Requires authentication"})),
-                );
-            };
-            let inner = fake.inner.lock().expect("fake lock");
-            let ids = inner
-                .token_installations
-                .get(&token)
-                .cloned()
-                .unwrap_or_default();
-            let installations: Vec<Value> = ids
-                .into_iter()
-                .filter_map(|id| inner.installations.get(&id))
-                .map(installation_json)
-                .collect();
-            (
-                StatusCode::OK,
-                Json(json!({
-                    "total_count": installations.len(),
-                    "installations": installations,
-                })),
-            )
-        }
-
-        async fn get_installation(
-            State(fake): State<FakeGithub>,
-            Path(id): Path<i64>,
-            headers: HeaderMap,
-        ) -> (StatusCode, Json<Value>) {
-            fake.record(&format!("/api/v3/app/installations/{id}"), &headers);
-            let Some(token) = bearer_token(&headers) else {
-                return (
-                    StatusCode::UNAUTHORIZED,
-                    Json(json!({"message": "Requires authentication"})),
-                );
-            };
-            if token.split('.').count() != 3 {
-                return (
-                    StatusCode::UNAUTHORIZED,
-                    Json(json!({"message": "A JSON web token could not be decoded"})),
-                );
-            }
-            let installation = fake
-                .inner
-                .lock()
-                .expect("fake lock")
-                .installations
-                .get(&id)
-                .cloned();
-            match installation {
-                Some(installation) => (StatusCode::OK, Json(installation_json(&installation))),
-                None => (StatusCode::NOT_FOUND, Json(json!({"message": "Not Found"}))),
-            }
-        }
-
-        async fn create_access_token(
-            State(fake): State<FakeGithub>,
-            Path(id): Path<i64>,
-            headers: HeaderMap,
-            _body: Json<Value>,
-        ) -> (StatusCode, Json<Value>) {
-            fake.record(
-                &format!("/api/v3/app/installations/{id}/access_tokens"),
-                &headers,
-            );
-            let Some(token) = bearer_token(&headers) else {
-                return (
-                    StatusCode::UNAUTHORIZED,
-                    Json(json!({"message": "Requires authentication"})),
-                );
-            };
-            if token.split('.').count() != 3 {
-                return (
-                    StatusCode::UNAUTHORIZED,
-                    Json(json!({"message": "A JSON web token could not be decoded"})),
-                );
-            }
-            let exists = fake
-                .inner
-                .lock()
-                .expect("fake lock")
-                .installations
-                .contains_key(&id);
-            if !exists {
-                return (StatusCode::NOT_FOUND, Json(json!({"message": "Not Found"})));
-            }
-            (
-                StatusCode::CREATED,
-                Json(json!({
-                    "token": "ghs-test-token",
-                    "expires_at": "2026-12-17T01:00:00Z",
-                })),
-            )
-        }
-
-        async fn org_membership(
-            State(fake): State<FakeGithub>,
-            Path((org, username)): Path<(String, String)>,
-            headers: HeaderMap,
-        ) -> (StatusCode, Json<Value>) {
-            fake.record(
-                &format!("/api/v3/orgs/{org}/memberships/{username}"),
-                &headers,
-            );
-            if bearer_token(&headers).as_deref() != Some("ghs-test-token") {
-                return (
-                    StatusCode::UNAUTHORIZED,
-                    Json(json!({"message": "Bad credentials"})),
-                );
-            }
-            let role = fake
-                .inner
-                .lock()
-                .expect("fake lock")
-                .memberships
-                .get(&(org, username))
-                .cloned();
-            match role {
-                Some(role) => (
-                    StatusCode::OK,
-                    Json(json!({"state": "active", "role": role})),
-                ),
-                None => (StatusCode::NOT_FOUND, Json(json!({"message": "Not Found"}))),
-            }
-        }
-
-        let api = Router::new()
-            .route("/app-manifests/{code}/conversions", post(convert_manifest))
-            .route("/users/{login}", get(get_user_by_login))
-            .route("/user", get(authenticated_user))
-            .route("/user/installations", get(user_installations))
-            .route("/app/installations/{id}", get(get_installation))
-            .route(
-                "/app/installations/{id}/access_tokens",
-                post(create_access_token),
-            )
-            .route("/orgs/{org}/memberships/{username}", get(org_membership))
-            .with_state(fake.clone());
-        Router::new()
-            .route("/login/oauth/access_token", post(oauth_token))
-            .nest("/api/v3", api)
-            .with_state(fake)
-    }
-
-    struct FakeServer {
-        base_url: String,
-        fake: FakeGithub,
-        task: JoinHandle<()>,
-    }
-
-    impl FakeServer {
-        async fn start() -> Self {
-            let listener = TcpListener::bind("127.0.0.1:0")
-                .await
-                .expect("binds fake github");
-            let addr = listener.local_addr().expect("fake github address");
-            let fake = FakeGithub::new();
-            let app = fake_router(fake.clone());
-            let task = tokio::spawn(async move {
-                let _ = axum::serve(listener, app).await;
-            });
-            Self {
-                base_url: format!("http://{addr}"),
-                fake,
-                task,
-            }
-        }
-
-        fn configure_linking(&self) {
-            self.fake.add_user("tok-admin", 1001, "octoadmin");
-            self.fake.add_user("tok-member", 1002, "octomember");
-            self.fake.add_user("tok-other", 1003, "octoother");
-            self.fake
-                .add_installation(FakeInstallation::org(7001, 501, "acme-github", None));
-            self.fake
-                .add_installation(FakeInstallation::org(7002, 502, "other-github", None));
-            self.fake
-                .add_installation(FakeInstallation::user(7003, 1001, "octoadmin"));
-            self.fake
-                .set_token_installations("tok-admin", vec![7001, 7002, 7003]);
-            self.fake.set_token_installations("tok-member", vec![7001]);
-            self.fake.set_token_installations("tok-other", vec![7003]);
-            self.fake
-                .set_membership("acme-github", "octoadmin", "admin");
-            self.fake
-                .set_membership("acme-github", "octomember", "member");
-            self.fake
-                .set_membership("other-github", "octoadmin", "admin");
-        }
-    }
-
-    impl Drop for FakeServer {
-        fn drop(&mut self) {
-            self.task.abort();
-        }
-    }
 
     async fn make_user(
         env: &RouteEnv,
@@ -2086,5 +1731,248 @@ mod tests {
             send_json(&env.state, "GET", "/v1/github", Some(&env.member_key), None).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(linked, response);
+    }
+    async fn link_app_and_installation(env: &RouteEnv, fake: &FakeServer) {
+        fake.fake
+            .add_installation(FakeInstallation::org(7001, 501, "acme-github", None));
+        env.state
+            .github_store()
+            .create_app_audited(
+                NewGithubApp {
+                    app_id: 4242,
+                    slug: "software-factory".to_owned(),
+                    client_id: "Iv1.fake-client".to_owned(),
+                    bot_user_id: 777,
+                    web_url: fake.base_url.clone(),
+                    api_url: format!("{}/api/v3", fake.base_url),
+                    private_key: TEST_PRIVATE_KEY_PEM.to_owned(),
+                    client_secret: "client-secret".to_owned(),
+                    webhook_secret: "webhook-secret".to_owned(),
+                    webhooks_enabled: false,
+                    created_by: env.owner_user,
+                },
+                AuditActor::System,
+                &AuditContext::default(),
+            )
+            .await
+            .expect("creates app");
+        env.state
+            .github_store()
+            .link_installation_audited(
+                NewGithubInstallation {
+                    installation_id: 7001,
+                    org_id: env.org,
+                    account_id: 501,
+                    account_login: "acme-github".to_owned(),
+                    account_kind: GithubAccountKind::Organization,
+                    suspended_at: None,
+                    linked_by: env.owner_user,
+                },
+                AuditActor::System,
+                &AuditContext::default(),
+            )
+            .await
+            .expect("links installation");
+    }
+
+    #[tokio::test]
+    async fn repositories_route_lists_paged_repos_for_github_manage_or_goal_members() {
+        let Some(env) = test_env().await else { return };
+        let fake = FakeServer::start().await;
+        fake.fake
+            .add_installation(FakeInstallation::org(7001, 501, "acme-github", None));
+        let (status, _) = send_json(
+            &env.state,
+            "GET",
+            "/v1/github/repositories",
+            Some(&env.owner_key),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        link_app_and_installation(&env, &fake).await;
+        env.state
+            .secret_delivery
+            .github_tokens()
+            .set_time(datetime!(2026-12-17 00:00:00 UTC));
+        fake.fake.set_token_responses(vec![(
+            "ghs-test-token".to_owned(),
+            "2026-12-17T01:00:00Z".to_owned(),
+        )]);
+        fake.fake.set_repositories(vec![
+            json!({
+                "full_name": "acme/one",
+                "default_branch": "main",
+                "private": false,
+                "id": 1,
+            }),
+            json!({
+                "full_name": "acme/two",
+                "default_branch": "dev",
+                "private": true,
+                "id": 2,
+            }),
+        ]);
+        let (status, first) = send_json(
+            &env.state,
+            "GET",
+            "/v1/github/repositories?page=1&per_page=1",
+            Some(&env.owner_key),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "response was {first}");
+        assert_eq!(
+            first,
+            json!({
+                "repositories": [
+                    {"full_name": "acme/one", "default_branch": "main", "private": false}
+                ],
+                "total_count": 2,
+                "page": 1,
+                "per_page": 1,
+                "next_page": 2,
+            })
+        );
+        for key in [&env.member_key, &env.viewer_key] {
+            let (status, _) = send_json(
+                &env.state,
+                "GET",
+                "/v1/github/repositories",
+                Some(key),
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+        }
+        let (status, goal) = send_json(
+            &env.state,
+            "POST",
+            "/v1/projects/web/goals",
+            Some(&env.member_key),
+            Some(&json!({"name": "Member goal", "visibility": "private"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "response was {goal}");
+        let (status, second) = send_json(
+            &env.state,
+            "GET",
+            "/v1/github/repositories?page=2&per_page=1",
+            Some(&env.member_key),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "response was {second}");
+        assert_eq!(
+            second,
+            json!({
+                "repositories": [
+                    {"full_name": "acme/two", "default_branch": "dev", "private": true}
+                ],
+                "total_count": 2,
+                "page": 2,
+                "per_page": 1,
+                "next_page": null,
+            })
+        );
+        assert_eq!(fake.fake.token_issue_count(), 1);
+        assert_eq!(
+            fake.fake.access_token_requests(),
+            vec![json!({
+                "permissions": {
+                    "contents": "write",
+                    "metadata": "read",
+                    "pull_requests": "read",
+                    "checks": "read",
+                    "statuses": "read",
+                }
+            })]
+        );
+        let repository_requests: Vec<_> = fake
+            .fake
+            .requests()
+            .into_iter()
+            .filter(|recorded| {
+                recorded
+                    .path
+                    .starts_with("/api/v3/installation/repositories")
+            })
+            .collect();
+        assert_eq!(repository_requests.len(), 2);
+        for recorded in repository_requests {
+            assert_eq!(
+                recorded.authorization.as_deref(),
+                Some("Bearer ghs-test-token")
+            );
+        }
+        for query in ["?page=0", "?per_page=0", "?per_page=101"] {
+            let (status, _) = send_json(
+                &env.state,
+                "GET",
+                &format!("/v1/github/repositories{query}"),
+                Some(&env.owner_key),
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{query}");
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn installation_token_never_appears_in_logs_audit_or_api_response() {
+        let Some(env) = test_env().await else { return };
+        let fake = FakeServer::start().await;
+        link_app_and_installation(&env, &fake).await;
+        let marker = "ghs-secret-token-marker-221";
+        env.state
+            .secret_delivery
+            .github_tokens()
+            .set_time(datetime!(2026-12-17 00:00:00 UTC));
+        fake.fake
+            .set_token_responses(vec![(marker.to_owned(), "2026-12-17T01:00:00Z".to_owned())]);
+        fake.fake.set_repositories(vec![json!({
+            "full_name": "acme/private",
+            "default_branch": "main",
+            "private": true,
+        })]);
+        let capture = LogCapture::new();
+        let body;
+        {
+            let _guard = capture.install();
+            let (status, response) = send_json(
+                &env.state,
+                "GET",
+                "/v1/github/repositories",
+                Some(&env.owner_key),
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "response was {response}");
+            body = response;
+        }
+        assert!(!body.to_string().contains(marker));
+        assert_eq!(
+            body,
+            json!({
+                "repositories": [
+                    {"full_name": "acme/private", "default_branch": "main", "private": true}
+                ],
+                "total_count": 1,
+                "page": 1,
+                "per_page": 100,
+                "next_page": null,
+            })
+        );
+        let rows: Vec<String> =
+            sqlx::query_scalar("SELECT row_to_json(a)::text FROM audit_events a")
+                .fetch_all(env.db.pool())
+                .await
+                .expect("reads audit rows");
+        assert!(rows.iter().any(|row| row.contains("github.token_issued")));
+        for row in rows {
+            assert!(!row.contains(marker), "audit row leaked token: {row}");
+        }
+        let logs = capture.contents();
+        assert!(!logs.contains(marker), "logs leaked token: {logs}");
     }
 }

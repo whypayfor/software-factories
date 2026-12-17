@@ -1,0 +1,713 @@
+//! Fake GitHub server used by control-plane tests.
+
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    fmt,
+    fmt::Write as _,
+    sync::{Arc, Mutex, PoisonError},
+};
+
+use axum::{
+    Json, Router,
+    extract::{Path, Query, State},
+    http::{HeaderMap, StatusCode, header},
+    routing::{get, post},
+};
+use serde_json::{Value, json};
+use sf_db::GithubAccountKind;
+use tokio::{net::TcpListener, sync::Notify, task::JoinHandle};
+
+use super::TEST_PRIVATE_KEY_PEM;
+
+const DEFAULT_TOKEN: &str = "ghs-test-token";
+const DEFAULT_EXPIRES_AT: &str = "2026-12-17T01:00:00Z";
+
+/// A fake GitHub HTTP server recording requests.
+#[derive(Clone)]
+pub(crate) struct FakeGithub {
+    inner: Arc<Mutex<FakeState>>,
+    token_started: Arc<Notify>,
+    token_release: Arc<Notify>,
+}
+
+#[derive(Default)]
+struct FakeState {
+    users: BTreeMap<String, FakeUser>,
+    installations: BTreeMap<i64, FakeInstallation>,
+    token_installations: BTreeMap<String, Vec<i64>>,
+    memberships: BTreeMap<(String, String), String>,
+    requests: Vec<RecordedRequest>,
+    token_responses: VecDeque<FakeToken>,
+    token_failures: VecDeque<u16>,
+    access_token_requests: Vec<Value>,
+    issued_tokens: BTreeSet<String>,
+    repositories: Vec<Value>,
+    block_next_token: bool,
+}
+
+#[derive(Clone)]
+pub(crate) struct FakeUser {
+    pub(crate) id: i64,
+    pub(crate) login: String,
+}
+
+#[derive(Clone)]
+pub(crate) struct FakeInstallation {
+    pub(crate) id: i64,
+    pub(crate) account_id: i64,
+    pub(crate) account_login: String,
+    pub(crate) kind: GithubAccountKind,
+    pub(crate) suspended_at: Option<String>,
+}
+
+#[derive(Clone)]
+struct FakeToken {
+    token: String,
+    expires_at: String,
+}
+
+/// A request recorded by the fake GitHub server.
+#[derive(Clone)]
+pub(crate) struct RecordedRequest {
+    pub(crate) path: String,
+    pub(crate) accept: Option<String>,
+    pub(crate) api_version: Option<String>,
+    pub(crate) user_agent: Option<String>,
+    pub(crate) authorization: Option<String>,
+}
+
+impl FakeGithub {
+    /// Creates an empty fake GitHub state.
+    pub(crate) fn new() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(FakeState::default())),
+            token_started: Arc::new(Notify::new()),
+            token_release: Arc::new(Notify::new()),
+        }
+    }
+
+    fn record(&self, path: &str, headers: &HeaderMap) {
+        let value = |name: &str| {
+            headers
+                .get(name)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned)
+        };
+        self.inner
+            .lock()
+            .expect("fake lock")
+            .requests
+            .push(RecordedRequest {
+                path: path.to_owned(),
+                accept: value("accept"),
+                api_version: value("x-github-api-version"),
+                user_agent: value("user-agent"),
+                authorization: value("authorization"),
+            });
+    }
+
+    /// Adds a user access token mapping to a GitHub user.
+    pub(crate) fn add_user(&self, token: &str, id: i64, login: &str) {
+        self.inner.lock().expect("fake lock").users.insert(
+            token.to_owned(),
+            FakeUser {
+                id,
+                login: login.to_owned(),
+            },
+        );
+    }
+
+    /// Adds an installation to the fake GitHub.
+    pub(crate) fn add_installation(&self, installation: FakeInstallation) {
+        self.inner
+            .lock()
+            .expect("fake lock")
+            .installations
+            .insert(installation.id, installation);
+    }
+
+    /// Sets the installations visible to a user token.
+    pub(crate) fn set_token_installations(&self, token: &str, ids: Vec<i64>) {
+        self.inner
+            .lock()
+            .expect("fake lock")
+            .token_installations
+            .insert(token.to_owned(), ids);
+    }
+
+    /// Sets a user's role in an organisation.
+    pub(crate) fn set_membership(&self, org: &str, username: &str, role: &str) {
+        self.inner
+            .lock()
+            .expect("fake lock")
+            .memberships
+            .insert((org.to_owned(), username.to_owned()), role.to_owned());
+    }
+
+    /// Queues installation token responses in order.
+    pub(crate) fn set_token_responses(&self, responses: Vec<(String, String)>) {
+        let mut state = self.inner.lock().expect("fake lock");
+        state.token_responses = responses
+            .into_iter()
+            .map(|(token, expires_at)| FakeToken { token, expires_at })
+            .collect();
+    }
+
+    /// Makes the next `count` token requests fail with `status`.
+    pub(crate) fn fail_next_token_requests(&self, status: u16, count: usize) {
+        let mut state = self.inner.lock().expect("fake lock");
+        for _ in 0..count {
+            state.token_failures.push_back(status);
+        }
+    }
+
+    /// Blocks the next token request until [`Self::release_token`] is called.
+    pub(crate) fn block_next_token(&self) {
+        self.inner.lock().expect("fake lock").block_next_token = true;
+    }
+
+    /// Waits until a blocked token request has reached the fake.
+    pub(crate) async fn wait_token_started(&self) {
+        self.token_started.notified().await;
+    }
+
+    /// Releases a token request blocked by [`Self::block_next_token`].
+    pub(crate) fn release_token(&self) {
+        self.token_release.notify_one();
+    }
+
+    /// Sets the repositories returned by `GET /installation/repositories`.
+    pub(crate) fn set_repositories(&self, repositories: Vec<Value>) {
+        self.inner.lock().expect("fake lock").repositories = repositories;
+    }
+
+    /// Returns the recorded requests.
+    pub(crate) fn requests(&self) -> Vec<RecordedRequest> {
+        let inner = self.inner.lock().expect("fake lock");
+        inner.requests.clone()
+    }
+
+    /// Returns the decoded request bodies sent to token minting endpoints.
+    pub(crate) fn access_token_requests(&self) -> Vec<Value> {
+        self.inner
+            .lock()
+            .expect("fake lock")
+            .access_token_requests
+            .clone()
+    }
+
+    /// Returns how many token minting requests the fake received.
+    pub(crate) fn token_issue_count(&self) -> usize {
+        self.inner
+            .lock()
+            .expect("fake lock")
+            .requests
+            .iter()
+            .filter(|request| request.path.ends_with("/access_tokens"))
+            .count()
+    }
+}
+
+impl FakeInstallation {
+    /// Creates an organisation installation.
+    pub(crate) fn org(id: i64, account_id: i64, login: &str, suspended_at: Option<&str>) -> Self {
+        Self {
+            id,
+            account_id,
+            account_login: login.to_owned(),
+            kind: GithubAccountKind::Organization,
+            suspended_at: suspended_at.map(str::to_owned),
+        }
+    }
+
+    /// Creates a user installation.
+    pub(crate) fn user(id: i64, account_id: i64, login: &str) -> Self {
+        Self {
+            id,
+            account_id,
+            account_login: login.to_owned(),
+            kind: GithubAccountKind::User,
+            suspended_at: None,
+        }
+    }
+}
+
+fn installation_json(installation: &FakeInstallation) -> Value {
+    let target_type = match installation.kind {
+        GithubAccountKind::Organization => "Organization",
+        GithubAccountKind::User => "User",
+    };
+    json!({
+        "id": installation.id,
+        "account": {
+            "id": installation.account_id,
+            "login": installation.account_login,
+        },
+        "target_type": target_type,
+        "suspended_at": installation.suspended_at,
+    })
+}
+
+fn bearer_token(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get(header::AUTHORIZATION)?
+        .to_str()
+        .ok()?
+        .strip_prefix("Bearer ")
+        .map(str::to_owned)
+}
+
+fn fake_router(fake: FakeGithub) -> Router {
+    async fn oauth_token(
+        State(fake): State<FakeGithub>,
+        headers: HeaderMap,
+        Json(body): Json<Value>,
+    ) -> (StatusCode, Json<Value>) {
+        fake.record("/login/oauth/access_token", &headers);
+        let code = body["code"].as_str().unwrap_or_default();
+        if code == "bad-code" {
+            return (
+                StatusCode::OK,
+                Json(json!({"error": "bad_verification_code"})),
+            );
+        }
+        let token = format!("tok-{code}");
+        (
+            StatusCode::OK,
+            Json(json!({
+                "access_token": token,
+                "token_type": "bearer",
+                "scope": "",
+            })),
+        )
+    }
+
+    async fn convert_manifest(
+        State(fake): State<FakeGithub>,
+        Path(code): Path<String>,
+        headers: HeaderMap,
+    ) -> (StatusCode, Json<Value>) {
+        fake.record(
+            &format!("/api/v3/app-manifests/{code}/conversions"),
+            &headers,
+        );
+        (
+            StatusCode::CREATED,
+            Json(json!({
+                "id": 4242,
+                "slug": "software-factory",
+                "node_id": "MDM6QXBwNDI0Mg==",
+                "client_id": "Iv1.fake-client",
+                "client_secret": "client-secret",
+                "webhook_secret": "webhook-secret",
+                "pem": TEST_PRIVATE_KEY_PEM,
+                "name": "software-factory",
+                "owner": {"id": 1, "login": "octoadmin"},
+                "html_url": "https://github.com/apps/software-factory",
+                "created_at": "2026-01-01T00:00:00Z",
+                "updated_at": "2026-01-01T00:00:00Z",
+                "permissions": {"contents": "write"},
+                "events": ["pull_request"],
+            })),
+        )
+    }
+
+    async fn get_user_by_login(
+        State(fake): State<FakeGithub>,
+        Path(login): Path<String>,
+        headers: HeaderMap,
+    ) -> (StatusCode, Json<Value>) {
+        fake.record(&format!("/api/v3/users/{login}"), &headers);
+        if login == "software-factory[bot]" {
+            (StatusCode::OK, Json(json!({"id": 777, "login": login})))
+        } else {
+            (StatusCode::NOT_FOUND, Json(json!({"message": "Not Found"})))
+        }
+    }
+
+    async fn authenticated_user(
+        State(fake): State<FakeGithub>,
+        headers: HeaderMap,
+    ) -> (StatusCode, Json<Value>) {
+        fake.record("/api/v3/user", &headers);
+        let Some(token) = bearer_token(&headers) else {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({"message": "Requires authentication"})),
+            );
+        };
+        let user = fake
+            .inner
+            .lock()
+            .expect("fake lock")
+            .users
+            .get(&token)
+            .cloned();
+        match user {
+            Some(user) => (
+                StatusCode::OK,
+                Json(json!({"id": user.id, "login": user.login})),
+            ),
+            None => (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({"message": "Bad credentials"})),
+            ),
+        }
+    }
+
+    async fn user_installations(
+        State(fake): State<FakeGithub>,
+        headers: HeaderMap,
+    ) -> (StatusCode, Json<Value>) {
+        fake.record("/api/v3/user/installations", &headers);
+        let Some(token) = bearer_token(&headers) else {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({"message": "Requires authentication"})),
+            );
+        };
+        let inner = fake.inner.lock().expect("fake lock");
+        let ids = inner
+            .token_installations
+            .get(&token)
+            .cloned()
+            .unwrap_or_default();
+        let installations: Vec<Value> = ids
+            .into_iter()
+            .filter_map(|id| inner.installations.get(&id))
+            .map(installation_json)
+            .collect();
+        (
+            StatusCode::OK,
+            Json(json!({
+                "total_count": installations.len(),
+                "installations": installations,
+            })),
+        )
+    }
+
+    async fn get_installation(
+        State(fake): State<FakeGithub>,
+        Path(id): Path<i64>,
+        headers: HeaderMap,
+    ) -> (StatusCode, Json<Value>) {
+        fake.record(&format!("/api/v3/app/installations/{id}"), &headers);
+        let Some(token) = bearer_token(&headers) else {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({"message": "Requires authentication"})),
+            );
+        };
+        if token.split('.').count() != 3 {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({"message": "A JSON web token could not be decoded"})),
+            );
+        }
+        let installation = fake
+            .inner
+            .lock()
+            .expect("fake lock")
+            .installations
+            .get(&id)
+            .cloned();
+        match installation {
+            Some(installation) => (StatusCode::OK, Json(installation_json(&installation))),
+            None => (StatusCode::NOT_FOUND, Json(json!({"message": "Not Found"}))),
+        }
+    }
+
+    async fn create_access_token(
+        State(fake): State<FakeGithub>,
+        Path(id): Path<i64>,
+        headers: HeaderMap,
+        Json(body): Json<Value>,
+    ) -> (StatusCode, Json<Value>) {
+        fake.record(
+            &format!("/api/v3/app/installations/{id}/access_tokens"),
+            &headers,
+        );
+        let block = {
+            let mut state = fake.inner.lock().expect("fake lock");
+            state.access_token_requests.push(body);
+            let block = state.block_next_token;
+            if block {
+                state.block_next_token = false;
+            }
+            block
+        };
+        if block {
+            fake.token_started.notify_one();
+            fake.token_release.notified().await;
+        }
+        let failure = {
+            let mut state = fake.inner.lock().expect("fake lock");
+            state.token_failures.pop_front()
+        };
+        if let Some(status) = failure {
+            let status = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
+            return (status, Json(json!({"message": "fake token failure"})));
+        }
+        let Some(token) = bearer_token(&headers) else {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({"message": "Requires authentication"})),
+            );
+        };
+        if token.split('.').count() != 3 {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({"message": "A JSON web token could not be decoded"})),
+            );
+        }
+        let mut state = fake.inner.lock().expect("fake lock");
+        if !state.installations.contains_key(&id) {
+            return (StatusCode::NOT_FOUND, Json(json!({"message": "Not Found"})));
+        }
+        let response = state
+            .token_responses
+            .pop_front()
+            .unwrap_or_else(|| FakeToken {
+                token: DEFAULT_TOKEN.to_owned(),
+                expires_at: DEFAULT_EXPIRES_AT.to_owned(),
+            });
+        state.issued_tokens.insert(response.token.clone());
+        (
+            StatusCode::CREATED,
+            Json(json!({
+                "token": response.token,
+                "expires_at": response.expires_at,
+            })),
+        )
+    }
+
+    async fn installation_repositories(
+        State(fake): State<FakeGithub>,
+        headers: HeaderMap,
+        Query(query): Query<BTreeMap<String, String>>,
+    ) -> (StatusCode, Json<Value>) {
+        let page = query
+            .get("page")
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(1)
+            .max(1);
+        let per_page = query
+            .get("per_page")
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(30)
+            .clamp(1, 100);
+        fake.record(
+            &format!("/api/v3/installation/repositories?page={page}&per_page={per_page}"),
+            &headers,
+        );
+        let Some(token) = bearer_token(&headers) else {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({"message": "Requires authentication"})),
+            );
+        };
+        let inner = fake.inner.lock().expect("fake lock");
+        if !inner.issued_tokens.contains(&token) {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({"message": "Bad credentials"})),
+            );
+        }
+        let total = inner.repositories.len();
+        let start = (page - 1).saturating_mul(per_page).min(total);
+        let end = start.saturating_add(per_page).min(total);
+        let repositories = inner.repositories[start..end].to_vec();
+        (
+            StatusCode::OK,
+            Json(json!({
+                "total_count": total,
+                "repositories": repositories,
+            })),
+        )
+    }
+
+    async fn org_membership(
+        State(fake): State<FakeGithub>,
+        Path((org, username)): Path<(String, String)>,
+        headers: HeaderMap,
+    ) -> (StatusCode, Json<Value>) {
+        fake.record(
+            &format!("/api/v3/orgs/{org}/memberships/{username}"),
+            &headers,
+        );
+        if bearer_token(&headers).as_deref() != Some("ghs-test-token") {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({"message": "Bad credentials"})),
+            );
+        }
+        let role = fake
+            .inner
+            .lock()
+            .expect("fake lock")
+            .memberships
+            .get(&(org, username))
+            .cloned();
+        match role {
+            Some(role) => (
+                StatusCode::OK,
+                Json(json!({"state": "active", "role": role})),
+            ),
+            None => (StatusCode::NOT_FOUND, Json(json!({"message": "Not Found"}))),
+        }
+    }
+
+    let api = Router::new()
+        .route("/app-manifests/{code}/conversions", post(convert_manifest))
+        .route("/users/{login}", get(get_user_by_login))
+        .route("/user", get(authenticated_user))
+        .route("/user/installations", get(user_installations))
+        .route("/app/installations/{id}", get(get_installation))
+        .route(
+            "/app/installations/{id}/access_tokens",
+            post(create_access_token),
+        )
+        .route("/installation/repositories", get(installation_repositories))
+        .route("/orgs/{org}/memberships/{username}", get(org_membership))
+        .with_state(fake.clone());
+    Router::new()
+        .route("/login/oauth/access_token", post(oauth_token))
+        .nest("/api/v3", api)
+        .with_state(fake)
+}
+
+/// A running fake GitHub server.
+pub(crate) struct FakeServer {
+    pub(crate) base_url: String,
+    pub(crate) fake: FakeGithub,
+    task: JoinHandle<()>,
+}
+
+impl FakeServer {
+    /// Starts a fake GitHub server on a loopback port.
+    pub(crate) async fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("binds fake github");
+        let addr = listener.local_addr().expect("fake github address");
+        let fake = FakeGithub::new();
+        let app = fake_router(fake.clone());
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        Self {
+            base_url: format!("http://{addr}"),
+            fake,
+            task,
+        }
+    }
+
+    /// Adds the users, installations and memberships the linking tests use.
+    pub(crate) fn configure_linking(&self) {
+        self.fake.add_user("tok-admin", 1001, "octoadmin");
+        self.fake.add_user("tok-member", 1002, "octomember");
+        self.fake.add_user("tok-other", 1003, "octoother");
+        self.fake
+            .add_installation(FakeInstallation::org(7001, 501, "acme-github", None));
+        self.fake
+            .add_installation(FakeInstallation::org(7002, 502, "other-github", None));
+        self.fake
+            .add_installation(FakeInstallation::user(7003, 1001, "octoadmin"));
+        self.fake
+            .set_token_installations("tok-admin", vec![7001, 7002, 7003]);
+        self.fake.set_token_installations("tok-member", vec![7001]);
+        self.fake.set_token_installations("tok-other", vec![7003]);
+        self.fake
+            .set_membership("acme-github", "octoadmin", "admin");
+        self.fake
+            .set_membership("acme-github", "octomember", "member");
+        self.fake
+            .set_membership("other-github", "octoadmin", "admin");
+    }
+}
+
+impl Drop for FakeServer {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+#[derive(Clone)]
+struct CaptureSubscriber {
+    buffer: Arc<Mutex<String>>,
+}
+
+impl tracing::Subscriber for CaptureSubscriber {
+    fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+
+    fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut visitor = CaptureVisitor { out: String::new() };
+        event.record(&mut visitor);
+        let metadata = event.metadata();
+        let mut buffer = self.buffer.lock().unwrap_or_else(PoisonError::into_inner);
+        let _ = writeln!(
+            buffer,
+            "{} {} {}",
+            metadata.level(),
+            metadata.target(),
+            visitor.out
+        );
+    }
+
+    fn enter(&self, _span: &tracing::span::Id) {}
+
+    fn exit(&self, _span: &tracing::span::Id) {}
+}
+
+struct CaptureVisitor {
+    out: String,
+}
+
+impl tracing::field::Visit for CaptureVisitor {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn fmt::Debug) {
+        let _ = write!(self.out, "{}={value:?} ", field.name());
+    }
+
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        let _ = write!(self.out, "{}={value} ", field.name());
+    }
+}
+
+/// Captures tracing output in memory for assertions.
+pub(crate) struct LogCapture {
+    buffer: Arc<Mutex<String>>,
+}
+
+impl LogCapture {
+    /// Creates an empty capture buffer.
+    pub(crate) fn new() -> Self {
+        Self {
+            buffer: Arc::new(Mutex::new(String::new())),
+        }
+    }
+
+    /// Installs the capture subscriber on the current thread.
+    pub(crate) fn install(&self) -> tracing::subscriber::DefaultGuard {
+        tracing::subscriber::set_default(CaptureSubscriber {
+            buffer: Arc::clone(&self.buffer),
+        })
+    }
+
+    /// Returns everything captured so far.
+    pub(crate) fn contents(&self) -> String {
+        self.buffer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}

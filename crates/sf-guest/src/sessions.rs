@@ -397,6 +397,9 @@ impl SessionHost {
         let proxy = self.proxy_env();
         command.env = merge_env(&self.defaults.env, &computer, &proxy, &request_env);
         self.apply_ca_env(&mut command.env, &[&computer, &request_env]);
+        command
+            .env
+            .insert("GIT_TERMINAL_PROMPT".to_owned(), "0".to_owned());
         let cwd = if request.cwd.is_empty() {
             self.defaults
                 .working_dir

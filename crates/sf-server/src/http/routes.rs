@@ -45,6 +45,7 @@ pub(super) fn router(state: AppState) -> Router {
         .route("/v1/github/install", post(github::install))
         .route("/v1/github/link", post(github::link))
         .route("/v1/github/oauth/callback", post(github::oauth_callback))
+        .route("/v1/github/repositories", get(github::repositories))
         .route(
             "/v1/github/installation",
             axum::routing::delete(github::unlink_installation),
