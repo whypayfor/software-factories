@@ -8,9 +8,9 @@ use serde::Serialize;
 use sf_core::{authz::Principal, ids::OrgId};
 
 use super::{
-    AppState, api_keys, audit, auth::Auth, computers, error::ApiError, exec, files, goal_files,
-    goals, inbox, invites, login, members, minions, models, nodes, projects, providers, secrets,
-    service_accounts, sessions, setup, teams,
+    AppState, api_keys, audit, auth::Auth, computers, error::ApiError, exec, files, github,
+    goal_files, goals, inbox, invites, login, members, minions, models, nodes, projects, providers,
+    secrets, service_accounts, sessions, setup, teams,
 };
 
 /// Builds the API router.
@@ -39,6 +39,16 @@ pub(super) fn router(state: AppState) -> Router {
             axum::routing::patch(providers::update).delete(providers::delete),
         )
         .route("/v1/providers/{id}/test", post(providers::test))
+        .route("/v1/github", get(github::status))
+        .route("/v1/github/app/manifest", post(github::create_app_manifest))
+        .route("/v1/github/app/callback", post(github::app_callback))
+        .route("/v1/github/install", post(github::install))
+        .route("/v1/github/link", post(github::link))
+        .route("/v1/github/oauth/callback", post(github::oauth_callback))
+        .route(
+            "/v1/github/installation",
+            axum::routing::delete(github::unlink_installation),
+        )
         .route("/v1/members", get(members::list))
         .route(
             "/v1/members/{user}",

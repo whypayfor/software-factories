@@ -130,6 +130,8 @@ permissions! {
     BudgetsManage => "budgets.manage",
     /// Decide approval requests raised by other people's sessions.
     ApprovalsDecide => "approvals.decide",
+    /// Link and unlink the organisation's GitHub App installation.
+    GithubManage => "github.manage",
     /// Read the audit log.
     AuditView => "audit.view",
     /// Create goals.

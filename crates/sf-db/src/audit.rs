@@ -173,6 +173,14 @@ pub enum AuditAction {
     GoalFileRenamed,
     /// A goal file was downloaded by a person through the web API.
     GoalFileDownloaded,
+    /// The instance's GitHub App was created.
+    GithubAppCreated,
+    /// A GitHub App installation was linked to an organisation.
+    GithubInstallationLinked,
+    /// A GitHub App installation was unlinked from an organisation.
+    GithubInstallationUnlinked,
+    /// A GitHub App installation link attempt was refused.
+    GithubLinkRefused,
 }
 
 impl AuditAction {
@@ -257,6 +265,10 @@ impl AuditAction {
         Self::GoalFileDeleted,
         Self::GoalFileRenamed,
         Self::GoalFileDownloaded,
+        Self::GithubAppCreated,
+        Self::GithubInstallationLinked,
+        Self::GithubInstallationUnlinked,
+        Self::GithubLinkRefused,
     ];
 
     /// The stored `area.verb` string.
@@ -342,6 +354,10 @@ impl AuditAction {
             Self::GoalFileDeleted => "goal_file.deleted",
             Self::GoalFileRenamed => "goal_file.renamed",
             Self::GoalFileDownloaded => "goal_file.downloaded",
+            Self::GithubAppCreated => "github.app_created",
+            Self::GithubInstallationLinked => "github.installation_linked",
+            Self::GithubInstallationUnlinked => "github.installation_unlinked",
+            Self::GithubLinkRefused => "github.link_refused",
         }
     }
 }
