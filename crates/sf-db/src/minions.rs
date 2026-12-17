@@ -412,6 +412,30 @@ impl MinionStore {
         Ok(Some(self.record_from_row(&row).await?))
     }
 
+    /// Returns the minion backed by `service_account_id` in `org`, if any.
+    pub async fn get_by_service_account(
+        &self,
+        org: OrgId,
+        service_account_id: ServiceAccountId,
+    ) -> Result<Option<MinionRecord>, MinionError> {
+        let row = sqlx::query(
+            "SELECT id, org_id, service_account_id, name, description, default_model,
+                    instructions, computer, locked, is_default, created_by,
+                    created_at, updated_at
+             FROM minions
+             WHERE service_account_id = $1 AND org_id = $2",
+        )
+        .bind(service_account_id.as_uuid())
+        .bind(org.as_uuid())
+        .fetch_optional(self.db.pool())
+        .await
+        .store()?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        Ok(Some(self.record_from_row(&row).await?))
+    }
+
     /// Returns the effective org role for `principal`.
     pub async fn org_role(
         &self,

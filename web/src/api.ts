@@ -23,6 +23,7 @@ import type {
   LoginRequest,
   LoginResponse,
   Member,
+  MinionCandidates,
   MinionRecord,
   ModelInfo,
   OrgRole,
@@ -843,6 +844,16 @@ export function getMinion(
   return request<MinionRecord>(
     apiKey,
     `/v1/minions/${encodeURIComponent(minionId)}`,
+  )
+}
+
+export function getMinionCandidates(
+  apiKey: string,
+  minionId: string,
+): Promise<MinionCandidates> {
+  return request<MinionCandidates>(
+    apiKey,
+    `/v1/minions/${encodeURIComponent(minionId)}/candidates`,
   )
 }
 
