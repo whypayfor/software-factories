@@ -4,7 +4,7 @@
 pub mod api_keys;
 /// Append-only audit log repository.
 pub mod audit;
-/// Filesystem implementation of the blob store.
+/// Filesystem and S3-compatible implementations of the blob store.
 pub mod blob_store;
 /// Postgres computer repository.
 pub mod computers;
@@ -48,7 +48,7 @@ pub use audit::{
     ActivityEntity, AuditAction, AuditActor, AuditContext, AuditCredential, AuditCursor,
     AuditEventRow, AuditFilter, AuditLog, AuditPage, UnknownAuditAction,
 };
-pub use blob_store::FsBlobStore;
+pub use blob_store::{FsBlobStore, S3BlobStore, S3BlobStoreConfig, S3BlobStoreError};
 pub use computers::{ComputerRow, Computers, NewComputer};
 pub use event_bus::PgEventBus;
 pub use event_store::PgEventStore;

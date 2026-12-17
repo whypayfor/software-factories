@@ -11,7 +11,7 @@ use sf_core::{
 use sf_db::{
     ApiKeys, AuditAction, AuditActor, AuditContext, AuditCredential, AuditLog, Computers, Db,
     DbError, FsBlobStore, LoginTokens, PgEventBus, PgEventStore, PgJobQueue, PgUsageLedger,
-    Providers, SecretKey, Secrets, Sessions, Tenancy, find_pool,
+    Providers, S3BlobStore, S3BlobStoreConfig, SecretKey, Secrets, Sessions, Tenancy, find_pool,
 };
 use sf_gateway::{
     proxy::{GatewayState, router as gateway_router},
@@ -48,8 +48,14 @@ pub struct ServerConfig {
     pub public_url: String,
     /// Exactly 64 hexadecimal characters used for credentials and tokens.
     pub secret_key_hex: String,
-    /// Directory for blob storage.
+    /// Directory for blob storage when `blob_store` is not set.
     pub blob_dir: PathBuf,
+    /// Blob store URL (`file:///abs/path` or `s3://bucket/prefix`).
+    pub blob_store: Option<String>,
+    /// AWS region for the S3 blob store.
+    pub s3_region: Option<String>,
+    /// Endpoint URL for an S3-compatible blob store.
+    pub s3_endpoint: Option<String>,
     /// Interval between node heartbeats, in seconds.
     pub heartbeat_secs: u32,
     /// Heartbeat silence after which a node is considered lost, in seconds.
@@ -93,6 +99,9 @@ pub enum AppError {
     /// The configured secret key is not 64 hexadecimal characters.
     #[error("invalid secret_key_hex: expected 64 hexadecimal characters")]
     InvalidSecretKey,
+    /// The configured blob store is invalid.
+    #[error("invalid blob store: {0}")]
+    InvalidBlobStore(String),
     /// The gateway token secret was rejected.
     #[error(transparent)]
     Token(#[from] TokenError),
@@ -169,6 +178,113 @@ impl Server {
     }
 }
 
+enum BlobStoreChoice {
+    File(PathBuf),
+    S3(S3BlobStoreConfig),
+}
+
+fn parse_blob_store(
+    value: &str,
+    s3_region: Option<&str>,
+    s3_endpoint: Option<&str>,
+) -> Result<BlobStoreChoice, String> {
+    if let Some(path) = value.strip_prefix("file://") {
+        if path.is_empty() {
+            return Err("file blob store path is empty".to_owned());
+        }
+        if !path.starts_with('/') {
+            return Err("file blob store path must be absolute (file:///abs/path)".to_owned());
+        }
+        if path.contains('\0') {
+            return Err("file blob store path contains a nul byte".to_owned());
+        }
+        return Ok(BlobStoreChoice::File(PathBuf::from(path)));
+    }
+    if let Some(rest) = value.strip_prefix("s3://") {
+        let (bucket, prefix) = match rest.split_once('/') {
+            Some((bucket, prefix)) => (bucket, Some(prefix)),
+            None => (rest, None),
+        };
+        if bucket.is_empty() {
+            return Err("s3 blob store url must include a bucket".to_owned());
+        }
+        if bucket.contains('?') || bucket.contains('#') || bucket.contains(char::is_whitespace) {
+            return Err("s3 blob store url has an invalid bucket".to_owned());
+        }
+        let prefix = match prefix {
+            Some(prefix) => {
+                let prefix = prefix.strip_suffix('/').unwrap_or(prefix);
+                if prefix.is_empty() {
+                    None
+                } else {
+                    validate_s3_prefix(prefix)?;
+                    Some(prefix.to_owned())
+                }
+            }
+            None => None,
+        };
+        let region = s3_region
+            .map(str::trim)
+            .filter(|region| !region.is_empty())
+            .unwrap_or("us-east-1")
+            .to_owned();
+        let endpoint = s3_endpoint
+            .map(str::trim)
+            .filter(|endpoint| !endpoint.is_empty())
+            .map(|endpoint| endpoint.trim_end_matches('/').to_owned());
+        if let Some(endpoint) = &endpoint {
+            let rest = endpoint
+                .strip_prefix("http://")
+                .or_else(|| endpoint.strip_prefix("https://"));
+            if rest.is_none_or(str::is_empty) {
+                return Err("s3 endpoint must be an http:// or https:// URL".to_owned());
+            }
+            if endpoint.chars().any(char::is_whitespace) {
+                return Err("s3 endpoint contains whitespace".to_owned());
+            }
+        }
+        return Ok(BlobStoreChoice::S3(S3BlobStoreConfig {
+            bucket: bucket.to_owned(),
+            prefix,
+            region,
+            endpoint,
+        }));
+    }
+    Err("blob store must be file:///abs/path or s3://bucket/prefix".to_owned())
+}
+
+fn validate_s3_prefix(prefix: &str) -> Result<(), String> {
+    if prefix.contains('\0')
+        || prefix.contains('\\')
+        || prefix
+            .split('/')
+            .any(|segment| segment.is_empty() || segment == "." || segment == "..")
+    {
+        return Err("s3 blob store prefix is invalid".to_owned());
+    }
+    Ok(())
+}
+
+fn build_blob_store(config: &ServerConfig) -> Result<Arc<dyn BlobStore>, AppError> {
+    let Some(value) = config.blob_store.as_deref() else {
+        return Ok(Arc::new(FsBlobStore::new(config.blob_dir.clone())));
+    };
+    match parse_blob_store(
+        value,
+        config.s3_region.as_deref(),
+        config.s3_endpoint.as_deref(),
+    )
+    .map_err(AppError::InvalidBlobStore)?
+    {
+        BlobStoreChoice::File(dir) => Ok(Arc::new(FsBlobStore::new(dir))),
+        BlobStoreChoice::S3(s3_config) => {
+            let store = S3BlobStore::new(s3_config)
+                .map_err(|error| AppError::InvalidBlobStore(error.to_string()))?;
+            Ok(Arc::new(store))
+        }
+    }
+}
+
 /// Connects to the database and assembles every control-plane component.
 pub async fn build(config: ServerConfig) -> Result<Server, AppError> {
     let secret_key =
@@ -179,6 +295,7 @@ pub async fn build(config: ServerConfig) -> Result<Server, AppError> {
         return Err(AppError::InvalidSecretKey);
     }
     let signer = Arc::new(TokenSigner::new(&secret_bytes)?);
+    let blob_store = build_blob_store(&config)?;
 
     let db = Db::connect(&config.database_url, 10).await?;
     db.migrate().await?;
@@ -291,7 +408,6 @@ pub async fn build(config: ServerConfig) -> Result<Server, AppError> {
         Some(source) => web::attach(router, source),
         None => router,
     };
-    let blob_store: Arc<dyn BlobStore> = Arc::new(FsBlobStore::new(config.blob_dir));
     Ok(Server {
         router,
         listen: config.listen,
@@ -433,7 +549,10 @@ mod tests {
     use tokio::{net::TcpListener, task::JoinHandle};
     use tokio_util::sync::CancellationToken;
 
-    use super::{AppError, ServerConfig, bootstrap, build, create_join_token};
+    use super::{
+        AppError, BlobStoreChoice, ServerConfig, bootstrap, build, create_join_token,
+        parse_blob_store,
+    };
     use crate::{
         nodes::{NodeHello, NodeRegistry},
         pg::PgNodeRegistry,
@@ -526,6 +645,9 @@ mod tests {
                 public_url: format!("http://{addr}"),
                 secret_key_hex: SECRET_HEX.to_owned(),
                 blob_dir: temp_path("blobs"),
+                blob_store: None,
+                s3_region: None,
+                s3_endpoint: None,
                 heartbeat_secs: 1,
                 lease_secs: 120,
                 node_loss_grace: Duration::from_millis(200),
@@ -1131,6 +1253,82 @@ mod tests {
         }
     }
 
+    #[test]
+    fn blob_store_option_parses_file_and_s3_and_rejects_bad_values() {
+        match parse_blob_store("file:///var/lib/sf/blobs", None, None).expect("file option") {
+            BlobStoreChoice::File(path) => assert_eq!(path, PathBuf::from("/var/lib/sf/blobs")),
+            BlobStoreChoice::S3(_) => panic!("expected file store"),
+        }
+        match parse_blob_store(
+            "s3://bucket/prefix",
+            Some("eu-west-1"),
+            Some("http://127.0.0.1:9000/"),
+        )
+        .expect("s3 option")
+        {
+            BlobStoreChoice::S3(config) => {
+                assert_eq!(config.bucket, "bucket");
+                assert_eq!(config.prefix.as_deref(), Some("prefix"));
+                assert_eq!(config.region, "eu-west-1");
+                assert_eq!(config.endpoint.as_deref(), Some("http://127.0.0.1:9000"));
+            }
+            BlobStoreChoice::File(_) => panic!("expected s3 store"),
+        }
+        match parse_blob_store("s3://bucket", None, None).expect("bucket only") {
+            BlobStoreChoice::S3(config) => {
+                assert_eq!(config.region, "us-east-1");
+                assert!(config.prefix.is_none());
+                assert!(config.endpoint.is_none());
+            }
+            BlobStoreChoice::File(_) => panic!("expected s3 store"),
+        }
+        for bad in [
+            "",
+            "blobs",
+            "file://relative/path",
+            "file://",
+            "s3://",
+            "s3://bucket/../escape",
+            "s3://bucket/a//b",
+            "http://example.com",
+        ] {
+            assert!(
+                parse_blob_store(bad, None, None).is_err(),
+                "should reject {bad:?}"
+            );
+        }
+        assert!(parse_blob_store("s3://bucket", None, Some("ftp://example.com")).is_err());
+        assert!(parse_blob_store("s3://bucket", None, Some("http://")).is_err());
+    }
+
+    #[tokio::test]
+    async fn build_rejects_bad_blob_store() {
+        let config = ServerConfig {
+            database_url: "postgres:///unused".to_owned(),
+            listen: "127.0.0.1:0".parse().expect("valid listen address"),
+            public_url: "http://127.0.0.1".to_owned(),
+            secret_key_hex: SECRET_HEX.to_owned(),
+            blob_dir: temp_path("blobs"),
+            blob_store: Some("not-a-store".to_owned()),
+            s3_region: None,
+            s3_endpoint: None,
+            heartbeat_secs: 1,
+            lease_secs: 120,
+            node_loss_grace: Duration::from_millis(200),
+            default_min_isolation: IsolationLevel::MicroVm,
+            default_egress: EgressDefault::Deny,
+            workspace_dir: "/workspace".to_owned(),
+            web_dir: None,
+            allow_private_providers: false,
+        };
+        let error = match build(config).await {
+            Ok(_) => panic!("bad blob store should fail"),
+            Err(error) => error,
+        };
+        assert!(matches!(error, AppError::InvalidBlobStore(_)));
+        assert!(error.to_string().contains("file:///abs/path"));
+    }
+
     #[tokio::test]
     async fn build_rejects_bad_secret_key() {
         let config = ServerConfig {
@@ -1139,6 +1337,9 @@ mod tests {
             public_url: "http://127.0.0.1".to_owned(),
             secret_key_hex: "not-hex".to_owned(),
             blob_dir: temp_path("blobs"),
+            blob_store: None,
+            s3_region: None,
+            s3_endpoint: None,
             heartbeat_secs: 1,
             lease_secs: 120,
             node_loss_grace: Duration::from_millis(200),

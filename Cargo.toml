@@ -34,6 +34,7 @@ http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 nix = { version = "0.32", features = ["signal", "process", "term"] }
+object_store = { version = "0.14", default-features = false, features = ["aws-base", "reqwest", "ring"] }
 pty-process = { version = "0.5", features = ["async"] }
 rand = "0.10.5"
 rcgen = "0.14.12"

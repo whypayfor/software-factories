@@ -64,6 +64,15 @@ pub struct RunArgs {
     /// Directory for artifacts and large tool output
     #[arg(long, env = "SF_DATA_DIR", default_value = ".sf/data")]
     data_dir: PathBuf,
+    /// Blob store URL: file:///abs/path or s3://bucket/prefix
+    #[arg(long, env = "SF_BLOB_STORE")]
+    blob_store: Option<String>,
+    /// AWS region for the S3 blob store
+    #[arg(long, env = "SF_S3_REGION")]
+    s3_region: Option<String>,
+    /// Endpoint URL for an S3-compatible blob store
+    #[arg(long, env = "SF_S3_ENDPOINT")]
+    s3_endpoint: Option<String>,
     /// Weakest isolation a session's computer may have
     #[arg(long, env = "SF_MIN_ISOLATION", value_enum, default_value = "micro-vm")]
     min_isolation: Isolation,
@@ -307,6 +316,9 @@ pub async fn run(command: ServerCommand) -> anyhow::Result<()> {
                 public_url,
                 secret_key_hex: args.secret.secret_key,
                 blob_dir: args.data_dir.join("blobs"),
+                blob_store: args.blob_store,
+                s3_region: args.s3_region,
+                s3_endpoint: args.s3_endpoint,
                 heartbeat_secs: 10,
                 lease_secs: 30,
                 node_loss_grace: Duration::from_secs(60),

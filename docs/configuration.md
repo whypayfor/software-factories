@@ -186,10 +186,15 @@ Runs the control plane: HTTP API, node link, inference gateway and scheduler.
 | `--secret-key <SECRET_KEY>` | `SF_SECRET_KEY` | — | 64 hexadecimal characters; encrypts provider credentials and secrets and signs session tokens. Required. |
 | `--listen <LISTEN>` | `SF_LISTEN` | `127.0.0.1:8080` | Address to listen on. |
 | `--public-url <PUBLIC_URL>` | `SF_PUBLIC_URL` | `http://<listen>` | URL at which nodes reach this server. |
-| `--data-dir <DATA_DIR>` | `SF_DATA_DIR` | `.sf/data` | Directory for artifacts and large tool output; blobs are stored under `<data-dir>/blobs`. |
+| `--data-dir <DATA_DIR>` | `SF_DATA_DIR` | `.sf/data` | Directory for artifacts and large tool output; blobs are stored under `<data-dir>/blobs` unless `--blob-store` is set. |
+| `--blob-store <BLOB_STORE>` | `SF_BLOB_STORE` | `<data-dir>/blobs` | Blob store URL: `file:///abs/path` for a local directory, or `s3://bucket/prefix` (the prefix is optional) for an S3-compatible bucket. An invalid value stops the server at start-up. |
+| `--s3-region <S3_REGION>` | `SF_S3_REGION` | `us-east-1` | AWS region for the S3 blob store. |
+| `--s3-endpoint <S3_ENDPOINT>` | `SF_S3_ENDPOINT` | AWS S3 endpoint | Endpoint URL for an S3-compatible service such as MinIO or R2. With an endpoint, requests use path-style addressing; `http://` endpoints are allowed. |
 | `--min-isolation <MIN_ISOLATION>` | `SF_MIN_ISOLATION` | `micro-vm` | Weakest isolation a session's computer may have: `container` (shared host kernel), `userspace-kernel` (userspace kernel such as gVisor) or `micro-vm` (hardware-virtualised guest such as Firecracker). |
 | `--default-egress <DEFAULT_EGRESS>` | `SF_DEFAULT_EGRESS` | `allow` | Default outbound network policy for new computers: `allow` allows traffic unless a host is denied, `deny` denies traffic unless a host is allowed. |
 | `--web-dir <WEB_DIR>` | `SF_WEB_DIR` | — | Directory containing the built web UI to serve, for example `web/dist`. |
+
+When the blob store is S3-compatible, credentials are read only from the standard `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` environment variables, with an optional `AWS_SESSION_TOKEN`. Credentials are never accepted on the command line and are never logged. Presigned GET and PUT URLs are produced by the S3 signer.
 
 ### `sf server bootstrap`
 
