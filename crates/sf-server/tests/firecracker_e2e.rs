@@ -1147,6 +1147,7 @@ async fn development_image_starts_a_session_with_agent_from_agent_image() {
                 gateway_api: sf_proto::GatewayApi::default(),
                 cwd: "/workspace".to_owned(),
                 instructions: "always verify changes before finishing.".to_owned(),
+                goal_tools: false,
             },
         });
         loop {

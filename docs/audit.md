@@ -158,4 +158,6 @@ sf audit export [same filters]
 
 Agent audit events use actor kind `agent`, actor id set to the session id, `on_behalf_of` set to the principal the session runs as, and target set to the computer. `agent.tool_call` is written once per tool call id when its status first becomes terminal (`completed` or `failed`), in the same transaction as the event append. `agent.model_call` is not recorded per call because usage is already in the usage ledger and summarised on `agent.run_ended`. Earlier transcript events are not backfilled.
 
+Goal board tool calls that change state use the same actions as the HTTP API (`goal.task_created`, `goal.task_updated`, `goal.agent_started`, `session.cancelled`) with actor kind `agent`, the calling session id as actor and its session and computer in the context. Limit and policy refusals from `agent_start` are recorded as denied with the same actor. A `tools/call` itself is visible through the `agent.tool_call` event already written by the guest.
+
 Permission refusals on audited routes record the same action with `detail.outcome = "denied"` and `detail.reason`. `provider.tested` failures and failed sign-ins record `outcome = "failed"`. `sf server` commands that change state (`bootstrap`, `create-join-token`, `add-provider`, `set-price`, `grant-credit`, `set-password`) record with actor `cli` and credential `cli`.

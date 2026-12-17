@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use sf_core::{
     authz::Principal,
     compute::{BootSource, ComputerSpec, EgressPolicy, IsolationLevel, Resources, Retention},
-    ids::{ComputerId, OrgId, PoolId, ProjectId, SessionId, UserId},
+    ids::{ComputerId, JobId, OrgId, PoolId, ProjectId, RunId, SessionId, UserId},
     policy::Policy,
     session::{Session, SessionStatus},
     store::{StoreError, StoreResult},
@@ -27,6 +27,7 @@ const MAX_NAME_CHARS: usize = 200;
 const MAX_TASK_TITLE_CHARS: usize = 500;
 const FRESH_TTL_SECS: u64 = 3600;
 const SHARED_IDLE_SUSPEND_SECS: u64 = 1800;
+const MAX_WAKEUP_RESULT_CHARS: usize = 2000;
 
 trait StoreExt<T> {
     fn store(self) -> StoreResult<T>;
@@ -246,6 +247,61 @@ impl GoalRole {
             other => Err(unknown("goal role", other)),
         }
     }
+}
+
+/// What queued a wake-up for a goal's orchestrator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WakeupKind {
+    /// A goal agent finished a turn and became idle.
+    AgentIdle,
+    /// A goal agent ended.
+    AgentEnded,
+    /// A goal agent reported the status of its task.
+    TaskReport,
+    /// A goal agent asked the orchestrator a question.
+    Question,
+    /// A person changed a task through the HTTP API.
+    TaskChanged,
+    /// A person changed the goal's status or limits through the HTTP API.
+    GoalChanged,
+}
+
+impl WakeupKind {
+    /// Stored string form.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AgentIdle => "agent_idle",
+            Self::AgentEnded => "agent_ended",
+            Self::TaskReport => "task_report",
+            Self::Question => "question",
+            Self::TaskChanged => "task_changed",
+            Self::GoalChanged => "goal_changed",
+        }
+    }
+
+    /// Parses a stored string.
+    pub fn from_db(value: &str) -> Result<Self, GoalError> {
+        match value {
+            "agent_idle" => Ok(Self::AgentIdle),
+            "agent_ended" => Ok(Self::AgentEnded),
+            "task_report" => Ok(Self::TaskReport),
+            "question" => Ok(Self::Question),
+            "task_changed" => Ok(Self::TaskChanged),
+            "goal_changed" => Ok(Self::GoalChanged),
+            other => Err(unknown("wake-up kind", other)),
+        }
+    }
+}
+
+/// Truncates a result for a wake-up, pointing the reader at `board_read`.
+#[must_use]
+pub fn truncate_wakeup_result(result: &str) -> String {
+    if result.chars().count() <= MAX_WAKEUP_RESULT_CHARS {
+        return result.to_owned();
+    }
+    let truncated: String = result.chars().take(MAX_WAKEUP_RESULT_CHARS).collect();
+    format!("{truncated}… (truncated; call board_read for the full result)")
 }
 
 /// Task counts by status.
@@ -645,6 +701,7 @@ impl GoalStore {
         let totals = sqlx::query(
             "SELECT count(*) FILTER (
                         WHERE status NOT IN ('completed', 'cancelled', 'failed')
+                          AND goal_role = 'agent'
                     )::bigint AS agents_running,
                     COALESCE(sum(cost_micros), 0)::bigint AS cost_micros
              FROM sessions
@@ -1492,6 +1549,7 @@ impl GoalStore {
             "SELECT count(*)
              FROM sessions
              WHERE goal_id = $1
+               AND goal_role = 'agent'
                AND status NOT IN ('completed', 'cancelled', 'failed')",
         )
         .bind(goal_id.as_uuid())
@@ -1575,7 +1633,7 @@ impl GoalStore {
               agent, model, status, policy, title, end_when_idle,
               goal_id, goal_role, goal_task_id)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'starting', $11, $12,
-                     true, $13, 'agent', $14)
+                     false, $13, 'agent', $14)
              RETURNING created_at",
         )
         .bind(session_id.as_uuid())
@@ -1666,6 +1724,298 @@ impl GoalStore {
             placement: request.placement,
             task_number: request.task_number,
         })
+    }
+
+    /// Queues one wake-up line for a goal's orchestrator.
+    pub async fn enqueue_wakeup(
+        &self,
+        goal_id: GoalId,
+        kind: WakeupKind,
+        agent_id: Option<SessionId>,
+        task_id: Option<GoalTaskId>,
+        text: &str,
+    ) -> Result<(), GoalError> {
+        let mut tx = self.db.pool().begin().await.store()?;
+        insert_wakeup_tx(&mut tx, goal_id, kind, agent_id, task_id, text).await?;
+        tx.commit().await.store()?;
+        Ok(())
+    }
+
+    /// Queues a wake-up for a goal agent that has finished a turn and is idle.
+    ///
+    /// Returns `false` when the session is not an idle goal agent.
+    pub async fn queue_agent_idle_wakeup(&self, session_id: SessionId) -> Result<bool, GoalError> {
+        let mut tx = self.db.pool().begin().await.store()?;
+        let row = sqlx::query(
+            "SELECT goal_id, goal_task_id
+             FROM sessions
+             WHERE id = $1 AND goal_role = 'agent' AND status = 'idle'",
+        )
+        .bind(session_id.as_uuid())
+        .fetch_optional(&mut *tx)
+        .await
+        .store()?;
+        let Some(row) = row else {
+            return Ok(false);
+        };
+        let goal_id = row
+            .try_get::<Option<Uuid>, _>("goal_id")
+            .store()?
+            .map(GoalId::from_uuid);
+        let task_id = row
+            .try_get::<Option<Uuid>, _>("goal_task_id")
+            .store()?
+            .map(GoalTaskId::from_uuid);
+        let Some(goal_id) = goal_id else {
+            return Ok(false);
+        };
+        let task = match task_id {
+            Some(task_id) => load_wakeup_task(&mut tx, task_id).await?,
+            None => None,
+        };
+        let mut text = format!("agent {session_id}");
+        append_task_part(&mut text, task.as_ref());
+        text.push_str(" finished a turn and is idle.");
+        append_task_result(&mut text, task.as_ref());
+        insert_wakeup_tx(
+            &mut tx,
+            goal_id,
+            WakeupKind::AgentIdle,
+            Some(session_id),
+            task_id,
+            &text,
+        )
+        .await?;
+        tx.commit().await.store()?;
+        Ok(true)
+    }
+
+    /// Returns goals that have undelivered wake-ups, oldest first.
+    pub async fn goals_with_undelivered_wakeups(&self) -> Result<Vec<GoalId>, GoalError> {
+        let rows = sqlx::query(
+            "SELECT goal_id, min(created_at) AS first_created
+             FROM goal_wakeups
+             WHERE delivered_at IS NULL
+             GROUP BY goal_id
+             ORDER BY first_created ASC, goal_id ASC",
+        )
+        .fetch_all(self.db.pool())
+        .await
+        .store()?;
+        let mut goals = Vec::with_capacity(rows.len());
+        for row in &rows {
+            goals.push(GoalId::from_uuid(
+                row.try_get::<Uuid, _>("goal_id").store()?,
+            ));
+        }
+        Ok(goals)
+    }
+
+    /// Delivers a goal's undelivered wake-ups as one prompt when allowed.
+    ///
+    /// Returns `true` when a prompt job was written and the wake-ups marked delivered.
+    pub async fn deliver_goal_wakeups(&self, goal_id: GoalId) -> Result<bool, GoalError> {
+        let mut tx = self.db.pool().begin().await.store()?;
+        let goal_row = sqlx::query("SELECT status FROM goals WHERE id = $1 FOR UPDATE")
+            .bind(goal_id.as_uuid())
+            .fetch_optional(&mut *tx)
+            .await
+            .store()?;
+        let Some(goal_row) = goal_row else {
+            return Ok(false);
+        };
+        let goal_status: String = goal_row.try_get("status").store()?;
+        if goal_status != GoalStatus::Active.as_str() {
+            return Ok(false);
+        }
+        let orchestrator_row = sqlx::query(
+            "SELECT id, status
+             FROM sessions
+             WHERE goal_id = $1
+               AND goal_role = 'orchestrator'
+               AND status NOT IN ('completed', 'cancelled', 'failed')
+             ORDER BY created_at DESC, id DESC
+             LIMIT 1
+             FOR UPDATE",
+        )
+        .bind(goal_id.as_uuid())
+        .fetch_optional(&mut *tx)
+        .await
+        .store()?;
+        let Some(orchestrator_row) = orchestrator_row else {
+            return Ok(false);
+        };
+        let orchestrator_status: String = orchestrator_row.try_get("status").store()?;
+        if orchestrator_status != "idle" {
+            return Ok(false);
+        }
+        let orchestrator_id =
+            SessionId::from_uuid(orchestrator_row.try_get::<Uuid, _>("id").store()?);
+        let wakeups = sqlx::query(
+            "SELECT id, text
+             FROM goal_wakeups
+             WHERE goal_id = $1 AND delivered_at IS NULL
+             ORDER BY created_at ASC, id ASC
+             FOR UPDATE",
+        )
+        .bind(goal_id.as_uuid())
+        .fetch_all(&mut *tx)
+        .await
+        .store()?;
+        if wakeups.is_empty() {
+            return Ok(false);
+        }
+        let mut prompt = String::from("[board update]");
+        let mut ids = Vec::with_capacity(wakeups.len());
+        for row in &wakeups {
+            let text: String = row.try_get("text").store()?;
+            prompt.push_str("\n- ");
+            prompt.push_str(&text);
+            ids.push(row.try_get::<i64, _>("id").store()?);
+        }
+        let job_id = JobId::new();
+        let run_id = RunId::new();
+        let payload = json!({
+            "session_id": orchestrator_id,
+            "run_id": run_id,
+            "text": prompt,
+        });
+        sqlx::query(
+            "INSERT INTO jobs (id, queue, payload, run_at)
+             VALUES ($1, 'session_prompt', $2, now())",
+        )
+        .bind(job_id.as_uuid())
+        .bind(payload)
+        .execute(&mut *tx)
+        .await
+        .store()?;
+        for id in ids {
+            sqlx::query(
+                "UPDATE goal_wakeups
+                 SET delivered_at = now()
+                 WHERE id = $1",
+            )
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .store()?;
+        }
+        tx.commit().await.store()?;
+        Ok(true)
+    }
+}
+
+struct WakeupTask {
+    number: i32,
+    title: String,
+    status: String,
+    result: String,
+}
+
+async fn load_wakeup_task(
+    tx: &mut Transaction<'_, Postgres>,
+    task_id: GoalTaskId,
+) -> StoreResult<Option<WakeupTask>> {
+    let row = sqlx::query(
+        "SELECT number, title, status, result
+         FROM goal_tasks
+         WHERE id = $1",
+    )
+    .bind(task_id.as_uuid())
+    .fetch_optional(&mut **tx)
+    .await
+    .store()?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    Ok(Some(WakeupTask {
+        number: row.try_get("number").store()?,
+        title: row.try_get("title").store()?,
+        status: row.try_get("status").store()?,
+        result: row.try_get("result").store()?,
+    }))
+}
+
+fn append_task_part(text: &mut String, task: Option<&WakeupTask>) {
+    if let Some(task) = task {
+        text.push_str(&format!(" (T-{} \"{}\")", task.number, task.title));
+    }
+}
+
+fn append_task_result(text: &mut String, task: Option<&WakeupTask>) {
+    if let Some(task) = task {
+        text.push_str(&format!(
+            " Task status: {}. Result: {}",
+            task.status,
+            truncate_wakeup_result(&task.result)
+        ));
+    }
+}
+
+pub(crate) async fn insert_wakeup_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    goal_id: GoalId,
+    kind: WakeupKind,
+    agent_id: Option<SessionId>,
+    task_id: Option<GoalTaskId>,
+    text: &str,
+) -> StoreResult<()> {
+    sqlx::query(
+        "INSERT INTO goal_wakeups (goal_id, kind, agent_id, task_id, text)
+         VALUES ($1, $2, $3, $4, $5)",
+    )
+    .bind(goal_id.as_uuid())
+    .bind(kind.as_str())
+    .bind(agent_id.map(|id| id.as_uuid()))
+    .bind(task_id.map(|id| id.as_uuid()))
+    .bind(text)
+    .execute(&mut **tx)
+    .await
+    .store()?;
+    Ok(())
+}
+
+pub(crate) async fn queue_agent_ended_wakeup(
+    tx: &mut Transaction<'_, Postgres>,
+    goal_id: GoalId,
+    agent_id: SessionId,
+    task_id: Option<GoalTaskId>,
+    status: SessionStatus,
+    reason: Option<&str>,
+) -> StoreResult<()> {
+    let task = match task_id {
+        Some(task_id) => load_wakeup_task(tx, task_id).await?,
+        None => None,
+    };
+    let mut text = format!("agent {agent_id}");
+    append_task_part(&mut text, task.as_ref());
+    text.push_str(" ended: ");
+    text.push_str(session_status_as_db(status));
+    if let Some(reason) = reason.filter(|reason| !reason.is_empty()) {
+        text.push_str(&format!(" ({reason})"));
+    }
+    text.push('.');
+    append_task_result(&mut text, task.as_ref());
+    insert_wakeup_tx(
+        tx,
+        goal_id,
+        WakeupKind::AgentEnded,
+        Some(agent_id),
+        task_id,
+        &text,
+    )
+    .await
+}
+
+fn session_status_as_db(status: SessionStatus) -> &'static str {
+    match status {
+        SessionStatus::Starting => "starting",
+        SessionStatus::Running => "running",
+        SessionStatus::Idle => "idle",
+        SessionStatus::AwaitingApproval => "awaiting_approval",
+        SessionStatus::Completed => "completed",
+        SessionStatus::Cancelled => "cancelled",
+        SessionStatus::Failed => "failed",
     }
 }
 

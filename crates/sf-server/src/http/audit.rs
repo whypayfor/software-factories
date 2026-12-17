@@ -989,6 +989,7 @@ mod tests {
                         gateway_api: GatewayApi::default(),
                         cwd: "/workspace".to_owned(),
                         instructions: String::new(),
+                        goal_tools: false,
                     },
                     WAIT_TIMEOUT,
                 )

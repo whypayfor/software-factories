@@ -12,7 +12,7 @@ use sf_core::{
     session::{EventBody, NewSessionEvent, SessionEvent, SessionStatus},
     store::{BusMessage, EventBus, EventStore, StoreError},
 };
-use sf_db::{AuditAction, AuditActor, AuditContext, Computers, Sessions};
+use sf_db::{AuditAction, AuditActor, AuditContext, Computers, GoalStore, Sessions};
 use sf_proto::node::{Command, CommandOutcome, ComputerReport, SecretUse};
 use time::OffsetDateTime;
 use tracing::warn;
@@ -32,6 +32,7 @@ pub struct ControlEvents {
     sessions: Arc<Sessions>,
     event_store: Arc<dyn EventStore>,
     event_bus: Arc<dyn EventBus>,
+    goals: GoalStore,
     node_loss_grace: Duration,
     hub: Arc<Mutex<Option<NodeHub>>>,
     secret_delivery: Arc<Mutex<Option<Arc<SecretDeliverer>>>>,
@@ -88,11 +89,13 @@ impl ControlEvents {
         event_bus: Arc<dyn EventBus>,
         node_loss_grace: Duration,
     ) -> Self {
+        let goals = GoalStore::new(sessions.audit_log().db());
         Self {
             computers: Arc::new(computers),
             sessions: Arc::new(sessions),
             event_store,
             event_bus,
+            goals,
             node_loss_grace,
             hub: Arc::new(Mutex::new(None)),
             secret_delivery: Arc::new(Mutex::new(None)),
@@ -373,6 +376,13 @@ impl ControlEvents {
                 "failed to mark session idle after failed run"
             );
         }
+        if let Err(error) = self.goals.queue_agent_idle_wakeup(session).await {
+            warn!(
+                session_id = %session,
+                error = %error,
+                "failed to queue goal agent idle wake-up after failed run"
+            );
+        }
     }
 
     async fn apply_computer_state(&self, node: NodeId, report: ComputerReport) {
@@ -639,17 +649,24 @@ impl NodeEvents for ControlEvents {
                         );
                     }
                     let mut idle_end = None;
+                    let mut turn_finished = false;
                     for event in &stored {
                         match &event.body {
                             EventBody::SessionEnded { .. } => {
                                 self.forget_session(session);
                                 idle_end = None;
+                                turn_finished = false;
+                            }
+                            EventBody::RunStarted => {
+                                turn_finished = false;
                             }
                             EventBody::RunCompleted { .. } => {
                                 idle_end = Some((SessionStatus::Completed, None));
+                                turn_finished = true;
                             }
                             EventBody::RunFailed { error } => {
                                 idle_end = Some((SessionStatus::Failed, Some(error.clone())));
+                                turn_finished = true;
                             }
                             EventBody::ApprovalRequested {
                                 approval_id,
@@ -695,6 +712,16 @@ impl NodeEvents for ControlEvents {
                     }
                     if let Some((status, reason)) = idle_end {
                         self.maybe_end_idle_session(session, status, reason).await;
+                    }
+                    if turn_finished
+                        && let Err(error) = self.goals.queue_agent_idle_wakeup(session).await
+                    {
+                        warn!(
+                            node_id = %node,
+                            session_id = %session,
+                            error = %error,
+                            "failed to queue goal agent idle wake-up"
+                        );
                     }
                 }
                 Some(ack)

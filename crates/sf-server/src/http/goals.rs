@@ -1,7 +1,5 @@
 //! Goal board HTTP handlers.
 
-use std::time::Duration;
-
 use axum::{
     Json,
     extract::{Path, State, rejection::JsonRejection},
@@ -10,29 +8,18 @@ use axum::{
 use serde::{Deserialize, Deserializer, Serialize};
 use sf_core::{
     authz::{Permission, Principal},
-    compute::{BootSource, ComputerState},
-    ids::{ComputerId, GoalId, GoalTaskId, OrgId, ProjectId, RunId, SessionId, UserId},
+    ids::{ComputerId, GoalId, GoalTaskId, OrgId, ProjectId, SessionId, UserId},
     session::SessionStatus,
-    store::JobQueue,
 };
 use sf_db::{
     AuditAction, AuditActor, GoalAgentRecord, GoalError, GoalRecord, GoalRole, GoalStatus,
     GoalTaskRecord, GoalVisibility, MinionId, MinionRecord, NewGoal, NewGoalTask, Placement,
-    StartGoalAgent, TaskStatus, UpdateGoal, UpdateGoalTask,
+    TaskStatus, UpdateGoal, UpdateGoalTask, WakeupKind,
 };
-use sf_proto::node::{Command, CommandOutcome};
 use time::OffsetDateTime;
 
-use super::{
-    AppState,
-    auth::Auth,
-    error::ApiError,
-    minions,
-    sessions::{PrepareSessionRequest, prepare_session},
-};
-
-const START_COMPUTER_TIMEOUT: Duration = Duration::from_secs(30);
-const DEFAULT_IMAGE: &str = "sf/dev";
+use super::{AppState, auth::Auth, error::ApiError, minions};
+use crate::goals::{GoalRunIdentity, GoalStartRequest, actor_display_name, start_goal_agent};
 
 impl From<GoalError> for ApiError {
     fn from(error: GoalError) -> Self {
@@ -377,19 +364,6 @@ fn canonical_image(image: String) -> Result<String, ApiError> {
     }
 }
 
-fn goal_boot(goal: &GoalRecord) -> Result<BootSource, ApiError> {
-    match &goal.image {
-        Some(image) => {
-            let (reference, digest) = super::computers::validate_image(Some(image.clone()))?;
-            Ok(BootSource::Oci { reference, digest })
-        }
-        None => Ok(BootSource::Oci {
-            reference: DEFAULT_IMAGE.to_owned(),
-            digest: String::new(),
-        }),
-    }
-}
-
 fn is_goal_member(goal: &GoalRecord, auth: &Auth) -> bool {
     matches!(auth.0.principal, Principal::User(user) if goal.members.iter().any(|member| member.user == user))
 }
@@ -470,19 +444,6 @@ async fn resolve_minion_for_goal(
             .ok_or(ApiError::NotFound)?,
     };
     minions::authorize_use(state, auth, org, id, AuditAction::GoalCreated, target).await
-}
-
-fn shared_cwd(session_id: SessionId) -> String {
-    let simple = session_id.as_uuid().simple().to_string();
-    let short: String = simple
-        .chars()
-        .rev()
-        .take(8)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect();
-    format!("/workspace/agents/{short}")
 }
 
 /// Lists goals the caller can see in the project, newest first.
@@ -636,11 +597,12 @@ pub(super) async fn update(
         Some(None) => Some(None),
         None => None,
     };
+    let actor = AuditActor::from_principal(auth.0.principal);
     let updated = state
         .goal_store()
         .update_audited(
             org,
-            AuditActor::from_principal(auth.0.principal),
+            actor,
             goal.id,
             UpdateGoal {
                 name: request.name,
@@ -653,6 +615,33 @@ pub(super) async fn update(
             &auth.audit_context(None, None),
         )
         .await?;
+    let mut changes = Vec::new();
+    if updated.status != goal.status {
+        changes.push(format!(
+            "changed the goal status to {}",
+            updated.status.as_str()
+        ));
+    }
+    if updated.max_agents != goal.max_agents {
+        changes.push(format!(
+            "changed max_agents from {} to {}",
+            goal.max_agents, updated.max_agents
+        ));
+    }
+    if updated.max_cost_micros != goal.max_cost_micros {
+        changes.push(format!(
+            "changed max_cost_micros from {:?} to {:?}",
+            goal.max_cost_micros, updated.max_cost_micros
+        ));
+    }
+    if !changes.is_empty() {
+        let name = actor_display_name(&state, actor).await;
+        let text = format!("{name} {}.", changes.join(" and "));
+        state
+            .goal_store()
+            .enqueue_wakeup(goal.id, WakeupKind::GoalChanged, None, None, &text)
+            .await?;
+    }
     Ok(Json(GoalResponse::from_record(updated)))
 }
 
@@ -866,11 +855,29 @@ pub(super) async fn update_task(
         .as_deref()
         .map(parse_task_status)
         .transpose()?;
+    let status_requested = request.status.is_some();
+    let mut changed_fields = Vec::new();
+    if request.title.is_some() {
+        changed_fields.push("title");
+    }
+    if request.description.is_some() {
+        changed_fields.push("description");
+    }
+    if request.result.is_some() {
+        changed_fields.push("result");
+    }
+    if request.depends_on.is_some() {
+        changed_fields.push("depends_on");
+    }
+    if request.after.is_some() {
+        changed_fields.push("position");
+    }
+    let actor = AuditActor::from_principal(auth.0.principal);
     let task = state
         .goal_store()
         .update_task_audited(
             org,
-            AuditActor::from_principal(auth.0.principal),
+            actor,
             goal.id,
             number,
             UpdateGoalTask {
@@ -884,6 +891,32 @@ pub(super) async fn update_task(
             &auth.audit_context(None, None),
         )
         .await?;
+    if status_requested || !changed_fields.is_empty() {
+        let name = actor_display_name(&state, actor).await;
+        let text = if status_requested {
+            format!(
+                "{name} changed T-{} to {}.",
+                task.number,
+                task.status.as_str()
+            )
+        } else {
+            format!(
+                "{name} changed T-{} ({}).",
+                task.number,
+                changed_fields.join(", ")
+            )
+        };
+        state
+            .goal_store()
+            .enqueue_wakeup(
+                goal.id,
+                WakeupKind::TaskChanged,
+                task.session_id,
+                Some(task.id),
+                &text,
+            )
+            .await?;
+    }
     Ok(Json(TaskResponse::from_record(task)))
 }
 
@@ -917,10 +950,11 @@ pub(super) async fn start_agent(
     }
     let Json(request) =
         payload.map_err(|_| ApiError::BadRequest("invalid request body".to_owned()))?;
-    let placement = match request.placement.as_deref() {
-        Some(raw) => parse_placement(raw)?,
-        None => goal.default_placement,
-    };
+    let placement = request
+        .placement
+        .as_deref()
+        .map(parse_placement)
+        .transpose()?;
     let minion = match goal.minion_id {
         Some(id) => Some(
             state
@@ -931,144 +965,44 @@ pub(super) async fn start_agent(
         ),
         None => None,
     };
-    let boot = goal_boot(&goal)?;
-    let prepared = prepare_session(
-        &state,
-        &auth,
-        org,
-        goal.project_id,
-        minion.as_ref(),
-        PrepareSessionRequest {
-            model: request.model,
-            prompt: request.prompt.clone(),
-            title: request.title,
-            agent: None,
-            resources: None,
-            extra_instructions: request.instructions,
-            max_cost_micros: None,
-            boot: Some(boot.clone()),
+    let allow_model_override = match &minion {
+        Some(record) => minions::can_edit_minion(&state, &auth, org, record).await?,
+        None => true,
+    };
+    let identity = GoalRunIdentity {
+        created_by: match &minion {
+            Some(record) => Principal::ServiceAccount(record.service_account_id),
+            None => auth.0.principal,
         },
-        AuditAction::GoalAgentStarted,
-        &goal.id.to_string(),
+        requested_by: match &minion {
+            Some(_) => match auth.0.principal {
+                Principal::User(id) => Some(id),
+                Principal::ServiceAccount(_) => None,
+            },
+            None => None,
+        },
+    };
+    let actor = AuditActor::from_principal(auth.0.principal);
+    let started = start_goal_agent(
+        &state,
+        org,
+        &goal,
+        minion.as_ref(),
+        GoalStartRequest {
+            task: request.task,
+            prompt: request.prompt,
+            title: request.title,
+            model: request.model,
+            placement,
+            instructions: request.instructions,
+        },
+        identity,
+        allow_model_override,
+        actor,
+        &auth.audit_context(None, None),
     )
-    .await?;
-    let egress = prepared
-        .egress
-        .unwrap_or_else(|| sf_core::compute::EgressPolicy {
-            default: state.default_egress,
-            allow_hosts: Vec::new(),
-            deny_hosts: Vec::new(),
-        });
-    let start = StartGoalAgent {
-        placement,
-        created_by: prepared.created_by,
-        requested_by: prepared.requested_by,
-        instructions: prepared.instructions,
-        agent: prepared.agent,
-        model: prepared.model,
-        title: prepared.title,
-        policy: prepared.policy,
-        prompt: request.prompt.clone(),
-        task_number: request.task,
-        boot,
-        resources: prepared.resources,
-        egress,
-        min_isolation: state.default_min_isolation,
-    };
-    let context = auth.audit_context(None, None);
-    let started = match state
-        .goal_store()
-        .start_agent_audited(
-            org,
-            goal.id,
-            AuditActor::from_principal(auth.0.principal),
-            start,
-            &context,
-        )
-        .await
-    {
-        Ok(started) => started,
-        Err(GoalError::Conflict(reason)) => {
-            crate::audit::record_denied(
-                &state.audit,
-                Some(org),
-                AuditActor::from_principal(auth.0.principal),
-                AuditAction::GoalAgentStarted,
-                &goal.id.to_string(),
-                &context,
-                &reason,
-            )
-            .await?;
-            return Err(ApiError::Conflict(reason));
-        }
-        Err(error) => return Err(error.into()),
-    };
-    let cwd = match placement {
-        Placement::Shared => Some(shared_cwd(started.session.id)),
-        Placement::Fresh => None,
-    };
-    if placement == Placement::Shared
-        && let Some(computer) = state.computers.get(started.computer_id).await?
-        && computer.state == ComputerState::Stopped
-    {
-        let node = computer
-            .node_id
-            .ok_or_else(|| ApiError::Conflict("computer has no node".to_owned()))?;
-        let outcome = state
-            .hub
-            .send_command(
-                node,
-                Command::StartComputer {
-                    computer_id: computer.id,
-                },
-                START_COMPUTER_TIMEOUT,
-            )
-            .await
-            .map_err(|error| ApiError::Conflict(error.to_string()))?;
-        match outcome {
-            CommandOutcome::Ok => {
-                crate::audit::record_now(
-                    &state.audit,
-                    Some(org),
-                    AuditActor::from_principal(auth.0.principal),
-                    AuditAction::ComputerStarted,
-                    &computer.id.to_string(),
-                    serde_json::json!({}),
-                    &auth.audit_context(None, Some(computer.id)),
-                )
-                .await?;
-            }
-            CommandOutcome::Error { message, .. } => {
-                return Err(ApiError::Conflict(message));
-            }
-            CommandOutcome::Snapshot(_) => {
-                return Err(ApiError::Conflict("unexpected snapshot outcome".to_owned()));
-            }
-        }
-    }
-    let jobs = sf_db::PgJobQueue::new(state.db.clone());
-    jobs.enqueue(
-        "session_start",
-        serde_json::json!({
-            "session_id": started.session.id,
-            "cwd": cwd,
-        }),
-        None,
-    )
-    .await?;
-    if let Some(text) = request.prompt {
-        let run_id = RunId::new();
-        jobs.enqueue(
-            "session_prompt",
-            serde_json::json!({
-                "session_id": started.session.id,
-                "run_id": run_id,
-                "text": text,
-            }),
-            None,
-        )
-        .await?;
-    }
+    .await
+    .map_err(ApiError::from)?;
     let computer_id = Some(started.computer_id);
     let response = AgentResponse {
         id: started.session.id,
@@ -1973,7 +1907,7 @@ mod tests {
                 .expect("owned")
         );
         assert!(
-            env.state
+            !env.state
                 .sessions
                 .end_when_idle(session_id)
                 .await

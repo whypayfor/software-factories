@@ -1,0 +1,677 @@
+//! MCP goal board tools and their dispatch.
+
+use serde_json::{Map, Value, json};
+use sf_core::{
+    authz::Principal,
+    ids::{ComputerId, GoalTaskId, OrgId, SessionId, UserId},
+    session::SessionStatus,
+};
+use sf_db::{
+    AuditActor, GoalError, GoalRecord, GoalRole, NewGoalTask, TaskStatus, UpdateGoalTask,
+    WakeupKind, truncate_wakeup_result,
+};
+
+use super::start::{GoalRunIdentity, GoalStartError, GoalStartRequest, start_goal_agent};
+use crate::http::AppState;
+
+/// Errors from a tool call.
+#[derive(Debug)]
+pub(crate) enum ToolError {
+    /// The tool name is not known.
+    Unknown(String),
+    /// The tool ran and failed with a model-readable reason.
+    Failed(String),
+}
+
+/// Session and goal facts needed to run tools.
+#[derive(Debug, Clone)]
+pub(crate) struct ToolCaller {
+    /// Calling session.
+    pub session_id: SessionId,
+    /// Role on the goal.
+    pub role: GoalRole,
+    /// Goal org.
+    pub org: OrgId,
+    /// Goal record.
+    pub goal: GoalRecord,
+    /// Person who requested the calling session, when recorded.
+    pub requested_by: Option<UserId>,
+    /// Task number the calling agent works on.
+    pub task_number: Option<i32>,
+    /// Task the calling agent works on.
+    pub task_id: Option<GoalTaskId>,
+    /// Computer the calling session runs on.
+    pub computer_id: Option<ComputerId>,
+}
+
+fn board_read_tool() -> Value {
+    json!({
+        "name": "board_read",
+        "description": "Read the goal board: goal status and limits, tasks and agents.",
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": false,
+        },
+    })
+}
+
+fn orchestrator_tools() -> Vec<Value> {
+    vec![
+        board_read_tool(),
+        json!({
+            "name": "task_create",
+            "description": "Create a task on the goal board.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string"},
+                    "description": {"type": "string"},
+                    "depends_on": {"type": "array", "items": {"type": "integer"}},
+                    "after": {"type": "integer"},
+                },
+                "required": ["title"],
+                "additionalProperties": false,
+            },
+        }),
+        json!({
+            "name": "task_update",
+            "description": "Update or reorder a task on the goal board.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "task": {"type": "integer"},
+                    "title": {"type": "string"},
+                    "description": {"type": "string"},
+                    "status": {
+                        "type": "string",
+                        "enum": ["todo", "in_progress", "blocked", "in_review", "done", "cancelled"],
+                    },
+                    "result": {"type": "string"},
+                    "depends_on": {"type": "array", "items": {"type": "integer"}},
+                    "after": {"type": "integer"},
+                },
+                "required": ["task"],
+                "additionalProperties": false,
+            },
+        }),
+        json!({
+            "name": "agent_start",
+            "description": "Start a new agent session on the goal.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "task": {"type": "integer"},
+                    "prompt": {"type": "string"},
+                    "title": {"type": "string"},
+                    "model": {"type": "string"},
+                    "placement": {"type": "string", "enum": ["fresh", "shared"]},
+                    "instructions": {"type": "string"},
+                },
+                "required": ["prompt"],
+                "additionalProperties": false,
+            },
+        }),
+        json!({
+            "name": "agent_message",
+            "description": "Send a prompt to an idle goal agent.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "agent": {"type": "string"},
+                    "text": {"type": "string"},
+                },
+                "required": ["agent", "text"],
+                "additionalProperties": false,
+            },
+        }),
+        json!({
+            "name": "agent_stop",
+            "description": "Stop a goal agent and end its session.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "agent": {"type": "string"},
+                },
+                "required": ["agent"],
+                "additionalProperties": false,
+            },
+        }),
+    ]
+}
+
+fn agent_tools() -> Vec<Value> {
+    vec![
+        board_read_tool(),
+        json!({
+            "name": "task_report",
+            "description": "Report the status and result of your own task.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "status": {
+                        "type": "string",
+                        "enum": ["in_review", "blocked", "done"],
+                    },
+                    "result": {"type": "string"},
+                },
+                "required": ["status", "result"],
+                "additionalProperties": false,
+            },
+        }),
+        json!({
+            "name": "ask_orchestrator",
+            "description": "Ask the orchestrator a question about your work.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "text": {"type": "string"},
+                },
+                "required": ["text"],
+                "additionalProperties": false,
+            },
+        }),
+    ]
+}
+
+/// Returns the tool definitions visible to a goal role.
+pub(crate) fn definitions(role: GoalRole) -> Vec<Value> {
+    match role {
+        GoalRole::Orchestrator => orchestrator_tools(),
+        GoalRole::Agent => agent_tools(),
+    }
+}
+
+fn ensure_role(caller: &ToolCaller, wanted: GoalRole, tool: &str) -> Result<(), ToolError> {
+    if caller.role == wanted {
+        return Ok(());
+    }
+    let message = match wanted {
+        GoalRole::Orchestrator => format!("only the orchestrator can use {tool}"),
+        GoalRole::Agent => format!("only a goal agent can use {tool}"),
+    };
+    Err(ToolError::Failed(message))
+}
+
+fn args_object(value: &Value) -> Result<Map<String, Value>, ToolError> {
+    match value {
+        Value::Object(object) => Ok(object.clone()),
+        Value::Null => Ok(Map::new()),
+        _ => Err(ToolError::Failed(
+            "arguments must be a JSON object".to_owned(),
+        )),
+    }
+}
+
+fn required_string(args: &Map<String, Value>, name: &str) -> Result<String, ToolError> {
+    match args.get(name) {
+        None | Some(Value::Null) => Err(ToolError::Failed(format!("{name} is required"))),
+        Some(Value::String(value)) => Ok(value.clone()),
+        Some(_) => Err(ToolError::Failed(format!("{name} must be a string"))),
+    }
+}
+
+fn optional_string(args: &Map<String, Value>, name: &str) -> Result<Option<String>, ToolError> {
+    match args.get(name) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) => Ok(Some(value.clone())),
+        Some(_) => Err(ToolError::Failed(format!("{name} must be a string"))),
+    }
+}
+
+fn required_i32(args: &Map<String, Value>, name: &str) -> Result<i32, ToolError> {
+    match args.get(name) {
+        None | Some(Value::Null) => Err(ToolError::Failed(format!("{name} is required"))),
+        Some(Value::Number(number)) => number
+            .as_i64()
+            .and_then(|value| i32::try_from(value).ok())
+            .ok_or_else(|| ToolError::Failed(format!("{name} must be an integer"))),
+        Some(_) => Err(ToolError::Failed(format!("{name} must be an integer"))),
+    }
+}
+
+fn optional_i32(args: &Map<String, Value>, name: &str) -> Result<Option<i32>, ToolError> {
+    match args.get(name) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(number)) => number
+            .as_i64()
+            .and_then(|value| i32::try_from(value).ok())
+            .map(Some)
+            .ok_or_else(|| ToolError::Failed(format!("{name} must be an integer"))),
+        Some(_) => Err(ToolError::Failed(format!("{name} must be an integer"))),
+    }
+}
+
+fn optional_i32_vec(args: &Map<String, Value>, name: &str) -> Result<Option<Vec<i32>>, ToolError> {
+    match args.get(name) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Array(items)) => {
+            let mut values = Vec::with_capacity(items.len());
+            for item in items {
+                let value = item
+                    .as_i64()
+                    .and_then(|value| i32::try_from(value).ok())
+                    .ok_or_else(|| {
+                        ToolError::Failed(format!("{name} must be an array of integers"))
+                    })?;
+                values.push(value);
+            }
+            Ok(Some(values))
+        }
+        Some(_) => Err(ToolError::Failed(format!(
+            "{name} must be an array of integers"
+        ))),
+    }
+}
+
+fn map_goal_error(error: GoalError) -> ToolError {
+    ToolError::Failed(error.to_string())
+}
+
+fn context_for(caller: &ToolCaller) -> sf_db::AuditContext {
+    sf_db::AuditContext {
+        session_id: Some(caller.session_id),
+        computer_id: caller.computer_id,
+        ..sf_db::AuditContext::default()
+    }
+}
+
+async fn board_read(state: &AppState, caller: &ToolCaller) -> Result<String, ToolError> {
+    let store = state.goal_store();
+    let goal = store
+        .get(caller.org, caller.goal.id)
+        .await
+        .map_err(map_goal_error)?
+        .ok_or_else(|| ToolError::Failed("the goal no longer exists".to_owned()))?;
+    let tasks = store
+        .list_tasks(caller.org, caller.goal.id)
+        .await
+        .map_err(map_goal_error)?;
+    let agents = store
+        .list_agents(caller.org, caller.goal.id)
+        .await
+        .map_err(map_goal_error)?;
+    let tasks_json: Vec<Value> = tasks
+        .into_iter()
+        .map(|task| {
+            json!({
+                "number": task.number,
+                "title": task.title,
+                "status": task.status.as_str(),
+                "depends_on": task.depends_on,
+                "agent": task.agent.map(|agent| agent.session_id.to_string()),
+                "result": task.result,
+            })
+        })
+        .collect();
+    let agents_json: Vec<Value> = agents
+        .into_iter()
+        .map(|agent| {
+            json!({
+                "id": agent.id.to_string(),
+                "title": agent.title,
+                "status": agent.status,
+                "task": agent.task_number,
+                "placement": agent.placement.as_str(),
+                "cost_micros": agent.cost_micros,
+            })
+        })
+        .collect();
+    let body = json!({
+        "goal": {
+            "name": goal.name,
+            "status": goal.status.as_str(),
+            "max_agents": goal.max_agents,
+            "agents_live": goal.counts.agents_running,
+            "max_cost_micros": goal.max_cost_micros,
+            "cost_micros": goal.counts.cost_micros,
+        },
+        "tasks": tasks_json,
+        "agents": agents_json,
+    });
+    serde_json::to_string_pretty(&body)
+        .map_err(|error| ToolError::Failed(format!("could not encode the board: {error}")))
+}
+
+async fn task_create(
+    state: &AppState,
+    caller: &ToolCaller,
+    args: &Map<String, Value>,
+) -> Result<String, ToolError> {
+    ensure_role(caller, GoalRole::Orchestrator, "task_create")?;
+    let title = required_string(args, "title")?;
+    let description = optional_string(args, "description")?.unwrap_or_default();
+    let depends_on = optional_i32_vec(args, "depends_on")?.unwrap_or_default();
+    let after = optional_i32(args, "after")?;
+    let task = state
+        .goal_store()
+        .create_task_audited(
+            caller.org,
+            AuditActor::Agent(caller.session_id),
+            caller.goal.id,
+            None,
+            Some(caller.session_id),
+            NewGoalTask {
+                title,
+                description,
+                depends_on,
+                after,
+            },
+            &context_for(caller),
+        )
+        .await
+        .map_err(map_goal_error)?;
+    Ok(format!("created T-{} \"{}\"", task.number, task.title))
+}
+
+async fn task_update(
+    state: &AppState,
+    caller: &ToolCaller,
+    args: &Map<String, Value>,
+) -> Result<String, ToolError> {
+    ensure_role(caller, GoalRole::Orchestrator, "task_update")?;
+    let number = required_i32(args, "task")?;
+    let status = match optional_string(args, "status")? {
+        Some(raw) => Some(TaskStatus::from_db(&raw).map_err(|_| {
+            ToolError::Failed(format!(
+                "status must be one of todo, in_progress, blocked, in_review, done or cancelled, got {raw:?}"
+            ))
+        })?),
+        None => None,
+    };
+    let update = UpdateGoalTask {
+        title: optional_string(args, "title")?,
+        description: optional_string(args, "description")?,
+        status,
+        result: optional_string(args, "result")?,
+        depends_on: optional_i32_vec(args, "depends_on")?,
+        after: optional_i32(args, "after")?,
+    };
+    let task = state
+        .goal_store()
+        .update_task_audited(
+            caller.org,
+            AuditActor::Agent(caller.session_id),
+            caller.goal.id,
+            number,
+            update,
+            &context_for(caller),
+        )
+        .await
+        .map_err(map_goal_error)?;
+    Ok(format!("updated T-{}", task.number))
+}
+
+async fn agent_start(
+    state: &AppState,
+    caller: &ToolCaller,
+    args: &Map<String, Value>,
+) -> Result<String, ToolError> {
+    ensure_role(caller, GoalRole::Orchestrator, "agent_start")?;
+    let prompt = required_string(args, "prompt")?;
+    let placement_raw = optional_string(args, "placement")?;
+    let placement = match placement_raw.as_deref() {
+        Some(raw) => Some(
+            sf_db::Placement::from_db(raw)
+                .map_err(|_| ToolError::Failed("invalid placement".to_owned()))?,
+        ),
+        None => None,
+    };
+    let minion = match caller.goal.minion_id {
+        Some(id) => Some(
+            state
+                .minion_store()
+                .get(caller.org, id)
+                .await
+                .map_err(|error| ToolError::Failed(error.to_string()))?
+                .ok_or_else(|| {
+                    ToolError::Failed("the goal's minion no longer exists".to_owned())
+                })?,
+        ),
+        None => None,
+    };
+    let created_by = match &minion {
+        Some(record) => Principal::ServiceAccount(record.service_account_id),
+        None => Principal::User(caller.goal.created_by),
+    };
+    let identity = GoalRunIdentity {
+        created_by,
+        requested_by: caller.requested_by,
+    };
+    let started = start_goal_agent(
+        state,
+        caller.org,
+        &caller.goal,
+        minion.as_ref(),
+        GoalStartRequest {
+            task: optional_i32(args, "task")?,
+            prompt: Some(prompt),
+            title: optional_string(args, "title")?,
+            model: optional_string(args, "model")?,
+            placement,
+            instructions: optional_string(args, "instructions")?,
+        },
+        identity,
+        true,
+        AuditActor::Agent(caller.session_id),
+        &context_for(caller),
+    )
+    .await
+    .map_err(|error| match error {
+        GoalStartError::Forbidden(reason) if reason == "model_not_allowed" => {
+            ToolError::Failed("model is not allowed by policy".to_owned())
+        }
+        GoalStartError::Forbidden(reason) => ToolError::Failed(reason),
+        other => ToolError::Failed(other.to_string()),
+    })?;
+    Ok(started.session.id.to_string())
+}
+
+async fn agent_message(
+    state: &AppState,
+    caller: &ToolCaller,
+    args: &Map<String, Value>,
+) -> Result<String, ToolError> {
+    ensure_role(caller, GoalRole::Orchestrator, "agent_message")?;
+    let raw_agent = required_string(args, "agent")?;
+    let agent_id: SessionId = raw_agent
+        .parse()
+        .map_err(|_| ToolError::Failed("agent must be a session id".to_owned()))?;
+    let text = required_string(args, "text")?;
+    if text.is_empty() {
+        return Err(ToolError::Failed("text must not be empty".to_owned()));
+    }
+    let session = state
+        .sessions
+        .get(agent_id)
+        .await
+        .map_err(|error| ToolError::Failed(error.to_string()))?
+        .ok_or_else(|| ToolError::Failed(format!("agent {agent_id} was not found")))?;
+    let extras = state
+        .sessions
+        .extras(agent_id)
+        .await
+        .map_err(|error| ToolError::Failed(error.to_string()))?
+        .unwrap_or_default();
+    if extras.goal_id != Some(caller.goal.id) || extras.goal_role != Some(GoalRole::Agent) {
+        return Err(ToolError::Failed(format!(
+            "agent {agent_id} is not a goal agent"
+        )));
+    }
+    match session.status {
+        SessionStatus::Completed | SessionStatus::Cancelled | SessionStatus::Failed => {
+            Err(ToolError::Failed(format!("agent {agent_id} has ended")))
+        }
+        SessionStatus::Idle => {
+            state
+                .orchestrator
+                .prompt(agent_id, text)
+                .await
+                .map_err(|error| ToolError::Failed(error.to_string()))?;
+            Ok(format!("message queued for {agent_id}"))
+        }
+        SessionStatus::Starting | SessionStatus::Running | SessionStatus::AwaitingApproval => {
+            Err(ToolError::Failed(format!(
+                "agent {agent_id} is running a turn; wait for it to finish"
+            )))
+        }
+    }
+}
+
+async fn agent_stop(
+    state: &AppState,
+    caller: &ToolCaller,
+    args: &Map<String, Value>,
+) -> Result<String, ToolError> {
+    ensure_role(caller, GoalRole::Orchestrator, "agent_stop")?;
+    let raw_agent = required_string(args, "agent")?;
+    let agent_id: SessionId = raw_agent
+        .parse()
+        .map_err(|_| ToolError::Failed("agent must be a session id".to_owned()))?;
+    let session = state
+        .sessions
+        .get(agent_id)
+        .await
+        .map_err(|error| ToolError::Failed(error.to_string()))?
+        .ok_or_else(|| ToolError::Failed(format!("agent {agent_id} was not found")))?;
+    let extras = state
+        .sessions
+        .extras(agent_id)
+        .await
+        .map_err(|error| ToolError::Failed(error.to_string()))?
+        .unwrap_or_default();
+    if extras.goal_id != Some(caller.goal.id) || extras.goal_role != Some(GoalRole::Agent) {
+        return Err(ToolError::Failed(format!(
+            "agent {agent_id} is not a goal agent"
+        )));
+    }
+    if session.status.is_terminal() {
+        return Ok(format!("agent {agent_id} has already ended"));
+    }
+    state
+        .orchestrator
+        .cancel_audited(
+            agent_id,
+            AuditActor::Agent(caller.session_id),
+            &context_for(caller),
+        )
+        .await
+        .map_err(|error| ToolError::Failed(error.to_string()))?;
+    Ok(format!("stopped agent {agent_id}"))
+}
+
+async fn task_report(
+    state: &AppState,
+    caller: &ToolCaller,
+    args: &Map<String, Value>,
+) -> Result<String, ToolError> {
+    ensure_role(caller, GoalRole::Agent, "task_report")?;
+    let status_raw = required_string(args, "status")?;
+    let status = match status_raw.as_str() {
+        "in_review" => TaskStatus::InReview,
+        "blocked" => TaskStatus::Blocked,
+        "done" => TaskStatus::Done,
+        other => {
+            return Err(ToolError::Failed(format!(
+                "status must be in_review, blocked or done, got {other:?}"
+            )));
+        }
+    };
+    let result = required_string(args, "result")?;
+    let Some(number) = caller.task_number else {
+        return Err(ToolError::Failed(
+            "this agent has no task to report on".to_owned(),
+        ));
+    };
+    let task = state
+        .goal_store()
+        .update_task_audited(
+            caller.org,
+            AuditActor::Agent(caller.session_id),
+            caller.goal.id,
+            number,
+            UpdateGoalTask {
+                status: Some(status),
+                result: Some(result),
+                ..UpdateGoalTask::default()
+            },
+            &context_for(caller),
+        )
+        .await
+        .map_err(map_goal_error)?;
+    let text = format!(
+        "agent {} (T-{} \"{}\") reported {}. Task status: {}. Result: {}",
+        caller.session_id,
+        task.number,
+        task.title,
+        status.as_str(),
+        task.status.as_str(),
+        truncate_wakeup_result(&task.result)
+    );
+    state
+        .goal_store()
+        .enqueue_wakeup(
+            caller.goal.id,
+            WakeupKind::TaskReport,
+            Some(caller.session_id),
+            Some(task.id),
+            &text,
+        )
+        .await
+        .map_err(map_goal_error)?;
+    Ok(format!(
+        "task T-{} updated to {}",
+        task.number,
+        task.status.as_str()
+    ))
+}
+
+async fn ask_orchestrator(
+    state: &AppState,
+    caller: &ToolCaller,
+    args: &Map<String, Value>,
+) -> Result<String, ToolError> {
+    ensure_role(caller, GoalRole::Agent, "ask_orchestrator")?;
+    let text = required_string(args, "text")?;
+    if text.is_empty() {
+        return Err(ToolError::Failed("text must not be empty".to_owned()));
+    }
+    let mut line = format!("agent {}", caller.session_id);
+    if let Some(number) = caller.task_number {
+        line.push_str(&format!(" (T-{number})"));
+    }
+    line.push_str(" asks: ");
+    line.push_str(&text);
+    state
+        .goal_store()
+        .enqueue_wakeup(
+            caller.goal.id,
+            WakeupKind::Question,
+            Some(caller.session_id),
+            caller.task_id,
+            &line,
+        )
+        .await
+        .map_err(map_goal_error)?;
+    Ok("question queued for the orchestrator".to_owned())
+}
+
+/// Runs one goal board tool and returns its text result.
+pub(crate) async fn call(
+    state: &AppState,
+    caller: &ToolCaller,
+    name: &str,
+    arguments: Value,
+) -> Result<String, ToolError> {
+    let args = args_object(&arguments)?;
+    match name {
+        "board_read" => board_read(state, caller).await,
+        "task_create" => task_create(state, caller, &args).await,
+        "task_update" => task_update(state, caller, &args).await,
+        "agent_start" => agent_start(state, caller, &args).await,
+        "agent_message" => agent_message(state, caller, &args).await,
+        "agent_stop" => agent_stop(state, caller, &args).await,
+        "task_report" => task_report(state, caller, &args).await,
+        "ask_orchestrator" => ask_orchestrator(state, caller, &args).await,
+        other => Err(ToolError::Unknown(other.to_owned())),
+    }
+}

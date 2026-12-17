@@ -435,6 +435,7 @@ async fn handle_request(
             gateway_api,
             cwd,
             instructions,
+            goal_tools,
         } => {
             let start = SessionStart {
                 session_id,
@@ -445,6 +446,7 @@ async fn handle_request(
                 gateway_api,
                 cwd,
                 instructions,
+                goal_tools,
             };
             match host.start(start, outbox).await {
                 Ok(()) => RequestOutcome::Continue,
@@ -1254,6 +1256,7 @@ mod tests {
                 gateway_api: sf_proto::GatewayApi::default(),
                 cwd: "/tmp".into(),
                 instructions: String::new(),
+                goal_tools: false,
             })
             .await
             .expect("send session start");
@@ -1315,6 +1318,7 @@ mod tests {
                 gateway_api: sf_proto::GatewayApi::default(),
                 cwd: target_text.clone(),
                 instructions: String::new(),
+                goal_tools: false,
             })
             .await
             .expect("send session start");
@@ -1524,6 +1528,7 @@ mod tests {
                     gateway_api: sf_proto::GatewayApi::default(),
                     cwd: "/tmp".into(),
                     instructions: instructions.into(),
+                    goal_tools: false,
                 })
                 .await
                 .expect("send session start");
@@ -2199,6 +2204,7 @@ mod tests {
                     gateway_api: sf_proto::GatewayApi::default(),
                     cwd: "/tmp".into(),
                     instructions: String::new(),
+                    goal_tools: false,
                 })
                 .await
                 .expect("send reattach");
@@ -2244,6 +2250,7 @@ mod tests {
                     gateway_api: sf_proto::GatewayApi::default(),
                     cwd: "/tmp".into(),
                     instructions: String::new(),
+                    goal_tools: false,
                 })
                 .await
                 .expect("send reattach");

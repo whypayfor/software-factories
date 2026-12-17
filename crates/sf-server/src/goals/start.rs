@@ -1,0 +1,436 @@
+//! Shared goal agent start path used by the HTTP API and the tool endpoint.
+
+use std::time::Duration;
+
+use sf_core::{
+    authz::Principal,
+    compute::{BootSource, ComputerState, EgressPolicy, Resources},
+    ids::{OrgId, RunId, SessionId, UserId},
+    policy::Policy,
+    store::JobQueue,
+};
+use sf_db::{
+    AuditAction, AuditActor, AuditContext, GoalError, GoalRecord, MinionRecord, PgJobQueue,
+    Placement, StartGoalAgent, StartedAgent,
+};
+use sf_proto::node::{Command, CommandOutcome};
+
+use crate::http::{AppState, error::ApiError};
+
+const START_COMPUTER_TIMEOUT: Duration = Duration::from_secs(30);
+const DEFAULT_IMAGE: &str = "sf/dev";
+
+/// Errors raised while starting a goal agent.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum GoalStartError {
+    /// The request is invalid.
+    #[error("{0}")]
+    BadRequest(String),
+    /// The action is not allowed.
+    #[error("{0}")]
+    Forbidden(String),
+    /// The action conflicts with current state or a limit.
+    #[error("{0}")]
+    Conflict(String),
+    /// The goal, minion or task does not exist.
+    #[error("not found")]
+    NotFound,
+    /// Storage failed.
+    #[error(transparent)]
+    Store(#[from] sf_core::store::StoreError),
+}
+
+impl From<GoalError> for GoalStartError {
+    fn from(error: GoalError) -> Self {
+        match error {
+            GoalError::NotFound => Self::NotFound,
+            GoalError::Conflict(message) => Self::Conflict(message),
+            GoalError::BadRequest(message) => Self::BadRequest(message),
+            GoalError::Store(error) => Self::Store(error),
+        }
+    }
+}
+
+impl From<GoalStartError> for ApiError {
+    fn from(error: GoalStartError) -> Self {
+        match error {
+            GoalStartError::BadRequest(message) => Self::BadRequest(message),
+            GoalStartError::Forbidden(_) => Self::Forbidden,
+            GoalStartError::Conflict(message) => Self::Conflict(message),
+            GoalStartError::NotFound => Self::NotFound,
+            GoalStartError::Store(error) => Self::from(error),
+        }
+    }
+}
+
+/// Caller-supplied fields for starting a goal agent.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct GoalStartRequest {
+    /// Task number to start on.
+    pub task: Option<i32>,
+    /// Optional first prompt.
+    pub prompt: Option<String>,
+    /// Session title.
+    pub title: Option<String>,
+    /// Model as `provider/model`.
+    pub model: Option<String>,
+    /// Placement override.
+    pub placement: Option<Placement>,
+    /// Extra standing instructions.
+    pub instructions: Option<String>,
+}
+
+/// Principal a started goal agent runs as and requester recorded with it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct GoalRunIdentity {
+    /// Who creates the session and computer.
+    pub created_by: Principal,
+    /// Person who requested it, when acting as a minion.
+    pub requested_by: Option<UserId>,
+}
+
+struct PreparedGoalSession {
+    instructions: String,
+    boot: BootSource,
+    egress: EgressPolicy,
+    agent: String,
+    model: String,
+    title: String,
+    policy: Policy,
+    resources: Resources,
+    created_by: Principal,
+    requested_by: Option<UserId>,
+}
+
+fn default_title(prompt: Option<&str>) -> String {
+    prompt
+        .map(|prompt| prompt.chars().take(80).collect::<String>())
+        .filter(|title| !title.is_empty())
+        .unwrap_or_else(|| "Untitled session".to_owned())
+}
+
+fn append_instructions(base: &str, extra: Option<&str>) -> String {
+    match extra.filter(|value| !value.is_empty()) {
+        None => base.to_owned(),
+        Some(extra) if base.is_empty() => extra.to_owned(),
+        Some(extra) => format!("{base}\n\n{extra}"),
+    }
+}
+
+fn resolve_resources(
+    minion: Option<&MinionRecord>,
+    request: Option<Resources>,
+) -> Result<Resources, GoalStartError> {
+    let mut vcpus = 2_i64;
+    let mut memory_mib = 2048_i64;
+    let mut disk_gib = 10_i64;
+    if let Some(defaults) = minion.and_then(|record| record.computer.resources.as_ref()) {
+        if let Some(value) = defaults.vcpus {
+            vcpus = value;
+        }
+        if let Some(value) = defaults.memory_mib {
+            memory_mib = value;
+        }
+        if let Some(value) = defaults.disk_gib {
+            disk_gib = value;
+        }
+    }
+    if let Some(resources) = request {
+        vcpus = i64::from(resources.vcpus);
+        memory_mib = i64::from(resources.memory_mib);
+        disk_gib = i64::from(resources.disk_gib);
+    }
+    if !(1..=64).contains(&vcpus) {
+        return Err(GoalStartError::BadRequest(
+            "vcpus must be between 1 and 64".to_owned(),
+        ));
+    }
+    if !(128..=262_144).contains(&memory_mib) {
+        return Err(GoalStartError::BadRequest(
+            "memory_mib must be between 128 and 262144".to_owned(),
+        ));
+    }
+    if !(1..=1024).contains(&disk_gib) {
+        return Err(GoalStartError::BadRequest(
+            "disk_gib must be between 1 and 1024".to_owned(),
+        ));
+    }
+    let vcpus = u16::try_from(vcpus)
+        .map_err(|_| GoalStartError::BadRequest("vcpus must be between 1 and 64".to_owned()))?;
+    let memory_mib = u32::try_from(memory_mib)
+        .map_err(|_| GoalStartError::BadRequest("memory_mib is out of range".to_owned()))?;
+    let disk_gib = u32::try_from(disk_gib)
+        .map_err(|_| GoalStartError::BadRequest("disk_gib is out of range".to_owned()))?;
+    Ok(Resources {
+        vcpus,
+        memory_mib,
+        disk_gib,
+    })
+}
+
+fn goal_boot(goal: &GoalRecord) -> BootSource {
+    match goal.image.as_deref() {
+        Some(image) => match image.split_once('@') {
+            Some((reference, digest)) => BootSource::Oci {
+                reference: reference.to_owned(),
+                digest: digest.to_owned(),
+            },
+            None => BootSource::Oci {
+                reference: image.to_owned(),
+                digest: String::new(),
+            },
+        },
+        None => BootSource::Oci {
+            reference: DEFAULT_IMAGE.to_owned(),
+            digest: String::new(),
+        },
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn prepare_goal_session(
+    state: &AppState,
+    org: OrgId,
+    goal: &GoalRecord,
+    minion: Option<&MinionRecord>,
+    request: &GoalStartRequest,
+    identity: GoalRunIdentity,
+    allow_model_override: bool,
+    actor: AuditActor,
+    context: &AuditContext,
+) -> Result<PreparedGoalSession, GoalStartError> {
+    if !allow_model_override
+        && let Some(record) = minion
+        && let Some(requested) = request
+            .model
+            .as_deref()
+            .filter(|model| !model.trim().is_empty())
+        && record.default_model.as_deref() != Some(requested)
+    {
+        crate::audit::record_denied(
+            &state.audit,
+            Some(org),
+            actor,
+            AuditAction::GoalAgentStarted,
+            &goal.id.to_string(),
+            context,
+            "model_override",
+        )
+        .await?;
+        return Err(GoalStartError::Forbidden("model_override".to_owned()));
+    }
+    let model = match request.model.as_deref() {
+        Some(model) if !model.trim().is_empty() => model.to_owned(),
+        Some(_) => {
+            return Err(GoalStartError::BadRequest(
+                "model must not be empty".to_owned(),
+            ));
+        }
+        None => match minion.and_then(|record| record.default_model.clone()) {
+            Some(model) => model,
+            None if minion.is_some() => {
+                return Err(GoalStartError::BadRequest("model is required".to_owned()));
+            }
+            None => {
+                return Err(GoalStartError::BadRequest(
+                    "model must not be empty".to_owned(),
+                ));
+            }
+        },
+    };
+    let resources = resolve_resources(minion, None)?;
+    let boot = goal_boot(goal);
+    let egress = minion
+        .and_then(|record| record.computer.egress.clone())
+        .unwrap_or_else(|| EgressPolicy {
+            default: state.default_egress,
+            allow_hosts: Vec::new(),
+            deny_hosts: Vec::new(),
+        });
+    let agent = "opencode".to_owned();
+    let title = request
+        .title
+        .clone()
+        .unwrap_or_else(|| default_title(request.prompt.as_deref()));
+    let base_instructions = minion.map_or("", |record| record.instructions.as_str());
+    let instructions = append_instructions(base_instructions, request.instructions.as_deref());
+    let policy = Policy {
+        min_isolation: Some(state.default_min_isolation),
+        max_session_cost_micros: None,
+        ..Policy::default()
+    };
+    if !policy.allows_model(&model) {
+        crate::audit::record_denied(
+            &state.audit,
+            Some(org),
+            actor,
+            AuditAction::GoalAgentStarted,
+            &goal.id.to_string(),
+            context,
+            "model_not_allowed",
+        )
+        .await?;
+        return Err(GoalStartError::Forbidden("model_not_allowed".to_owned()));
+    }
+    Ok(PreparedGoalSession {
+        instructions,
+        boot,
+        egress,
+        agent,
+        model,
+        title,
+        policy,
+        resources,
+        created_by: identity.created_by,
+        requested_by: identity.requested_by,
+    })
+}
+
+fn shared_cwd(session_id: SessionId) -> String {
+    let simple = session_id.as_uuid().simple().to_string();
+    let short: String = simple
+        .chars()
+        .rev()
+        .take(8)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    format!("/workspace/agents/{short}")
+}
+
+/// Starts a goal agent through the shared HTTP and tool path.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn start_goal_agent(
+    state: &AppState,
+    org: OrgId,
+    goal: &GoalRecord,
+    minion: Option<&MinionRecord>,
+    request: GoalStartRequest,
+    identity: GoalRunIdentity,
+    allow_model_override: bool,
+    actor: AuditActor,
+    context: &AuditContext,
+) -> Result<StartedAgent, GoalStartError> {
+    let prepared = prepare_goal_session(
+        state,
+        org,
+        goal,
+        minion,
+        &request,
+        identity,
+        allow_model_override,
+        actor,
+        context,
+    )
+    .await?;
+    let placement = request.placement.unwrap_or(goal.default_placement);
+    let start = StartGoalAgent {
+        placement,
+        created_by: prepared.created_by,
+        requested_by: prepared.requested_by,
+        instructions: prepared.instructions,
+        agent: prepared.agent,
+        model: prepared.model,
+        title: prepared.title,
+        policy: prepared.policy,
+        prompt: request.prompt.clone(),
+        task_number: request.task,
+        boot: prepared.boot,
+        resources: prepared.resources,
+        egress: prepared.egress,
+        min_isolation: state.default_min_isolation,
+    };
+    let started = match state
+        .goal_store()
+        .start_agent_audited(org, goal.id, actor, start, context)
+        .await
+    {
+        Ok(started) => started,
+        Err(GoalError::Conflict(reason)) => {
+            crate::audit::record_denied(
+                &state.audit,
+                Some(org),
+                actor,
+                AuditAction::GoalAgentStarted,
+                &goal.id.to_string(),
+                context,
+                &reason,
+            )
+            .await?;
+            return Err(GoalStartError::Conflict(reason));
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let cwd = match placement {
+        Placement::Shared => Some(shared_cwd(started.session.id)),
+        Placement::Fresh => None,
+    };
+    if placement == Placement::Shared
+        && let Some(computer) = state.computers.get(started.computer_id).await?
+        && computer.state == ComputerState::Stopped
+    {
+        let node = computer
+            .node_id
+            .ok_or_else(|| GoalStartError::Conflict("computer has no node".to_owned()))?;
+        let outcome = state
+            .hub
+            .send_command(
+                node,
+                Command::StartComputer {
+                    computer_id: computer.id,
+                },
+                START_COMPUTER_TIMEOUT,
+            )
+            .await
+            .map_err(|error| GoalStartError::Conflict(error.to_string()))?;
+        match outcome {
+            CommandOutcome::Ok => {
+                let mut run_context = context.clone();
+                run_context.computer_id = Some(computer.id);
+                crate::audit::record_now(
+                    &state.audit,
+                    Some(org),
+                    actor,
+                    AuditAction::ComputerStarted,
+                    &computer.id.to_string(),
+                    serde_json::json!({}),
+                    &run_context,
+                )
+                .await?;
+            }
+            CommandOutcome::Error { message, .. } => {
+                return Err(GoalStartError::Conflict(message));
+            }
+            CommandOutcome::Snapshot(_) => {
+                return Err(GoalStartError::Conflict(
+                    "unexpected snapshot outcome".to_owned(),
+                ));
+            }
+        }
+    }
+    let jobs = PgJobQueue::new(state.db.clone());
+    jobs.enqueue(
+        "session_start",
+        serde_json::json!({
+            "session_id": started.session.id,
+            "cwd": cwd,
+        }),
+        None,
+    )
+    .await?;
+    if let Some(text) = request.prompt {
+        let run_id = RunId::new();
+        jobs.enqueue(
+            "session_prompt",
+            serde_json::json!({
+                "session_id": started.session.id,
+                "run_id": run_id,
+                "text": text,
+            }),
+            None,
+        )
+        .await?;
+    }
+    Ok(started)
+}

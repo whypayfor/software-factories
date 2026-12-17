@@ -18,6 +18,7 @@ use crate::nodes::NodeHub;
 
 const DESTROY_TIMEOUT: Duration = Duration::from_secs(30);
 const REAP_INTERVAL: Duration = Duration::from_secs(5);
+const GOAL_AGENT_IDLE_MINUTES: i64 = 30;
 
 /// Destroys ephemeral computers that are idle or past their TTL.
 pub struct Reaper {
@@ -48,6 +49,7 @@ impl Reaper {
 
     /// Reaps eligible ephemeral computers and returns how many were destroyed.
     pub async fn run_once(&self) -> StoreResult<usize> {
+        self.end_idle_goal_agents().await?;
         let computers = self.computers.list_live_ephemeral().await?;
         let now = OffsetDateTime::now_utc();
         let mut reaped = 0;
@@ -148,6 +150,47 @@ impl Reaper {
                 _ = tokio::time::sleep(REAP_INTERVAL) => {}
             }
         }
+    }
+
+    async fn end_idle_goal_agents(&self) -> StoreResult<()> {
+        let cutoff = OffsetDateTime::now_utc() - time::Duration::minutes(GOAL_AGENT_IDLE_MINUTES);
+        let idle = self.sessions.list_idle_goal_agents(cutoff).await?;
+        let reason = "idle for 30 minutes";
+        for session in idle {
+            let event = NewSessionEvent {
+                run_id: None,
+                ts: OffsetDateTime::now_utc(),
+                body: EventBody::SessionEnded {
+                    status: SessionStatus::Completed,
+                    reason: Some(reason.to_owned()),
+                },
+            };
+            let stored = self.event_store.append(session.id, vec![event]).await?;
+            if let Some(last) = stored.last()
+                && let Err(error) = self
+                    .event_bus
+                    .publish(session.id, BusMessage::Appended { last_seq: last.seq })
+                    .await
+            {
+                warn!(
+                    session_id = %session.id,
+                    error = %error,
+                    "failed to publish idle goal agent end"
+                );
+            }
+            if let Err(error) = self
+                .sessions
+                .set_status_ended(session.id, SessionStatus::Completed, Some(reason))
+                .await
+            {
+                warn!(
+                    session_id = %session.id,
+                    error = %error,
+                    "failed to mark idle goal agent completed"
+                );
+            }
+        }
+        Ok(())
     }
 
     async fn end_active_sessions(&self, computer_id: ComputerId, reason: &str) -> StoreResult<()> {

@@ -53,27 +53,38 @@ A goal names a prebuilt image (the default image when it names none). There is n
 
 Enforced by the server on every request, whoever makes it:
 
-- agents running at once (default 5);
+- agents running at once (default 5), including idle agents;
 - total spend of the goal's sessions, when set;
 - the minion's and organisation's budgets, as for any session.
 
 A request over a limit is refused with a reason the orchestrator can read and act on.
 
+## Agent lifetime
+
+A goal agent does not end when its turn finishes. It stays idle and keeps its slot until it is stopped (`agent_stop`, the session cancel route or another stop), fails, or has been idle for 30 minutes, when the server ends it as `completed`. When an agent ends while its task is still `in_progress`, the task becomes `in_review` if the agent completed and `blocked` if it was cancelled or failed. A fresh computer is destroyed when its agent ends.
+
 ## Orchestrator tools
 
-The orchestrator and the goal's agents reach the board through an MCP endpoint on the inference gateway, authenticated with the session token they already hold. No new network path and no new credential.
+The orchestrator and the goal's agents reach the board through an MCP endpoint on the inference gateway at `<gateway_url origin and prefix>/goal/mcp`, authenticated with the session token they already hold. No new network path and no new credential. It uses JSON-RPC MCP over Streamable HTTP without SSE: `initialize`, `notifications/initialized`, `ping`, `tools/list` and `tools/call`. The guest adds the server to a goal session's OpenCode configuration only when `goal_tools` is set.
 
 | Tool | Orchestrator | Agent |
 |---|---|---|
-| Read the board (goal, tasks, agents, pull requests) | yes | yes |
-| Create, edit, reorder and cancel tasks | yes | no |
-| Start an agent on a task (model, placement, instructions) | yes | no |
-| Message or stop an agent | yes | no |
-| Update the status and result of its own task | no | yes |
+| `board_read`: goal status and limits, tasks and agents | yes | yes |
+| `task_create`, `task_update`: create, edit, reorder and cancel tasks | yes | no |
+| `agent_start`: start an agent on a task (prompt, model, placement, instructions) | yes | no |
+| `agent_message`, `agent_stop`: message or stop an agent | yes | no |
+| `task_report`: update the status and result of its own task | no | yes |
+| `ask_orchestrator`: ask the orchestrator a question | no | yes |
 | Open a pull request for a pushed branch | yes | yes |
 | Ask the people on the goal a question | yes | yes, through the orchestrator |
 
-When an agent finishes, fails or asks a question, the server posts a message into the orchestrator's thread so it wakes up and decides what is next.
+A tool failure is a successful JSON-RPC response with `isError: true` and a plain sentence the model can act on. Changes go through the same store methods and audit actions as the HTTP API, with the calling session as an `agent` actor; limit refusals are recorded as denied.
+
+## Wake-ups
+
+The server queues a wake-up row in `goal_wakeups` when a goal agent finishes a turn and becomes idle, ends (with how it ended), calls `task_report` or `ask_orchestrator`, or when a person changes a task or the goal's status or limits through the HTTP API.
+
+A deliverer sends all undelivered wake-ups of a goal as one prompt to the goal's idle orchestrator session, oldest first, as a `[board update]` list. They wait while the orchestrator is running a turn, while the goal is paused, and while there is no orchestrator. Results are truncated to 2,000 characters with a pointer to `board_read`. The wake-ups are marked delivered in the same transaction that records the prompt, so each is delivered once even across restarts and concurrent deliverers.
 
 ## GitHub
 

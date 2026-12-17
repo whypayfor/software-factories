@@ -19,7 +19,7 @@ use crate::{
     config::{AgentImage, COMPUTER_ENV_PATH, ImageDefaults, RunUser, load_computer_env, merge_env},
     exec::ensure_working_dir,
     instructions::{self, SESSIONS_ROOT, SessionInstructions},
-    launch::{agent_command, rewrite_gateway_url},
+    launch::{agent_command_with_goal_tools, rewrite_gateway_url},
     server::{Outbox, WeakOutbox},
     tool::ToolCallState,
 };
@@ -38,6 +38,7 @@ pub(crate) struct SessionStart {
     pub(crate) gateway_api: sf_proto::GatewayApi,
     pub(crate) cwd: String,
     pub(crate) instructions: String,
+    pub(crate) goal_tools: bool,
 }
 
 const PROXY_ENV_VARS: [&str; 6] = [
@@ -361,13 +362,14 @@ impl SessionHost {
                 self.defaults.user,
             )?)
         };
-        let mut command = agent_command(
+        let mut command = agent_command_with_goal_tools(
             &request.agent,
             &request.model,
             &gateway_url,
             &request.gateway_token,
             request.gateway_api,
             instructions.as_ref().map(SessionInstructions::file),
+            request.goal_tools,
         )
         .map_err(|error| error.to_string())?;
         if let Some(argv) = self.agent_commands.get(&request.agent) {
@@ -1283,6 +1285,7 @@ mod tests {
                 gateway_api: sf_proto::GatewayApi::default(),
                 cwd: "/tmp".into(),
                 instructions: String::new(),
+                goal_tools: false,
             })
             .await
             .expect("send session start");

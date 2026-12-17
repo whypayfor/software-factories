@@ -117,6 +117,9 @@ pub enum GuestRequest {
         /// Standing instructions for the agent; never logged.
         #[serde(default)]
         instructions: String,
+        /// Whether the agent may use the goal board tools.
+        #[serde(default)]
+        goal_tools: bool,
     },
     /// Sends a prompt to a session's agent.
     SessionPrompt {
@@ -243,12 +246,13 @@ mod tests {
             gateway_api: crate::GatewayApi::default(),
             cwd: "/workspace".to_owned(),
             instructions: "always run the checks".to_owned(),
+            goal_tools: true,
         };
         let json = serde_json::to_value(&req).expect("serializes");
         let back: GuestRequest = serde_json::from_value(json.clone()).expect("deserializes");
         assert_eq!(back, req);
 
-        let mut legacy = json;
+        let mut legacy = json.clone();
         legacy
             .as_object_mut()
             .expect("request object")
@@ -258,5 +262,17 @@ mod tests {
             panic!("expected session start");
         };
         assert_eq!(instructions, "");
+
+        let mut legacy_goal_tools = json;
+        legacy_goal_tools
+            .as_object_mut()
+            .expect("request object")
+            .remove("goal_tools");
+        let back: GuestRequest =
+            serde_json::from_value(legacy_goal_tools).expect("deserializes legacy");
+        let GuestRequest::SessionStart { goal_tools, .. } = back else {
+            panic!("expected session start");
+        };
+        assert!(!goal_tools);
     }
 }

@@ -105,7 +105,7 @@ ACP agent ──stdio──► sf-guest ──guest link──► sf-node ──
 
 ## Goals
 
-A **goal** is shared outcome-level work owned by a project. It has members, a board of numbered tasks with dependencies, and agent sessions that work on those tasks under limits on concurrent agents and total spend. A private goal runs as its creator; a shared goal runs as its minion, with the person who asked recorded as the requester. Agents run either on a fresh ephemeral computer destroyed when the session ends or on the goal's persistent shared computer with a working directory per session. The records, permissions and limits are described in [design/goals.md](design/goals.md).
+A **goal** is shared outcome-level work owned by a project. It has members, a board of numbered tasks with dependencies, and agent sessions that work on those tasks under limits on concurrent agents and total spend. A private goal runs as its creator; a shared goal runs as its minion, with the person who asked recorded as the requester. Agents run either on a fresh ephemeral computer destroyed when the session ends or on the goal's persistent shared computer with a working directory per session. Goal agents stay idle rather than ending after a turn; the server stops them on request, on failure, or after 30 minutes idle. They reach the board through an MCP endpoint on the gateway at `/goal/mcp`, and a background deliverer sends queued wake-ups to the goal's idle orchestrator as one prompt. The records, permissions, tools and limits are described in [design/goals.md](design/goals.md).
 
 ## Inference gateway
 
@@ -116,7 +116,7 @@ Agents call models only through the gateway, using a short-lived token scoped to
 3. forwards to the provider (Anthropic, OpenAI, Bedrock, any OpenAI-compatible endpoint), streaming the response;
 4. records a `UsageRecord` and emits a `model.usage` event.
 
-The gateway exposes the Anthropic Messages API and the OpenAI Chat Completions API, because those are what ACP agents speak.
+The gateway exposes the Anthropic Messages API and the OpenAI Chat Completions API, because those are what ACP agents speak. The same listener and gateway prefix also serve the goal board MCP endpoint at `/goal/mcp`, authenticated with the same session token.
 
 ## Storage seams
 
