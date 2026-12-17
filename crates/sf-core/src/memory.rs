@@ -5,12 +5,13 @@
 
 use std::{
     collections::HashMap,
+    ops::Range,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use futures::stream::BoxStream;
+use futures::{StreamExt, stream::BoxStream};
 use time::{Duration, OffsetDateTime};
 use tokio::sync::broadcast;
 
@@ -306,6 +307,61 @@ impl BlobStore for MemoryBlobStore {
         lock(&self.blobs).remove(key);
         Ok(())
     }
+
+    async fn get_range(&self, key: &str, range: Range<u64>) -> StoreResult<Bytes> {
+        let guard = lock(&self.blobs);
+        let data = guard.get(key).ok_or(StoreError::NotFound)?;
+        let range = clamp_range(range, data.len() as u64)?;
+        if range.start == range.end {
+            return Ok(Bytes::new());
+        }
+        let start = usize::try_from(range.start).map_err(|_| StoreError::RangeNotSatisfiable)?;
+        let end = usize::try_from(range.end).map_err(|_| StoreError::RangeNotSatisfiable)?;
+        Ok(data.slice(start..end))
+    }
+
+    async fn put_stream(
+        &self,
+        key: &str,
+        mut body: BoxStream<'static, StoreResult<Bytes>>,
+    ) -> StoreResult<()> {
+        let mut data = Vec::new();
+        while let Some(chunk) = body.next().await {
+            data.extend_from_slice(&chunk?);
+        }
+        lock(&self.blobs).insert(key.to_owned(), Bytes::from(data));
+        Ok(())
+    }
+
+    async fn size(&self, key: &str) -> StoreResult<u64> {
+        lock(&self.blobs)
+            .get(key)
+            .map(|data| data.len() as u64)
+            .ok_or(StoreError::NotFound)
+    }
+
+    async fn presign_get(
+        &self,
+        _key: &str,
+        _ttl: std::time::Duration,
+    ) -> StoreResult<Option<String>> {
+        Ok(None)
+    }
+
+    async fn presign_put(
+        &self,
+        _key: &str,
+        _ttl: std::time::Duration,
+    ) -> StoreResult<Option<String>> {
+        Ok(None)
+    }
+}
+
+fn clamp_range(range: Range<u64>, size: u64) -> StoreResult<Range<u64>> {
+    if range.start > range.end || range.start > size {
+        return Err(StoreError::RangeNotSatisfiable);
+    }
+    Ok(range.start..range.end.min(size))
 }
 
 /// An in-memory [`UsageLedger`].

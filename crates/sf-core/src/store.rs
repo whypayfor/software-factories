@@ -5,6 +5,8 @@
 //! exist so the event log, pub/sub and job queue can each move to a dedicated
 //! system later without touching callers.
 
+use std::{ops::Range, time::Duration};
+
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures::stream::BoxStream;
@@ -27,6 +29,9 @@ pub enum StoreError {
     /// A uniqueness or ordering rule was violated.
     #[error("conflict: {0}")]
     Conflict(String),
+    /// The requested byte range starts past the end of the object.
+    #[error("range starts past the end of the object")]
+    RangeNotSatisfiable,
     /// The backend failed; retrying may help.
     #[error("storage backend failed: {0}")]
     Backend(#[source] Box<dyn std::error::Error + Send + Sync>),
@@ -154,6 +159,28 @@ pub trait BlobStore: Send + Sync + 'static {
 
     /// Deletes the object stored under `key`; succeeds if it is already gone.
     async fn delete(&self, key: &str) -> StoreResult<()>;
+
+    /// Fetches part of the object stored under `key`.
+    async fn get_range(&self, key: &str, range: Range<u64>) -> StoreResult<Bytes>;
+
+    /// Stores an object from a stream, replacing any existing one; nothing is
+    /// visible under `key` unless the whole stream succeeds.
+    async fn put_stream(
+        &self,
+        key: &str,
+        body: BoxStream<'static, StoreResult<Bytes>>,
+    ) -> StoreResult<()>;
+
+    /// Returns the size of the object stored under `key`.
+    async fn size(&self, key: &str) -> StoreResult<u64>;
+
+    /// Returns a URL that allows fetching `key` for `ttl`, or `None` when this
+    /// store cannot make one.
+    async fn presign_get(&self, key: &str, ttl: Duration) -> StoreResult<Option<String>>;
+
+    /// Returns a URL that allows storing `key` for `ttl`, or `None` when this
+    /// store cannot make one.
+    async fn presign_put(&self, key: &str, ttl: Duration) -> StoreResult<Option<String>>;
 }
 
 /// What a usage record measures.
