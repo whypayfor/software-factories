@@ -1013,6 +1013,7 @@ mod tests {
                 events: Arc::clone(&env.state.events),
                 bus: Arc::clone(&env.state.bus),
                 hub: hub.clone(),
+                blob_store: Arc::clone(&env.state.blob_store),
                 orchestrator: Arc::clone(&env.state.orchestrator),
                 default_min_isolation: env.state.default_min_isolation,
                 default_egress: env.state.default_egress,

@@ -1,5 +1,6 @@
 //! Control plane scheduling and ingestion of node reports.
 
+pub mod goal_file_gc;
 pub mod ingest;
 pub mod orchestrator;
 pub mod placement;
@@ -7,6 +8,7 @@ pub mod reaper;
 pub mod scheduler;
 pub mod secrets;
 
+pub use goal_file_gc::GoalFileGc;
 pub use orchestrator::{
     NewSessionRequest, OrchestratorConfig, OrchestratorError, SessionOrchestrator,
 };

@@ -438,6 +438,73 @@ enum GoalsCommand {
         #[command(subcommand)]
         command: GoalAgentsCommand,
     },
+    /// Browse and change files in a goal
+    Files {
+        #[command(subcommand)]
+        command: GoalFilesCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum GoalFilesCommand {
+    /// List a directory in a goal's file store
+    Ls {
+        /// Goal id
+        goal: GoalId,
+        /// Directory to list
+        #[arg(long, default_value = "/")]
+        dir: String,
+        /// Pagination cursor
+        #[arg(long)]
+        cursor: Option<String>,
+        /// Print raw JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Write a goal file to standard output
+    Cat {
+        /// Goal id
+        goal: GoalId,
+        /// Path within the goal
+        path: String,
+    },
+    /// Upload a file into a goal
+    Put {
+        /// Goal id
+        goal: GoalId,
+        /// Path within the goal
+        path: String,
+        /// Local file to upload; reads standard input when omitted or -
+        source: Option<std::path::PathBuf>,
+        /// Local file to upload
+        #[arg(long = "file", conflicts_with = "source")]
+        file: Option<std::path::PathBuf>,
+        /// Print raw JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Delete a file or empty directory from a goal
+    Rm {
+        /// Goal id
+        goal: GoalId,
+        /// Path within the goal
+        path: String,
+    },
+    /// Rename a file or directory in a goal
+    Mv {
+        /// Goal id
+        goal: GoalId,
+        /// Source path within the goal
+        from: String,
+        /// Destination path within the goal
+        to: String,
+        /// Replace an existing destination
+        #[arg(long)]
+        replace: bool,
+        /// Print raw JSON
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1451,6 +1518,63 @@ async fn run() -> Result<i32, CommandError> {
                         instructions,
                     };
                     commands::goals_agents_start(&client, goal, &request, json, &mut stdout)
+                        .await?;
+                    Ok(0)
+                }
+            },
+            GoalsCommand::Files { command } => match command {
+                GoalFilesCommand::Ls {
+                    goal,
+                    dir,
+                    cursor,
+                    json,
+                } => {
+                    commands::goals_files_ls(
+                        &client,
+                        goal,
+                        &dir,
+                        cursor.as_deref(),
+                        json,
+                        &mut stdout,
+                    )
+                    .await?;
+                    Ok(0)
+                }
+                GoalFilesCommand::Cat { goal, path } => {
+                    commands::goals_files_cat(&client, goal, &path, &mut stdout).await?;
+                    Ok(0)
+                }
+                GoalFilesCommand::Put {
+                    goal,
+                    path,
+                    source,
+                    file,
+                    json,
+                } => {
+                    let source = file.or(source);
+                    commands::goals_files_put(
+                        &client,
+                        goal,
+                        &path,
+                        source.as_deref(),
+                        json,
+                        &mut stdout,
+                    )
+                    .await?;
+                    Ok(0)
+                }
+                GoalFilesCommand::Rm { goal, path } => {
+                    commands::goals_files_rm(&client, goal, &path).await?;
+                    Ok(0)
+                }
+                GoalFilesCommand::Mv {
+                    goal,
+                    from,
+                    to,
+                    replace,
+                    json,
+                } => {
+                    commands::goals_files_mv(&client, goal, &from, &to, replace, json, &mut stdout)
                         .await?;
                     Ok(0)
                 }

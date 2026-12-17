@@ -1,5 +1,6 @@
 //! Node link: registration, live connections and command round trips.
 
+pub mod goal_file_routes;
 pub mod hub;
 pub mod registry;
 pub mod ws;

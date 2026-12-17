@@ -10,8 +10,9 @@ use sf_core::{
 };
 use sf_db::{
     ApiKeys, AuditAction, AuditActor, AuditContext, AuditCredential, AuditLog, Computers, Db,
-    DbError, FsBlobStore, LoginTokens, PgEventBus, PgEventStore, PgJobQueue, PgUsageLedger,
-    Providers, S3BlobStore, S3BlobStoreConfig, SecretKey, Secrets, Sessions, Tenancy, find_pool,
+    DbError, FsBlobStore, GoalFileStore, LoginTokens, PgEventBus, PgEventStore, PgJobQueue,
+    PgUsageLedger, Providers, S3BlobStore, S3BlobStoreConfig, SecretKey, Secrets, Sessions,
+    Tenancy, find_pool,
 };
 use sf_gateway::{
     proxy::{GatewayState, router as gateway_router},
@@ -23,8 +24,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     control::{
-        OrchestratorConfig, Reaper, SecretDeliverer, SessionOrchestrator, ingest::ControlEvents,
-        scheduler::Scheduler,
+        GoalFileGc, OrchestratorConfig, Reaper, SecretDeliverer, SessionOrchestrator,
+        ingest::ControlEvents, scheduler::Scheduler,
     },
     goals::{GoalMcpState, WakeupDeliverer, router as goal_router},
     http::{
@@ -128,6 +129,7 @@ pub struct Server {
     orchestrator: Arc<SessionOrchestrator>,
     reaper: Reaper,
     wakeup_deliverer: WakeupDeliverer,
+    goal_file_gc: GoalFileGc,
     _blob_store: Arc<dyn BlobStore>,
 }
 
@@ -169,6 +171,11 @@ impl Server {
         let wakeups_task = tokio::spawn(async move {
             wakeups.run(wakeups_shutdown).await;
         });
+        let gc_shutdown = shutdown.clone();
+        let goal_file_gc = self.goal_file_gc;
+        let gc_task = tokio::spawn(async move {
+            goal_file_gc.run(gc_shutdown).await;
+        });
         let serve_shutdown = shutdown.clone();
         let serve = axum::serve(
             listener,
@@ -182,6 +189,7 @@ impl Server {
         let _ = orchestrator_task.await;
         let _ = reaper_task.await;
         let _ = wakeups_task.await;
+        let _ = gc_task.await;
         serve.map_err(AppError::Io)
     }
 }
@@ -384,6 +392,7 @@ pub async fn build(config: ServerConfig) -> Result<Server, AppError> {
     };
     let wakeup_deliverer = WakeupDeliverer::new(db.clone());
     let authenticator: Arc<dyn Authenticator> = Arc::new(PgAuthenticator::new(db.clone()));
+    let goal_file_gc = GoalFileGc::new(GoalFileStore::new(db.clone(), Arc::clone(&blob_store)));
     let state = AppState {
         authenticator,
         db: db.clone(),
@@ -401,6 +410,7 @@ pub async fn build(config: ServerConfig) -> Result<Server, AppError> {
         events: event_store,
         bus: event_bus,
         hub: hub.clone(),
+        blob_store: Arc::clone(&blob_store),
         orchestrator: Arc::clone(&orchestrator),
         default_min_isolation: config.default_min_isolation,
         default_egress: config.default_egress,
@@ -426,6 +436,7 @@ pub async fn build(config: ServerConfig) -> Result<Server, AppError> {
         orchestrator,
         reaper,
         wakeup_deliverer,
+        goal_file_gc,
         _blob_store: blob_store,
     })
 }

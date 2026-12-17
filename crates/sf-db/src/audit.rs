@@ -165,6 +165,14 @@ pub enum AuditAction {
     GoalTaskUpdated,
     /// An agent was started on a goal.
     GoalAgentStarted,
+    /// A goal file or directory was written.
+    GoalFileWritten,
+    /// A goal file or empty directory was deleted.
+    GoalFileDeleted,
+    /// A goal file or directory was renamed.
+    GoalFileRenamed,
+    /// A goal file was downloaded by a person through the web API.
+    GoalFileDownloaded,
 }
 
 impl AuditAction {
@@ -245,6 +253,10 @@ impl AuditAction {
         Self::GoalTaskCreated,
         Self::GoalTaskUpdated,
         Self::GoalAgentStarted,
+        Self::GoalFileWritten,
+        Self::GoalFileDeleted,
+        Self::GoalFileRenamed,
+        Self::GoalFileDownloaded,
     ];
 
     /// The stored `area.verb` string.
@@ -326,6 +338,10 @@ impl AuditAction {
             Self::GoalTaskCreated => "goal.task_created",
             Self::GoalTaskUpdated => "goal.task_updated",
             Self::GoalAgentStarted => "goal.agent_started",
+            Self::GoalFileWritten => "goal_file.written",
+            Self::GoalFileDeleted => "goal_file.deleted",
+            Self::GoalFileRenamed => "goal_file.renamed",
+            Self::GoalFileDownloaded => "goal_file.downloaded",
         }
     }
 }

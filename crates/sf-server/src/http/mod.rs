@@ -7,6 +7,7 @@ mod computers;
 pub mod error;
 mod exec;
 mod files;
+pub(crate) mod goal_files;
 mod goals;
 mod inbox;
 mod invites;
@@ -33,7 +34,7 @@ use std::sync::Arc;
 use axum::Router;
 use sf_core::{
     compute::{EgressDefault, IsolationLevel},
-    store::{EventBus, EventStore},
+    store::{BlobStore, EventBus, EventStore},
 };
 use sf_db::{AuditLog, Computers, Db, LoginTokens, Providers, Secrets, Sessions, Tenancy};
 
@@ -79,6 +80,8 @@ pub struct AppState {
     pub bus: Arc<dyn EventBus>,
     /// Live node hub.
     pub hub: NodeHub,
+    /// Blob store holding goal file objects.
+    pub blob_store: Arc<dyn BlobStore>,
     /// Session orchestrator.
     pub orchestrator: Arc<SessionOrchestrator>,
     /// Minimum isolation required by new sessions.
@@ -101,6 +104,11 @@ impl AppState {
     /// Creates a goal repository backed by this state's db.
     pub(crate) fn goal_store(&self) -> sf_db::GoalStore {
         sf_db::GoalStore::new(self.db.clone())
+    }
+
+    /// Creates a goal file store backed by this state's db and blob store.
+    pub(crate) fn goal_file_store(&self) -> sf_db::GoalFileStore {
+        sf_db::GoalFileStore::new(self.db.clone(), Arc::clone(&self.blob_store))
     }
 }
 
@@ -380,9 +388,10 @@ pub(crate) mod test_support {
         authz::{BuiltinRole, Principal},
         compute::{EgressDefault, IsolationLevel},
         ids::{OrgId, ProjectId, UserId},
+        memory::MemoryBlobStore,
         policy::Policy,
         session::Session,
-        store::{EventBus, EventStore, JobQueue},
+        store::{BlobStore, EventBus, EventStore, JobQueue},
     };
     use sf_db::{
         ApiKeys, AuditLog, Computers, Db, NewSession, PgEventStore, PgJobQueue, Sessions, Tenancy,
@@ -479,6 +488,7 @@ pub(crate) mod test_support {
             events,
             bus,
             hub,
+            blob_store: Arc::new(MemoryBlobStore::default()) as Arc<dyn BlobStore>,
             orchestrator,
             default_min_isolation: IsolationLevel::MicroVm,
             default_egress: EgressDefault::Deny,
