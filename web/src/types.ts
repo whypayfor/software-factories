@@ -201,6 +201,44 @@ export interface FileUploadResponse {
   sha256: string
 }
 
+export type GoalFileKind = 'file' | 'dir'
+
+export type GoalFileModifiedByKind = 'user' | 'agent' | 'computer'
+
+export interface GoalFileModifiedBy {
+  kind: GoalFileModifiedByKind
+  user_id?: string
+  session_id?: string
+  task_number?: number
+  computer_id?: string
+}
+
+export interface GoalFileEntry {
+  path: string
+  name: string
+  kind: GoalFileKind
+  object_id: string | null
+  size: number
+  sha256: string | null
+  mode: number
+  version: number
+  modified_at: string
+  modified_by: GoalFileModifiedBy | null
+}
+
+export interface GoalFileUsage {
+  used_bytes: number
+  used_entries: number
+  quota_bytes: number
+  quota_entries: number
+}
+
+export interface GoalFileListResponse {
+  entries: GoalFileEntry[]
+  next_cursor: string | null
+  usage: GoalFileUsage
+}
+
 export type StopMode = 'pause' | 'suspend' | 'shutdown' | 'kill'
 
 export type Role = 'user' | 'assistant'

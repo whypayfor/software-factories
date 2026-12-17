@@ -8,7 +8,13 @@ import {
   useState,
   type DragEvent,
 } from 'react'
-import { deleteFile, listFiles, uploadFile } from '../api'
+import {
+  deleteFile,
+  fetchFileBlob,
+  fetchFileBytes,
+  listFiles,
+  uploadFile,
+} from '../api'
 import type { ChangedFile } from '../lib/changes'
 import {
   changedPathSet,
@@ -28,7 +34,7 @@ import {
 } from '../lib/fileTree'
 import { cn } from '../lib/utils'
 import type { FileEntry, FileUploadResponse } from '../types'
-import { FileViewer } from './FileViewer'
+import { FileViewer, type FileViewerSource } from './FileViewer'
 import { Button } from './ui/button'
 
 interface FilesTabProps {
@@ -87,6 +93,14 @@ export function FilesTab({
   const fileInputRef = useRef<HTMLInputElement | null>(null)
   const lastRunRevision = useRef(runRevision)
 
+  const viewerSource = useMemo<FileViewerSource>(
+    () => ({
+      fetchBytes: (path, range) =>
+        fetchFileBytes(apiKey, computerId, path, range),
+      fetchBlob: (path) => fetchFileBlob(apiKey, computerId, path),
+    }),
+    [apiKey, computerId],
+  )
   const changedPaths = useMemo(
     () => changedPathSet(changedFiles.map((file) => file.path)),
     [changedFiles],
@@ -548,10 +562,9 @@ export function FilesTab({
           <div className="absolute inset-0 z-10 flex min-h-0 flex-col bg-bg md:static md:z-auto md:min-w-0 md:flex-1">
             <FileViewer
               key={`${selected.path}:${viewerRevision}`}
-              apiKey={apiKey}
-              computerId={computerId}
               path={selected.path}
               entry={selected.entry}
+              source={viewerSource}
               changed={changedPaths.has(selected.path)}
               revision={viewerRevision}
               onClose={() => setSelected(null)}

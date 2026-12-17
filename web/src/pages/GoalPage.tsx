@@ -23,6 +23,7 @@ import { useAuth } from '../auth'
 import { ActivitySection } from '../components/ActivitySection'
 import { ChatView } from '../components/ChatView'
 import { GoalAgentsTab } from '../components/goals/GoalAgentsTab'
+import { GoalFilesTab } from '../components/goals/GoalFilesTab'
 import { GoalSettingsTab } from '../components/goals/GoalSettingsTab'
 import { GoalStatusStrip } from '../components/goals/GoalStatusStrip'
 import { GoalTasksTab } from '../components/goals/GoalTasksTab'
@@ -33,11 +34,13 @@ import { Button } from '../components/ui/button'
 import { Tabs } from '../components/ui/tabs'
 import { useChatSession } from '../hooks/useChatSession'
 import { useDocumentVisible } from '../hooks/useDocumentVisible'
+import { useMediaQuery } from '../hooks/useMediaQuery'
 import { useWhoami } from '../hooks/useWhoami'
 import {
   canReadActivity,
   type ActivityTarget,
 } from '../lib/activity'
+import { normalizeAbsolutePath, parentPath } from '../lib/files'
 import {
   goalPollInterval,
   placementLabel,
@@ -112,7 +115,11 @@ export function GoalPage() {
     slug?: string
     goalId?: string
   }
-  const search = useSearch({ strict: false }) as { agent?: string }
+  const search = useSearch({ strict: false }) as {
+    agent?: string
+    dir?: string
+    file?: string
+  }
   const navigate = useNavigate()
   const slug = params.slug ?? ''
   const goalId = params.goalId ?? ''
@@ -120,12 +127,27 @@ export function GoalPage() {
     typeof search.agent === 'string' && search.agent !== ''
       ? search.agent
       : null
+  const filesFile =
+    typeof search.file === 'string' && search.file !== ''
+      ? normalizeAbsolutePath(search.file)
+      : null
+  const filesDir =
+    typeof search.dir === 'string' && search.dir !== ''
+      ? normalizeAbsolutePath(search.dir)
+      : filesFile
+        ? (parentPath(filesFile) ?? '/')
+        : '/'
   const { apiKey } = useAuth()
   const queryClient = useQueryClient()
   const whoamiQuery = useWhoami()
   const pageVisible = useDocumentVisible()
-  const [activeTab, setActiveTab] = useState<GoalTab>('tasks')
-  const [panelOpen, setPanelOpen] = useState(false)
+  const isMobilePanel = useMediaQuery('(max-width: 1023px)')
+  const [activeTab, setActiveTab] = useState<GoalTab>(() =>
+    search.dir || search.file ? 'files' : 'tasks',
+  )
+  const [panelOpen, setPanelOpen] = useState(
+    () => isMobilePanel && Boolean(search.file),
+  )
   const [startDialog, setStartDialog] = useState<{
     task: GoalTask | null
   } | null>(null)
@@ -243,10 +265,18 @@ export function GoalPage() {
 
   function selectAgent(agentId: string | null) {
     setPanelOpen(false)
+    const nextSearch: { agent?: string; dir?: string; file?: string } = {}
+    if (typeof search.dir === 'string' && search.dir !== '') {
+      nextSearch.dir = search.dir
+    }
+    if (typeof search.file === 'string' && search.file !== '') {
+      nextSearch.file = search.file
+    }
+    if (agentId) nextSearch.agent = agentId
     void navigate({
       to: '/p/$slug/goals/$goalId',
       params: { slug, goalId },
-      search: agentId ? { agent: agentId } : {},
+      search: nextSearch,
     })
   }
 
@@ -320,19 +350,7 @@ export function GoalPage() {
                 disabled: true,
                 title: 'coming soon',
               },
-              {
-                value: 'files',
-                label: (
-                  <span className="inline-flex items-center gap-1">
-                    Files
-                    <span className="font-mono text-[9px] text-mut">
-                      coming
-                    </span>
-                  </span>
-                ),
-                disabled: true,
-                title: 'coming soon',
-              },
+              { value: 'files', label: 'Files' },
               { value: 'activity', label: 'Activity' },
               { value: 'settings', label: 'Settings' },
             ]}
@@ -360,6 +378,32 @@ export function GoalPage() {
               error={agentsQuery.error}
               onSelectAgent={(agentId) => selectAgent(agentId)}
               onStartAgent={() => setStartDialog({ task: null })}
+            />
+          ) : null}
+          {activeTab === 'files' ? (
+            <GoalFilesTab
+              apiKey={apiKey}
+              goal={activeGoal}
+              agents={goalAgents}
+              pollInterval={pollWhileLive}
+              dir={filesDir}
+              filePath={filesFile}
+              onNavigate={(next) => {
+                const nextSearch: {
+                  agent?: string
+                  dir: string
+                  file?: string
+                } = { dir: next.dir }
+                if (selectedAgentId) nextSearch.agent = selectedAgentId
+                if (next.file) nextSearch.file = next.file
+                void navigate({
+                  to: '/p/$slug/goals/$goalId',
+                  params: { slug, goalId },
+                  search: nextSearch,
+                  replace: true,
+                })
+              }}
+              onSelectAgent={(agentId) => selectAgent(agentId)}
             />
           ) : null}
           {activeTab === 'activity' && activityTarget ? (

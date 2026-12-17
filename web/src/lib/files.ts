@@ -7,6 +7,11 @@ export const TRUNCATED_NOTICE = 'truncated: showing the first 2,000 entries'
 
 export type FilePreviewKind = 'text' | 'binary' | 'image'
 
+export interface FilePreviewPolicy {
+  imageMimeType(name: string): string | null
+  classify(name: string, size: number, bytes?: Uint8Array): FilePreviewKind
+}
+
 export interface ByteRange {
   start: number
   end: number
@@ -100,6 +105,11 @@ export function classifyFile(
   }
   if (bytes && hasNulByte(bytes)) return 'binary'
   return 'text'
+}
+
+export const DEFAULT_FILE_PREVIEW_POLICY: FilePreviewPolicy = {
+  imageMimeType,
+  classify: classifyFile,
 }
 
 export function initialTextRange(size: number): ByteRange | null {

@@ -28,6 +28,8 @@ import type {
   GithubUrlResponse,
   Goal,
   GoalAgent,
+  GoalFileEntry,
+  GoalFileListResponse,
   GoalMember,
   GoalMessage,
   GoalTask,
@@ -422,6 +424,60 @@ export async function fetchFileBlob(
   return response.blob()
 }
 
+async function fetchGoalFile(
+  apiKey: string,
+  goalId: string,
+  path: string,
+  range?: string,
+): Promise<Response> {
+  const headers = new Headers({ Authorization: `Bearer ${apiKey}` })
+  if (range) headers.set('Range', range)
+  let response: Response
+  try {
+    response = await fetch(
+      `/v1/goals/${encodeURIComponent(goalId)}/files/content?path=${encodeURIComponent(path)}`,
+      { headers },
+    )
+  } catch (error) {
+    throw new ApiError(
+      0,
+      'network',
+      error instanceof Error ? error.message : 'network request failed',
+    )
+  }
+  if (response.status === 401) {
+    window.dispatchEvent(new Event('sf:unauthorized'))
+  }
+  if (!response.ok) {
+    throw await parseError(response)
+  }
+  return response
+}
+
+export async function fetchGoalFileBytes(
+  apiKey: string,
+  goalId: string,
+  path: string,
+  range?: string,
+): Promise<FileContentResult> {
+  const response = await fetchGoalFile(apiKey, goalId, path, range)
+  const buffer = await response.arrayBuffer()
+  return {
+    bytes: new Uint8Array(buffer),
+    contentRange: response.headers.get('Content-Range'),
+    mode: null,
+  }
+}
+
+export async function fetchGoalFileBlob(
+  apiKey: string,
+  goalId: string,
+  path: string,
+): Promise<Blob> {
+  const response = await fetchGoalFile(apiKey, goalId, path)
+  return response.blob()
+}
+
 export function deleteFile(
   apiKey: string,
   computerId: string,
@@ -434,19 +490,15 @@ export function deleteFile(
   )
 }
 
-export function uploadFile(
+function uploadWithProgress<T>(
+  url: string,
   apiKey: string,
-  computerId: string,
-  path: string,
   file: File,
   onProgress: (percent: number) => void,
-): Promise<FileUploadResponse> {
+): Promise<T> {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest()
-    xhr.open(
-      'PUT',
-      `/v1/computers/${encodeURIComponent(computerId)}/files/content?path=${encodeURIComponent(path)}`,
-    )
+    xhr.open('PUT', url)
     xhr.setRequestHeader('Authorization', `Bearer ${apiKey}`)
     xhr.setRequestHeader('Content-Type', 'application/octet-stream')
     xhr.upload.onprogress = (event) => {
@@ -457,7 +509,7 @@ export function uploadFile(
     xhr.onload = () => {
       if (xhr.status >= 200 && xhr.status < 300) {
         try {
-          resolve(JSON.parse(xhr.responseText) as FileUploadResponse)
+          resolve(JSON.parse(xhr.responseText) as T)
         } catch {
           reject(new ApiError(xhr.status, 'error', 'invalid upload response'))
         }
@@ -486,6 +538,21 @@ export function uploadFile(
     }
     xhr.send(file)
   })
+}
+
+export function uploadFile(
+  apiKey: string,
+  computerId: string,
+  path: string,
+  file: File,
+  onProgress: (percent: number) => void,
+): Promise<FileUploadResponse> {
+  return uploadWithProgress<FileUploadResponse>(
+    `/v1/computers/${encodeURIComponent(computerId)}/files/content?path=${encodeURIComponent(path)}`,
+    apiKey,
+    file,
+    onProgress,
+  )
 }
 
 export function getSetup(apiKey: string): Promise<SetupStatus> {
@@ -1147,6 +1214,74 @@ export function cancelGoalThread(
     apiKey,
     `/v1/goals/${encodeURIComponent(goalId)}/thread/cancel`,
     { method: 'POST' },
+  )
+}
+
+export function listGoalFiles(
+  apiKey: string,
+  goalId: string,
+  dir: string,
+  cursor?: string,
+): Promise<GoalFileListResponse> {
+  const params = new URLSearchParams()
+  params.set('dir', dir)
+  if (cursor) params.set('cursor', cursor)
+  return request<GoalFileListResponse>(
+    apiKey,
+    `/v1/goals/${encodeURIComponent(goalId)}/files?${params.toString()}`,
+  )
+}
+
+export function uploadGoalFile(
+  apiKey: string,
+  goalId: string,
+  path: string,
+  file: File,
+  onProgress: (percent: number) => void,
+): Promise<GoalFileEntry> {
+  return uploadWithProgress<GoalFileEntry>(
+    `/v1/goals/${encodeURIComponent(goalId)}/files/content?path=${encodeURIComponent(path)}`,
+    apiKey,
+    file,
+    onProgress,
+  )
+}
+
+export function createGoalDirectory(
+  apiKey: string,
+  goalId: string,
+  path: string,
+): Promise<GoalFileEntry> {
+  return request<GoalFileEntry>(
+    apiKey,
+    `/v1/goals/${encodeURIComponent(goalId)}/files/mkdir`,
+    { method: 'POST', body: JSON.stringify({ path }) },
+  )
+}
+
+export function renameGoalFile(
+  apiKey: string,
+  goalId: string,
+  from: string,
+  to: string,
+  replace = false,
+): Promise<GoalFileEntry> {
+  return request<GoalFileEntry>(
+    apiKey,
+    `/v1/goals/${encodeURIComponent(goalId)}/files/rename`,
+    { method: 'POST', body: JSON.stringify({ from, to, replace }) },
+  )
+}
+
+export function deleteGoalFile(
+  apiKey: string,
+  goalId: string,
+  path: string,
+): Promise<void> {
+  return request<void>(
+    apiKey,
+    `/v1/goals/${encodeURIComponent(goalId)}/files?path=${encodeURIComponent(path)}`,
+    { method: 'DELETE' },
   )
 }
 
