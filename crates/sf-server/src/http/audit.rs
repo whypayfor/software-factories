@@ -797,6 +797,10 @@ mod tests {
                 )
                 .await
                 .expect("stores test prices");
+            sqlx::query("ALTER TABLE audit_events DISABLE TRIGGER audit_events_append_only")
+                .execute(env.db.pool())
+                .await
+                .expect("disables append-only trigger for test setup");
             sqlx::query(
                 "DELETE FROM audit_events WHERE action = 'provider.created' AND target = $1",
             )
@@ -804,6 +808,10 @@ mod tests {
             .execute(env.db.pool())
             .await
             .expect("removes seed provider audit event");
+            sqlx::query("ALTER TABLE audit_events ENABLE TRIGGER audit_events_append_only")
+                .execute(env.db.pool())
+                .await
+                .expect("re-enables append-only trigger");
             let pool = env
                 .state
                 .pools
