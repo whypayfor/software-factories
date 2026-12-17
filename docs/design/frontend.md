@@ -53,11 +53,10 @@ Each step is usable on its own.
 
 1. **The redesign on what exists.** Shell, style system with tones and dither, composer, chat page with the Terminal tab, inbox with approvals, failures and finished work, computers, first-run checklist including connecting a model provider from the web UI, phone layout. The Chat / Goal switch and the Minions entry are present but marked as coming.
 2. **Files and minions.** A files and diff API for the Changes and Files tabs; minions with secrets and run-as; settings pages for providers, members, budgets and API keys.
-3. **Goals.** The orchestrator, agents it starts, tasks, shared files and members. To be designed in its own review before it is built.
+3. **Goals.** The orchestrator, agents it starts, tasks, shared files and members. Designed in [goals.md](goals.md).
 
 ## Not decided yet
 
 - A goal's own settings tab, and budgets and usage pages (layouts). Both follow Factory's structure unless decided otherwise.
-- How goals work in the backend (step 3).
 - The computers page beyond its current list.
 - A command palette, and typed shortcuts in the composer (`@` for a repo or minion, `/` for a mode).

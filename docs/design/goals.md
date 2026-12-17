@@ -1,0 +1,94 @@
+# Goals
+
+How goals work behind the [goal page](frontend.md). Decisions 30 to 34 in [decisions.md](../decisions.md) are the short form.
+
+## The shape
+
+```text
+People ── one shared thread ──► Orchestrator (a session)
+                                     │ tools, each call checked by the server
+                                     ▼
+                          Board in the control plane
+                 tasks · agents · pull requests · limits · spend
+                                     │ starts and stops
+                                     ▼
+                         Agents (sessions, one task each)
+```
+
+The orchestrator is an agent that people talk to. It decides what to do, but it holds no state of its own: tasks, agents and pull requests are records in the control plane, and the orchestrator's tools are requests to change them. The server checks every request against the goal's limits and writes the audit log. A restarted orchestrator reads the board and carries on. People can change the board directly too.
+
+## Records
+
+| Record | What it is |
+|---|---|
+| Goal | Name, project, private or shared, the minion it runs as (shared only), status, image, limits (agents at once, spend), default placement. |
+| Member | A person on the goal. A private goal has exactly one, its creator. |
+| Task | Numbered per goal (`T-1`). Title, description, status, the tasks it depends on, the agent working on it, and the result the agent handed back. |
+| Agent | A session that belongs to the goal, as `orchestrator` or `agent`, optionally tied to one task. |
+| Pull request | Repository, number, branch, state, the task and agent it came from. Created by the server on an agent's request. |
+| File | An object in the goal's file store. |
+
+Task status: `todo`, `in_progress`, `blocked`, `in_review`, `done`, `cancelled`.
+
+Goal status: `active`, `paused` (no new agents start, running ones finish their turn), `done`, `archived`.
+
+## Who it runs as
+
+A private goal runs as its creator. A shared goal runs as its minion: every session and computer of the goal is created by the minion's service account, with the person who asked recorded next to it. The goal's creator must be allowed to use the minion.
+
+## Where agents run
+
+Chosen for each agent, by the person or the orchestrator that starts it; the goal sets the default.
+
+| Placement | What happens | Good for |
+|---|---|---|
+| `fresh` | A new computer for this agent, destroyed when the agent ends. | Isolation, risky or heavy work, anything that changes system state. |
+| `shared` | The goal's shared computer, created on first use and kept while the goal is active. The agent gets its own working directory. | Fast starts, small tasks, agents that read each other's work in progress. |
+
+## Environment
+
+A goal names a prebuilt image (the default image when it names none). There is no build step and no setup script. The orchestrator decides which repositories to work on and tells each agent; an agent clones what it needs. The repositories it can reach are those the organisation's GitHub App installation covers.
+
+## Limits
+
+Enforced by the server on every request, whoever makes it:
+
+- agents running at once (default 5);
+- total spend of the goal's sessions, when set;
+- the minion's and organisation's budgets, as for any session.
+
+A request over a limit is refused with a reason the orchestrator can read and act on.
+
+## Orchestrator tools
+
+The orchestrator and the goal's agents reach the board through an MCP endpoint on the inference gateway, authenticated with the session token they already hold. No new network path and no new credential.
+
+| Tool | Orchestrator | Agent |
+|---|---|---|
+| Read the board (goal, tasks, agents, pull requests) | yes | yes |
+| Create, edit, reorder and cancel tasks | yes | no |
+| Start an agent on a task (model, placement, instructions) | yes | no |
+| Message or stop an agent | yes | no |
+| Update the status and result of its own task | no | yes |
+| Open a pull request for a pushed branch | yes | yes |
+| Ask the people on the goal a question | yes | yes, through the orchestrator |
+
+When an agent finishes, fails or asks a question, the server posts a message into the orchestrator's thread so it wakes up and decides what is next.
+
+## GitHub
+
+The instance holds a GitHub App (id and private key, stored encrypted). An organisation installs it on the repositories it wants agents to reach. When a goal computer starts, the control plane mints a short-lived installation token and gives it to the node as a rule for `github.com` and `api.github.com`, the same way as any secret: the node's proxy attaches it, the computer never holds it. The control plane replaces the token before it expires.
+
+Agents push branches with plain `git`. Pull requests are opened by the server when an agent asks, so each one is a record on the board and passes the boundary rules of decision 25.
+
+## Files
+
+Every goal has a file store that outlives its computers, kept in the `BlobStore` (S3-compatible in production). It is mounted in every computer of the goal at `/goal`, and is what the Files tab shows. Agents hand work to each other and to people by writing there.
+
+## Build order
+
+1. The board: goals, members, tasks, agents started by hand, limits, audit.
+2. The goal page on the board.
+3. The orchestrator: the tool endpoint, the orchestrator session, wake-ups.
+4. GitHub App: installation, tokens, pull requests.
+5. Goal files: the store and the mount.

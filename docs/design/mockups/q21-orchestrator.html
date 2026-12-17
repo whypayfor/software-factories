@@ -1,0 +1,94 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  .grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+  .opt { border: 1px solid var(--border); border-radius: var(--radius); padding: 16px; background: var(--card); display: flex; flex-direction: column; gap: 10px; }
+  .opt.rec { border-color: var(--primary); }
+  .head { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+  .k { font: 600 11px var(--font-mono); background: var(--primary); color: var(--primary-foreground); border-radius: 3px; padding: 1px 6px; }
+  .t { font-weight: 600; font-size: 14px; }
+  .tag { font: 500 10px var(--font-mono); letter-spacing: .08em; text-transform: uppercase; color: var(--primary); }
+  .d { font-size: 12.5px; line-height: 1.5; color: var(--muted-foreground); margin: 0; }
+  .flow { display: flex; flex-direction: column; gap: 6px; background: var(--code-background); border-radius: var(--radius); padding: 16px; }
+  .row { display: flex; gap: 6px; align-items: stretch; flex-wrap: wrap; }
+  .b { flex: 1 1 0; min-width: 70px; border: 1px solid var(--border); border-radius: 4px; padding: 6px 8px; font: 500 11px var(--font-mono); text-align: center; background: var(--background); }
+  .b.srv { border-style: dashed; }
+  .b.llm { border-color: var(--primary); color: var(--foreground); }
+  .b small { display: block; font-weight: 400; color: var(--muted-foreground); font-size: 10px; margin-top: 2px; }
+  .arrow { text-align: center; font: 11px var(--font-mono); color: var(--muted-foreground); }
+  ul { margin: 0; padding-left: 16px; font-size: 12px; line-height: 1.5; }
+  .pro li::marker { content: "+ "; color: var(--success); }
+  .con li::marker { content: "− "; color: var(--destructive); }
+  .legend { margin-top: 12px; font: 11px var(--font-mono); color: var(--muted-foreground); display: flex; gap: 16px; flex-wrap: wrap; }
+  .sw { display: inline-block; width: 18px; height: 10px; border: 1px solid var(--border); border-radius: 2px; vertical-align: middle; margin-right: 6px; }
+  .sw.llm { border-color: var(--primary); } .sw.srv { border-style: dashed; }
+  @media (max-width: 560px) { .grid { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<div class="grid">
+
+  <div class="opt">
+    <div class="head"><span class="k">A</span><span class="t">A chat with extra tools</span></div>
+    <div class="flow">
+      <div class="row"><div class="b">People<small>one shared thread</small></div></div>
+      <div class="arrow">↓</div>
+      <div class="row"><div class="b llm">Orchestrator agent<small>plan lives in its context</small></div></div>
+      <div class="arrow">↓ tools: start agent, message agent</div>
+      <div class="row"><div class="b llm">Agent</div><div class="b llm">Agent</div><div class="b llm">Agent</div></div>
+    </div>
+    <p class="d">The orchestrator is an ordinary chat that can start other chats. Tasks are whatever it writes down for itself.</p>
+    <ul class="pro"><li>Smallest build: almost everything exists</li><li>As flexible as the model</li></ul>
+    <ul class="con"><li>Nothing stops it starting 40 agents or forgetting one</li><li>The Tasks and PRs tabs show what the model says, not what is true</li><li>A restart loses the plan</li></ul>
+  </div>
+
+  <div class="opt">
+    <div class="head"><span class="k">B</span><span class="t">Server-run pipeline</span></div>
+    <div class="flow">
+      <div class="row"><div class="b">People<small>goal text, then comments</small></div></div>
+      <div class="arrow">↓</div>
+      <div class="row"><div class="b srv">Control plane<small>one planning call → fixed task list, runs it</small></div></div>
+      <div class="arrow">↓ one task each</div>
+      <div class="row"><div class="b llm">Agent</div><div class="b llm">Agent</div><div class="b llm">Agent</div></div>
+    </div>
+    <p class="d">Our server code is the orchestrator. A model writes the task list once; the server hands tasks out and collects results.</p>
+    <ul class="pro"><li>Predictable, cheap, easy to audit</li><li>Limits and budgets are trivially enforced</li></ul>
+    <ul class="con"><li>You cannot really talk to it or steer mid-way</li><li>Re-planning when something surprises it is our code to write</li><li>Not the product we designed (one orchestrator everyone talks to)</li></ul>
+  </div>
+
+  <div class="opt rec">
+    <div class="head"><span class="k">C</span><span class="t">Agent decides, server keeps the board</span><span class="tag">recommended</span></div>
+    <div class="flow">
+      <div class="row"><div class="b">People<small>one shared thread</small></div></div>
+      <div class="arrow">↓</div>
+      <div class="row"><div class="b llm">Orchestrator agent<small>talks, plans, delegates</small></div></div>
+      <div class="arrow">↓ tools change the board, server checks each call</div>
+      <div class="row"><div class="b srv">Board in the control plane<small>tasks · agents · PRs · limits · budget · approvals</small></div></div>
+      <div class="arrow">↓ starts and stops</div>
+      <div class="row"><div class="b llm">Agent</div><div class="b llm">Agent</div><div class="b llm">Agent</div></div>
+    </div>
+    <p class="d">The orchestrator is an agent you talk to, but tasks, agents and pull requests are records the server owns. Its tools ask the server to change them; the server enforces limits and writes the audit log.</p>
+    <ul class="pro"><li>The Agents, Tasks and PRs tabs show real state</li><li>Agent caps, spend caps and approvals hold even if the model misbehaves</li><li>A restarted orchestrator re-reads the board and carries on</li><li>People can edit the board directly too</li></ul>
+    <ul class="con"><li>More to build: the board, its rules, and the tool server</li></ul>
+  </div>
+
+  <div class="opt">
+    <div class="head"><span class="k">D</span><span class="t">No orchestrator: a shared room</span></div>
+    <div class="flow">
+      <div class="row"><div class="b">People<small>start and steer agents themselves</small></div></div>
+      <div class="arrow">↓</div>
+      <div class="row"><div class="b srv">Shared goal<small>task list people edit, shared files</small></div></div>
+      <div class="arrow">↓</div>
+      <div class="row"><div class="b llm">Agent</div><div class="b llm">Agent</div><div class="b llm">Agent</div></div>
+    </div>
+    <p class="d">A goal is a shared space with a task list. People start an agent per task; nothing delegates on its own.</p>
+    <ul class="pro"><li>Very little new backend</li><li>A useful first slice of C: the board without the orchestrator</li></ul>
+    <ul class="con"><li>Humans do the coordinating, which is the thing goals were meant to remove</li></ul>
+  </div>
+
+</div>
+<div class="legend"><span><span class="sw llm"></span>a model is deciding</span><span><span class="sw srv"></span>our server code, no model</span></div>
+</body>
+</html>
