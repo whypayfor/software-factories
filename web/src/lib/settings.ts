@@ -32,6 +32,7 @@ export const SETTINGS_PERMISSIONS = {
   auditView: 'audit.view',
   serviceAccountsManage: 'service_accounts.manage',
   secretsManage: 'secrets.manage',
+  poolsView: 'pools.view',
   poolsManage: 'pools.manage',
   apiKeysManageAll: 'api_keys.manage_all',
   apiKeysManageOwn: 'api_keys.manage_own',
@@ -65,7 +66,7 @@ export function canSeeSettingsPage(
     case 'nodes':
       return (
         whoami.instance_admin ||
-        hasPermission(whoami, SETTINGS_PERMISSIONS.poolsManage)
+        hasPermission(whoami, SETTINGS_PERMISSIONS.poolsView)
       )
   }
 }

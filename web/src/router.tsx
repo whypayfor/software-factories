@@ -21,8 +21,8 @@ import { InboxPage } from './pages/InboxPage'
 import { MinionPage } from './pages/MinionPage'
 import { MinionsPage } from './pages/MinionsPage'
 import { MorePage } from './pages/MorePage'
+import { NodesPage } from './pages/NodesPage'
 import { PeoplePage } from './pages/PeoplePage'
-import { PlaceholderSettingsPage } from './pages/PlaceholderSettingsPage'
 import { ProjectLayout } from './pages/ProjectLayout'
 import { ProvidersPage } from './pages/ProvidersPage'
 import { SecretsPage } from './pages/SecretsPage'
@@ -175,12 +175,7 @@ const secretsRoute = createRoute({
 const nodesRoute = createRoute({
   getParentRoute: () => projectRoute,
   path: '/settings/nodes',
-  component: () => (
-    <PlaceholderSettingsPage
-      title="Nodes"
-      description="Pools and nodes that run computers will be managed here."
-    />
-  ),
+  component: NodesPage,
 })
 
 const moreRoute = createRoute({

@@ -9,8 +9,8 @@ use sf_core::{authz::Principal, ids::OrgId};
 
 use super::{
     AppState, api_keys, audit, auth::Auth, computers, error::ApiError, exec, files, inbox, invites,
-    login, members, minions, models, projects, providers, secrets, service_accounts, sessions,
-    setup, teams,
+    login, members, minions, models, nodes, projects, providers, secrets, service_accounts,
+    sessions, setup, teams,
 };
 
 /// Builds the API router.
@@ -25,6 +25,11 @@ pub(super) fn router(state: AppState) -> Router {
         .route("/v1/activity", get(audit::activity))
         .route("/v1/setup", get(setup::get))
         .route("/v1/models", get(models::list))
+        .route("/v1/nodes", get(nodes::list))
+        .route(
+            "/v1/pools/{id}/join-tokens",
+            get(nodes::list_join_tokens).post(nodes::create_join_token),
+        )
         .route(
             "/v1/providers",
             get(providers::list).post(providers::create),

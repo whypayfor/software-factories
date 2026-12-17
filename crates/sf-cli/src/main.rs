@@ -21,7 +21,7 @@ use sf_cli::{
 use sf_core::{
     authz::BuiltinRole,
     compute::{EgressDefault, EgressPolicy, StopMode},
-    ids::{ApprovalId, ComputerId, SecretId, SessionId, TeamId, UserId},
+    ids::{ApprovalId, ComputerId, PoolId, SecretId, SessionId, TeamId, UserId},
 };
 use sf_db::MinionId;
 use tokio::io::AsyncReadExt;
@@ -100,6 +100,30 @@ enum Command {
     Minions {
         #[command(subcommand)]
         command: MinionsCommand,
+    },
+    /// Inspect pools and nodes and issue join tokens
+    Nodes {
+        #[command(subcommand)]
+        command: NodesCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum NodesCommand {
+    /// List pools and their nodes
+    List {
+        /// Print raw JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Issue a one-time join token for a pool
+    JoinToken {
+        /// Pool id
+        #[arg(long)]
+        pool: PoolId,
+        /// Minutes until the token expires (5 to 1440)
+        #[arg(long, default_value_t = 60)]
+        ttl_minutes: u32,
     },
 }
 
@@ -1107,6 +1131,16 @@ async fn run() -> Result<i32, CommandError> {
                 Ok(0)
             }
         },
+        Command::Nodes { command } => match command {
+            NodesCommand::List { json } => {
+                commands::nodes_list(&client, json, &mut stdout).await?;
+                Ok(0)
+            }
+            NodesCommand::JoinToken { pool, ttl_minutes } => {
+                commands::nodes_join_token(&client, pool, ttl_minutes, &mut stdout).await?;
+                Ok(0)
+            }
+        },
     }
 }
 
@@ -1468,6 +1502,49 @@ mod cli_tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn nodes_commands_parse_pool_and_ttl() {
+        let pool = PoolId::new();
+        let cli = Cli::try_parse_from(["sf", "nodes", "join-token", "--pool", &pool.to_string()])
+            .expect("parses default ttl");
+        match cli.command {
+            Command::Nodes {
+                command:
+                    NodesCommand::JoinToken {
+                        pool: parsed,
+                        ttl_minutes,
+                    },
+            } => {
+                assert_eq!(parsed, pool);
+                assert_eq!(ttl_minutes, 60);
+            }
+            _ => panic!("expected nodes join-token"),
+        }
+        let cli = Cli::try_parse_from([
+            "sf",
+            "nodes",
+            "join-token",
+            "--pool",
+            &pool.to_string(),
+            "--ttl-minutes",
+            "15",
+        ])
+        .expect("parses ttl");
+        match cli.command {
+            Command::Nodes {
+                command: NodesCommand::JoinToken { ttl_minutes, .. },
+            } => assert_eq!(ttl_minutes, 15),
+            _ => panic!("expected nodes join-token"),
+        }
+        let cli = Cli::try_parse_from(["sf", "nodes", "list", "--json"]).expect("parses list");
+        match cli.command {
+            Command::Nodes {
+                command: NodesCommand::List { json },
+            } => assert!(json),
+            _ => panic!("expected nodes list"),
+        }
     }
 
     #[test]

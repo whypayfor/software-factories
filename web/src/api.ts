@@ -15,6 +15,9 @@ import type {
   CreateSecretRequest,
   CreateSessionRequest,
   CreatedInvite,
+  CreatedJoinToken,
+  JoinTokenRecord,
+  NodesResponse,
   EffectiveAccess,
   FileListResponse,
   FileUploadResponse,
@@ -768,6 +771,35 @@ export function revokeOwnApiKey(
     `/v1/api-keys/${encodeURIComponent(keyId)}`,
     { method: 'DELETE' },
   )
+}
+
+export function listNodes(apiKey: string): Promise<NodesResponse> {
+  return request<NodesResponse>(apiKey, '/v1/nodes')
+}
+
+export function createJoinToken(
+  apiKey: string,
+  poolId: string,
+  ttlMinutes?: number,
+): Promise<CreatedJoinToken> {
+  const body: { ttl_minutes?: number } = {}
+  if (ttlMinutes !== undefined) body.ttl_minutes = ttlMinutes
+  return request<CreatedJoinToken>(
+    apiKey,
+    `/v1/pools/${encodeURIComponent(poolId)}/join-tokens`,
+    { method: 'POST', body: JSON.stringify(body) },
+  )
+}
+
+export async function listJoinTokens(
+  apiKey: string,
+  poolId: string,
+): Promise<JoinTokenRecord[]> {
+  const body = await request<{ join_tokens: JoinTokenRecord[] }>(
+    apiKey,
+    `/v1/pools/${encodeURIComponent(poolId)}/join-tokens`,
+  )
+  return body.join_tokens
 }
 
 export async function listSecrets(
