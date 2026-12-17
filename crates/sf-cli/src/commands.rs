@@ -12,7 +12,7 @@ use serde::Serialize;
 use sf_core::{
     authz::{BuiltinRole, Principal},
     compute::{EgressDefault, StopMode},
-    ids::{ApprovalId, ComputerId, SecretId, SessionId, TeamId, UserId},
+    ids::{ApprovalId, ComputerId, PoolId, SecretId, SessionId, TeamId, UserId},
     session::{EventBody, SessionStatus, StopReason},
 };
 use sf_db::MinionId;
@@ -267,6 +267,70 @@ pub fn run_exit_code(body: &EventBody) -> Option<i32> {
         EventBody::RunFailed { .. } | EventBody::SessionEnded { .. } => Some(2),
         _ => None,
     }
+}
+
+/// Lists pools and their nodes.
+pub async fn nodes_list(
+    client: &Client,
+    json: bool,
+    out: &mut impl Write,
+) -> Result<(), CommandError> {
+    let response = client.list_nodes().await?;
+    if json {
+        return write_json(out, &response);
+    }
+    writeln!(
+        out,
+        "POOL\tPOOL_ID\tNODE\tNAME\tSTATUS\tVERSION\tVCPUS\tMEMORY_MIB\tDISK_GIB\tCOMPUTERS\tLAST_SEEN"
+    )?;
+    for pool in response.pools {
+        if pool.nodes.is_empty() {
+            writeln!(out, "{}\t{}\t-\t-\t-\t-\t-\t-\t-\t-\t-", pool.name, pool.id)?;
+            continue;
+        }
+        for node in pool.nodes {
+            let status = if node.online { "online" } else { "offline" };
+            let last_seen = node
+                .last_heartbeat_at
+                .map_or_else(|| "-".to_owned(), |at| at.to_string());
+            writeln!(
+                out,
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}/{}\t{}/{}\t{}/{}\t{}\t{}",
+                pool.name,
+                pool.id,
+                node.id,
+                node.name,
+                status,
+                node.agent_version,
+                node.capacity.vcpus_free,
+                node.capacity.vcpus_total,
+                node.capacity.memory_mib_free,
+                node.capacity.memory_mib_total,
+                node.capacity.disk_gib_free,
+                node.capacity.disk_gib_total,
+                node.live_computers,
+                last_seen
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Issues a one-time join token for a pool and prints it once.
+pub async fn nodes_join_token(
+    client: &Client,
+    pool: PoolId,
+    ttl_minutes: u32,
+    out: &mut impl Write,
+) -> Result<(), CommandError> {
+    let created = client
+        .create_node_join_token(pool, Some(ttl_minutes))
+        .await?;
+    writeln!(out, "id: {}", created.id)?;
+    writeln!(out, "pool: {pool}")?;
+    writeln!(out, "token: {}", created.token)?;
+    writeln!(out, "expires: {}", created.expires_at)?;
+    Ok(())
 }
 
 /// Lists sessions in a project.

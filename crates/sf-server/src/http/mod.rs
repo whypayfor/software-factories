@@ -13,6 +13,7 @@ pub(crate) mod login;
 mod members;
 mod minions;
 mod models;
+mod nodes;
 #[cfg(test)]
 mod org_tests;
 mod projects;

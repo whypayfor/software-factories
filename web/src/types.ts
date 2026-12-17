@@ -623,3 +623,55 @@ export interface AuditFilters {
   limit?: number
   cursor?: string
 }
+
+export interface NodeCapabilities {
+  backend: string
+  arch: string
+}
+
+export interface NodeCapacity {
+  vcpus_total: number
+  vcpus_free: number
+  memory_mib_total: number
+  memory_mib_free: number
+  disk_gib_total: number
+  disk_gib_free: number
+}
+
+export interface NodeRecord {
+  id: string
+  name: string
+  online: boolean
+  agent_version: string
+  last_heartbeat_at: string | null
+  capabilities: NodeCapabilities
+  capacity: NodeCapacity
+  labels: Record<string, string>
+  live_computers: number
+}
+
+export interface NodePool {
+  id: string
+  name: string
+  org_id: string | null
+  instance: boolean
+  nodes: NodeRecord[]
+}
+
+export interface NodesResponse {
+  server_version: string
+  pools: NodePool[]
+}
+
+export interface CreatedJoinToken {
+  id: string
+  token: string
+  created_at: string
+  expires_at: string
+}
+
+export interface JoinTokenRecord {
+  id: string
+  created_at: string
+  expires_at: string
+}

@@ -115,6 +115,15 @@ Minions are non-human identities inside the organisation, each backed by a servi
 | `sf minions grant <ID>` | `--kind <user|team>`, `--subject <SUBJECT_ID>` | Grant a user or team access to a minion. |
 | `sf minions revoke <ID>` | `--kind <user|team>`, `--subject <SUBJECT_ID>` | Revoke a user or team's access to a minion. |
 
+### `sf nodes`
+
+Pools group nodes that run computers. `sf nodes list` shows the pools the caller's organisation can use and each node's status, version, capacity and live computer count. Join tokens are one-time secrets shown only when created.
+
+| Command | Arguments and flags | Description |
+|---|---|---|
+| `sf nodes list` | `--json` | List the caller's usable pools and their nodes without node secrets. |
+| `sf nodes join-token` | `--pool <POOL_ID>` (required), `--ttl-minutes <TTL_MINUTES>` (default `60`; 5 to 1440) | Issue a one-time join token for the pool and print it with its expiry. |
+
 ### `sf secrets`
 
 Secrets never enter a computer; the node's egress proxy attaches them to requests for their bound hosts. Secret values are write-only: no API response or CLI command prints a value. `--owner` accepts `me` (personal, the default), `org` or `service_account:<id>`. Organisation secrets and service-account secrets require the `secrets.manage` permission, except that a minion's service-account secrets can also be managed by anyone who can edit that minion.

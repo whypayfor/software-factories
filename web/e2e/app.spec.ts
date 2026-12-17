@@ -173,6 +173,33 @@ test.describe('web UI end to end', () => {
     await page.setViewportSize(originalViewport)
   }
 
+  async function saveNodesShots(page: Page, name: string): Promise<void> {
+    await mkdir('/tmp/sf-shots/nodes', { recursive: true })
+    const originalViewport = page.viewportSize() ?? {
+      width: 1280,
+      height: 900,
+    }
+    await page.evaluate(() => {
+      window.scrollTo(0, 0)
+    })
+    for (const scheme of ['dark', 'light'] as const) {
+      await page.emulateMedia({ colorScheme: scheme })
+      for (const width of [1280, 380]) {
+        await page.setViewportSize({
+          width,
+          height: width === 380 ? 800 : 900,
+        })
+        await page.waitForTimeout(120)
+        await page.screenshot({
+          path: `/tmp/sf-shots/nodes/${name}-${scheme}-${width}.png`,
+          fullPage: true,
+        })
+      }
+    }
+    await page.emulateMedia({ colorScheme: null })
+    await page.setViewportSize(originalViewport)
+  }
+
   async function saveSection(page: Page, buttonName: string): Promise<void> {
     const responsePromise = page.waitForResponse(
       (response) =>
@@ -1521,7 +1548,9 @@ test.describe('web UI end to end', () => {
     await expect(
       page.getByRole('heading', { name: 'Nodes', exact: true }),
     ).toBeVisible()
-    await expect(page.getByText('Not available yet.')).toBeVisible()
+    await expect(
+      page.getByRole('button', { name: 'Add a node' }),
+    ).toBeVisible()
 
     await nav.getByRole('link', { name: 'Minions', exact: true }).click()
     await expect(page).toHaveURL(/\/p\/default\/settings\/minions$/)
@@ -2162,6 +2191,136 @@ test.describe('web UI end to end', () => {
       page.getByRole('heading', { name: 'API keys' }),
     ).toBeVisible()
     await expectNoHorizontalScroll(page)
+  })
+
+  test('nodes page lists the stack node and an owner creates a join token with command', async ({
+    page,
+    request,
+  }) => {
+    const cfg = stack()
+    const host = new URL(cfg.baseURL).host
+    await signInWithApiKey(page)
+    await page.goto(`${cfg.baseURL}/p/default/settings/nodes`)
+    await expect(
+      page.getByRole('heading', { name: 'Nodes', exact: true }),
+    ).toBeVisible()
+    await expect(
+      page.getByRole('heading', { name: 'default', exact: true }),
+    ).toBeVisible()
+    await expect(page.getByText('Instance pool', { exact: true })).toBeVisible()
+    await expect(page.getByText('online', { exact: true }).first()).toBeVisible()
+    await expect(page.getByText(/of 64 vCPUs free/).first()).toBeVisible()
+    await expect(page.getByText('different version', { exact: true })).toHaveCount(
+      0,
+    )
+    await saveNodesShots(page, 'nodes-list')
+
+    const listed = await request.get(`${cfg.baseURL}/v1/nodes`, {
+      headers: authHeaders(),
+    })
+    expect(listed.status(), await listed.text()).toBe(200)
+    const listedBody = (await listed.json()) as {
+      pools: Array<{ id: string; nodes: Array<{ id: string }> }>
+    }
+    const pool = listedBody.pools[0]
+    expect(pool).toBeTruthy()
+    expect(await listed.text()).not.toContain('secret_sha256')
+
+    await page.getByRole('button', { name: 'Add a node' }).click()
+    const tokenInput = page.getByLabel('Join token')
+    await expect(tokenInput).toBeVisible()
+    const token = await tokenInput.inputValue()
+    expect(token).toMatch(/^[0-9a-f]{64}$/)
+    await expect(
+      page.getByText(/This token is shown once/),
+    ).toBeVisible()
+    const command = page.getByLabel('Node join command')
+    await expect(command).toContainText(
+      `--url ws://${host}/v1/node/connect`,
+    )
+    await expect(command).toContainText(token)
+    await expect(page.getByRole('button', { name: 'Copy token' })).toBeVisible()
+    await expect(
+      page.getByRole('button', { name: 'Copy command' }),
+    ).toBeVisible()
+
+    const tokens = await request.get(
+      `${cfg.baseURL}/v1/pools/${pool?.id}/join-tokens`,
+      { headers: authHeaders() },
+    )
+    expect(tokens.status(), await tokens.text()).toBe(200)
+    const tokensText = await tokens.text()
+    expect(tokensText).not.toContain(token)
+    expect(tokensText).toContain('"join_tokens"')
+
+    await page.setViewportSize({ width: 380, height: 800 })
+    await expectNoHorizontalScroll(page)
+    await page.setViewportSize({ width: 1280, height: 900 })
+    await saveNodesShots(page, 'nodes-join-token')
+    await page.getByRole('button', { name: 'Done' }).click()
+    await expect(page.getByLabel('Join token')).toHaveCount(0)
+  })
+
+  test('nodes page hides add a node from a member', async ({
+    browser,
+    request,
+  }) => {
+    const cfg = stack()
+    const email = `e2e-nodes-member-${Date.now()}@example.com`
+    const context = await browser.newContext()
+    try {
+      const invited = await request.post(`${cfg.baseURL}/v1/invites`, {
+        headers: authHeaders(),
+        data: { email, role: 'member' },
+      })
+      expect(invited.status(), await invited.text()).toBe(201)
+      const invite = (await invited.json()) as { token: string }
+      const memberPage = await context.newPage()
+      await memberPage.goto(
+        `${cfg.baseURL}/accept-invite?token=${invite.token}`,
+      )
+      await expect(
+        memberPage.getByRole('heading', { name: 'Accept invite' }),
+      ).toBeVisible()
+      await memberPage.getByLabel('Name').fill('Node Reader')
+      await memberPage
+        .getByLabel('Password')
+        .fill('e2e-nodes-password')
+      await memberPage.getByRole('button', { name: 'Accept invite' }).click()
+      await expect(memberPage).toHaveURL(/\/p\/default$/)
+
+      await memberPage.goto(`${cfg.baseURL}/p/default/settings/nodes`)
+      await expect(
+        memberPage.getByRole('heading', { name: 'Nodes', exact: true }),
+      ).toBeVisible()
+      await expect(
+        memberPage.getByRole('heading', { name: 'default', exact: true }),
+      ).toBeVisible()
+      await expect(
+        memberPage.getByText('online', { exact: true }).first(),
+      ).toBeVisible()
+      await expect(
+        memberPage.getByRole('button', { name: 'Add a node' }),
+      ).toHaveCount(0)
+      await saveNodesShots(memberPage, 'nodes-member')
+    } finally {
+      await context.close()
+      const membersResponse = await request.get(
+        `${cfg.baseURL}/v1/members`,
+        { headers: authHeaders() },
+      )
+      if (membersResponse.ok()) {
+        const body = (await membersResponse.json()) as {
+          members: Array<{ user: string; email: string }>
+        }
+        const found = body.members.find((member) => member.email === email)
+        if (found) {
+          await request.delete(`${cfg.baseURL}/v1/members/${found.user}`, {
+            headers: authHeaders(),
+          })
+        }
+      }
+    }
   })
 
   test('minions owner creates edits each section adds a secret grants a team and locks', async ({

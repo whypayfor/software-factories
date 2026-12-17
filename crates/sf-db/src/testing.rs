@@ -149,9 +149,12 @@ pub async fn insert_test_node(db: &Db, pool_id: PoolId) -> NodeId {
         "docker_in_guest": false,
     });
     let capacity = serde_json::json!({
-        "vcpus": 4,
-        "memory_mib": 4096,
-        "disk_gib": 20,
+        "vcpus_total": 4,
+        "vcpus_free": 4,
+        "memory_mib_total": 4096,
+        "memory_mib_free": 4096,
+        "disk_gib_total": 20,
+        "disk_gib_free": 20,
     });
     unwrap_or_panic(
         sqlx::query(

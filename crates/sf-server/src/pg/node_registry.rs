@@ -1,9 +1,11 @@
 //! Postgres-backed node registration storage.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, fmt};
 
 use async_trait::async_trait;
+use serde::{Serialize, Serializer};
 use sf_core::{
+    compute::BackendCapabilities,
     ids::{NodeId, OrgId, PoolId},
     store::{StoreError, StoreResult},
 };
@@ -23,6 +25,119 @@ impl<T> StoreExt<T> for Result<T, sqlx::Error> {
     fn store(self) -> StoreResult<T> {
         self.map_err(store_error)
     }
+}
+
+/// A join token's typed identifier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct JoinTokenId(Uuid);
+
+impl JoinTokenId {
+    /// Creates a new time-ordered join token identifier.
+    #[must_use]
+    pub fn new() -> Self {
+        Self(Uuid::now_v7())
+    }
+
+    /// Wraps a raw UUID read from the database.
+    #[must_use]
+    pub const fn from_uuid(uuid: Uuid) -> Self {
+        Self(uuid)
+    }
+
+    /// Returns the raw UUID for database queries.
+    #[must_use]
+    pub const fn as_uuid(self) -> Uuid {
+        self.0
+    }
+}
+
+impl Default for JoinTokenId {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl fmt::Display for JoinTokenId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "jnt_{}", self.0.simple())
+    }
+}
+
+impl Serialize for JoinTokenId {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+/// A pool with its nodes and live computer counts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PoolSummary {
+    /// Pool identity.
+    pub id: PoolId,
+    /// Owning org, or `None` for an instance-wide pool.
+    pub org_id: Option<OrgId>,
+    /// Pool name.
+    pub name: String,
+    /// Nodes in the pool, with their live computer counts.
+    pub nodes: Vec<NodeSummary>,
+}
+
+/// One node in a pool as listed by the management API.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeSummary {
+    /// Node identity.
+    pub id: NodeId,
+    /// Display name from the `name` label, falling back to the node id.
+    pub name: String,
+    /// Whether a node link is currently connected.
+    pub online: bool,
+    /// Node agent build version.
+    pub agent_version: String,
+    /// Last recorded heartbeat.
+    pub last_heartbeat_at: Option<OffsetDateTime>,
+    /// Backend capabilities reported by the node.
+    pub capabilities: BackendCapabilities,
+    /// Current capacity reported by the node.
+    pub capacity: Capacity,
+    /// Free-form labels for scheduling.
+    pub labels: BTreeMap<String, String>,
+    /// Number of computers on the node that are neither destroyed nor failed.
+    pub live_computers: i64,
+}
+
+/// A pool row with its owning org.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PoolRecord {
+    /// Pool identity.
+    pub id: PoolId,
+    /// Owning org, or `None` for an instance-wide pool.
+    pub org_id: Option<OrgId>,
+    /// Pool name.
+    pub name: String,
+}
+
+/// A newly issued one-time join token and its metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreatedJoinToken {
+    /// Token identity.
+    pub id: JoinTokenId,
+    /// One-time token string; only its hash is stored.
+    pub token: String,
+    /// Creation time.
+    pub created_at: OffsetDateTime,
+    /// Expiry time.
+    pub expires_at: OffsetDateTime,
+}
+
+/// An unexpired, unused join token without its token string.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JoinTokenSummary {
+    /// Token identity.
+    pub id: JoinTokenId,
+    /// Creation time.
+    pub created_at: OffsetDateTime,
+    /// Expiry time.
+    pub expires_at: OffsetDateTime,
 }
 
 fn to_json<T: serde::Serialize>(value: &T) -> StoreResult<serde_json::Value> {
@@ -128,6 +243,21 @@ impl PgNodeRegistry {
         actor: AuditActor,
         context: &AuditContext,
     ) -> StoreResult<String> {
+        Ok(self
+            .create_join_token_with_metadata_audited(pool, ttl, actor, context)
+            .await?
+            .token)
+    }
+
+    /// Issues a one-time join token and returns its id, secret and expiry.
+    pub async fn create_join_token_with_metadata_audited(
+        &self,
+        pool: PoolId,
+        ttl: Duration,
+        actor: AuditActor,
+        context: &AuditContext,
+    ) -> StoreResult<CreatedJoinToken> {
+        let id = JoinTokenId::new();
         let mut bytes = [0_u8; 32];
         rand::fill(&mut bytes);
         let token = hex::encode(bytes);
@@ -141,17 +271,19 @@ impl PgNodeRegistry {
                 .await
                 .store()?;
         let org = org.flatten().map(OrgId::from_uuid);
-        sqlx::query(
+        let row = sqlx::query(
             "INSERT INTO node_join_tokens (id, pool_id, token_sha256, expires_at)
-             VALUES ($1, $2, $3, $4)",
+             VALUES ($1, $2, $3, $4)
+             RETURNING created_at",
         )
-        .bind(Uuid::now_v7())
+        .bind(id.as_uuid())
         .bind(pool.as_uuid())
         .bind(token_sha256)
         .bind(expires_at)
-        .execute(&mut *tx)
+        .fetch_one(&mut *tx)
         .await
         .store()?;
+        let created_at: OffsetDateTime = row.try_get("created_at").store()?;
         AuditLog::new(self.db.clone())
             .record(
                 &mut tx,
@@ -168,7 +300,122 @@ impl PgNodeRegistry {
             )
             .await?;
         tx.commit().await.store()?;
-        Ok(token)
+        Ok(CreatedJoinToken {
+            id,
+            token,
+            created_at,
+            expires_at,
+        })
+    }
+
+    /// Returns a pool with its owning org, or `None` when it does not exist.
+    pub async fn get_pool(&self, pool: PoolId) -> StoreResult<Option<PoolRecord>> {
+        let row = sqlx::query("SELECT id, org_id, name FROM pools WHERE id = $1")
+            .bind(pool.as_uuid())
+            .fetch_optional(self.db.pool())
+            .await
+            .store()?;
+        row.as_ref()
+            .map(|row| {
+                let id = PoolId::from_uuid(row.try_get::<Uuid, _>("id").store()?);
+                let org_id: Option<Uuid> = row.try_get("org_id").store()?;
+                let name: String = row.try_get("name").store()?;
+                Ok(PoolRecord {
+                    id,
+                    org_id: org_id.map(OrgId::from_uuid),
+                    name,
+                })
+            })
+            .transpose()
+    }
+
+    /// Lists the org's pools and instance-wide pools with their nodes.
+    pub async fn list_pools_with_nodes(&self, org: OrgId) -> StoreResult<Vec<PoolSummary>> {
+        let rows = sqlx::query(
+            "SELECT p.id AS pool_id, p.org_id AS pool_org_id, p.name AS pool_name,
+                    n.id AS node_id, n.agent_version, n.capabilities, n.capacity, n.labels,
+                    n.status, n.last_heartbeat_at,
+                    (SELECT count(*)
+                     FROM computers c
+                     WHERE c.node_id = n.id
+                       AND c.state NOT IN ('destroyed', 'failed')) AS live_computers
+             FROM pools p
+             LEFT JOIN nodes n ON n.pool_id = p.id
+             WHERE p.org_id = $1 OR p.org_id IS NULL
+             ORDER BY p.created_at ASC, p.id ASC, n.created_at ASC, n.id ASC",
+        )
+        .bind(org.as_uuid())
+        .fetch_all(self.db.pool())
+        .await
+        .store()?;
+        let mut pools: Vec<PoolSummary> = Vec::new();
+        for row in rows {
+            let pool_id = PoolId::from_uuid(row.try_get::<Uuid, _>("pool_id").store()?);
+            let pool_org_id: Option<Uuid> = row.try_get("pool_org_id").store()?;
+            if pools.last().map(|pool| pool.id) != Some(pool_id) {
+                pools.push(PoolSummary {
+                    id: pool_id,
+                    org_id: pool_org_id.map(OrgId::from_uuid),
+                    name: row.try_get("pool_name").store()?,
+                    nodes: Vec::new(),
+                });
+            }
+            let Some(node_uuid) = row.try_get::<Option<Uuid>, _>("node_id").store()? else {
+                continue;
+            };
+            let node_id = NodeId::from_uuid(node_uuid);
+            let labels: BTreeMap<String, String> =
+                from_json(row.try_get::<serde_json::Value, _>("labels").store()?)?;
+            let name = labels
+                .get("name")
+                .cloned()
+                .unwrap_or_else(|| node_id.to_string());
+            let status: String = row.try_get("status").store()?;
+            let summary = NodeSummary {
+                id: node_id,
+                name,
+                online: status == "online",
+                agent_version: row.try_get("agent_version").store()?,
+                last_heartbeat_at: row.try_get("last_heartbeat_at").store()?,
+                capabilities: from_json(
+                    row.try_get::<serde_json::Value, _>("capabilities")
+                        .store()?,
+                )?,
+                capacity: from_json(row.try_get::<serde_json::Value, _>("capacity").store()?)?,
+                labels,
+                live_computers: row
+                    .try_get::<Option<i64>, _>("live_computers")
+                    .store()?
+                    .unwrap_or(0),
+            };
+            if let Some(pool) = pools.last_mut() {
+                pool.nodes.push(summary);
+            }
+        }
+        Ok(pools)
+    }
+
+    /// Lists unexpired, unused join tokens for `pool` without their secrets.
+    pub async fn list_join_tokens(&self, pool: PoolId) -> StoreResult<Vec<JoinTokenSummary>> {
+        let rows = sqlx::query(
+            "SELECT id, created_at, expires_at
+             FROM node_join_tokens
+             WHERE pool_id = $1 AND used_at IS NULL AND expires_at > now()
+             ORDER BY created_at ASC, id ASC",
+        )
+        .bind(pool.as_uuid())
+        .fetch_all(self.db.pool())
+        .await
+        .store()?;
+        rows.iter()
+            .map(|row| {
+                Ok(JoinTokenSummary {
+                    id: JoinTokenId::from_uuid(row.try_get::<Uuid, _>("id").store()?),
+                    created_at: row.try_get("created_at").store()?,
+                    expires_at: row.try_get("expires_at").store()?,
+                })
+            })
+            .collect()
     }
 }
 

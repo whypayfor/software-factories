@@ -16,8 +16,8 @@ use sf_core::{
     authz::{BuiltinRole, Principal},
     compute::{EgressPolicy, Resources, StopMode},
     ids::{
-        ApprovalId, ComputerId, NodeId, OrgId, ProjectId, RunId, SecretId, ServiceAccountId,
-        SessionId, TeamId, UserId,
+        ApprovalId, ComputerId, NodeId, OrgId, PoolId, ProjectId, RunId, SecretId,
+        ServiceAccountId, SessionId, TeamId, UserId,
     },
     session::{EventBody, SessionEvent, SessionStatus},
 };
@@ -36,6 +36,95 @@ pub struct Whoami {
     pub instance_admin: bool,
     /// Org-scoped permission strings.
     pub permissions: Vec<String>,
+}
+
+/// Response from `GET /v1/nodes`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodesResponse {
+    /// Version of the control plane.
+    pub server_version: String,
+    /// Pools the caller's org can use.
+    pub pools: Vec<NodePoolResponse>,
+}
+
+/// One pool with its nodes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodePoolResponse {
+    /// Pool id.
+    pub id: PoolId,
+    /// Pool name.
+    pub name: String,
+    /// Owning org, or `None` for an instance-wide pool.
+    pub org_id: Option<OrgId>,
+    /// Whether the pool is instance-wide.
+    pub instance: bool,
+    /// Nodes in the pool.
+    pub nodes: Vec<NodeResponse>,
+}
+
+/// One node returned by `GET /v1/nodes`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeResponse {
+    /// Node id.
+    pub id: NodeId,
+    /// Display name.
+    pub name: String,
+    /// Whether the node link is connected.
+    pub online: bool,
+    /// Node agent build version.
+    pub agent_version: String,
+    /// Last recorded heartbeat.
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub last_heartbeat_at: Option<OffsetDateTime>,
+    /// Backend name and architecture.
+    pub capabilities: NodeCapabilitiesResponse,
+    /// Current capacity.
+    pub capacity: NodeCapacityResponse,
+    /// Free-form labels.
+    pub labels: BTreeMap<String, String>,
+    /// Number of live computers on the node.
+    pub live_computers: i64,
+}
+
+/// Capabilities summary returned for a node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeCapabilitiesResponse {
+    /// Backend name.
+    pub backend: String,
+    /// Host architecture.
+    pub arch: String,
+}
+
+/// Capacity returned for a node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeCapacityResponse {
+    /// Total vCPUs.
+    pub vcpus_total: u32,
+    /// Free vCPUs.
+    pub vcpus_free: u32,
+    /// Total memory in MiB.
+    pub memory_mib_total: u64,
+    /// Free memory in MiB.
+    pub memory_mib_free: u64,
+    /// Total disk in GiB.
+    pub disk_gib_total: u64,
+    /// Free disk in GiB.
+    pub disk_gib_free: u64,
+}
+
+/// Response from `POST /v1/pools/{id}/join-tokens`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreatedJoinTokenResponse {
+    /// Token id.
+    pub id: String,
+    /// One-time token string, returned only on creation.
+    pub token: String,
+    /// Creation time.
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+    /// Expiry time.
+    #[serde(with = "time::serde::rfc3339")]
+    pub expires_at: OffsetDateTime,
 }
 
 /// Session JSON returned by the API.
@@ -703,6 +792,31 @@ impl Client {
     /// Fetches the authenticated principal and permissions.
     pub async fn whoami(&self) -> Result<Whoami, ClientError> {
         let response = self.get("/v1/whoami").send().await?;
+        Self::decode(response).await
+    }
+
+    /// Lists the pools the caller's org can use and their nodes.
+    pub async fn list_nodes(&self) -> Result<NodesResponse, ClientError> {
+        let response = self.get("/v1/nodes").send().await?;
+        Self::decode(response).await
+    }
+
+    /// Issues a one-time join token for a pool.
+    pub async fn create_node_join_token(
+        &self,
+        pool: PoolId,
+        ttl_minutes: Option<u32>,
+    ) -> Result<CreatedJoinTokenResponse, ClientError> {
+        #[derive(Serialize)]
+        struct Body {
+            #[serde(skip_serializing_if = "Option::is_none")]
+            ttl_minutes: Option<u32>,
+        }
+        let response = self
+            .post(&format!("/v1/pools/{pool}/join-tokens"))
+            .json(&Body { ttl_minutes })
+            .send()
+            .await?;
         Self::decode(response).await
     }
 

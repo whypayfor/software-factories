@@ -24,6 +24,7 @@ const ownerPermissions = [
   'members.manage',
   'members.view',
   'pools.manage',
+  'pools.view',
   'providers.manage',
   'secrets.manage',
   'service_accounts.manage',
@@ -33,6 +34,7 @@ const adminPermissions = [
   'members.manage',
   'members.view',
   'pools.manage',
+  'pools.view',
   'providers.manage',
   'secrets.manage',
   'service_accounts.manage',
@@ -95,13 +97,18 @@ describe('settings navigation permissions', () => {
     expect(canSeeSettingsPage(whoami(adminPermissions), 'audit')).toBe(false)
   })
 
-  it('hides restricted organisation and instance entries from members but keeps minions and personal secrets', () => {
+  it('hides restricted organisation entries from members but keeps minions, personal secrets and nodes', () => {
     const groups = settingsGroups(whoami(memberPermissions))
-    expect(groups.map((group) => group.id)).toEqual(['you', 'identity'])
+    expect(groups.map((group) => group.id)).toEqual([
+      'you',
+      'identity',
+      'instance',
+    ])
     expect(groups[1]?.items.map((item) => item.id)).toEqual([
       'minions',
       'secrets',
     ])
+    expect(groups[2]?.items.map((item) => item.id)).toEqual(['nodes'])
     expect(canSeeSettingsPage(whoami(memberPermissions), 'people')).toBe(false)
     expect(canSeeSettingsPage(whoami(memberPermissions), 'providers')).toBe(
       false,
@@ -109,24 +116,27 @@ describe('settings navigation permissions', () => {
     expect(canSeeSettingsPage(whoami(memberPermissions), 'audit')).toBe(false)
     expect(canSeeSettingsPage(whoami(memberPermissions), 'minions')).toBe(true)
     expect(canSeeSettingsPage(whoami(memberPermissions), 'secrets')).toBe(true)
-    expect(canSeeSettingsPage(whoami(memberPermissions), 'nodes')).toBe(false)
+    expect(canSeeSettingsPage(whoami(memberPermissions), 'nodes')).toBe(true)
   })
 
-  it('shows People, minions and personal secrets to a viewer with members.view', () => {
+  it('shows People, minions, personal secrets and nodes to a viewer with pools.view', () => {
     const groups = settingsGroups(whoami(viewerPermissions))
     expect(groups.map((group) => group.id)).toEqual([
       'you',
       'organisation',
       'identity',
+      'instance',
     ])
     expect(groups[1]?.items.map((item) => item.id)).toEqual(['people'])
     expect(groups[2]?.items.map((item) => item.id)).toEqual([
       'minions',
       'secrets',
     ])
+    expect(groups[3]?.items.map((item) => item.id)).toEqual(['nodes'])
     expect(canSeeSettingsPage(whoami(viewerPermissions), 'people')).toBe(true)
     expect(canSeeSettingsPage(whoami(viewerPermissions), 'minions')).toBe(true)
     expect(canSeeSettingsPage(whoami(viewerPermissions), 'secrets')).toBe(true)
+    expect(canSeeSettingsPage(whoami(viewerPermissions), 'nodes')).toBe(true)
     expect(canSeeSettingsPage(whoami(viewerPermissions), 'audit')).toBe(false)
   })
 
