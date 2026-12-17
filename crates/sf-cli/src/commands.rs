@@ -376,6 +376,16 @@ pub async fn sessions_show(
     Ok(())
 }
 
+/// Prints a session's manifest as JSON.
+pub async fn sessions_manifest(
+    client: &Client,
+    session: SessionId,
+    out: &mut impl Write,
+) -> Result<(), CommandError> {
+    let manifest = client.get_session_manifest(session).await?;
+    write_json(out, &manifest)
+}
+
 /// Creates a session without streaming.
 pub async fn sessions_create(
     client: &Client,
@@ -769,6 +779,24 @@ pub async fn audit_export(
 ) -> Result<(), CommandError> {
     client.export_audit(filters, out).await?;
     Ok(())
+}
+
+/// Verifies the caller's org audit hash chain, exiting 1 on a break.
+pub async fn audit_verify(client: &Client, out: &mut impl Write) -> Result<i32, CommandError> {
+    let result = client.verify_audit().await?;
+    writeln!(out, "events: {}", result.events)?;
+    writeln!(out, "sealed: {}", result.sealed)?;
+    writeln!(out, "unsealed: {}", result.unsealed)?;
+    match result.first_break {
+        Some(point) => {
+            writeln!(out, "first_break: {}:{}", point.id, point.chain_seq)?;
+            Ok(1)
+        }
+        None => {
+            writeln!(out, "first_break: none")?;
+            Ok(0)
+        }
+    }
 }
 
 /// Copies a single file between the local machine and a computer.
@@ -3372,6 +3400,7 @@ mod tests {
         assert_eq!(body["value"], marker);
         assert_eq!(body["name"], "API_KEY");
     }
+
     #[tokio::test]
     async fn goals_say_posts_message_and_thread_prints_pending_messages() {
         let goal = GoalId::new();
@@ -3420,5 +3449,54 @@ mod tests {
         assert_eq!(requests[0].path, format!("/v1/goals/{goal}/messages"));
         let body: Value = serde_json::from_str(&requests[0].body).expect("json body");
         assert_eq!(body, json!({"text": "hello"}));
+    }
+
+    #[tokio::test]
+    async fn manifest_command_prints_both_halves_and_verify_exits_non_zero_on_break() {
+        let session_id = SessionId::new();
+        let manifest = json!({
+            "session_id": session_id.to_string(),
+            "requested": {"model": "test/model", "agent": "opencode"},
+            "requested_at": "2026-01-01T00:00:00Z",
+            "resolved": {"node_id": "nod_1"},
+            "resolved_at": "2026-01-01T00:00:01Z",
+            "sha256": "ab".repeat(32),
+        });
+        let (base, recorded) = start_mock(move |request| {
+            if request.method == "GET"
+                && request.path == format!("/v1/sessions/{session_id}/manifest")
+            {
+                MockReply::json(200, manifest.clone())
+            } else if request.method == "GET" && request.path == "/v1/audit/verify" {
+                MockReply::json(
+                    200,
+                    json!({
+                        "events": 3,
+                        "sealed": 3,
+                        "unsealed": 0,
+                        "first_break": {"id": 2, "chain_seq": 2},
+                    }),
+                )
+            } else {
+                MockReply::empty(404)
+            }
+        })
+        .await;
+        let client = Client::new(base, "key");
+        let mut out = Vec::new();
+        sessions_manifest(&client, session_id, &mut out)
+            .await
+            .expect("prints manifest");
+        let printed: Value = serde_json::from_slice(&out).expect("json");
+        assert_eq!(printed["requested"]["model"], "test/model");
+        assert_eq!(printed["resolved"]["node_id"], "nod_1");
+        let mut out = Vec::new();
+        let code = audit_verify(&client, &mut out).await.expect("runs verify");
+        assert_eq!(code, 1);
+        let text = String::from_utf8(out).expect("utf8");
+        assert!(text.contains("events: 3"));
+        assert!(text.contains("first_break: 2:2"));
+        let requests = recorded.lock().expect("recorded lock").clone();
+        assert_eq!(requests.len(), 2);
     }
 }

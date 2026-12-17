@@ -1,6 +1,6 @@
-import { useQuery } from '@tanstack/react-query'
+import { useMutation, useQuery } from '@tanstack/react-query'
 import { useState, type FormEvent } from 'react'
-import { listAuditEvents } from '../api'
+import { listAuditEvents, verifyAudit } from '../api'
 import { useAuth } from '../auth'
 import { AuditDetail, eventSummary } from '../components/AuditEventDetails'
 import { Badge } from '../components/ui/badge'
@@ -40,6 +40,9 @@ export function AuditLogPage() {
       }),
     enabled: apiKey !== null,
   })
+  const verifyMutation = useMutation({
+    mutationFn: () => verifyAudit(apiKey ?? ''),
+  })
 
   function handleApply(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -55,16 +58,65 @@ export function AuditLogPage() {
 
   return (
     <div className="space-y-4">
-      <div>
-        <div className="label-mono">Organisation</div>
-        <h1 className="mt-1 text-2xl font-medium tracking-[-0.04em]">
-          Audit log
-        </h1>
-        <p className="mt-1 text-[12px] text-mut">
-          Recorded security-relevant actions in this organisation, newest
-          first. Agent activity is hidden unless ticked.
-        </p>
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <div className="label-mono">Organisation</div>
+          <h1 className="mt-1 text-2xl font-medium tracking-[-0.04em]">
+            Audit log
+          </h1>
+          <p className="mt-1 text-[12px] text-mut">
+            Recorded security-relevant actions in this organisation, newest
+            first. Agent activity is hidden unless ticked.
+          </p>
+        </div>
+        <Button
+          size="sm"
+          variant="outline"
+          disabled={apiKey === null || verifyMutation.isPending}
+          onClick={() => verifyMutation.mutate()}
+        >
+          {verifyMutation.isPending ? 'Verifying...' : 'Verify'}
+        </Button>
       </div>
+
+      {verifyMutation.isError ? (
+        <p className="text-[12px] text-bad" role="alert">
+          {verifyMutation.error instanceof Error
+            ? verifyMutation.error.message
+            : 'Failed to verify the audit chain.'}
+        </p>
+      ) : null}
+      {verifyMutation.isSuccess ? (
+        <Card role="status" aria-label="Chain verification result">
+          <CardContent className="space-y-1.5 p-3">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="label-mono">Chain verification</span>
+              <Badge
+                variant={
+                  verifyMutation.data.first_break ? 'warning' : 'success'
+                }
+              >
+                {verifyMutation.data.first_break ? 'Broken' : 'Verified'}
+              </Badge>
+            </div>
+            <p className="text-[11.5px] text-mut">
+              {verifyMutation.data.events} events ·{' '}
+              {verifyMutation.data.sealed} sealed ·{' '}
+              {verifyMutation.data.unsealed} unsealed
+            </p>
+            {verifyMutation.data.first_break ? (
+              <p className="font-mono text-[11px] break-all text-warn">
+                First break at event {verifyMutation.data.first_break.id} ·{' '}
+                chain_seq {verifyMutation.data.first_break.chain_seq}
+              </p>
+            ) : (
+              <p className="text-[11.5px] text-mut">
+                The sealed hash chain has no breaks.
+              </p>
+            )}
+          </CardContent>
+        </Card>
+      ) : null}
 
       <Card>
         <CardContent className="p-3">

@@ -7,6 +7,7 @@ use std::{
 };
 
 use async_trait::async_trait;
+use serde_json::Value;
 use sf_core::{
     ids::{ComputerId, NodeId, RunId, SessionId},
     session::{
@@ -61,6 +62,21 @@ struct CachedSession {
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn session_environment_value(node: NodeId, environment: sf_proto::SessionEnvironment) -> Value {
+    let node_id = environment.node_id.unwrap_or(node);
+    serde_json::json!({
+        "node_id": node_id.to_string(),
+        "node_agent_version": environment.node_agent_version,
+        "kernel_sha256": environment.kernel_sha256,
+        "rootfs_sha256": environment.rootfs_sha256,
+        "agent_image_sha256": environment.agent_image_sha256,
+        "boot_digest": environment.boot_digest,
+        "guest_agent_version": environment.guest_agent_version,
+        "acp_agent_name": environment.acp_agent_name,
+        "acp_agent_version": environment.acp_agent_version,
+    })
 }
 
 fn status_for_event(body: &EventBody) -> Option<SessionStatus> {
@@ -965,6 +981,34 @@ impl NodeEvents for ControlEvents {
         }
     }
 
+    async fn session_events_with_environment(
+        &self,
+        node: NodeId,
+        session: SessionId,
+        first_local_seq: u64,
+        events: Vec<NewSessionEvent>,
+        environment: Option<sf_proto::SessionEnvironment>,
+    ) -> Option<u64> {
+        let starts_session = events
+            .iter()
+            .any(|event| matches!(event.body, EventBody::SessionStarted { .. }));
+        let ack = self
+            .session_events(node, session, first_local_seq, events)
+            .await;
+        if starts_session && let Some(environment) = environment {
+            let resolved = session_environment_value(node, environment);
+            if let Err(error) = self.sessions.resolve_manifest(session, resolved).await {
+                warn!(
+                    node_id = %node,
+                    session_id = %session,
+                    error = %error,
+                    "failed to resolve session manifest"
+                );
+            }
+        }
+        ack
+    }
+
     async fn session_live(&self, node: NodeId, session: SessionId, event: NewSessionEvent) {
         let Some(cached) = self.session_on_node(node, session).await else {
             return;
@@ -1116,6 +1160,7 @@ mod tests {
     use std::{sync::Arc, time::Duration};
 
     use futures::StreamExt;
+    use serde_json::Value;
     use sf_compute::{ComputeBackend, fake::FakeBackend};
     use sf_core::{
         authz::Principal,
@@ -1129,7 +1174,10 @@ mod tests {
         Computers, Db, InboxKind, PgEventStore, Sessions, insert_test_node, insert_test_pool,
         test_db,
     };
-    use sf_proto::node::{Command, CommandOutcome, ComputerReport};
+    use sf_proto::{
+        SessionEnvironment,
+        node::{Command, CommandOutcome, ComputerReport},
+    };
     use time::OffsetDateTime;
     use tokio::task::JoinHandle;
 
@@ -1441,6 +1489,90 @@ mod tests {
             ts: OffsetDateTime::UNIX_EPOCH,
             body,
         }
+    }
+
+    #[tokio::test]
+    async fn session_started_environment_resolves_manifest_once_and_records_changes() {
+        let Some(db) = test_db().await else { return };
+        let env = setup(db, Duration::from_millis(200)).await;
+        let (org, project, user) = fixtures(&env.db).await;
+        let session = create_session(&env.db, org, project, user).await;
+        let node = host_session(&env, org, project, user, session.id).await;
+        let started = || {
+            vec![event(EventBody::SessionStarted {
+                agent: "opencode".to_owned(),
+                model: "anthropic/claude".to_owned(),
+            })]
+        };
+        let first = SessionEnvironment {
+            node_id: Some(node),
+            node_agent_version: Some("node-v1".to_owned()),
+            kernel_sha256: Some("kernel-1".to_owned()),
+            rootfs_sha256: Some("rootfs-1".to_owned()),
+            agent_image_sha256: Some("agent-1".to_owned()),
+            boot_digest: Some("sha256:image-1".to_owned()),
+            guest_agent_version: Some("guest-v1".to_owned()),
+            acp_agent_name: Some("fake-agent".to_owned()),
+            acp_agent_version: Some("0.1.0".to_owned()),
+        };
+        let ack = env
+            .events
+            .session_events_with_environment(node, session.id, 1, started(), Some(first))
+            .await;
+        assert_eq!(ack, Some(1));
+        let manifest = env
+            .sessions
+            .manifest(session.id)
+            .await
+            .expect("reads manifest")
+            .expect("manifest exists");
+        let resolved = manifest.resolved.expect("resolved half");
+        assert_eq!(resolved["node_id"], node.to_string());
+        assert_eq!(resolved["kernel_sha256"], "kernel-1");
+        assert_eq!(resolved["acp_agent_name"], "fake-agent");
+        let second = SessionEnvironment {
+            node_id: Some(node),
+            node_agent_version: Some("node-v2".to_owned()),
+            kernel_sha256: Some("kernel-2".to_owned()),
+            rootfs_sha256: Some("rootfs-2".to_owned()),
+            agent_image_sha256: Some("agent-2".to_owned()),
+            boot_digest: Some("sha256:image-2".to_owned()),
+            guest_agent_version: Some("guest-v2".to_owned()),
+            acp_agent_name: Some("fake-agent".to_owned()),
+            acp_agent_version: Some("0.2.0".to_owned()),
+        };
+        let ack = env
+            .events
+            .session_events_with_environment(node, session.id, 2, started(), Some(second))
+            .await;
+        assert_eq!(ack, Some(2));
+        let unchanged = env
+            .sessions
+            .manifest(session.id)
+            .await
+            .expect("reads manifest")
+            .expect("manifest exists");
+        assert_eq!(unchanged.resolved, Some(resolved));
+        let detail: Value = sqlx::query_scalar(
+            "SELECT detail FROM audit_events
+             WHERE action = 'session.environment_changed' AND target = $1",
+        )
+        .bind(session.id.to_string())
+        .fetch_one(env.db.pool())
+        .await
+        .expect("reads environment_changed detail");
+        assert_eq!(
+            detail["keys"],
+            serde_json::json!([
+                "acp_agent_version",
+                "agent_image_sha256",
+                "boot_digest",
+                "guest_agent_version",
+                "kernel_sha256",
+                "node_agent_version",
+                "rootfs_sha256",
+            ])
+        );
     }
 
     #[tokio::test]

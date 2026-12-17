@@ -14,11 +14,17 @@ import { ActivitySection } from './ActivitySection'
 import { ChangesTab } from './ChangesTab'
 import { ComputerStateNotice } from './ComputerStateNotice'
 import { FilesTab } from './FilesTab'
+import { RunDetailsTab } from './RunDetailsTab'
 import { TerminalView } from './TerminalView'
 import { Button } from './ui/button'
 import { Tabs } from './ui/tabs'
 
-export type WorkspaceTab = 'changes' | 'terminal' | 'files' | 'activity'
+export type WorkspaceTab =
+  | 'changes'
+  | 'terminal'
+  | 'files'
+  | 'activity'
+  | 'details'
 
 interface WorkspacePanelProps {
   width: number
@@ -55,6 +61,8 @@ export function WorkspacePanel({
   const [terminalMounted, setTerminalMounted] = useState(false)
   const canSeeActivity =
     sessionTarget !== null && canReadActivity(whoami, sessionTarget)
+  const sessionId =
+    sessionTarget?.kind === 'session' ? sessionTarget.id : null
   const [unavailable, setUnavailable] = useState<{
     computerId: string | null
     message: string
@@ -220,6 +228,9 @@ export function WorkspacePanel({
             },
             { value: 'terminal', label: 'Terminal' },
             { value: 'files', label: 'Files' },
+            ...(sessionId
+              ? [{ value: 'details' as const, label: 'Run details' }]
+              : []),
             ...(canSeeActivity
               ? [{ value: 'activity' as const, label: 'Activity' }]
               : []),
@@ -238,6 +249,11 @@ export function WorkspacePanel({
         {activeTab === 'files' ? (
           <div className="flex h-full min-h-0 flex-col">
             {renderFiles()}
+          </div>
+        ) : null}
+        {activeTab === 'details' && sessionId ? (
+          <div className="h-full min-h-0 overflow-y-auto p-3">
+            <RunDetailsTab sessionId={sessionId} />
           </div>
         ) : null}
         {activeTab === 'activity' && sessionTarget ? (

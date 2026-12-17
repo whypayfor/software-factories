@@ -221,6 +221,9 @@ pub enum GuestResponse {
         first_local_seq: u64,
         /// The events.
         events: Vec<NewSessionEvent>,
+        /// ACP agent name and version reported at initialization.
+        #[serde(default)]
+        acp_agent: Option<crate::AcpAgentInfo>,
     },
 }
 
@@ -259,6 +262,21 @@ mod tests {
         );
         let back: GuestRequest = serde_json::from_value(json).expect("deserializes");
         assert_eq!(back, req);
+    }
+
+    #[test]
+    fn session_events_defaults_missing_acp_agent_from_an_older_guest() {
+        let json = serde_json::json!({
+            "op": "session_events",
+            "session_id": SessionId::new().to_string(),
+            "first_local_seq": 1,
+            "events": [],
+        });
+        let parsed: GuestResponse = serde_json::from_value(json).expect("deserializes");
+        let GuestResponse::SessionEvents { acp_agent, .. } = parsed else {
+            panic!("expected session events");
+        };
+        assert_eq!(acp_agent, None);
     }
 
     #[test]

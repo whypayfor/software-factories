@@ -36,6 +36,7 @@ pub struct Dispatcher {
     inventory_path: Option<PathBuf>,
     egress_policies: Arc<EgressPolicies>,
     final_secret_uses: Mutex<Vec<(ComputerId, Vec<SecretUse>)>>,
+    boot_digests: Mutex<HashMap<ComputerId, String>>,
 }
 
 struct CommandCache {
@@ -200,6 +201,7 @@ impl Dispatcher {
             inventory_path,
             egress_policies: default_egress_policies(),
             final_secret_uses: Mutex::new(Vec::new()),
+            boot_digests: Mutex::new(HashMap::new()),
         }
     }
 
@@ -319,7 +321,7 @@ impl Dispatcher {
             .await
     }
 
-    fn session_computer(&self, session_id: SessionId) -> Option<ComputerId> {
+    pub(crate) fn session_computer(&self, session_id: SessionId) -> Option<ComputerId> {
         self.sessions
             .lock()
             .expect("session map mutex poisoned")
@@ -327,11 +329,27 @@ impl Dispatcher {
             .copied()
     }
 
+    /// Returns the OCI boot digest reported for `computer_id`, when one was requested.
+    pub(crate) fn boot_digest(&self, computer_id: ComputerId) -> Option<String> {
+        self.boot_digests
+            .lock()
+            .expect("boot digests mutex poisoned")
+            .get(&computer_id)
+            .cloned()
+    }
+
     fn remember_session(&self, session_id: SessionId, computer_id: ComputerId) {
         self.sessions
             .lock()
             .expect("session map mutex poisoned")
             .insert(session_id, computer_id);
+    }
+
+    fn forget_session(&self, session_id: SessionId) {
+        self.sessions
+            .lock()
+            .expect("session map mutex poisoned")
+            .remove(&session_id);
     }
 
     /// Handles one command, returning the cached outcome when `command_id` repeats.
@@ -397,6 +415,12 @@ impl Dispatcher {
         match command {
             Command::CreateComputer { computer_id, spec } => {
                 let env = spec.env.clone();
+                let boot_digest = match &spec.boot {
+                    sf_core::compute::BootSource::Oci { digest, .. } if !digest.is_empty() => {
+                        Some(digest.clone())
+                    }
+                    _ => None,
+                };
                 let reserved = self
                     .capacity
                     .reserve(computer_id, spec.resources, env.clone());
@@ -416,6 +440,12 @@ impl Dispatcher {
                 match self.backend.start(computer_id).await {
                     Ok(()) => {
                         self.egress_policies.insert(computer_id, egress);
+                        if let Some(digest) = boot_digest {
+                            self.boot_digests
+                                .lock()
+                                .expect("boot digests mutex poisoned")
+                                .insert(computer_id, digest);
+                        }
                         if reserved {
                             self.guests.set_environment(computer_id, env);
                         }
@@ -475,6 +505,10 @@ impl Dispatcher {
                 if matches!(outcome, CommandOutcome::Ok) {
                     self.capacity.release(computer_id);
                     self.guests.remove_environment(computer_id);
+                    self.boot_digests
+                        .lock()
+                        .expect("boot digests mutex poisoned")
+                        .remove(&computer_id);
                     self.persist_inventory();
                     self.remove_computer_state(computer_id);
                     self.guests.close(computer_id).await;
@@ -522,12 +556,13 @@ impl Dispatcher {
                     instructions,
                     goal_tools,
                 };
+                self.remember_session(session_id, computer_id);
                 match self.guests.send_request(computer_id, request).await {
-                    Ok(()) => {
-                        self.remember_session(session_id, computer_id);
-                        CommandOutcome::Ok
+                    Ok(()) => CommandOutcome::Ok,
+                    Err(error) => {
+                        self.forget_session(session_id);
+                        guest_error_outcome(error)
                     }
-                    Err(error) => guest_error_outcome(error),
                 }
             }
             Command::Prompt {

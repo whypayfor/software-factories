@@ -2569,6 +2569,7 @@ dependencies = [
  "sf-firecracker",
  "sf-guest",
  "sf-proto",
+ "sha2",
  "thiserror",
  "time",
  "tokio",

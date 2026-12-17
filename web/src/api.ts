@@ -6,6 +6,7 @@ import type {
   ApiKeyRecord,
   AuditFilters,
   AuditResponse,
+  AuditVerifyResponse,
   ComputerResponse,
   CreateApiKeyRequest,
   CreateComputerRequest,
@@ -55,6 +56,7 @@ import type {
   SecretRecord,
   ServiceAccount,
   SessionEventsResponse,
+  SessionManifest,
   SessionResponse,
   SetupStatus,
   StartGoalAgentRequest,
@@ -212,6 +214,16 @@ export function getSession(
   return request<SessionResponse>(
     apiKey,
     `/v1/sessions/${encodeURIComponent(sessionId)}`,
+  )
+}
+
+export function getSessionManifest(
+  apiKey: string,
+  sessionId: string,
+): Promise<SessionManifest> {
+  return request<SessionManifest>(
+    apiKey,
+    `/v1/sessions/${encodeURIComponent(sessionId)}/manifest`,
   )
 }
 
@@ -1215,4 +1227,8 @@ export function disconnectGithubInstallation(apiKey: string): Promise<void> {
   return request<void>(apiKey, '/v1/github/installation', {
     method: 'DELETE',
   })
+}
+
+export function verifyAudit(apiKey: string): Promise<AuditVerifyResponse> {
+  return request<AuditVerifyResponse>(apiKey, '/v1/audit/verify')
 }

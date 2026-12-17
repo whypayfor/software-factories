@@ -235,9 +235,16 @@ async fn handle_socket(socket: WebSocket, hub: NodeHub) {
                         session_id,
                         first_local_seq,
                         events: session_events,
+                        environment,
                     } => {
                         if let Some(local_seq) = events
-                            .session_events(node_id, session_id, first_local_seq, session_events)
+                            .session_events_with_environment(
+                                node_id,
+                                session_id,
+                                first_local_seq,
+                                session_events,
+                                environment,
+                            )
                             .await
                         {
                             let ack = ControlMessage::EventsAck {
@@ -1029,6 +1036,7 @@ mod tests {
                 session_id,
                 first_local_seq: 1,
                 events: events.clone(),
+                environment: None,
             },
         )
         .await;

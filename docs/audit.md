@@ -46,7 +46,61 @@ Each page is `{"events": [...], "next_cursor": "..."}`; `next_cursor` is `null` 
 }
 ```
 
-`GET /v1/audit/export?format=jsonl` accepts the same filters and streams one JSON object per line with the same shape. It also requires `audit.view`.
+Each event also carries its chain fields: `org_id`, `session_id`, `computer_id`, `chain_seq`, `prev_hash` and `hash`. Before an event is sealed, `chain_seq`, `prev_hash` and `hash` are `null`. Once sealed they hold the organisation's sequence number, the previous event's hash and this event's hash, with the hashes as lowercase hexadecimal strings.
+
+`GET /v1/audit/export?format=jsonl` accepts the same filters and streams one JSON object per line with the same shape, including `chain_seq`, `prev_hash` and `hash`, so an exported file can be verified offline. It also requires `audit.view`.
+
+## Append-only and hash chain
+
+`audit_events` is append-only at the database level. A trigger refuses `DELETE` and refuses every `UPDATE` except the one that sets `chain_seq`, `prev_hash` and `hash` from `null`. There is no retention deletion. A control-plane sealer takes unsealed events whose inserting transaction has finished (`xmin` before `pg_snapshot_xmin(pg_current_snapshot())`, so an event from a still-open earlier transaction cannot be skipped and later appear behind sealed rows), in id order, and seals them into one hash chain per organisation (and one chain for events with no organisation). It uses an advisory lock so only one sealer writes at a time across processes. Writers take no lock and never write chain columns.
+
+`GET /v1/audit/verify` requires `audit.view` and walks the caller's organisation chain in pages, never loading the whole table. It returns:
+
+```json
+{
+  "events": 120,
+  "sealed": 120,
+  "unsealed": 0,
+  "first_break": null
+}
+```
+
+`events` counts all events in the organisation, `sealed` and `unsealed` split them by whether they have been sealed, and `first_break` is `null` or the event id and stored `chain_seq` of the first event whose hash does not match the chain or whose sequence has a gap. An event whose `chain_seq` is not the next number, whose `prev_hash` is not the previous event's hash, or whose recomputed hash differs is a break.
+
+`GET /v1/audit/head` requires `audit.view` and returns `{"chain_seq": N, "hash": "..."}` for the latest sealed event in the caller's organisation, or `{"chain_seq": null, "hash": null}` when nothing is sealed yet.
+
+### Canonical event encoding, version 1
+
+Each event's hash is:
+
+```text
+hash = SHA-256(prev_hash_bytes || canonical_event_bytes)
+```
+
+`prev_hash_bytes` is the 32 raw bytes of the previous event's `hash` in the same chain. The first event in a chain uses 32 zero bytes (`0000...0000` in hexadecimal) as its `prev_hash`.
+
+`canonical_event_bytes` is the UTF-8 encoding of a compact JSON object with no insignificant whitespace and with object keys sorted recursively by UTF-8 byte order. Strings are JSON-escaped as usual; non-ASCII characters are written as UTF-8. Every stored event column is represented by these fields (chain columns are not part of the input; `prev_hash` is the prefix above):
+
+| Field | Value |
+|---|---|
+| `v` | The integer `1`. |
+| `id` | The event id as a JSON integer. |
+| `ts` | UTC timestamp as `YYYY-MM-DDTHH:MM:SS.ffffffZ`, always six fractional digits, microsecond precision. |
+| `org_id` | Typed org id (`org_...`) or `null`. |
+| `actor` | Object with `kind` (string), `id` (typed id for users, service accounts or agent sessions, otherwise `null`) and `display` (string). |
+| `on_behalf_of` | `null`, or an object with `kind` (`user` or `service_account`) and typed `id`. |
+| `credential` | `null`, or an object with `kind` (`api_key`, `login_token` or `cli`) and typed `id` (`null` for login tokens and CLI). |
+| `action` | Action string such as `session.created`. |
+| `target` | Target string. |
+| `detail` | The stored JSON detail value, with object keys sorted recursively by the same rule. |
+| `ip` | Client IP string or `null`. |
+| `user_agent` | Client user agent string or `null`. |
+| `session_id` | Typed session id (`ses_...`) or `null`. |
+| `computer_id` | Typed computer id (`cmp_...`) or `null`. |
+
+To verify an export file offline, read each JSON line. Unsealed lines (`chain_seq` is `null`) are not part of the chain yet. For sealed lines, drop `chain_seq`, `prev_hash` and `hash`, add `"v": 1`, convert `ts` to the UTC six-microsecond form above, canonicalise the object, and check in `chain_seq` order starting at 1 that `chain_seq` has no gaps, `prev_hash` equals the previous event's `hash` (or 32 zero bytes for the first), and `hash` equals SHA-256 of the raw previous hash bytes followed by the canonical bytes.
+
+Someone who controls the database can disable the trigger and rewrite the whole chain, recomputing every hash. Comparing against a `chain_seq` and `hash` head recorded somewhere outside the system is what detects that. `GET /v1/audit/head` exists so an Owner can record that head elsewhere.
 
 ## Activity
 
@@ -72,9 +126,10 @@ sf audit list [--actor ACTOR] [--actor-kind KIND]
               [--since RFC3339] [--until RFC3339] [--limit N] [--cursor CURSOR]
               [--json]
 sf audit export [same filters]
+sf audit verify
 ```
 
-`sf audit list` prints a table, or the raw JSON response with `--json`. `--entity KIND:ID` uses `GET /v1/activity` instead of the full audit log. `sf audit export` writes JSON Lines to standard output.
+`sf audit list` prints a table, or the raw JSON response with `--json`. `--entity KIND:ID` uses `GET /v1/activity` instead of the full audit log. `sf audit export` writes JSON Lines to standard output. `sf audit verify` prints the same counts and `first_break` as `GET /v1/audit/verify` and exits non-zero when the chain has a break.
 
 ## Actions
 
@@ -97,9 +152,10 @@ sf audit export [same filters]
 | `secret.delivered` | computer id | `computer_id`, `secrets` (delivered rule names), `node_id`, and `dropped` (secret names dropped because a GitHub App token replaces them on a goal computer, when any). Never values. |
 | `secret.used` | secret id | `computer_id`, `session_id` (string or null), `name`, `host`, `count`. Never values. |
 | `credit.granted` | org id | `delta_micros`, `before_micros`, `after_micros`. |
-| `session.created` | session id | `model`, `computer_id`, `spend_cap_micros`, `existing_computer`, and `requested_by` when it runs as a minion. Never the instructions text. |
+| `session.created` | session id | `model`, `computer_id`, `spend_cap_micros`, `existing_computer`, `manifest_requested_sha256`, and `requested_by` when it runs as a minion. Never the instructions text. |
 | `session.cancelled` | session id | none. |
 | `session.ended` | session id | `status`, `reason` (string or null). |
+| `session.environment_changed` | session id | `keys`: sorted names of the resolved manifest fields that differed on a later start. |
 | `approval.decided` | approval id | `allowed`, `decision` (`allowed` or `denied`). |
 | `agent.run_started` | computer id | `run_id`, `seq`. |
 | `agent.run_ended` | computer id | `run_id`, `seq`, `stop_reason`, `cost_micros`, `input_tokens`, `cached_input_tokens`, `output_tokens`. Totals cover the run's model calls. |

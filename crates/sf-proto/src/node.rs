@@ -105,6 +105,9 @@ pub enum NodeMessage {
         first_local_seq: u64,
         /// The events.
         events: Vec<NewSessionEvent>,
+        /// Environment details when this batch starts a session's agent.
+        #[serde(default)]
+        environment: Option<crate::SessionEnvironment>,
     },
     /// A live-only session event relayed from the guest, unsequenced. See
     /// `GuestResponse::SessionLive`.
@@ -527,6 +530,21 @@ mod tests {
         let json = serde_json::to_string(&msg).expect("serializes");
         let back: ControlMessage = serde_json::from_str(&json).expect("deserializes");
         assert_eq!(back, msg);
+    }
+
+    #[test]
+    fn session_events_defaults_missing_environment_from_an_older_node() {
+        let json = serde_json::json!({
+            "type": "session_events",
+            "session_id": SessionId::new().to_string(),
+            "first_local_seq": 1,
+            "events": [],
+        });
+        let parsed: NodeMessage = serde_json::from_value(json).expect("deserializes");
+        let NodeMessage::SessionEvents { environment, .. } = parsed else {
+            panic!("expected session events");
+        };
+        assert_eq!(environment, None);
     }
 
     #[test]

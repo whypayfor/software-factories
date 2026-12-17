@@ -314,7 +314,7 @@ impl SessionHost {
                 return Err(message);
             }
         };
-        let (connection, acp_session_id, cwd, instructions) = prepared;
+        let (connection, acp_session_id, cwd, instructions, acp_agent) = prepared;
         let client = connection.client();
         let (tx, commands) = mpsc::channel::<Command>(COMMAND_CAPACITY);
         let (internal_tx, internal) = mpsc::channel::<Internal>(INTERNAL_CAPACITY);
@@ -332,6 +332,7 @@ impl SessionHost {
             agent: request.agent,
             model: request.model,
             instructions,
+            acp_agent,
             inner: Arc::clone(&self.inner),
             connection,
             client,
@@ -354,7 +355,16 @@ impl SessionHost {
     async fn launch_and_setup(
         &self,
         request: &SessionStart,
-    ) -> Result<(AcpConnection, String, String, Option<SessionInstructions>), String> {
+    ) -> Result<
+        (
+            AcpConnection,
+            String,
+            String,
+            Option<SessionInstructions>,
+            Option<sf_proto::AcpAgentInfo>,
+        ),
+        String,
+    > {
         let gateway_url = match &self.gateway_override {
             Some(address) => rewrite_gateway_url(&request.gateway_url, address)?,
             None => request.gateway_url.clone(),
@@ -429,6 +439,18 @@ impl SessionHost {
         if initialized.get("protocolVersion").and_then(Value::as_u64) != Some(1) {
             return Err("agent does not support acp protocol version 1".to_string());
         }
+        let acp_agent = initialized
+            .get("agentInfo")
+            .map(|info| sf_proto::AcpAgentInfo {
+                name: info
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string),
+                version: info
+                    .get("version")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string),
+            });
         let created = client
             .request("session/new", json!({"cwd": cwd, "mcpServers": []}))
             .await
@@ -460,7 +482,7 @@ impl SessionHost {
                 .await
                 .map_err(|error| error.to_string())?;
         }
-        Ok((connection, acp_session_id, cwd, instructions))
+        Ok((connection, acp_session_id, cwd, instructions, acp_agent))
     }
 
     /// Sends a prompt to a session's agent.
@@ -590,6 +612,7 @@ struct SessionActor {
     agent: String,
     model: String,
     instructions: Option<SessionInstructions>,
+    acp_agent: Option<sf_proto::AcpAgentInfo>,
     inner: Arc<Mutex<HostInner>>,
     connection: AcpConnection,
     client: Arc<AcpClient>,
@@ -1135,6 +1158,7 @@ impl SessionActor {
             session_id: self.session_id,
             first_local_seq: local_seq,
             events: vec![event],
+            acp_agent: self.acp_agent.clone(),
         };
         self.send_attached(message).await;
     }
@@ -1175,6 +1199,7 @@ impl SessionActor {
             session_id: self.session_id,
             first_local_seq,
             events,
+            acp_agent: self.acp_agent.clone(),
         };
         self.send_attached(message).await;
     }

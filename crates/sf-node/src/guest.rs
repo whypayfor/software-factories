@@ -55,6 +55,8 @@ pub enum GuestUpdate {
         first_local_seq: u64,
         /// The events.
         events: Vec<NewSessionEvent>,
+        /// ACP agent name and version reported at initialization.
+        acp_agent: Option<sf_proto::AcpAgentInfo>,
     },
     /// A live-only event from a session's agent, unsequenced; it may be dropped
     /// rather than block the link.
@@ -178,6 +180,7 @@ pub struct GuestConnections {
     updates: mpsc::Sender<GuestUpdate>,
     slots: Mutex<HashMap<ComputerId, Arc<ComputerSlot>>>,
     environments: Mutex<HashMap<ComputerId, BTreeMap<String, String>>>,
+    guest_versions: Mutex<HashMap<ComputerId, String>>,
     ca_pem: Mutex<Option<String>>,
 }
 
@@ -342,8 +345,18 @@ impl GuestConnections {
             updates,
             slots: Mutex::new(HashMap::new()),
             environments: Mutex::new(HashMap::new()),
+            guest_versions: Mutex::new(HashMap::new()),
             ca_pem: Mutex::new(None),
         }
+    }
+
+    /// Returns the guest agent version last reported for `computer_id`.
+    pub(crate) fn guest_agent_version(&self, computer_id: ComputerId) -> Option<String> {
+        self.guest_versions
+            .lock()
+            .expect("guest versions mutex poisoned")
+            .get(&computer_id)
+            .cloned()
     }
 
     pub(crate) fn set_ca(&self, pem: String) {
@@ -563,6 +576,10 @@ impl GuestConnections {
                         "guest agent version differs from node"
                     );
                 }
+                self.guest_versions
+                    .lock()
+                    .expect("guest versions mutex poisoned")
+                    .insert(computer_id, agent_version);
                 goal_files
             }
             Some(Incoming::Message(other)) => {
@@ -766,11 +783,13 @@ async fn reader_task(inner: Arc<LinkInner>, mut stream: NodeStream) {
                     session_id,
                     first_local_seq,
                     events,
+                    acp_agent,
                 } => {
                     let update = GuestUpdate::SessionEvents {
                         session_id,
                         first_local_seq,
                         events,
+                        acp_agent,
                     };
                     let result = tokio::select! {
                         _ = inner.cancel.cancelled() => break,
@@ -992,6 +1011,7 @@ mod tests {
                                         session_id,
                                         first_local_seq: 5,
                                         events: vec![event.clone()],
+                                        acp_agent: None,
                                     })
                                     .await
                                     .expect("send events");
@@ -1042,6 +1062,7 @@ mod tests {
                     session_id,
                     first_local_seq: 5,
                     events: vec![sample_event()],
+                    acp_agent: None,
                 }
             );
             let message = guest_update_to_message(update).expect("node message");
@@ -1051,6 +1072,7 @@ mod tests {
                     session_id,
                     first_local_seq: 5,
                     events: vec![sample_event()],
+                    environment: None,
                 }
             );
 
