@@ -108,6 +108,34 @@ test.describe('goals web UI', () => {
     await page.setViewportSize(originalViewport)
   }
 
+  async function saveThreadShots(
+    page: Page,
+    name: string,
+    widths: number[] = [1280, 380],
+  ): Promise<void> {
+    await mkdir('/tmp/sf-shots/thread', { recursive: true })
+    const originalViewport = page.viewportSize() ?? {
+      width: 1280,
+      height: 900,
+    }
+    for (const scheme of ['dark', 'light'] as const) {
+      await page.emulateMedia({ colorScheme: scheme })
+      for (const width of widths) {
+        await page.setViewportSize({
+          width,
+          height: width === 380 ? 800 : 900,
+        })
+        await page.waitForTimeout(180)
+        await page.screenshot({
+          path: `/tmp/sf-shots/thread/${name}-${scheme}-${width}.png`,
+          fullPage: true,
+        })
+      }
+    }
+    await page.emulateMedia({ colorScheme: null })
+    await page.setViewportSize(originalViewport)
+  }
+
   async function expectNoHorizontalScroll(page: Page): Promise<void> {
     const overflow = await page.evaluate(() => ({
       document: document.documentElement.scrollWidth,
@@ -258,7 +286,7 @@ test.describe('goals web UI', () => {
       ).toBeDisabled()
       await expect(page.getByRole('tab', { name: /Files/ })).toBeDisabled()
       await expect(
-        page.getByRole('heading', { name: 'No agent selected' }),
+        page.getByRole('heading', { name: 'What should this goal reach?' }),
       ).toBeVisible()
 
       const addInput = page.getByLabel('Add a task')
@@ -356,10 +384,12 @@ test.describe('goals web UI', () => {
       await page.setViewportSize({ width: 380, height: 800 })
       await expectNoHorizontalScroll(page)
       const chatSheet = page.getByRole('region', { name: 'Agent chat' })
-      await expect(chatSheet.getByRole('button', { name: 'Close' })).toBeVisible()
-      await chatSheet.getByRole('button', { name: 'Close' }).click()
       await expect(
-        page.getByRole('heading', { name: 'No agent selected' }),
+        chatSheet.getByRole('button', { name: 'Back to thread' }),
+      ).toBeVisible()
+      await chatSheet.getByRole('button', { name: 'Back to thread' }).click()
+      await expect(
+        page.getByRole('heading', { name: 'What should this goal reach?' }),
       ).toBeVisible()
       await expectNoHorizontalScroll(page)
       await page.setViewportSize({ width: 1280, height: 900 })
@@ -551,6 +581,257 @@ test.describe('goals web UI', () => {
       await expect(sharedRow).toContainText('$0.00')
       await saveGoalShots(page, 'goals-list')
     } finally {
+      const membersResponse = await request.get(`${cfg.baseURL}/v1/members`, {
+        headers: authHeaders(),
+      })
+      if (membersResponse.ok()) {
+        const body = (await membersResponse.json()) as {
+          members: Array<{ user: string; email: string }>
+        }
+        const member = body.members.find((entry) => entry.email === email)
+        if (member) {
+          await request.delete(
+            `${cfg.baseURL}/v1/members/${member.user || memberUserId}`,
+            { headers: authHeaders() },
+          )
+        }
+      }
+    }
+  })
+
+  test('goal thread: orchestrator, board tools, second person, agent chat, settings and stop', async ({
+    page,
+    request,
+  }) => {
+    const cfg = stack()
+    await waitForSetupNode(request)
+    await ensureProvider(request)
+    await signInWithApiKey(page)
+    const minion = await defaultMinion(request)
+    const email = `e2e-thread-member-${Date.now()}@example.com`
+    const password = 'e2e-thread-member-password'
+    const invited = await request.post(`${cfg.baseURL}/v1/invites`, {
+      headers: authHeaders(),
+      data: { email, role: 'member' },
+    })
+    expect(invited.status(), await invited.text()).toBe(201)
+    const invite = (await invited.json()) as { token: string }
+    const accepted = await request.post(`${cfg.baseURL}/v1/invites/accept`, {
+      data: {
+        token: invite.token,
+        display_name: 'Thread Member',
+        password,
+      },
+    })
+    expect(accepted.status(), await accepted.text()).toBe(200)
+    const acceptedBody = (await accepted.json()) as {
+      user: { id: string }
+    }
+    const memberUserId = acceptedBody.user.id
+    const loggedIn = await request.post(`${cfg.baseURL}/v1/auth/login`, {
+      data: { email, password },
+    })
+    expect(loggedIn.status(), await loggedIn.text()).toBe(200)
+    const memberToken = ((await loggedIn.json()) as { token: string }).token
+
+    let goalId = ''
+    try {
+      const sidebar = page.getByRole('complementary', { name: 'Sidebar' })
+      await page.goto(`${cfg.baseURL}/p/default/goals`)
+      await sidebar.getByRole('link', { name: 'New goal' }).click()
+      await page.getByLabel('Goal name').fill('Thread billing goal')
+      await page.getByRole('button', { name: 'Continue' }).click()
+      await page.getByRole('radio', { name: /Shared/ }).click()
+      await page.getByRole('button', { name: 'Continue' }).click()
+      await expect(page.getByLabel('Minion')).toHaveValue(minion.id)
+      await page.getByRole('button', { name: 'Create goal' }).click()
+      await expect(page).toHaveURL(/\/p\/default\/goals\/goal_/)
+      goalId = page.url().split('/').pop()?.split('?')[0] ?? ''
+      expect(goalId).toBeTruthy()
+      const strip = page.locator('header[aria-label="Goal status"]')
+      await expect(strip).toContainText('Orchestrator not started')
+      await expect(
+        page.getByRole('heading', { name: 'What should this goal reach?' }),
+      ).toBeVisible()
+      await saveThreadShots(page, 'thread-empty')
+
+      await page.getByRole('tab', { name: 'Settings' }).click()
+      const modelPicker = page.getByRole('button', { name: 'Orchestrator model' })
+      await expect(modelPicker).toContainText('default')
+      await modelPicker.click()
+      await page.getByRole('option', { name: cfg.model, exact: true }).click()
+      await page.getByRole('button', { name: 'Save model' }).click()
+      await expect(
+        page.getByRole('status').filter({ hasText: 'Saved.' }).first(),
+      ).toBeVisible()
+      await expect
+        .poll(async () => {
+          const response = await request.get(
+            `${cfg.baseURL}/v1/goals/${goalId}`,
+            { headers: authHeaders() },
+          )
+          const body = (await response.json()) as {
+            orchestrator_model: string | null
+          }
+          return body.orchestrator_model
+        })
+        .toBe(cfg.model)
+      await saveThreadShots(page, 'settings', [1280])
+      await page.getByRole('tab', { name: 'Tasks' }).click()
+
+      const composer = page.getByLabel('Message the orchestrator')
+      await composer.fill('plan-goal: ship billing on v2')
+      await composer.press('Enter')
+      await expect(
+        page.getByRole('region', { name: 'Goal chat' }).getByText(/Hello from the fake provider|I created T-1/).first(),
+      ).toBeVisible({ timeout: 60_000 })
+      await expect(
+        page.getByRole('region', { name: 'Goal chat' }).getByText(
+          /I created T-1 "Add retry to uploader" and started an agent on it\./,
+        ),
+      ).toBeVisible({ timeout: 60_000 })
+      await expect(
+        page.getByRole('region', { name: 'Goal chat' }).getByText(
+          /Created T-1 "Add retry to uploader"/,
+        ),
+      ).toBeVisible()
+      await expect(
+        page.getByRole('region', { name: 'Goal chat' }).getByText(
+          /Started agent/,
+        ),
+      ).toBeVisible()
+      await expect(page.locator('li[data-task-number="1"]')).toContainText(
+        'Add retry to uploader',
+      )
+      await saveThreadShots(page, 'thread-board-tools')
+
+      const added = await request.post(
+        `${cfg.baseURL}/v1/goals/${goalId}/members`,
+        {
+          headers: authHeaders(),
+          data: { user: memberUserId },
+        },
+      )
+      expect(added.status(), await added.text()).toBe(201)
+      const memberMessage = await request.post(
+        `${cfg.baseURL}/v1/goals/${goalId}/messages`,
+        {
+          headers: { Authorization: `Bearer ${memberToken}` },
+          data: { text: 'please also cover the EU invoices' },
+        },
+      )
+      expect(memberMessage.status(), await memberMessage.text()).toBe(201)
+      const goalChat = page.getByRole('region', { name: 'Goal chat' })
+      await expect
+        .poll(async () => {
+          const response = await request.get(
+            `${cfg.baseURL}/v1/goals/${goalId}/thread`,
+            { headers: authHeaders() },
+          )
+          const body = (await response.json()) as {
+            pending_messages: unknown[]
+          }
+          return body.pending_messages.length
+        })
+        .toBe(0)
+      await expect(goalChat.getByText('Thread Member', { exact: true })).toBeVisible({
+        timeout: 60_000,
+      })
+      await expect(
+        goalChat.getByText('please also cover the EU invoices'),
+      ).toBeVisible({ timeout: 60_000 })
+      await expect(goalChat.getByText('waiting', { exact: true })).toHaveCount(0)
+      await saveThreadShots(page, 'thread-messages')
+
+      await page.getByRole('tab', { name: 'Tasks' }).click()
+      await expect(page.locator('li[data-task-number="1"]')).toContainText(
+        'Add retry to uploader',
+      )
+      await page.getByRole('tab', { name: 'Agents' }).click()
+      const agentButton = page
+        .getByRole('main')
+        .getByRole('button', { name: /Add retry to uploader/ })
+        .first()
+      await expect(agentButton).toBeVisible({ timeout: 30_000 })
+      await agentButton.click()
+      await expect(page).toHaveURL(/agent=ses_/)
+      const agentChat = page.getByRole('region', { name: 'Agent chat' })
+      await expect(agentChat).toBeVisible()
+      await saveThreadShots(page, 'agent-open')
+      await agentChat.getByRole('button', { name: 'Back to thread' }).click()
+      await expect(page).not.toHaveURL(/agent=/)
+      await expect(
+        page.getByRole('region', { name: 'Goal chat' }).getByText(
+          'Thread Member',
+        ),
+      ).toBeVisible()
+
+      await composer.fill('reply: working on the invoices')
+      await composer.press('Enter')
+      await expect(
+        page.getByRole('region', { name: 'Goal chat' }).getByText(
+          'working on the invoices',
+          { exact: true },
+        ),
+      ).toBeVisible({ timeout: 60_000 })
+      await expect
+        .poll(async () => {
+          const response = await request.get(
+            `${cfg.baseURL}/v1/goals/${goalId}/thread`,
+            { headers: authHeaders() },
+          )
+          const body = (await response.json()) as {
+            pending_messages: unknown[]
+          }
+          return body.pending_messages.length
+        })
+        .toBe(0)
+
+      await composer.fill('slow-response keep thinking')
+      await composer.press('Enter')
+      await expect(strip).toContainText('Orchestrator working', {
+        timeout: 60_000,
+      })
+      await strip.getByRole('button', { name: 'Stop' }).click()
+      await expect(strip).toContainText('Orchestrator idle', {
+        timeout: 60_000,
+      })
+      const orchestratorStatus = await request.get(
+        `${cfg.baseURL}/v1/goals/${goalId}/thread`,
+        { headers: authHeaders() },
+      )
+      expect(orchestratorStatus.status(), await orchestratorStatus.text()).toBe(
+        200,
+      )
+      const threadBody = (await orchestratorStatus.json()) as {
+        sessions: Array<{ id: string; status: string }>
+      }
+      expect(threadBody.sessions.length).toBe(1)
+      expect(threadBody.sessions[0]?.status).toBe('idle')
+
+      await page.setViewportSize({ width: 380, height: 800 })
+      await expectNoHorizontalScroll(page)
+      await strip.getByRole('button', { name: 'Goal panel' }).click()
+      await expect(
+        page.getByRole('dialog', { name: 'Goal panel' }),
+      ).toBeVisible()
+      await saveThreadShots(page, 'phone', [380])
+      await page
+        .getByRole('dialog', { name: 'Goal panel' })
+        .getByRole('button', { name: 'Close' })
+        .click()
+      await expect(
+        page.getByRole('heading', { name: 'What should this goal reach?' }),
+      ).toHaveCount(0)
+      await expect(
+        page.getByLabel('Message the orchestrator'),
+      ).toBeVisible()
+      await expectNoHorizontalScroll(page)
+      await page.setViewportSize({ width: 1280, height: 900 })
+    } finally {
+      if (goalId) {
+        await cleanupGoalAgents(request, goalId)
+      }
       const membersResponse = await request.get(`${cfg.baseURL}/v1/members`, {
         headers: authHeaders(),
       })

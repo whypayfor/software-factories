@@ -9,7 +9,9 @@ use std::{
 use async_trait::async_trait;
 use sf_core::{
     ids::{ComputerId, NodeId, RunId, SessionId},
-    session::{EventBody, NewSessionEvent, SessionEvent, SessionStatus},
+    session::{
+        Channel, EventBody, NewSessionEvent, Role, SessionEvent, SessionStatus, UserMessagePart,
+    },
     store::{BusMessage, EventBus, EventStore, StoreError},
 };
 use sf_db::{AuditAction, AuditActor, AuditContext, ComputerRow, Computers, GoalStore, Sessions};
@@ -677,11 +679,63 @@ impl NodeEvents for ControlEvents {
         }
         let count = events.len() as u64;
         let ack = first_local_seq.saturating_add(count).saturating_sub(1);
-        match self
+        let run_ids: Vec<RunId> = events
+            .iter()
+            .filter_map(|event| match &event.body {
+                EventBody::MessageCompleted {
+                    role: Role::User,
+                    channel: Channel::Text,
+                    ..
+                } => event.run_id,
+                _ => None,
+            })
+            .collect();
+        let mut events = events;
+        if !run_ids.is_empty() {
+            match self.goals.prompt_parts_for(session, &run_ids).await {
+                Ok(mut parts_by_run) => {
+                    for event in &mut events {
+                        if let EventBody::MessageCompleted {
+                            role: Role::User,
+                            channel: Channel::Text,
+                            text,
+                        } = &event.body
+                            && let Some(run_id) = event.run_id
+                            && let Some(parts) = parts_by_run.remove(&run_id)
+                        {
+                            let text = text.clone();
+                            let parts = parts
+                                .into_iter()
+                                .map(|part| UserMessagePart {
+                                    author: part.author,
+                                    text: part.text,
+                                })
+                                .collect();
+                            event.body = EventBody::UserMessage { text, parts };
+                        }
+                    }
+                }
+                Err(error) => warn!(
+                    session_id = %session,
+                    error = %error,
+                    "failed to load goal prompt authors"
+                ),
+            }
+        }
+        let append_result = self
             .event_store
             .append_from_guest(session, first_local_seq, events)
-            .await
+            .await;
+        if !run_ids.is_empty()
+            && let Err(error) = self.goals.delete_prompt_parts(session, &run_ids).await
         {
+            warn!(
+                session_id = %session,
+                error = %error,
+                "failed to clear goal prompt authors"
+            );
+        }
+        match append_result {
             Ok(stored) => {
                 if let Some(last) = stored.last() {
                     self.remember_last_seq(session, last.seq);

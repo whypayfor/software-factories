@@ -25,6 +25,7 @@ export interface ChatMessageEntry {
   channel: Channel
   text: string
   streaming: boolean
+  author?: string | null
 }
 
 export interface ChatThinkingEntry {
@@ -252,6 +253,7 @@ export function buildChatEntries(
             channel: item.channel,
             text: item.text,
             streaming: item.streaming,
+            ...(item.author ? { author: item.author } : {}),
           })
         }
         break

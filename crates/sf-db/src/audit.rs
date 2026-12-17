@@ -181,6 +181,10 @@ pub enum AuditAction {
     GithubInstallationUnlinked,
     /// A GitHub App installation link attempt was refused.
     GithubLinkRefused,
+    /// A message was posted to a goal thread.
+    GoalMessagePosted,
+    /// A goal's orchestrator session was started.
+    GoalOrchestratorStarted,
 }
 
 impl AuditAction {
@@ -269,6 +273,8 @@ impl AuditAction {
         Self::GithubInstallationLinked,
         Self::GithubInstallationUnlinked,
         Self::GithubLinkRefused,
+        Self::GoalMessagePosted,
+        Self::GoalOrchestratorStarted,
     ];
 
     /// The stored `area.verb` string.
@@ -358,6 +364,8 @@ impl AuditAction {
             Self::GithubInstallationLinked => "github.installation_linked",
             Self::GithubInstallationUnlinked => "github.installation_unlinked",
             Self::GithubLinkRefused => "github.link_refused",
+            Self::GoalMessagePosted => "goal.message_posted",
+            Self::GoalOrchestratorStarted => "goal.orchestrator_started",
         }
     }
 }

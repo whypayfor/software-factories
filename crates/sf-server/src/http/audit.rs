@@ -3175,6 +3175,7 @@ mod tests {
                             "visibility",
                             "minion_id",
                             "image",
+                            "orchestrator_model",
                             "default_placement",
                             "max_agents",
                             "max_cost_micros",
@@ -3615,6 +3616,76 @@ mod tests {
                         org.to_string(),
                         vec!["reason", "org_id", "installation_id"],
                         None,
+                        Some(org),
+                    ),
+                )
+            }
+            AuditAction::GoalMessagePosted => {
+                let (status, goal) = send_json(
+                    &env.env.state,
+                    "POST",
+                    "/v1/projects/web/goals",
+                    Some(&env.env.owner_key),
+                    Some(&json!({
+                        "name": "Audit goal message",
+                        "visibility": "private",
+                        "orchestrator_model": "test/model",
+                    })),
+                )
+                .await;
+                assert_eq!(status, StatusCode::CREATED, "response was {goal}");
+                let goal_id = goal["id"].as_str().expect("goal id").to_owned();
+                let (status, posted) = send_json(
+                    &env.env.state,
+                    "POST",
+                    &format!("/v1/goals/{goal_id}/messages"),
+                    Some(&env.env.owner_key),
+                    Some(&json!({"text": "audit message"})),
+                )
+                .await;
+                assert_eq!(status, StatusCode::CREATED, "response was {posted}");
+                (
+                    db,
+                    expected(
+                        AuditActor::User(owner),
+                        goal_id,
+                        vec!["author", "length"],
+                        Some("api_key"),
+                        Some(org),
+                    ),
+                )
+            }
+            AuditAction::GoalOrchestratorStarted => {
+                let (status, goal) = send_json(
+                    &env.env.state,
+                    "POST",
+                    "/v1/projects/web/goals",
+                    Some(&env.env.owner_key),
+                    Some(&json!({
+                        "name": "Audit goal orchestrator",
+                        "visibility": "private",
+                        "orchestrator_model": "test/model",
+                    })),
+                )
+                .await;
+                assert_eq!(status, StatusCode::CREATED, "response was {goal}");
+                let goal_id = goal["id"].as_str().expect("goal id").to_owned();
+                let (status, posted) = send_json(
+                    &env.env.state,
+                    "POST",
+                    &format!("/v1/goals/{goal_id}/messages"),
+                    Some(&env.env.owner_key),
+                    Some(&json!({"text": "start orchestrator"})),
+                )
+                .await;
+                assert_eq!(status, StatusCode::CREATED, "response was {posted}");
+                (
+                    db,
+                    expected(
+                        AuditActor::User(owner),
+                        goal_id,
+                        vec!["session_id", "model"],
+                        Some("api_key"),
                         Some(org),
                     ),
                 )

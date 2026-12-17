@@ -22,9 +22,10 @@ use crate::{
     client::{
         AuditFilters, Client, ClientError, ComputerResponse, CreateComputerRequest,
         CreateGoalRequest, CreateGoalTaskRequest, CreateMinionRequest, CreateSecretRequest,
-        CreateSessionRequest, GoalAgentResponse, GoalFileEntryResponse, GoalResponse,
-        GoalTaskResponse, MinionResponse, RenameGoalFileRequest, SecretInjection, SessionResponse,
-        StartGoalAgentRequest, StreamItem, UpdateGoalTaskRequest, UpdateMinionRequest,
+        CreateSessionRequest, GoalAgentResponse, GoalFileEntryResponse, GoalMessageResponse,
+        GoalResponse, GoalTaskResponse, MinionResponse, RenameGoalFileRequest, SecretInjection,
+        SessionResponse, StartGoalAgentRequest, StreamItem, UpdateGoalTaskRequest,
+        UpdateMinionRequest,
     },
     config::{Config, ConfigError, write_config},
     exec::{self, ExecError, TunnelEnd},
@@ -1156,6 +1157,117 @@ pub async fn goals_show(
     Ok(())
 }
 
+/// Posts a message to a goal thread.
+pub async fn goals_say(
+    client: &Client,
+    goal: GoalId,
+    text: &str,
+    json: bool,
+    out: &mut impl Write,
+) -> Result<(), CommandError> {
+    let message = client.post_goal_message(goal, text).await?;
+    if json {
+        return write_json(out, &message);
+    }
+    print_goal_message(&message, out)?;
+    Ok(())
+}
+
+/// Prints a goal thread, optionally following its orchestrator sessions.
+pub async fn goals_thread(
+    client: &Client,
+    goal: GoalId,
+    follow: bool,
+    json: bool,
+    out: &mut impl Write,
+) -> Result<(), CommandError> {
+    let thread = client.get_goal_thread(goal).await?;
+    if json {
+        write_json(out, &thread)?;
+    } else {
+        for session in &thread.sessions {
+            writeln!(
+                out,
+                "session: {} {} started={} ended={}",
+                session.id,
+                session_status(session.status),
+                session.started_at,
+                session
+                    .ended_at
+                    .map_or_else(|| "-".to_owned(), |at| at.to_string())
+            )?;
+        }
+        for message in &thread.pending_messages {
+            writeln!(out, "pending: {}: {}", message.author_name, message.text)?;
+        }
+    }
+    if !follow {
+        if !json {
+            for (index, session) in thread.sessions.iter().enumerate() {
+                if index > 0 {
+                    writeln!(out, "--- new orchestrator session ---")?;
+                }
+                sessions_logs(client, session.id, false, false, false, out).await?;
+            }
+        }
+        return Ok(());
+    }
+    let mut seen_sessions: Vec<SessionId> = Vec::new();
+    let mut seen_pending: Vec<i64> = thread.pending_messages.iter().map(|m| m.id).collect();
+    if !json {
+        for session in &thread.sessions {
+            seen_sessions.push(session.id);
+            if seen_sessions.len() > 1 {
+                writeln!(out, "--- new orchestrator session ---")?;
+            }
+            sessions_logs(client, session.id, true, false, false, out).await?;
+        }
+    }
+    loop {
+        let thread = client.get_goal_thread(goal).await?;
+        if !json {
+            for message in &thread.pending_messages {
+                if !seen_pending.contains(&message.id) {
+                    seen_pending.push(message.id);
+                    writeln!(out, "pending: {}: {}", message.author_name, message.text)?;
+                    out.flush()?;
+                }
+            }
+        }
+        if let Some(session) = thread
+            .sessions
+            .iter()
+            .find(|session| !seen_sessions.contains(&session.id))
+        {
+            seen_sessions.push(session.id);
+            if !json && seen_sessions.len() > 1 {
+                writeln!(out, "--- new orchestrator session ---")?;
+            }
+            sessions_logs(client, session.id, true, false, false, out).await?;
+            continue;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+fn print_goal_message(
+    message: &GoalMessageResponse,
+    out: &mut impl Write,
+) -> Result<(), CommandError> {
+    writeln!(out, "id: {}", message.id)?;
+    writeln!(
+        out,
+        "author: {} ({})",
+        message.author_name,
+        message
+            .author
+            .map_or_else(|| "-".to_owned(), |id| id.to_string())
+    )?;
+    writeln!(out, "state: {}", message.state)?;
+    writeln!(out, "text: {}", message.text)?;
+    Ok(())
+}
+
 /// Adds a task to a goal.
 pub async fn goals_tasks_add(
     client: &Client,
@@ -1388,6 +1500,11 @@ fn print_goal(goal: &GoalResponse, out: &mut impl Write) -> Result<(), CommandEr
     writeln!(out, "project: {}", goal.project_id)?;
     writeln!(out, "minion: {}", goal.minion_id.as_deref().unwrap_or("-"))?;
     writeln!(out, "image: {}", goal.image.as_deref().unwrap_or("-"))?;
+    writeln!(
+        out,
+        "orchestrator_model: {}",
+        goal.orchestrator_model.as_deref().unwrap_or("default")
+    )?;
     writeln!(out, "default_placement: {}", goal.default_placement)?;
     writeln!(out, "max_agents: {}", goal.max_agents)?;
     writeln!(
@@ -1597,7 +1714,7 @@ mod tests {
     use serde_json::{Value, json};
     use sf_core::{
         compute::{EgressDefault, EgressPolicy, StopMode},
-        ids::{ApprovalId, ComputerId, OrgId, ProjectId, RunId, SessionId, UserId},
+        ids::{ApprovalId, ComputerId, GoalId, OrgId, ProjectId, RunId, SessionId, UserId},
         session::{
             Channel, EventBody, PlanEntry, Role, SessionEvent, StopReason, TokenUsage, ToolKind,
             ToolStatus,
@@ -3254,5 +3371,54 @@ mod tests {
         let body: Value = serde_json::from_str(&requests[0].body).expect("json body");
         assert_eq!(body["value"], marker);
         assert_eq!(body["name"], "API_KEY");
+    }
+    #[tokio::test]
+    async fn goals_say_posts_message_and_thread_prints_pending_messages() {
+        let goal = GoalId::new();
+        let message = json!({
+            "id": 7,
+            "author": UserId::new().to_string(),
+            "author_name": "Owner",
+            "text": "hello",
+            "state": "pending",
+            "created_at": "2026-01-01T00:00:00Z",
+        });
+        let thread = json!({
+            "sessions": [],
+            "pending_messages": [message.clone()],
+        });
+        let message_reply = message.clone();
+        let (base, recorded) = start_mock(move |request| {
+            if request.method == "POST" && request.path == format!("/v1/goals/{goal}/messages") {
+                MockReply::json(201, message_reply.clone())
+            } else if request.method == "GET" && request.path == format!("/v1/goals/{goal}/thread")
+            {
+                MockReply::json(200, thread.clone())
+            } else {
+                MockReply::empty(404)
+            }
+        })
+        .await;
+        let client = Client::new(base, "key");
+        let mut out = Vec::new();
+        goals_say(&client, goal, "hello", false, &mut out)
+            .await
+            .expect("posts message");
+        let text = String::from_utf8(out).expect("utf8");
+        assert!(text.contains("state: pending"));
+        assert!(text.contains("text: hello"));
+
+        let mut out = Vec::new();
+        goals_thread(&client, goal, false, false, &mut out)
+            .await
+            .expect("prints thread");
+        let text = String::from_utf8(out).expect("utf8");
+        assert!(text.contains("pending: Owner: hello"));
+        let requests = recorded.lock().expect("recorded lock").clone();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].method, "POST");
+        assert_eq!(requests[0].path, format!("/v1/goals/{goal}/messages"));
+        let body: Value = serde_json::from_str(&requests[0].body).expect("json body");
+        assert_eq!(body, json!({"text": "hello"}));
     }
 }

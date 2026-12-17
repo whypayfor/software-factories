@@ -126,6 +126,7 @@ pub fn agent_command_with_goal_tools(
                     "type": "remote",
                     "url": url,
                     "oauth": false,
+                    "codemode": false,
                     "headers": {
                         "Authorization": format!("Bearer {gateway_token}"),
                     },
@@ -293,6 +294,7 @@ mod tests {
                         "type": "remote",
                         "url": "http://127.0.0.1:8080/gateway/goal/mcp",
                         "oauth": false,
+                        "codemode": false,
                         "headers": {
                             "Authorization": "Bearer secret-token",
                         },

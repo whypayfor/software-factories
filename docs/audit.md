@@ -148,8 +148,8 @@ sf audit export [same filters]
 | `project.created` | project id | `slug`, `name`. |
 | `project.renamed` | project id | `slug`, `name`. |
 | `project.archived` | project id | `slug`. |
-| `goal.created` | goal id | `name`, `visibility`, `minion_id`, `image`, `default_placement`, `max_agents`, `max_cost_micros`. Never the instructions text. |
-| `goal.updated` | goal id | `changed` (changed field names among `name`, `status`, `default_placement`, `max_agents`, `max_cost_micros`, `image`), plus `before` and `after` values for the changed fields. |
+| `goal.created` | goal id | `name`, `visibility`, `minion_id`, `image`, `orchestrator_model`, `default_placement`, `max_agents`, `max_cost_micros`. Never the instructions text. |
+| `goal.updated` | goal id | `changed` (changed field names among `name`, `status`, `default_placement`, `max_agents`, `max_cost_micros`, `image`, `orchestrator_model`), plus `before` and `after` values for the changed fields. |
 | `goal.member_added` | goal id | `user`. |
 | `goal.member_removed` | goal id | `user`. |
 | `goal.task_created` | goal id | `task_id`, `number`, `title`. |
@@ -163,6 +163,8 @@ sf audit export [same filters]
 | `github.installation_linked` | installation id | `org_id`, `account_id`, `account_login`, `account_kind`. |
 | `github.installation_unlinked` | installation id | `account_id`, `account_login`, `account_kind`. |
 | `github.link_refused` | org id, or `github` when no org is known | `reason`, `org_id`, `installation_id`. Never user tokens or installation tokens. |
+| `goal.message_posted` | goal id | `author`, `length`. Never the message text. |
+| `goal.orchestrator_started` | goal id | `session_id`, `model`. |
 
 Agent audit events use actor kind `agent`, actor id set to the session id, `on_behalf_of` set to the principal the session runs as, and target set to the computer. `agent.tool_call` is written once per tool call id when its status first becomes terminal (`completed` or `failed`), in the same transaction as the event append. `agent.model_call` is not recorded per call because usage is already in the usage ledger and summarised on `agent.run_ended`. Earlier transcript events are not backfilled.
 

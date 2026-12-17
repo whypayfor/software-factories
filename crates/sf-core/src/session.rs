@@ -258,6 +258,15 @@ pub enum EventBody {
         /// Full text.
         text: String,
     },
+    /// A combined prompt from people delivered to a goal orchestrator, with
+    /// who said each part.
+    #[serde(rename = "message.user")]
+    UserMessage {
+        /// Full prompt text sent to the agent.
+        text: String,
+        /// Person messages and board updates in the order they were sent.
+        parts: Vec<UserMessagePart>,
+    },
     /// A fragment of a message still being generated. Delivered to live
     /// subscribers only; never persisted and carries the `seq` of the last
     /// persisted event.
@@ -334,6 +343,16 @@ pub enum EventBody {
     },
 }
 
+/// One author's part of a combined user prompt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserMessagePart {
+    /// Display name of the person who wrote it, when it came from a person.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    /// Text of the part.
+    pub text: String,
+}
+
 /// One step in an agent's plan.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlanEntry {
@@ -381,6 +400,22 @@ mod tests {
         assert_eq!(json, serde_json::json!({"type": "run.started"}));
         let back: EventBody = serde_json::from_value(json).expect("deserializes");
         assert_eq!(back, EventBody::RunStarted);
+    }
+
+    #[test]
+    fn user_message_round_trips_with_authors_in_parts() {
+        let body = EventBody::UserMessage {
+            text: "Ana: hello".into(),
+            parts: vec![UserMessagePart {
+                author: Some("Ana".into()),
+                text: "hello".into(),
+            }],
+        };
+        let json = serde_json::to_value(&body).expect("serializes");
+        assert_eq!(json["type"], "message.user");
+        assert_eq!(json["payload"]["parts"][0]["author"], "Ana");
+        let back: EventBody = serde_json::from_value(json).expect("deserializes");
+        assert_eq!(back, body);
     }
 
     #[test]

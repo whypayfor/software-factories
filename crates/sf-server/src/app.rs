@@ -1448,6 +1448,263 @@ mod tests {
         }
     }
 
+    async fn mcp_tool_call(
+        client: &reqwest::Client,
+        base: &str,
+        token: &str,
+        name: &str,
+        arguments: Value,
+    ) -> Value {
+        let response = client
+            .post(format!("{base}/gateway/goal/mcp"))
+            .bearer_auth(token)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": name, "arguments": arguments},
+            }))
+            .send()
+            .await
+            .expect("mcp request succeeds");
+        assert_eq!(response.status().as_u16(), 200);
+        let body: Value = response.json().await.expect("mcp response is json");
+        assert_eq!(body["result"]["isError"], false, "mcp response was {body}");
+        body
+    }
+
+    #[tokio::test]
+    async fn fake_provider_goal_tool_calls_create_task_and_start_agent() {
+        let Some(db) = test_db().await else { return };
+        let Some(node_bin) = find_on_path("node") else {
+            return;
+        };
+        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../web/e2e/fake-provider.mjs");
+        if !script.is_file() {
+            return;
+        }
+        let probe = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("binds probe listener");
+        let fake_port = probe.local_addr().expect("probe address").port();
+        drop(probe);
+        let mut fake = tokio::process::Command::new(node_bin)
+            .arg(&script)
+            .env("FAKE_PROVIDER_PORT", fake_port.to_string())
+            .env("FAKE_PROVIDER_AGENT_MODEL", "fake/fake-model")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawns fake provider");
+        let client = reqwest::Client::new();
+        let fake_health = format!("http://127.0.0.1:{fake_port}/healthz");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Ok(response) = client.get(&fake_health).send().await
+                && response.status().is_success()
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "fake provider did not become ready"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        let boot = bootstrap(&db, "admin@example.com", "acme", "web")
+            .await
+            .expect("bootstraps");
+        let server = RunningServer::start(&db, IsolationLevel::Container).await;
+        let base = format!("http://{}", server.addr);
+
+        let response = client
+            .post(format!("{base}/v1/providers"))
+            .bearer_auth(&boot.api_key)
+            .json(&json!({
+                "name": "fake",
+                "kind": "openai-compatible",
+                "base_url": format!("http://127.0.0.1:{fake_port}/v1"),
+                "api_key": "fake-key-not-real",
+                "models": [{"model": "fake-model", "input": 1.0, "output": 2.0}],
+            }))
+            .send()
+            .await
+            .expect("provider request succeeds");
+        assert_eq!(response.status().as_u16(), 201);
+
+        let response = client
+            .post(format!("{base}/v1/projects/{}/goals", boot.project_slug))
+            .bearer_auth(&boot.api_key)
+            .json(&json!({
+                "name": "Fake provider goal",
+                "visibility": "private",
+                "orchestrator_model": "fake/fake-model",
+            }))
+            .send()
+            .await
+            .expect("goal request succeeds");
+        assert_eq!(response.status().as_u16(), 201);
+        let goal: Value = response.json().await.expect("goal is json");
+        let goal_id = goal["id"].as_str().expect("goal id").to_owned();
+
+        let response = client
+            .post(format!("{base}/v1/goals/{goal_id}/messages"))
+            .bearer_auth(&boot.api_key)
+            .json(&json!({"text": "plan-goal"}))
+            .send()
+            .await
+            .expect("message request succeeds");
+        assert_eq!(response.status().as_u16(), 201);
+
+        let agents: Value = client
+            .get(format!("{base}/v1/goals/{goal_id}/agents"))
+            .bearer_auth(&boot.api_key)
+            .send()
+            .await
+            .expect("agents request succeeds")
+            .json()
+            .await
+            .expect("agents is json");
+        let orchestrator_id: SessionId = agents["agents"]
+            .as_array()
+            .expect("agents array")
+            .iter()
+            .find(|agent| agent["role"] == "orchestrator")
+            .expect("orchestrator exists")["id"]
+            .as_str()
+            .expect("orchestrator id")
+            .parse()
+            .expect("orchestrator id parses");
+        let secret_bytes = hex::decode(SECRET_HEX).expect("secret hex decodes");
+        let signer = TokenSigner::new(&secret_bytes).expect("signer builds");
+        let session_token = signer.mint(
+            orchestrator_id,
+            OffsetDateTime::now_utc() + time::Duration::minutes(5),
+        );
+        let tools = json!([
+            {
+                "type": "function",
+                "function": {
+                    "name": "goal_task_create",
+                    "description": "Create a task",
+                    "parameters": {"type": "object", "properties": {"title": {"type": "string"}}},
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "goal_agent_start",
+                    "description": "Start an agent",
+                    "parameters": {"type": "object"},
+                },
+            },
+        ]);
+        let first: Value = client
+            .post(format!("{base}/gateway/openai/v1/chat/completions"))
+            .bearer_auth(&session_token)
+            .json(&json!({
+                "model": "fake/fake-model",
+                "messages": [{"role": "user", "content": "plan-goal"}],
+                "tools": tools,
+                "stream": false,
+            }))
+            .send()
+            .await
+            .expect("first model request succeeds")
+            .json()
+            .await
+            .expect("first model response is json");
+        let first_calls = first["choices"][0]["message"]["tool_calls"]
+            .as_array()
+            .expect("first tool calls");
+        assert_eq!(first_calls.len(), 1);
+        assert_eq!(first_calls[0]["function"]["name"], "goal_task_create");
+        let task_args: Value = serde_json::from_str(
+            first_calls[0]["function"]["arguments"]
+                .as_str()
+                .expect("args"),
+        )
+        .expect("args json");
+        let created = mcp_tool_call(&client, &base, &session_token, "task_create", task_args).await;
+        let created_text = created["result"]["content"][0]["text"]
+            .as_str()
+            .expect("created text");
+        assert!(created_text.contains("T-1"), "text was {created_text}");
+
+        let second: Value = client
+            .post(format!("{base}/gateway/openai/v1/chat/completions"))
+            .bearer_auth(&session_token)
+            .json(&json!({
+                "model": "fake/fake-model",
+                "messages": [
+                    {"role": "user", "content": "plan-goal"},
+                    {"role": "assistant", "content": null, "tool_calls": first_calls},
+                    {"role": "tool", "tool_call_id": "call_goal_task_create", "content": created_text},
+                ],
+                "tools": tools,
+                "stream": false,
+            }))
+            .send()
+            .await
+            .expect("second model request succeeds")
+            .json()
+            .await
+            .expect("second model response is json");
+        let second_calls = second["choices"][0]["message"]["tool_calls"]
+            .as_array()
+            .expect("second tool calls");
+        assert_eq!(second_calls.len(), 1);
+        assert_eq!(second_calls[0]["function"]["name"], "goal_agent_start");
+        let agent_args: Value = serde_json::from_str(
+            second_calls[0]["function"]["arguments"]
+                .as_str()
+                .expect("args"),
+        )
+        .expect("args json");
+        let started =
+            mcp_tool_call(&client, &base, &session_token, "agent_start", agent_args).await;
+        let agent_session_id = started["result"]["content"][0]["text"]
+            .as_str()
+            .expect("agent id");
+
+        let tasks: Value = client
+            .get(format!("{base}/v1/goals/{goal_id}/tasks"))
+            .bearer_auth(&boot.api_key)
+            .send()
+            .await
+            .expect("tasks request succeeds")
+            .json()
+            .await
+            .expect("tasks is json");
+        let task = &tasks["tasks"][0];
+        assert_eq!(task["number"], 1);
+        assert_eq!(task["title"], "Add retry to uploader");
+        assert_eq!(task["status"], "in_progress");
+        assert_eq!(task["session_id"], agent_session_id);
+        let agents: Value = client
+            .get(format!("{base}/v1/goals/{goal_id}/agents"))
+            .bearer_auth(&boot.api_key)
+            .send()
+            .await
+            .expect("agents request succeeds")
+            .json()
+            .await
+            .expect("agents is json");
+        let agent = agents["agents"]
+            .as_array()
+            .expect("agents array")
+            .iter()
+            .find(|agent| agent["id"] == agent_session_id)
+            .expect("started agent exists");
+        assert_eq!(agent["role"], "agent");
+        assert_eq!(agent["task_number"], 1);
+
+        let _ = fake.kill().await;
+        server.stop().await;
+    }
+
     #[tokio::test]
     async fn created_join_token_registers_a_node_once_and_rejects_reuse() {
         let Some(db) = test_db().await else { return };

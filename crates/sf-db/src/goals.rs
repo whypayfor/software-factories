@@ -28,6 +28,7 @@ const MAX_TASK_TITLE_CHARS: usize = 500;
 const FRESH_TTL_SECS: u64 = 3600;
 const SHARED_IDLE_SUSPEND_SECS: u64 = 1800;
 const MAX_WAKEUP_RESULT_CHARS: usize = 2000;
+const MAX_GOAL_MESSAGE_BYTES: usize = 32 * 1024;
 
 trait StoreExt<T> {
     fn store(self) -> StoreResult<T>;
@@ -264,6 +265,8 @@ pub enum WakeupKind {
     TaskChanged,
     /// A person changed the goal's status or limits through the HTTP API.
     GoalChanged,
+    /// A person sent a message to the goal's thread.
+    Message,
 }
 
 impl WakeupKind {
@@ -277,6 +280,7 @@ impl WakeupKind {
             Self::Question => "question",
             Self::TaskChanged => "task_changed",
             Self::GoalChanged => "goal_changed",
+            Self::Message => "message",
         }
     }
 
@@ -289,6 +293,7 @@ impl WakeupKind {
             "question" => Ok(Self::Question),
             "task_changed" => Ok(Self::TaskChanged),
             "goal_changed" => Ok(Self::GoalChanged),
+            "message" => Ok(Self::Message),
             other => Err(unknown("wake-up kind", other)),
         }
     }
@@ -379,6 +384,8 @@ pub struct GoalRecord {
     pub status: GoalStatus,
     /// Prebuilt image reference, or `None` for the default image.
     pub image: Option<String>,
+    /// Model for the orchestrator, or `None` for the default.
+    pub orchestrator_model: Option<String>,
     /// Default placement for agents.
     pub default_placement: Placement,
     /// Maximum live agents.
@@ -416,6 +423,8 @@ pub struct NewGoal {
     pub minion_id: Option<MinionId>,
     /// Prebuilt image reference.
     pub image: Option<String>,
+    /// Model for the orchestrator, or `None` for the default.
+    pub orchestrator_model: Option<String>,
     /// Default placement for agents.
     pub default_placement: Placement,
     /// Maximum live agents.
@@ -439,6 +448,8 @@ pub struct UpdateGoal {
     pub max_cost_micros: Option<Option<i64>>,
     /// New image; `Some(None)` clears it.
     pub image: Option<Option<String>>,
+    /// New orchestrator model; `Some(None)` clears it.
+    pub orchestrator_model: Option<Option<String>>,
 }
 
 /// The agent working on a task, when one is assigned.
@@ -588,6 +599,57 @@ pub struct StartedAgent {
     pub task_number: Option<i32>,
 }
 
+/// One part of a combined goal prompt sent to the orchestrator.
+pub use sf_core::session::UserMessagePart as GoalPromptPart;
+
+/// An orchestrator session in a goal thread.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GoalThreadSession {
+    /// Session id.
+    pub id: SessionId,
+    /// Current status.
+    pub status: SessionStatus,
+    /// When the session started.
+    pub started_at: OffsetDateTime,
+    /// When the session ended.
+    pub ended_at: Option<OffsetDateTime>,
+}
+
+/// A message posted to a goal thread.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GoalMessageRecord {
+    /// Wake-up row id.
+    pub id: i64,
+    /// Author user id, when it came from a person.
+    pub author: Option<UserId>,
+    /// Author display name.
+    pub author_name: String,
+    /// Message text.
+    pub text: String,
+    /// When the message was posted.
+    pub created_at: OffsetDateTime,
+}
+
+/// An orchestrator session created with the first message.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StartedOrchestrator {
+    /// The created session.
+    pub session: Session,
+    /// The shared computer it runs on.
+    pub computer_id: ComputerId,
+    /// Whether the shared computer already existed.
+    pub existing_computer: bool,
+}
+
+/// Result of posting a message to a goal thread.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PostedGoalMessage {
+    /// The stored message.
+    pub message: GoalMessageRecord,
+    /// The orchestrator started for it, when this message created one.
+    pub orchestrator: Option<StartedOrchestrator>,
+}
+
 /// A Postgres-backed repository for goal boards.
 #[derive(Clone)]
 pub struct GoalStore {
@@ -605,8 +667,9 @@ impl GoalStore {
     pub async fn get(&self, org: OrgId, id: GoalId) -> Result<Option<GoalRecord>, GoalError> {
         let row = sqlx::query(
             "SELECT id, org_id, project_id, name, visibility, minion_id, status, image,
-                    default_placement, max_agents, max_cost_micros, shared_computer_id,
-                    next_task_number, created_by, created_at, updated_at, closed_at
+                    orchestrator_model, default_placement, max_agents, max_cost_micros,
+                    shared_computer_id, next_task_number, created_by, created_at, updated_at,
+                    closed_at
              FROM goals
              WHERE id = $1 AND org_id = $2",
         )
@@ -627,8 +690,9 @@ impl GoalStore {
     pub async fn list_for_project(&self, project: ProjectId) -> Result<Vec<GoalRecord>, GoalError> {
         let rows = sqlx::query(
             "SELECT id, org_id, project_id, name, visibility, minion_id, status, image,
-                    default_placement, max_agents, max_cost_micros, shared_computer_id,
-                    next_task_number, created_by, created_at, updated_at, closed_at
+                    orchestrator_model, default_placement, max_agents, max_cost_micros,
+                    shared_computer_id, next_task_number, created_by, created_at, updated_at,
+                    closed_at
              FROM goals
              WHERE project_id = $1
              ORDER BY created_at DESC, id DESC",
@@ -728,6 +792,11 @@ impl GoalStore {
         context: &AuditContext,
     ) -> Result<GoalRecord, GoalError> {
         let name = validate_goal_name(&new.name)?;
+        let orchestrator_model = new
+            .orchestrator_model
+            .as_deref()
+            .map(validate_orchestrator_model)
+            .transpose()?;
         validate_max_agents(new.max_agents)?;
         if let Some(cost) = new.max_cost_micros
             && cost < 0
@@ -754,8 +823,8 @@ impl GoalStore {
         sqlx::query(
             "INSERT INTO goals
              (id, org_id, project_id, name, visibility, minion_id, status, image,
-              default_placement, max_agents, max_cost_micros, created_by)
-             VALUES ($1, $2, $3, $4, $5, $6, 'active', $7, $8, $9, $10, $11)",
+              orchestrator_model, default_placement, max_agents, max_cost_micros, created_by)
+             VALUES ($1, $2, $3, $4, $5, $6, 'active', $7, $8, $9, $10, $11, $12)",
         )
         .bind(id.as_uuid())
         .bind(org.as_uuid())
@@ -764,6 +833,7 @@ impl GoalStore {
         .bind(new.visibility.as_str())
         .bind(new.minion_id.map(|value| value.as_uuid()))
         .bind(&new.image)
+        .bind(&orchestrator_model)
         .bind(new.default_placement.as_str())
         .bind(new.max_agents)
         .bind(new.max_cost_micros)
@@ -792,6 +862,7 @@ impl GoalStore {
                     "visibility": new.visibility.as_str(),
                     "minion_id": new.minion_id.map(|value| value.to_string()),
                     "image": new.image,
+                    "orchestrator_model": orchestrator_model,
                     "default_placement": new.default_placement.as_str(),
                     "max_agents": new.max_agents,
                     "max_cost_micros": new.max_cost_micros,
@@ -825,11 +896,17 @@ impl GoalStore {
                 "max_cost_micros must not be negative".to_owned(),
             ));
         }
+        let orchestrator_model_update = match &update.orchestrator_model {
+            Some(Some(model)) => Some(Some(validate_orchestrator_model(model)?)),
+            Some(None) => Some(None),
+            None => None,
+        };
         let mut tx = self.db.pool().begin().await.store()?;
         let row = sqlx::query(
             "SELECT id, org_id, project_id, name, visibility, minion_id, status, image,
-                    default_placement, max_agents, max_cost_micros, shared_computer_id,
-                    next_task_number, created_by, created_at, updated_at, closed_at
+                    orchestrator_model, default_placement, max_agents, max_cost_micros,
+                    shared_computer_id, next_task_number, created_by, created_at, updated_at,
+                    closed_at
              FROM goals
              WHERE id = $1 AND org_id = $2
              FOR UPDATE",
@@ -858,6 +935,10 @@ impl GoalStore {
             Some(value) => value,
             None => existing.image.clone(),
         };
+        let new_orchestrator_model = match orchestrator_model_update {
+            Some(value) => value,
+            None => existing.orchestrator_model.clone(),
+        };
         let mut changed = Vec::new();
         if new_name != existing.name {
             changed.push("name");
@@ -877,6 +958,9 @@ impl GoalStore {
         if new_image != existing.image {
             changed.push("image");
         }
+        if new_orchestrator_model != existing.orchestrator_model {
+            changed.push("orchestrator_model");
+        }
         if changed.is_empty() {
             tx.commit().await.store()?;
             return self.get(org, id).await?.ok_or(GoalError::NotFound);
@@ -889,6 +973,7 @@ impl GoalStore {
                  max_agents = $5,
                  max_cost_micros = $6,
                  image = $7,
+                 orchestrator_model = $8,
                  updated_at = now(),
                  closed_at = CASE
                      WHEN $3 IN ('done', 'archived') THEN COALESCE(closed_at, now())
@@ -903,6 +988,7 @@ impl GoalStore {
         .bind(new_max_agents)
         .bind(new_max_cost)
         .bind(&new_image)
+        .bind(&new_orchestrator_model)
         .execute(&mut *tx)
         .await
         .store()?;
@@ -940,6 +1026,16 @@ impl GoalStore {
         if new_image != existing.image {
             before.insert("image".to_owned(), json!(existing.image));
             after.insert("image".to_owned(), json!(new_image));
+        }
+        if new_orchestrator_model != existing.orchestrator_model {
+            before.insert(
+                "orchestrator_model".to_owned(),
+                json!(existing.orchestrator_model),
+            );
+            after.insert(
+                "orchestrator_model".to_owned(),
+                json!(new_orchestrator_model),
+            );
         }
         AuditLog::new(self.db.clone())
             .record(
@@ -1595,31 +1691,17 @@ impl GoalStore {
                 (computer_id, false)
             }
             Placement::Shared => {
-                let existing = match shared_computer_id {
-                    Some(id) => reusable_shared_computer(&mut tx, org, project_id, id).await?,
-                    None => None,
-                };
-                match existing {
-                    Some(id) => (id, true),
-                    None => {
-                        let computer_id = insert_goal_computer(
-                            &mut tx, &self.db, org, project_id, goal_id, &request, false, true,
-                            context,
-                        )
-                        .await?;
-                        sqlx::query(
-                            "UPDATE goals
-                             SET shared_computer_id = $2, updated_at = now()
-                             WHERE id = $1",
-                        )
-                        .bind(goal_id.as_uuid())
-                        .bind(computer_id.as_uuid())
-                        .execute(&mut *tx)
-                        .await
-                        .store()?;
-                        (computer_id, false)
-                    }
-                }
+                ensure_shared_computer(
+                    &mut tx,
+                    &self.db,
+                    org,
+                    project_id,
+                    goal_id,
+                    shared_computer_id,
+                    &request,
+                    context,
+                )
+                .await?
             }
         };
         let session_id = SessionId::new();
@@ -1726,6 +1808,423 @@ impl GoalStore {
         })
     }
 
+    /// Posts a message to a goal thread and ensures an orchestrator exists.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn post_message_audited(
+        &self,
+        org: OrgId,
+        actor: AuditActor,
+        goal_id: GoalId,
+        author: Option<UserId>,
+        text: &str,
+        orchestrator: Option<StartGoalAgent>,
+        context: &AuditContext,
+    ) -> Result<PostedGoalMessage, GoalError> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Err(GoalError::BadRequest("text must not be empty".to_owned()));
+        }
+        if text.len() > MAX_GOAL_MESSAGE_BYTES {
+            return Err(GoalError::BadRequest(format!(
+                "message must be at most {MAX_GOAL_MESSAGE_BYTES} bytes"
+            )));
+        }
+        let mut tx = self.db.pool().begin().await.store()?;
+        let goal_row = sqlx::query(
+            "SELECT project_id, status, max_cost_micros, shared_computer_id
+             FROM goals
+             WHERE id = $1 AND org_id = $2
+             FOR UPDATE",
+        )
+        .bind(goal_id.as_uuid())
+        .bind(org.as_uuid())
+        .fetch_optional(&mut *tx)
+        .await
+        .store()?
+        .ok_or(GoalError::NotFound)?;
+        let project_id = ProjectId::from_uuid(goal_row.try_get::<Uuid, _>("project_id").store()?);
+        let status_name: String = goal_row.try_get("status").store()?;
+        if matches!(
+            GoalStatus::from_db(&status_name)?,
+            GoalStatus::Done | GoalStatus::Archived
+        ) {
+            return Err(GoalError::Conflict("goal is closed".to_owned()));
+        }
+        let max_cost_micros: Option<i64> = goal_row.try_get("max_cost_micros").store()?;
+        let shared_computer_id = goal_row
+            .try_get::<Option<Uuid>, _>("shared_computer_id")
+            .store()?
+            .map(ComputerId::from_uuid);
+        let cost_micros: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(sum(cost_micros), 0)::bigint
+             FROM sessions
+             WHERE goal_id = $1",
+        )
+        .bind(goal_id.as_uuid())
+        .fetch_one(&mut *tx)
+        .await
+        .store()?;
+        if let Some(limit) = max_cost_micros
+            && cost_micros >= limit
+        {
+            return Err(GoalError::Conflict(
+                "max_cost_micros limit reached".to_owned(),
+            ));
+        }
+        let live_orchestrator: Option<Uuid> = sqlx::query_scalar(
+            "SELECT id
+             FROM sessions
+             WHERE goal_id = $1
+               AND goal_role = 'orchestrator'
+               AND status NOT IN ('completed', 'cancelled', 'failed')
+             ORDER BY created_at DESC, id DESC
+             LIMIT 1",
+        )
+        .bind(goal_id.as_uuid())
+        .fetch_optional(&mut *tx)
+        .await
+        .store()?;
+        let mut started = None;
+        let mut start_context = context.clone();
+        if live_orchestrator.is_none() {
+            let request = orchestrator.ok_or_else(|| {
+                GoalError::Conflict(
+                    "no model could be resolved for the orchestrator; set one on the goal"
+                        .to_owned(),
+                )
+            })?;
+            let mut policy = request.policy.clone();
+            if let Some(limit) = max_cost_micros {
+                let remaining = limit - cost_micros;
+                let remaining = u64::try_from(remaining).unwrap_or(0);
+                policy.max_session_cost_micros = Some(match policy.max_session_cost_micros {
+                    Some(current) => current.min(remaining),
+                    None => remaining,
+                });
+            }
+            let (computer_id, existing_computer) = ensure_shared_computer(
+                &mut tx,
+                &self.db,
+                org,
+                project_id,
+                goal_id,
+                shared_computer_id,
+                &request,
+                context,
+            )
+            .await?;
+            let session_id = SessionId::new();
+            let policy_value = serde_json::to_value(&policy)
+                .map_err(|error| StoreError::Backend(Box::new(error)))?;
+            let (user_id, service_account_id) = principal_columns(request.created_by);
+            let row = sqlx::query(
+                "INSERT INTO sessions
+                 (id, org_id, project_id, computer_id, created_by_user_id,
+                  created_by_service_account_id, requested_by_user_id, instructions,
+                  agent, model, status, policy, title, end_when_idle,
+                  goal_id, goal_role, goal_task_id)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'starting', $11, $12,
+                         false, $13, 'orchestrator', NULL)
+                 RETURNING created_at",
+            )
+            .bind(session_id.as_uuid())
+            .bind(org.as_uuid())
+            .bind(project_id.as_uuid())
+            .bind(computer_id.as_uuid())
+            .bind(user_id)
+            .bind(service_account_id)
+            .bind(request.requested_by.map(|value| value.as_uuid()))
+            .bind(&request.instructions)
+            .bind(&request.agent)
+            .bind(&request.model)
+            .bind(policy_value)
+            .bind(&request.title)
+            .bind(goal_id.as_uuid())
+            .fetch_one(&mut *tx)
+            .await
+            .store()?;
+            let created_at: OffsetDateTime = row.try_get("created_at").store()?;
+            start_context.session_id = Some(session_id);
+            start_context.computer_id = Some(computer_id);
+            let mut session_detail = json!({
+                "model": request.model,
+                "computer_id": computer_id.to_string(),
+                "spend_cap_micros": policy.max_session_cost_micros,
+                "existing_computer": existing_computer,
+            });
+            if let Some(user) = request.requested_by {
+                session_detail["requested_by"] = json!(user.to_string());
+            }
+            AuditLog::new(self.db.clone())
+                .record(
+                    &mut tx,
+                    Some(org),
+                    AuditActor::from_principal(request.created_by),
+                    AuditAction::SessionCreated,
+                    &session_id.to_string(),
+                    session_detail,
+                    &start_context,
+                )
+                .await?;
+            AuditLog::new(self.db.clone())
+                .record(
+                    &mut tx,
+                    Some(org),
+                    actor,
+                    AuditAction::GoalOrchestratorStarted,
+                    &goal_id.to_string(),
+                    json!({
+                        "session_id": session_id.to_string(),
+                        "model": request.model,
+                    }),
+                    &start_context,
+                )
+                .await?;
+            started = Some(StartedOrchestrator {
+                session: Session {
+                    id: session_id,
+                    org_id: org,
+                    project_id,
+                    created_by: request.created_by,
+                    computer_id: Some(computer_id),
+                    agent: request.agent,
+                    model: request.model,
+                    status: SessionStatus::Starting,
+                    policy,
+                    title: request.title,
+                    created_at,
+                },
+                computer_id,
+                existing_computer,
+            });
+        }
+        let row = sqlx::query(
+            "INSERT INTO goal_wakeups (goal_id, kind, author_user_id, text)
+             VALUES ($1, 'message', $2, $3)
+             RETURNING id, created_at",
+        )
+        .bind(goal_id.as_uuid())
+        .bind(author.map(|value| value.as_uuid()))
+        .bind(text)
+        .fetch_one(&mut *tx)
+        .await
+        .store()?;
+        let id: i64 = row.try_get("id").store()?;
+        let created_at: OffsetDateTime = row.try_get("created_at").store()?;
+        let author_name = match author {
+            Some(user) => load_user_display_name(&mut tx, user).await?,
+            None => "Someone".to_owned(),
+        };
+        AuditLog::new(self.db.clone())
+            .record(
+                &mut tx,
+                Some(org),
+                actor,
+                AuditAction::GoalMessagePosted,
+                &goal_id.to_string(),
+                json!({
+                    "author": author.map(|value| value.to_string()),
+                    "length": text.chars().count(),
+                }),
+                context,
+            )
+            .await?;
+        tx.commit().await.store()?;
+        Ok(PostedGoalMessage {
+            message: GoalMessageRecord {
+                id,
+                author,
+                author_name,
+                text: text.to_owned(),
+                created_at,
+            },
+            orchestrator: started,
+        })
+    }
+
+    /// Returns the id of the goal's live orchestrator, when one exists.
+    pub async fn live_orchestrator_id(
+        &self,
+        org: OrgId,
+        goal_id: GoalId,
+    ) -> Result<Option<SessionId>, GoalError> {
+        let id: Option<Uuid> = sqlx::query_scalar(
+            "SELECT s.id
+             FROM sessions s
+             JOIN goals g ON g.id = s.goal_id
+             WHERE s.goal_id = $1 AND g.org_id = $2
+               AND s.goal_role = 'orchestrator'
+               AND s.status NOT IN ('completed', 'cancelled', 'failed')
+             ORDER BY s.created_at DESC, s.id DESC
+             LIMIT 1",
+        )
+        .bind(goal_id.as_uuid())
+        .bind(org.as_uuid())
+        .fetch_optional(self.db.pool())
+        .await
+        .store()?;
+        Ok(id.map(SessionId::from_uuid))
+    }
+
+    /// Lists orchestrator sessions of a goal, oldest first.
+    pub async fn list_thread_sessions(
+        &self,
+        org: OrgId,
+        goal_id: GoalId,
+    ) -> Result<Vec<GoalThreadSession>, GoalError> {
+        let rows = sqlx::query(
+            "SELECT s.id, s.status, s.created_at, s.ended_at
+             FROM sessions s
+             JOIN goals g ON g.id = s.goal_id
+             WHERE s.goal_id = $1 AND g.org_id = $2
+               AND s.goal_role = 'orchestrator'
+             ORDER BY s.created_at ASC, s.id ASC",
+        )
+        .bind(goal_id.as_uuid())
+        .bind(org.as_uuid())
+        .fetch_all(self.db.pool())
+        .await
+        .store()?;
+        let mut sessions = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let status_name: String = row.try_get("status").store()?;
+            sessions.push(GoalThreadSession {
+                id: SessionId::from_uuid(row.try_get::<Uuid, _>("id").store()?),
+                status: session_status_from_db(&status_name)?,
+                started_at: row.try_get("created_at").store()?,
+                ended_at: row.try_get("ended_at").store()?,
+            });
+        }
+        Ok(sessions)
+    }
+
+    /// Lists undelivered messages of a goal thread, oldest first.
+    pub async fn list_pending_messages(
+        &self,
+        org: OrgId,
+        goal_id: GoalId,
+    ) -> Result<Vec<GoalMessageRecord>, GoalError> {
+        let rows = sqlx::query(
+            "SELECT w.id, w.author_user_id, w.text, w.created_at,
+                    COALESCE(NULLIF(u.display_name, ''), NULLIF(u.email, ''),
+                             u.id::text, 'Someone') AS author_name
+             FROM goal_wakeups w
+             JOIN goals g ON g.id = w.goal_id
+             LEFT JOIN users u ON u.id = w.author_user_id
+             WHERE w.goal_id = $1 AND g.org_id = $2
+               AND w.kind = 'message' AND w.delivered_at IS NULL
+             ORDER BY w.created_at ASC, w.id ASC",
+        )
+        .bind(goal_id.as_uuid())
+        .bind(org.as_uuid())
+        .fetch_all(self.db.pool())
+        .await
+        .store()?;
+        let mut messages = Vec::with_capacity(rows.len());
+        for row in &rows {
+            messages.push(GoalMessageRecord {
+                id: row.try_get("id").store()?,
+                author: row
+                    .try_get::<Option<Uuid>, _>("author_user_id")
+                    .store()?
+                    .map(UserId::from_uuid),
+                author_name: row.try_get("author_name").store()?,
+                text: row.try_get("text").store()?,
+                created_at: row.try_get("created_at").store()?,
+            });
+        }
+        Ok(messages)
+    }
+
+    /// Deletes undelivered wake-ups of a closed goal.
+    pub async fn discard_goal_wakeups(&self, goal_id: GoalId) -> Result<(), GoalError> {
+        sqlx::query(
+            "DELETE FROM goal_wakeups
+             WHERE goal_id = $1 AND delivered_at IS NULL",
+        )
+        .bind(goal_id.as_uuid())
+        .execute(self.db.pool())
+        .await
+        .store()?;
+        Ok(())
+    }
+
+    /// Stores the author metadata for a goal prompt about to be sent.
+    pub async fn store_prompt_parts(
+        &self,
+        session_id: SessionId,
+        run_id: RunId,
+        parts: &[GoalPromptPart],
+    ) -> Result<(), GoalError> {
+        let value = serde_json::to_value(parts)
+            .map_err(|error| GoalError::Store(StoreError::Backend(Box::new(error))))?;
+        sqlx::query(
+            "INSERT INTO session_prompt_meta (session_id, run_id, parts)
+             VALUES ($1, $2, $3)
+             ON CONFLICT (session_id, run_id) DO UPDATE SET parts = EXCLUDED.parts",
+        )
+        .bind(session_id.as_uuid())
+        .bind(run_id.as_uuid())
+        .bind(value)
+        .execute(self.db.pool())
+        .await
+        .store()?;
+        Ok(())
+    }
+
+    /// Returns author metadata stored for runs of `session`.
+    pub async fn prompt_parts_for(
+        &self,
+        session_id: SessionId,
+        run_ids: &[RunId],
+    ) -> Result<HashMap<RunId, Vec<GoalPromptPart>>, GoalError> {
+        if run_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let ids: Vec<Uuid> = run_ids.iter().map(|id| id.as_uuid()).collect();
+        let rows = sqlx::query(
+            "SELECT run_id, parts
+             FROM session_prompt_meta
+             WHERE session_id = $1 AND run_id = ANY($2)",
+        )
+        .bind(session_id.as_uuid())
+        .bind(&ids)
+        .fetch_all(self.db.pool())
+        .await
+        .store()?;
+        let mut parts = HashMap::with_capacity(rows.len());
+        for row in &rows {
+            let run_id = RunId::from_uuid(row.try_get::<Uuid, _>("run_id").store()?);
+            let value: Value = row.try_get("parts").store()?;
+            let parsed: Vec<GoalPromptPart> = serde_json::from_value(value)
+                .map_err(|error| GoalError::Store(StoreError::Backend(Box::new(error))))?;
+            parts.insert(run_id, parsed);
+        }
+        Ok(parts)
+    }
+
+    /// Deletes author metadata stored for runs of `session`.
+    pub async fn delete_prompt_parts(
+        &self,
+        session_id: SessionId,
+        run_ids: &[RunId],
+    ) -> Result<(), GoalError> {
+        if run_ids.is_empty() {
+            return Ok(());
+        }
+        let ids: Vec<Uuid> = run_ids.iter().map(|id| id.as_uuid()).collect();
+        sqlx::query(
+            "DELETE FROM session_prompt_meta
+             WHERE session_id = $1 AND run_id = ANY($2)",
+        )
+        .bind(session_id.as_uuid())
+        .bind(&ids)
+        .execute(self.db.pool())
+        .await
+        .store()?;
+        Ok(())
+    }
+
     /// Queues one wake-up line for a goal's orchestrator.
     pub async fn enqueue_wakeup(
         &self,
@@ -1824,8 +2323,9 @@ impl GoalStore {
         let Some(goal_row) = goal_row else {
             return Ok(false);
         };
-        let goal_status: String = goal_row.try_get("status").store()?;
-        if goal_status != GoalStatus::Active.as_str() {
+        let goal_status_name: String = goal_row.try_get("status").store()?;
+        let goal_status = GoalStatus::from_db(&goal_status_name)?;
+        if !matches!(goal_status, GoalStatus::Active | GoalStatus::Paused) {
             return Ok(false);
         }
         let orchestrator_row = sqlx::query(
@@ -1864,27 +2364,63 @@ impl GoalStore {
         if prompt_pending {
             return Ok(false);
         }
+        let only_messages = goal_status == GoalStatus::Paused;
         let wakeups = sqlx::query(
-            "SELECT id, text
-             FROM goal_wakeups
-             WHERE goal_id = $1 AND delivered_at IS NULL
-             ORDER BY created_at ASC, id ASC
-             FOR UPDATE",
+            "SELECT w.id, w.kind, w.text, w.author_user_id,
+                    COALESCE(NULLIF(u.display_name, ''), NULLIF(u.email, ''),
+                             u.id::text, 'Someone') AS author_name
+             FROM goal_wakeups w
+             LEFT JOIN users u ON u.id = w.author_user_id
+             WHERE w.goal_id = $1
+               AND w.delivered_at IS NULL
+               AND (NOT $2 OR w.kind = 'message')
+             ORDER BY w.created_at ASC, w.id ASC
+             FOR UPDATE OF w",
         )
         .bind(goal_id.as_uuid())
+        .bind(only_messages)
         .fetch_all(&mut *tx)
         .await
         .store()?;
         if wakeups.is_empty() {
             return Ok(false);
         }
-        let mut prompt = String::from("[board update]");
+        let mut message_lines = Vec::new();
+        let mut board_lines = Vec::new();
+        let mut parts = Vec::new();
         let mut ids = Vec::with_capacity(wakeups.len());
         for row in &wakeups {
+            let kind: String = row.try_get("kind").store()?;
             let text: String = row.try_get("text").store()?;
-            prompt.push_str("\n- ");
-            prompt.push_str(&text);
             ids.push(row.try_get::<i64, _>("id").store()?);
+            if kind == WakeupKind::Message.as_str() {
+                let author_name: String = row.try_get("author_name").store()?;
+                message_lines.push(format!("{author_name}: {text}"));
+                parts.push(GoalPromptPart {
+                    author: Some(author_name),
+                    text,
+                });
+            } else {
+                board_lines.push(format!("- {text}"));
+            }
+        }
+        if !board_lines.is_empty() {
+            let board_text = format!("[board update]\n{}", board_lines.join("\n"));
+            parts.push(GoalPromptPart {
+                author: None,
+                text: board_text,
+            });
+        }
+        let mut prompt = message_lines.join("\n");
+        if !board_lines.is_empty() {
+            if !prompt.is_empty() {
+                prompt.push_str("\n\n");
+            }
+            prompt.push_str("[board update]");
+            for line in &board_lines {
+                prompt.push('\n');
+                prompt.push_str(line);
+            }
         }
         let job_id = JobId::new();
         let run_id = RunId::new();
@@ -1892,6 +2428,7 @@ impl GoalStore {
             "session_id": orchestrator_id,
             "run_id": run_id,
             "text": prompt,
+            "parts": parts,
         });
         sqlx::query(
             "INSERT INTO jobs (id, queue, payload, run_at)
@@ -2048,6 +2585,7 @@ fn goal_base_from_row(row: &PgRow) -> Result<GoalRecord, GoalError> {
             .map(MinionId::from_uuid),
         status: GoalStatus::from_db(&status_name)?,
         image: row.try_get("image").store()?,
+        orchestrator_model: row.try_get("orchestrator_model").store()?,
         default_placement: Placement::from_db(&placement_name)?,
         max_agents: row.try_get("max_agents").store()?,
         max_cost_micros: row.try_get("max_cost_micros").store()?,
@@ -2124,6 +2662,21 @@ fn principal_columns(principal: Principal) -> (Option<Uuid>, Option<Uuid>) {
         Principal::User(id) => (Some(id.as_uuid()), None),
         Principal::ServiceAccount(id) => (None, Some(id.as_uuid())),
     }
+}
+
+fn validate_orchestrator_model(model: &str) -> Result<String, GoalError> {
+    let trimmed = model.trim();
+    let Some((provider, name)) = trimmed.split_once('/') else {
+        return Err(GoalError::BadRequest(
+            "orchestrator_model must be provider/model".to_owned(),
+        ));
+    };
+    if provider.is_empty() || name.is_empty() {
+        return Err(GoalError::BadRequest(
+            "orchestrator_model must be provider/model".to_owned(),
+        ));
+    }
+    Ok(trimmed.to_owned())
 }
 
 fn validate_goal_name(name: &str) -> Result<String, GoalError> {
@@ -2324,6 +2877,68 @@ async fn dependency_cycle(
         }
     }
     Ok(false)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn ensure_shared_computer(
+    tx: &mut Transaction<'_, Postgres>,
+    db: &Db,
+    org: OrgId,
+    project_id: ProjectId,
+    goal_id: GoalId,
+    shared_computer_id: Option<ComputerId>,
+    request: &StartGoalAgent,
+    context: &AuditContext,
+) -> Result<(ComputerId, bool), GoalError> {
+    let existing = match shared_computer_id {
+        Some(id) => reusable_shared_computer(tx, org, project_id, id).await?,
+        None => None,
+    };
+    if let Some(id) = existing {
+        return Ok((id, true));
+    }
+    let computer_id = insert_goal_computer(
+        tx, db, org, project_id, goal_id, request, false, true, context,
+    )
+    .await?;
+    sqlx::query(
+        "UPDATE goals
+         SET shared_computer_id = $2, updated_at = now()
+         WHERE id = $1",
+    )
+    .bind(goal_id.as_uuid())
+    .bind(computer_id.as_uuid())
+    .execute(&mut **tx)
+    .await
+    .store()?;
+    Ok((computer_id, false))
+}
+
+async fn load_user_display_name(
+    tx: &mut Transaction<'_, Postgres>,
+    user: UserId,
+) -> Result<String, GoalError> {
+    let row = sqlx::query(
+        "SELECT display_name, email
+         FROM users
+         WHERE id = $1",
+    )
+    .bind(user.as_uuid())
+    .fetch_optional(&mut **tx)
+    .await
+    .store()?;
+    let Some(row) = row else {
+        return Ok(user.to_string());
+    };
+    let name: String = row.try_get("display_name").store()?;
+    if !name.is_empty() {
+        return Ok(name);
+    }
+    let email: String = row.try_get("email").store()?;
+    if !email.is_empty() {
+        return Ok(email);
+    }
+    Ok(user.to_string())
 }
 
 async fn reusable_shared_computer(

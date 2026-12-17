@@ -19,6 +19,7 @@ interface ModelPickerProps {
   pending?: boolean
   disabled?: boolean
   allowNone?: boolean
+  noneLabel?: string
   ariaLabel?: string
   placeholder?: string
   placement?: 'up' | 'down'
@@ -31,6 +32,7 @@ export function ModelPicker({
   pending = false,
   disabled = false,
   allowNone = false,
+  noneLabel = 'None',
   ariaLabel = 'Model',
   placeholder = 'Type a model, e.g. provider/model',
   placement = 'up',
@@ -60,7 +62,7 @@ export function ModelPicker({
   const typedChoice = typedModelChoice(models, text)
   const display =
     allowNone && model.trim() === ''
-      ? 'None'
+      ? noneLabel
       : modelChipLabel(model, pending)
 
   function choose(value: string) {
@@ -140,7 +142,7 @@ export function ModelPicker({
                     : 'text-mut hover:bg-panel2 hover:text-fg',
                 )}
               >
-                None
+                {noneLabel}
               </button>
             ) : null}
             {typedChoice ? (

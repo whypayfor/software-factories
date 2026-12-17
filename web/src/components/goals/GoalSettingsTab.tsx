@@ -4,12 +4,16 @@ import { useMemo, useState, type FormEvent } from 'react'
 import {
   addGoalMember,
   listMembers,
+  listModels,
   removeGoalMember,
   updateGoal,
 } from '../../api'
 import { useWhoami } from '../../hooks/useWhoami'
 import { updateGoalErrorMessage } from '../../lib/goals'
 import { formatCost, parseDollarsToMicros } from '../../lib/money'
+import {
+  modelOptionsFromModels,
+} from '../../lib/model'
 import {
   SETTINGS_PERMISSIONS,
   hasPermission,
@@ -21,6 +25,7 @@ import { Button } from '../ui/button'
 import { Card, CardContent } from '../ui/card'
 import { Input } from '../ui/input'
 import { Label } from '../ui/label'
+import { ModelPicker } from '../ModelPicker'
 import { PlacementChooser } from './PlacementChooser'
 
 interface GoalSettingsTabProps {
@@ -60,12 +65,30 @@ export function GoalSettingsTab({
   )
   const [placementError, setPlacementError] = useState<string | null>(null)
   const [placementSaved, setPlacementSaved] = useState(false)
+  const [orchestratorModel, setOrchestratorModel] = useState(
+    goal.orchestrator_model ?? '',
+  )
+  const [orchestratorModelError, setOrchestratorModelError] = useState<
+    string | null
+  >(null)
+  const [orchestratorModelSaved, setOrchestratorModelSaved] = useState(false)
   const [selectedUser, setSelectedUser] = useState('')
   const [memberEmail, setMemberEmail] = useState('')
   const [addError, setAddError] = useState<string | null>(null)
   const [removeError, setRemoveError] = useState<string | null>(null)
   const [archiveOpen, setArchiveOpen] = useState(false)
   const [archiveError, setArchiveError] = useState<string | null>(null)
+
+  const modelsQuery = useQuery({
+    queryKey: ['models', apiKey],
+    queryFn: () => listModels(apiKey ?? ''),
+    enabled: apiKey !== null,
+  })
+
+  const modelOptions = useMemo(
+    () => modelOptionsFromModels(modelsQuery.data ?? []),
+    [modelsQuery.data],
+  )
 
   const membersQuery = useQuery({
     queryKey: ['members', apiKey],
@@ -135,6 +158,30 @@ export function GoalSettingsTab({
       setPlacementSaved(false)
       setPlacementError(
         updateGoalErrorMessage(cause, 'Could not save the placement.'),
+      )
+    },
+  })
+
+  const orchestratorModelMutation = useMutation({
+    mutationFn: (model: string) => {
+      const trimmed = model.trim()
+      return updateGoal(apiKey ?? '', goal.id, {
+        orchestrator_model: trimmed === '' ? null : trimmed,
+      })
+    },
+    onSuccess: (saved) => {
+      setOrchestratorModel(saved.orchestrator_model ?? '')
+      setOrchestratorModelError(null)
+      setOrchestratorModelSaved(true)
+      invalidateGoal()
+    },
+    onError: (cause) => {
+      setOrchestratorModelSaved(false)
+      setOrchestratorModelError(
+        updateGoalErrorMessage(
+          cause,
+          'Could not save the orchestrator model.',
+        ),
       )
     },
   })
@@ -379,6 +426,59 @@ export function GoalSettingsTab({
                 {placementMutation.isPending ? 'Saving...' : 'Save placement'}
               </Button>
               {placementSaved ? (
+                <span className="text-[11px] text-ok" role="status">
+                  Saved.
+                </span>
+              ) : null}
+            </div>
+          </CardContent>
+        </Card>
+
+        <Card>
+          <CardContent className="space-y-3 p-4">
+            <div>
+              <h2 className="text-[14px] font-medium tracking-[-0.03em]">
+                Orchestrator model
+              </h2>
+              <p className="mt-0.5 text-[11px] text-mut">
+                Model used by the goal thread's orchestrator. The default uses
+                the minion's default model for a shared goal, otherwise the
+                first available model.
+              </p>
+            </div>
+            <div>
+              <ModelPicker
+                models={modelOptions}
+                model={orchestratorModel}
+                onChange={(value) => {
+                  setOrchestratorModel(value)
+                  setOrchestratorModelSaved(false)
+                  setOrchestratorModelError(null)
+                }}
+                pending={modelsQuery.isPending}
+                allowNone
+                noneLabel="default"
+                ariaLabel="Orchestrator model"
+                placement="down"
+              />
+            </div>
+            {orchestratorModelError ? (
+              <p className="text-[11px] text-bad" role="alert">
+                {orchestratorModelError}
+              </p>
+            ) : null}
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                type="button"
+                size="sm"
+                disabled={orchestratorModelMutation.isPending}
+                onClick={() => orchestratorModelMutation.mutate(orchestratorModel)}
+              >
+                {orchestratorModelMutation.isPending
+                  ? 'Saving...'
+                  : 'Save model'}
+              </Button>
+              {orchestratorModelSaved ? (
                 <span className="text-[11px] text-ok" role="status">
                   Saved.
                 </span>

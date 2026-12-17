@@ -1080,6 +1080,7 @@ async fn create_goal(env: &ControlEnv, name: &str) -> GoalId {
                 default_placement: Placement::Fresh,
                 max_agents: 5,
                 max_cost_micros: None,
+                orchestrator_model: None,
             },
             &AuditContext::default(),
         )

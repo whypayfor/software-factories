@@ -235,6 +235,13 @@ export type SessionEvent = SessionEventBase &
         payload: { role: Role; channel: Channel; text: string }
       }
     | {
+        type: 'message.user'
+        payload: {
+          text: string
+          parts: Array<{ author?: string; text: string }>
+        }
+      }
+    | {
         type: 'message.delta'
         payload: { role: Role; channel: Channel; text: string }
       }
@@ -728,6 +735,7 @@ export interface Goal {
   minion_id: string | null
   status: GoalStatus
   image: string | null
+  orchestrator_model: string | null
   default_placement: Placement
   max_agents: number
   max_cost_micros: number | null
@@ -746,6 +754,7 @@ export interface CreateGoalRequest {
   visibility: GoalVisibility
   minion?: string
   image?: string | null
+  orchestrator_model?: string | null
   default_placement?: Placement
   max_agents?: number
   max_cost_micros?: number | null
@@ -758,6 +767,28 @@ export interface UpdateGoalRequest {
   max_agents?: number
   max_cost_micros?: number | null
   image?: string | null
+  orchestrator_model?: string | null
+}
+
+export interface GoalMessage {
+  id: number
+  author: string | null
+  author_name: string
+  text: string
+  state: string
+  created_at: string
+}
+
+export interface GoalThreadSession {
+  id: string
+  status: SessionStatus
+  started_at: string
+  ended_at: string | null
+}
+
+export interface GoalThread {
+  sessions: GoalThreadSession[]
+  pending_messages: GoalMessage[]
 }
 
 export interface AddGoalMemberRequest {

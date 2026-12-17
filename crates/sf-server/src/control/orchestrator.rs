@@ -141,6 +141,8 @@ struct SessionPromptPayload {
     session_id: SessionId,
     run_id: RunId,
     text: String,
+    #[serde(default)]
+    parts: Vec<sf_db::GoalPromptPart>,
 }
 
 /// Creates sessions, sends prompts and approvals, and processes background jobs.
@@ -370,6 +372,26 @@ impl SessionOrchestrator {
         actor: AuditActor,
         context: &AuditContext,
     ) -> Result<(), OrchestratorError> {
+        self.cancel_inner(session, actor, context, false).await
+    }
+
+    /// Cancels and ends a goal's session, used when stopping agents or closing a goal.
+    pub async fn stop_goal_session_audited(
+        &self,
+        session: SessionId,
+        actor: AuditActor,
+        context: &AuditContext,
+    ) -> Result<(), OrchestratorError> {
+        self.cancel_inner(session, actor, context, true).await
+    }
+
+    async fn cancel_inner(
+        &self,
+        session: SessionId,
+        actor: AuditActor,
+        context: &AuditContext,
+        end_goal_session: bool,
+    ) -> Result<(), OrchestratorError> {
         let Some(stored) = self.sessions.get(session).await? else {
             return Err(OrchestratorError::NotFound);
         };
@@ -377,7 +399,13 @@ impl SessionOrchestrator {
             return Ok(());
         }
         let extras = self.sessions.extras(session).await?.unwrap_or_default();
-        let goal_agent = extras.goal_id.is_some() && extras.goal_role == Some(GoalRole::Agent);
+        let goal_session = extras.goal_id.is_some()
+            && matches!(
+                extras.goal_role,
+                Some(GoalRole::Agent) | Some(GoalRole::Orchestrator)
+            );
+        let should_end = extras.goal_role == Some(GoalRole::Agent)
+            || (end_goal_session && extras.goal_role == Some(GoalRole::Orchestrator));
         let node_id = self.node_for_session(&stored).await?;
         if let Some(node_id) = node_id
             && self.hub.is_connected(node_id)
@@ -394,20 +422,20 @@ impl SessionOrchestrator {
                 .await;
             match result {
                 Ok(outcome) => {
-                    if !goal_agent {
+                    if !goal_session {
                         command_outcome(outcome)?;
                     }
                 }
                 Err(error) => {
-                    if !goal_agent {
+                    if !goal_session {
                         return Err(map_hub_error(error));
                     }
                 }
             }
-        } else if !goal_agent {
+        } else if !goal_session {
             return Err(OrchestratorError::NotRunning);
         }
-        if goal_agent {
+        if should_end {
             self.end_session_cancelled(session).await?;
         }
         let mut audit_context = context.clone();
@@ -786,6 +814,18 @@ impl SessionOrchestrator {
                 .retry_or_fail_prompt(&job, &payload, "session has no node")
                 .await;
         };
+        if !payload.parts.is_empty() {
+            let goals = sf_db::GoalStore::new(self.sessions.audit_log().db());
+            if let Err(error) = goals
+                .store_prompt_parts(session.id, payload.run_id, &payload.parts)
+                .await
+            {
+                return Err(match error {
+                    sf_db::GoalError::Store(error) => error,
+                    other => StoreError::Conflict(other.to_string()),
+                });
+            }
+        }
         if !self
             .sessions
             .set_status(session.id, SessionStatus::Running)

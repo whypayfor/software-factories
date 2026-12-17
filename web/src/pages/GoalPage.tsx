@@ -1,12 +1,19 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Link, useParams } from '@tanstack/react-router'
+import {
+  Link,
+  useNavigate,
+  useParams,
+  useSearch,
+} from '@tanstack/react-router'
 import {
   useCallback,
   useMemo,
   useState,
 } from 'react'
 import {
+  cancelGoalThread,
   getGoal,
+  getGoalThread,
   listGoalAgents,
   listGoalTasks,
   listMinions,
@@ -19,6 +26,7 @@ import { GoalAgentsTab } from '../components/goals/GoalAgentsTab'
 import { GoalSettingsTab } from '../components/goals/GoalSettingsTab'
 import { GoalStatusStrip } from '../components/goals/GoalStatusStrip'
 import { GoalTasksTab } from '../components/goals/GoalTasksTab'
+import { GoalThreadChat } from '../components/goals/GoalThreadChat'
 import { StartAgentDialog } from '../components/goals/StartAgentDialog'
 import { Badge } from '../components/ui/badge'
 import { Button } from '../components/ui/button'
@@ -35,6 +43,7 @@ import {
   placementLabel,
   updateGoalErrorMessage,
 } from '../lib/goals'
+import { orchestratorState } from '../lib/goalThread'
 import {
   sessionStatusLabel,
   sessionStatusVariant,
@@ -81,6 +90,9 @@ function GoalChat({
         void queryClient.invalidateQueries({
           queryKey: ['goal-agents', apiKey, goalId],
         })
+        void queryClient.invalidateQueries({
+          queryKey: ['goal-thread', apiKey, goalId],
+        })
       }
     },
     [apiKey, goalId, queryClient],
@@ -100,18 +112,23 @@ export function GoalPage() {
     slug?: string
     goalId?: string
   }
+  const search = useSearch({ strict: false }) as { agent?: string }
+  const navigate = useNavigate()
   const slug = params.slug ?? ''
   const goalId = params.goalId ?? ''
+  const selectedAgentId =
+    typeof search.agent === 'string' && search.agent !== ''
+      ? search.agent
+      : null
   const { apiKey } = useAuth()
   const queryClient = useQueryClient()
   const whoamiQuery = useWhoami()
   const pageVisible = useDocumentVisible()
   const [activeTab, setActiveTab] = useState<GoalTab>('tasks')
-  const [selectedAgentId, setSelectedAgentId] = useState<string | null>(null)
+  const [panelOpen, setPanelOpen] = useState(false)
   const [startDialog, setStartDialog] = useState<{
     task: GoalTask | null
   } | null>(null)
-  const [focusAddToken, setFocusAddToken] = useState(0)
   const [statusError, setStatusError] = useState<string | null>(null)
 
   const agentsQuery = useQuery({
@@ -123,6 +140,10 @@ export function GoalPage() {
   })
 
   const agents = useMemo(() => agentsQuery.data ?? [], [agentsQuery.data])
+  const goalAgents = useMemo(
+    () => agents.filter((agent) => agent.role === 'agent'),
+    [agents],
+  )
   const pollWhileLive = goalPollInterval(agents, pageVisible)
 
   const goalQuery = useQuery({
@@ -137,6 +158,13 @@ export function GoalPage() {
     queryFn: () => listGoalTasks(apiKey ?? '', goalId),
     enabled: apiKey !== null && goalId !== '',
     refetchInterval: pollWhileLive,
+  })
+
+  const threadQuery = useQuery({
+    queryKey: ['goal-thread', apiKey, goalId],
+    queryFn: () => getGoalThread(apiKey ?? '', goalId),
+    enabled: apiKey !== null && goalId !== '',
+    refetchInterval: pageVisible ? 2000 : false,
   })
 
   const minionsQuery = useQuery({
@@ -158,6 +186,9 @@ export function GoalPage() {
       void queryClient.invalidateQueries({
         queryKey: ['goal-agents', apiKey, goalId],
       })
+      void queryClient.invalidateQueries({
+        queryKey: ['goal-thread', apiKey, goalId],
+      })
     },
     onError: (cause) => {
       setStatusError(
@@ -166,10 +197,28 @@ export function GoalPage() {
     },
   })
 
+  const cancelThreadMutation = useMutation({
+    mutationFn: () => cancelGoalThread(apiKey ?? '', goalId),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({
+        queryKey: ['goal-thread', apiKey, goalId],
+      })
+      void queryClient.invalidateQueries({
+        queryKey: ['goal-agents', apiKey, goalId],
+      })
+    },
+    onError: (cause) => {
+      setStatusError(
+        updateGoalErrorMessage(cause, 'Could not stop the orchestrator.'),
+      )
+    },
+  })
+
   const goal = goalQuery.data
   const tasks = tasksQuery.data ?? []
+  const thread = threadQuery.data
   const selectedAgent =
-    agents.find((agent) => agent.id === selectedAgentId) ?? null
+    goalAgents.find((agent) => agent.id === selectedAgentId) ?? null
   const minion = goal
     ? ((minionsQuery.data ?? []).find(
         (entry) => entry.id === goal.minion_id,
@@ -192,18 +241,18 @@ export function GoalPage() {
       }
     : null
 
-  function selectAgent(agentId: string) {
-    setSelectedAgentId(agentId)
+  function selectAgent(agentId: string | null) {
+    setPanelOpen(false)
+    void navigate({
+      to: '/p/$slug/goals/$goalId',
+      params: { slug, goalId },
+      search: agentId ? { agent: agentId } : {},
+    })
   }
 
   function handleStarted(agent: GoalAgent) {
     setStartDialog(null)
-    setSelectedAgentId(agent.id)
-  }
-
-  function openNewTask() {
-    setActiveTab('tasks')
-    setFocusAddToken((value) => value + 1)
+    selectAgent(agent.id)
   }
 
   if (goalQuery.isPending) {
@@ -240,9 +289,107 @@ export function GoalPage() {
     )
   }
 
+  const activeGoal = goal
   const canReadGoalActivity =
     activityTarget !== null &&
     canReadActivity(whoamiQuery.data, activityTarget)
+  const orchestrator = orchestratorState(thread?.sessions ?? [])
+
+  function renderPanel() {
+    return (
+      <>
+        <div className="flex-none px-3 pt-2">
+          <Tabs
+            ariaLabel="Goal sections"
+            className="flex-wrap gap-x-3 gap-y-1"
+            value={activeTab}
+            onChange={setActiveTab}
+            items={[
+              { value: 'tasks', label: 'Tasks' },
+              { value: 'agents', label: 'Agents' },
+              {
+                value: 'prs',
+                label: (
+                  <span className="inline-flex items-center gap-1">
+                    Pull requests
+                    <span className="font-mono text-[9px] text-mut">
+                      coming
+                    </span>
+                  </span>
+                ),
+                disabled: true,
+                title: 'coming soon',
+              },
+              {
+                value: 'files',
+                label: (
+                  <span className="inline-flex items-center gap-1">
+                    Files
+                    <span className="font-mono text-[9px] text-mut">
+                      coming
+                    </span>
+                  </span>
+                ),
+                disabled: true,
+                title: 'coming soon',
+              },
+              { value: 'activity', label: 'Activity' },
+              { value: 'settings', label: 'Settings' },
+            ]}
+          />
+        </div>
+        <div className="min-h-0 flex-1 overflow-hidden">
+          {activeTab === 'tasks' ? (
+            <GoalTasksTab
+              apiKey={apiKey}
+              goal={activeGoal}
+              tasks={tasks}
+              agents={goalAgents}
+              pending={tasksQuery.isPending}
+              error={tasksQuery.error}
+              focusAddToken={0}
+              onSelectAgent={(agentId) => selectAgent(agentId)}
+              onStartAgent={(task) => setStartDialog({ task })}
+            />
+          ) : null}
+          {activeTab === 'agents' ? (
+            <GoalAgentsTab
+              agents={goalAgents}
+              selectedAgentId={selectedAgentId}
+              pending={agentsQuery.isPending}
+              error={agentsQuery.error}
+              onSelectAgent={(agentId) => selectAgent(agentId)}
+              onStartAgent={() => setStartDialog({ task: null })}
+            />
+          ) : null}
+          {activeTab === 'activity' && activityTarget ? (
+            <div className="h-full min-h-0 overflow-y-auto px-3 py-3">
+              {canReadGoalActivity ? (
+                <ActivitySection
+                  target={activityTarget}
+                  whoami={whoamiQuery.data}
+                />
+              ) : whoamiQuery.isPending ? (
+                <p className="text-[12px] text-mut">Loading activity...</p>
+              ) : (
+                <p className="text-[12px] text-mut">
+                  Activity is visible to goal members.
+                </p>
+              )}
+            </div>
+          ) : null}
+          {activeTab === 'settings' ? (
+            <GoalSettingsTab
+              key={activeGoal.id}
+              apiKey={apiKey}
+              slug={slug}
+              goal={activeGoal}
+            />
+          ) : null}
+        </div>
+      </>
+    )
+  }
 
   return (
     <div className="flex h-[calc(100dvh-4rem)] min-h-0 w-full flex-col overflow-hidden bg-bg text-fg md:h-dvh">
@@ -252,20 +399,38 @@ export function GoalPage() {
         minions={minionsQuery.data ?? []}
         statusPending={statusMutation.isPending}
         error={statusError}
+        orchestrator={orchestrator}
+        stoppingOrchestrator={cancelThreadMutation.isPending}
+        onStopOrchestrator={() => {
+          setStatusError(null)
+          cancelThreadMutation.mutate()
+        }}
+        onOpenPanel={() => setPanelOpen(true)}
         onStatusChange={(status) => {
           setStatusError(null)
           statusMutation.mutate(status)
         }}
-        onReview={() => setActiveTab('tasks')}
+        onReview={() => {
+          setActiveTab('tasks')
+          setPanelOpen(true)
+        }}
       />
 
       <div className="flex min-h-0 flex-1 flex-col lg:flex-row">
         {selectedAgent ? (
           <section
             aria-label="Agent chat"
-            className="fixed inset-0 z-40 flex h-full min-h-0 w-full flex-col bg-bg lg:static lg:z-auto lg:w-[46%] lg:shrink-0 lg:border-r lg:border-line"
+            className="flex min-h-0 w-full flex-col bg-bg lg:w-[46%] lg:shrink-0 lg:border-r lg:border-line"
           >
             <div className="flex flex-none items-center gap-2 border-b border-line px-3 py-2">
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => selectAgent(null)}
+              >
+                Back to thread
+              </Button>
               <div className="min-w-0 flex-1">
                 <div className="flex min-w-0 items-center gap-2">
                   <h2
@@ -288,15 +453,6 @@ export function GoalPage() {
                   <span>{placementLabel(selectedAgent.placement)}</span>
                 </div>
               </div>
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                className="lg:hidden"
-                onClick={() => setSelectedAgentId(null)}
-              >
-                Close
-              </Button>
             </div>
             <GoalChat
               key={selectedAgent.id}
@@ -310,120 +466,49 @@ export function GoalPage() {
         ) : (
           <section
             aria-label="Goal chat"
-            className="flex flex-none flex-col border-b border-line bg-bg px-4 py-4 lg:min-h-0 lg:w-[46%] lg:flex-1 lg:justify-center lg:border-r lg:border-b-0 lg:px-6 lg:py-10"
+            className="flex min-h-0 w-full flex-col border-b border-line bg-bg lg:w-[46%] lg:flex-1 lg:border-r lg:border-b-0"
           >
-            <div className="mx-auto flex w-full max-w-md flex-col gap-2">
-              <div className="label-mono">Chat</div>
-              <h2 className="text-[15px] font-medium tracking-[-0.03em]">
-                No agent selected
-              </h2>
-              <p className="text-[12px] text-mut">
-                The orchestrator arrives in a later step. Agents are started
-                from tasks; pick one on the right to read its chat.
-              </p>
-              <div className="pt-1">
-                <Button type="button" size="sm" onClick={openNewTask}>
-                  New task
-                </Button>
-              </div>
+            <div className="flex flex-none items-center justify-between border-b border-line px-4 py-2 sm:px-6">
+              <span className="label-mono">Thread</span>
             </div>
+            <GoalThreadChat
+              apiKey={apiKey}
+              goal={goal}
+              thread={thread}
+              pending={threadQuery.isPending}
+              error={threadQuery.error}
+            />
           </section>
         )}
 
         <section
           aria-label="Goal panel"
-          className="flex min-h-0 min-w-0 flex-1 flex-col"
+          className="hidden min-h-0 min-w-0 flex-1 flex-col lg:flex"
         >
-          <div className="flex-none px-3 pt-2">
-            <Tabs
-              ariaLabel="Goal sections"
-              className="flex-wrap gap-x-3 gap-y-1"
-              value={activeTab}
-              onChange={setActiveTab}
-              items={[
-                { value: 'tasks', label: 'Tasks' },
-                { value: 'agents', label: 'Agents' },
-                {
-                  value: 'prs',
-                  label: (
-                    <span className="inline-flex items-center gap-1">
-                      Pull requests
-                      <span className="font-mono text-[9px] text-mut">
-                        coming
-                      </span>
-                    </span>
-                  ),
-                  disabled: true,
-                  title: 'coming soon',
-                },
-                {
-                  value: 'files',
-                  label: (
-                    <span className="inline-flex items-center gap-1">
-                      Files
-                      <span className="font-mono text-[9px] text-mut">
-                        coming
-                      </span>
-                    </span>
-                  ),
-                  disabled: true,
-                  title: 'coming soon',
-                },
-                { value: 'activity', label: 'Activity' },
-                { value: 'settings', label: 'Settings' },
-              ]}
-            />
-          </div>
-          <div className="min-h-0 flex-1 overflow-hidden">
-            {activeTab === 'tasks' ? (
-              <GoalTasksTab
-                apiKey={apiKey}
-                goal={goal}
-                tasks={tasks}
-                agents={agents}
-                pending={tasksQuery.isPending}
-                error={tasksQuery.error}
-                focusAddToken={focusAddToken}
-                onSelectAgent={selectAgent}
-                onStartAgent={(task) => setStartDialog({ task })}
-              />
-            ) : null}
-            {activeTab === 'agents' ? (
-              <GoalAgentsTab
-                agents={agents}
-                selectedAgentId={selectedAgentId}
-                pending={agentsQuery.isPending}
-                error={agentsQuery.error}
-                onSelectAgent={selectAgent}
-                onStartAgent={() => setStartDialog({ task: null })}
-              />
-            ) : null}
-            {activeTab === 'activity' && activityTarget ? (
-              <div className="h-full min-h-0 overflow-y-auto px-3 py-3">
-                {canReadGoalActivity ? (
-                  <ActivitySection
-                    target={activityTarget}
-                    whoami={whoamiQuery.data}
-                  />
-                ) : whoamiQuery.isPending ? (
-                  <p className="text-[12px] text-mut">Loading activity...</p>
-                ) : (
-                  <p className="text-[12px] text-mut">
-                    Activity is visible to goal members.
-                  </p>
-                )}
-              </div>
-            ) : null}
-            {activeTab === 'settings' ? (
-              <GoalSettingsTab
-                key={goal.id}
-                apiKey={apiKey}
-                slug={slug}
-                goal={goal}
-              />
-            ) : null}
-          </div>
+          {renderPanel()}
         </section>
+
+        {panelOpen ? (
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="Goal panel"
+            className="fixed inset-0 z-50 flex flex-col bg-bg lg:hidden"
+          >
+            <div className="flex flex-none items-center justify-between border-b border-line px-3 py-2">
+              <span className="label-mono">Goal panel</span>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => setPanelOpen(false)}
+              >
+                Close
+              </Button>
+            </div>
+            {renderPanel()}
+          </div>
+        ) : null}
       </div>
 
       {startDialog ? (
