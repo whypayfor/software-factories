@@ -22,6 +22,7 @@ pub(super) fn router(state: AppState) -> Router {
         .route("/v1/whoami", get(whoami))
         .route("/v1/audit", get(audit::list))
         .route("/v1/audit/export", get(audit::export))
+        .route("/v1/activity", get(audit::activity))
         .route("/v1/setup", get(setup::get))
         .route("/v1/models", get(models::list))
         .route(

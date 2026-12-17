@@ -146,6 +146,33 @@ test.describe('web UI end to end', () => {
     await page.setViewportSize(originalViewport)
   }
 
+  async function saveActivityShots(page: Page, name: string): Promise<void> {
+    await mkdir('/tmp/sf-shots/activity', { recursive: true })
+    const originalViewport = page.viewportSize() ?? {
+      width: 1280,
+      height: 900,
+    }
+    await page.evaluate(() => {
+      window.scrollTo(0, 0)
+    })
+    for (const scheme of ['dark', 'light'] as const) {
+      await page.emulateMedia({ colorScheme: scheme })
+      for (const width of [1280, 380]) {
+        await page.setViewportSize({
+          width,
+          height: width === 380 ? 800 : 900,
+        })
+        await page.waitForTimeout(120)
+        await page.screenshot({
+          path: `/tmp/sf-shots/activity/${name}-${scheme}-${width}.png`,
+          fullPage: true,
+        })
+      }
+    }
+    await page.emulateMedia({ colorScheme: null })
+    await page.setViewportSize(originalViewport)
+  }
+
   async function saveSection(page: Page, buttonName: string): Promise<void> {
     const responsePromise = page.waitForResponse(
       (response) =>
@@ -2579,6 +2606,369 @@ test.describe('web UI end to end', () => {
             `${cfg.baseURL}/v1/members/${found.user}`,
             { headers: authHeaders() },
           )
+        }
+      }
+    }
+  })
+
+  test('activity sections respect roles and scope to the entity', async ({
+    page,
+    browser,
+    request,
+  }) => {
+    const cfg = stack()
+    const stamp = Date.now()
+    const adminEmail = `e2e-activity-admin-${stamp}@example.com`
+    const memberEmail = `e2e-activity-member-${stamp}@example.com`
+    const adminPassword = 'e2e-activity-admin-password'
+    const memberPassword = 'e2e-activity-member-password'
+    const minionName = `activity-minion-${stamp}`
+    const computerName = `activity-computer-${stamp}`
+    const memberName = 'Activity Member'
+    const ownerSessionIds: string[] = []
+    const memberSessionIds: string[] = []
+    let minionId: string | null = null
+    let computerId: string | null = null
+    const adminContext = await browser.newContext()
+    const memberContext = await browser.newContext()
+    try {
+      await ensureProvider(request)
+      const minion = await createMinionViaApi(request, {
+        name: minionName,
+        description: 'Visible in activity',
+        default_model: cfg.model,
+      })
+      minionId = minion.id
+      const computerResponse = await request.post(
+        `${cfg.baseURL}/v1/projects/default/computers`,
+        {
+          headers: authHeaders(),
+          data: {
+            name: computerName,
+            resources: { vcpus: 2, memory_mib: 1024, disk_gib: 10 },
+            persistent: true,
+          },
+        },
+      )
+      expect(
+        computerResponse.status(),
+        await computerResponse.text(),
+      ).toBe(201)
+      const computer = (await computerResponse.json()) as { id: string }
+      computerId = computer.id
+
+      const adminInviteResponse = await request.post(
+        `${cfg.baseURL}/v1/invites`,
+        {
+          headers: authHeaders(),
+          data: { email: adminEmail, role: 'admin' },
+        },
+      )
+      expect(
+        adminInviteResponse.status(),
+        await adminInviteResponse.text(),
+      ).toBe(201)
+      const adminInvite = (await adminInviteResponse.json()) as {
+        token: string
+      }
+      const memberInviteResponse = await request.post(
+        `${cfg.baseURL}/v1/invites`,
+        {
+          headers: authHeaders(),
+          data: { email: memberEmail, role: 'member' },
+        },
+      )
+      expect(
+        memberInviteResponse.status(),
+        await memberInviteResponse.text(),
+      ).toBe(201)
+      const memberInvite = (await memberInviteResponse.json()) as {
+        token: string
+      }
+
+      const adminPage = await adminContext.newPage()
+      await adminPage.goto(
+        `${cfg.baseURL}/accept-invite?token=${adminInvite.token}`,
+      )
+      await adminPage.getByLabel('Name').fill('Activity Admin')
+      await adminPage.getByLabel('Password').fill(adminPassword)
+      await adminPage.getByRole('button', { name: 'Accept invite' }).click()
+      await expect(adminPage).toHaveURL(/\/p\/default$/)
+
+      const memberPage = await memberContext.newPage()
+      await memberPage.goto(
+        `${cfg.baseURL}/accept-invite?token=${memberInvite.token}`,
+      )
+      await memberPage.getByLabel('Name').fill(memberName)
+      await memberPage.getByLabel('Password').fill(memberPassword)
+      await memberPage
+        .getByRole('button', { name: 'Accept invite' })
+        .click()
+      await expect(memberPage).toHaveURL(/\/p\/default$/)
+
+      const membersResponse = await request.get(
+        `${cfg.baseURL}/v1/members`,
+        { headers: authHeaders() },
+      )
+      expect(membersResponse.status(), await membersResponse.text()).toBe(200)
+      const membersBody = (await membersResponse.json()) as {
+        members: Array<{ user: string; email: string }>
+      }
+      const adminMember = membersBody.members.find(
+        (entry) => entry.email === adminEmail,
+      )
+      const memberMember = membersBody.members.find(
+        (entry) => entry.email === memberEmail,
+      )
+      expect(adminMember).toBeTruthy()
+      expect(memberMember).toBeTruthy()
+      const changeRole = await request.patch(
+        `${cfg.baseURL}/v1/members/${memberMember?.user}`,
+        { headers: authHeaders(), data: { role: 'member' } },
+      )
+      expect(changeRole.status(), await changeRole.text()).toBe(200)
+
+      await signInWithApiKey(page)
+      await page.goto(`${cfg.baseURL}/p/default/settings/audit`)
+      await expect(
+        page.getByRole('heading', { name: 'Audit log', exact: true }),
+      ).toBeVisible()
+      const auditRow = page
+        .getByRole('row')
+        .filter({ hasText: 'minion.created' })
+        .filter({ hasText: minion.id })
+        .first()
+      await expect(auditRow).toBeVisible()
+      await saveActivityShots(page, 'owner-audit-page')
+
+      await page.goto(`${cfg.baseURL}/p/default/settings/people`)
+      await expect(
+        page.getByRole('heading', { name: 'People' }),
+      ).toBeVisible()
+      await page
+        .getByRole('button', { name: memberEmail, exact: true })
+        .click()
+      const memberDrawer = page.getByRole('dialog', { name: memberName })
+      await expect(memberDrawer).toBeVisible()
+      const memberActivity = memberDrawer.getByRole('region', {
+        name: new RegExp(`Activity for user:`),
+      })
+      await expect(memberActivity).toBeVisible()
+      await expect(memberActivity.getByText('member.joined')).toBeVisible()
+      await saveActivityShots(page, 'owner-member-activity')
+      await memberDrawer.getByRole('button', { name: 'Close' }).click()
+
+      await page.goto(
+        `${cfg.baseURL}/p/default/settings/minions/${minion.id}`,
+      )
+      await expect(
+        page.getByRole('heading', { name: minionName, exact: true }),
+      ).toBeVisible()
+      const minionActivity = page.getByRole('region', {
+        name: new RegExp(`Activity for minion:${minion.id}`),
+      })
+      await expect(minionActivity).toBeVisible()
+      await expect(minionActivity.getByText('minion.created')).toBeVisible()
+      await saveActivityShots(page, 'owner-minion-activity')
+
+      await page.goto(`${cfg.baseURL}/p/default/computers`)
+      await expect(
+        page.getByRole('heading', { name: 'Computers', exact: true }),
+      ).toBeVisible()
+      const computerRow = page
+        .getByRole('row')
+        .filter({ hasText: computer.id })
+        .first()
+      await computerRow
+        .getByRole('button', {
+          name: new RegExp(`Show details for ${computerName}`),
+        })
+        .click()
+      const computerActivity = page.getByRole('region', {
+        name: new RegExp(`Activity for computer:${computerId}`),
+      })
+      await expect(computerActivity).toBeVisible()
+      await expect(
+        computerActivity.getByText('computer.created'),
+      ).toBeVisible()
+      await saveActivityShots(page, 'owner-computer-activity')
+
+      await page.goto(`${cfg.baseURL}/p/default`)
+      await expect(
+        page.getByRole('heading', { name: 'What should we work on?' }),
+      ).toBeVisible()
+      await createSessionFromComposer(
+        page,
+        'Say hello from the activity owner chat',
+      )
+      const ownerSessionId = /\/sessions\/([^/]+)$/.exec(page.url())?.[1] ?? ''
+      expect(ownerSessionId).toBeTruthy()
+      ownerSessionIds.push(ownerSessionId)
+      await expect(
+        page.getByRole('main').getByText('Hello from the fake provider.', {
+          exact: true,
+        }),
+      ).toBeVisible()
+      const ownerPanel = page.getByRole('complementary', {
+        name: 'Workspace panel',
+      })
+      const showOwnerPanel = page.getByRole('button', { name: 'Show panel' })
+      if (await showOwnerPanel.isVisible()) await showOwnerPanel.click()
+      await ownerPanel.getByRole('tab', { name: 'Activity' }).click()
+      const ownerChatActivity = ownerPanel.getByRole('region', {
+        name: new RegExp(`Activity for session:${ownerSessionId}`),
+      })
+      await expect(ownerChatActivity).toBeVisible()
+      await expect(ownerChatActivity.getByText('session.created')).toBeVisible()
+      await saveActivityShots(page, 'owner-chat-activity')
+
+      await adminPage.goto(`${cfg.baseURL}/p/default/settings`)
+      const adminNav = adminPage.getByRole('complementary', {
+        name: 'Settings navigation',
+      })
+      await expect(
+        adminNav.getByRole('link', { name: 'People', exact: true }),
+      ).toBeVisible()
+      await expect(
+        adminNav.getByRole('link', { name: 'Audit log', exact: true }),
+      ).toHaveCount(0)
+      await adminPage.goto(`${cfg.baseURL}/p/default/settings/audit`)
+      await expect(
+        adminPage.getByRole('heading', { name: 'You do not have access' }),
+      ).toBeVisible()
+      await adminPage.goto(`${cfg.baseURL}/p/default/settings/people`)
+      await expect(
+        adminPage.getByRole('heading', { name: 'People' }),
+      ).toBeVisible()
+      await adminPage
+        .getByRole('button', { name: memberEmail, exact: true })
+        .click()
+      const adminDrawer = adminPage.getByRole('dialog', { name: memberName })
+      const adminMemberActivity = adminDrawer.getByRole('region', {
+        name: new RegExp('Activity for user:'),
+      })
+      await expect(adminMemberActivity).toBeVisible()
+      await expect(
+        adminMemberActivity.getByText('member.joined'),
+      ).toBeVisible()
+      await saveActivityShots(adminPage, 'admin-member-activity')
+      await adminDrawer.getByRole('button', { name: 'Close' }).click()
+      await adminPage.goto(
+        `${cfg.baseURL}/p/default/settings/minions/${minion.id}`,
+      )
+      const adminMinionActivity = adminPage.getByRole('region', {
+        name: new RegExp(`Activity for minion:${minion.id}`),
+      })
+      await expect(adminMinionActivity).toBeVisible()
+      await expect(
+        adminMinionActivity.getByText('minion.created'),
+      ).toBeVisible()
+      await saveActivityShots(adminPage, 'admin-minion-activity')
+      await adminPage
+        .getByRole('link', { name: '← Minions' })
+        .click()
+      await expect(adminPage).toHaveURL(
+        /\/p\/default\/settings\/minions$/,
+      )
+
+      await memberPage.goto(`${cfg.baseURL}/p/default`)
+      await expect(
+        memberPage.getByRole('heading', { name: 'What should we work on?' }),
+      ).toBeVisible()
+      await createSessionFromComposer(
+        memberPage,
+        'Say hello from the activity member chat',
+      )
+      const memberSessionId =
+        /\/sessions\/([^/]+)$/.exec(memberPage.url())?.[1] ?? ''
+      expect(memberSessionId).toBeTruthy()
+      memberSessionIds.push(memberSessionId)
+      await expect(
+        memberPage
+          .getByRole('main')
+          .getByText('Hello from the fake provider.', { exact: true }),
+      ).toBeVisible()
+      const memberPanel = memberPage.getByRole('complementary', {
+        name: 'Workspace panel',
+      })
+      const showMemberPanel = memberPage.getByRole('button', {
+        name: 'Show panel',
+      })
+      if (await showMemberPanel.isVisible()) await showMemberPanel.click()
+      await expect(
+        memberPanel.getByRole('tab', { name: 'Activity' }),
+      ).toBeVisible()
+      await memberPanel.getByRole('tab', { name: 'Activity' }).click()
+      const memberChatActivity = memberPanel.getByRole('region', {
+        name: new RegExp(`Activity for session:${memberSessionId}`),
+      })
+      await expect(memberChatActivity).toBeVisible()
+      await expect(
+        memberChatActivity.getByText('session.created'),
+      ).toBeVisible()
+      await saveActivityShots(memberPage, 'member-chat-activity')
+
+      await memberPage.goto(
+        `${cfg.baseURL}/p/default/sessions/${ownerSessionId}`,
+      )
+      await expect(memberPage.getByRole('alert')).toContainText('not found')
+      const memberForeignPanel = memberPage.getByRole('complementary', {
+        name: 'Workspace panel',
+      })
+      if (await memberForeignPanel.isVisible()) {
+        await expect(
+          memberForeignPanel.getByRole('tab', { name: 'Activity' }),
+        ).toHaveCount(0)
+      } else {
+        await expect(
+          memberPage.getByRole('button', { name: 'Show panel' }),
+        ).toBeVisible()
+        await memberPage.getByRole('button', { name: 'Show panel' }).click()
+        await expect(
+          memberPage
+            .getByRole('complementary', { name: 'Workspace panel' })
+            .getByRole('tab', { name: 'Activity' }),
+        ).toHaveCount(0)
+      }
+      await memberPage.goto(`${cfg.baseURL}/p/default/settings`)
+      const memberNav = memberPage.getByRole('complementary', {
+        name: 'Settings navigation',
+      })
+      await expect(
+        memberNav.getByRole('link', { name: 'Audit log', exact: true }),
+      ).toHaveCount(0)
+    } finally {
+      await adminContext.close()
+      await memberContext.close()
+      for (const sessionId of [...ownerSessionIds, ...memberSessionIds]) {
+        await destroySessionComputer(request, sessionId).catch(() => undefined)
+      }
+      if (minionId) {
+        await deleteMinionViaApi(request, minionId).catch(() => undefined)
+      }
+      if (computerId) {
+        await request
+          .delete(`${cfg.baseURL}/v1/computers/${computerId}`, {
+            headers: authHeaders(),
+          })
+          .catch(() => undefined)
+      }
+      const membersResponse = await request.get(`${cfg.baseURL}/v1/members`, {
+        headers: authHeaders(),
+      })
+      if (membersResponse.ok()) {
+        const body = (await membersResponse.json()) as {
+          members: Array<{ user: string; email: string }>
+        }
+        for (const email of [adminEmail, memberEmail]) {
+          const found = body.members.find((member) => member.email === email)
+          if (found) {
+            await request
+              .delete(`${cfg.baseURL}/v1/members/${found.user}`, {
+                headers: authHeaders(),
+              })
+              .catch(() => undefined)
+          }
         }
       }
     }

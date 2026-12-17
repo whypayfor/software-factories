@@ -19,6 +19,7 @@ import {
   roleSelectOptions,
 } from '../../lib/people'
 import type { Member, OrgRole, Whoami } from '../../types'
+import { ActivitySection } from '../ActivitySection'
 import { Badge } from '../ui/badge'
 import { Button } from '../ui/button'
 import { Card, CardContent } from '../ui/card'
@@ -391,6 +392,11 @@ export function MembersTab({
                 )
               ) : null}
             </div>
+
+            <ActivitySection
+              target={{ kind: 'user', id: selected.user }}
+              whoami={whoami}
+            />
 
             {canManage ? (
               <div className="space-y-2 border-t border-line pt-4">

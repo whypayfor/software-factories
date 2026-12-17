@@ -17,6 +17,7 @@ import {
   stopComputer,
 } from '../api'
 import { useAuth } from '../auth'
+import { ActivitySection } from '../components/ActivitySection'
 import { Dither } from '../components/Dither'
 import { Button, buttonVariants } from '../components/ui/button'
 import {
@@ -49,9 +50,10 @@ import {
   type ComputerFormField,
   type ComputerFormValues,
 } from '../lib/computers'
+import { useWhoami } from '../hooks/useWhoami'
 import { formatDateTime } from '../lib/format'
 import { cn } from '../lib/utils'
-import type { ComputerResponse, SessionResponse } from '../types'
+import type { ComputerResponse, SessionResponse, Whoami } from '../types'
 
 function computerLabel(computer: ComputerResponse): string {
   return computer.name || computer.id
@@ -169,9 +171,16 @@ interface ComputerDetailProps {
   owner: SessionResponse | undefined
   slug: string
   nowMs: number
+  whoami: Whoami | null | undefined
 }
 
-function ComputerDetail({ computer, owner, slug, nowMs }: ComputerDetailProps) {
+function ComputerDetail({
+  computer,
+  owner,
+  slug,
+  nowMs,
+  whoami,
+}: ComputerDetailProps) {
   return (
     <div className="space-y-3 rounded-[4px] border border-line bg-bg p-3">
       {computer.state === 'failed' && computer.reason ? (
@@ -258,6 +267,10 @@ function ComputerDetail({ computer, owner, slug, nowMs }: ComputerDetailProps) {
           </dd>
         </div>
       </dl>
+      <ActivitySection
+        target={{ kind: 'computer', id: computer.id }}
+        whoami={whoami}
+      />
     </div>
   )
 }
@@ -266,6 +279,8 @@ export function ComputersPage() {
   const params = useParams({ strict: false }) as { slug?: string }
   const slug = params.slug ?? ''
   const { apiKey } = useAuth()
+  const whoamiQuery = useWhoami()
+  const whoami = whoamiQuery.data
   const queryClient = useQueryClient()
   const [pendingIds, setPendingIds] = useState<Record<string, boolean>>({})
   const [actionError, setActionError] = useState<string | null>(null)
@@ -908,6 +923,7 @@ export function ComputersPage() {
                               owner={ownerByComputer.get(computer.id)}
                               slug={slug}
                               nowMs={nowMs}
+                              whoami={whoami}
                             />
                           </td>
                         </tr>
@@ -977,6 +993,7 @@ export function ComputersPage() {
                         owner={ownerByComputer.get(computer.id)}
                         slug={slug}
                         nowMs={nowMs}
+                        whoami={whoami}
                       />
                     ) : null}
                   </CardContent>

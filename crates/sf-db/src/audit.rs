@@ -10,7 +10,7 @@ use sqlx::{Postgres, QueryBuilder, Row, Transaction, postgres::PgRow};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use crate::pool::Db;
+use crate::{minions::MinionId, pool::Db};
 
 /// Every audited action, named `area.verb`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -516,6 +516,24 @@ pub struct AuditPage {
     pub next_cursor: Option<String>,
 }
 
+/// The entity whose scoped activity is being read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActivityEntity {
+    /// A user, matched as actor or target.
+    User(UserId),
+    /// A minion, matched by target or its service account as actor.
+    Minion {
+        /// The minion id.
+        id: MinionId,
+        /// The minion's backing service account.
+        service_account: ServiceAccountId,
+    },
+    /// A computer, matched by target or context computer.
+    Computer(ComputerId),
+    /// A session, matched by target or context session.
+    Session(SessionId),
+}
+
 /// Append-only repository for audit events.
 #[derive(Clone)]
 pub struct AuditLog {
@@ -771,30 +789,145 @@ impl AuditLog {
             .fetch_all(self.db.pool())
             .await
             .map_err(store_err)?;
-        let mut events = Vec::with_capacity(rows.len().min(limit as usize));
-        for row in &rows {
-            events.push(event_from_row(row)?);
-        }
-        let has_more = events.len() > limit as usize;
-        if has_more {
-            events.truncate(limit as usize);
-        }
-        let next_cursor = if has_more {
-            events.last().map(|event| {
-                AuditCursor {
-                    ts_micros: unix_micros(event.ts),
-                    id: event.id,
-                }
-                .encode()
-            })
-        } else {
-            None
-        };
-        Ok(AuditPage {
-            events,
-            next_cursor,
-        })
+        page_from_rows(rows, limit)
     }
+
+    /// Reads one page of events scoped to one entity in `org`, newest first.
+    pub async fn list_activity(
+        &self,
+        org: OrgId,
+        entity: ActivityEntity,
+        include_agents: bool,
+        cursor: Option<AuditCursor>,
+        limit: u32,
+    ) -> StoreResult<AuditPage> {
+        let mut query = QueryBuilder::<Postgres>::new(
+            "SELECT id, org_id, ts, actor_kind, actor_user_id, actor_service_account_id,
+                    actor_session_id, actor_display, on_behalf_of_kind, on_behalf_of_id,
+                    credential_kind, credential_id, action, target, detail,
+                    client_ip, user_agent, session_id, computer_id
+             FROM audit_events
+             WHERE org_id = ",
+        );
+        query.push_bind(org.as_uuid());
+        if !include_agents {
+            query.push(" AND actor_kind <> 'agent'");
+        }
+        match entity {
+            ActivityEntity::User(user) => {
+                query
+                    .push(" AND (actor_user_id = ")
+                    .push_bind(user.as_uuid())
+                    .push(" OR target = ")
+                    .push_bind(user.to_string())
+                    .push(")");
+            }
+            ActivityEntity::Minion {
+                id,
+                service_account,
+            } => {
+                query
+                    .push(" AND (target = ")
+                    .push_bind(id.to_string())
+                    .push(" OR actor_service_account_id = ")
+                    .push_bind(service_account.as_uuid())
+                    .push(")");
+            }
+            ActivityEntity::Computer(computer) => {
+                query
+                    .push(" AND (target = ")
+                    .push_bind(computer.to_string())
+                    .push(" OR computer_id = ")
+                    .push_bind(computer.as_uuid())
+                    .push(")");
+            }
+            ActivityEntity::Session(session) => {
+                query
+                    .push(" AND (target = ")
+                    .push_bind(session.to_string())
+                    .push(" OR session_id = ")
+                    .push_bind(session.as_uuid())
+                    .push(")");
+            }
+        }
+        if let Some(cursor) = cursor {
+            query
+                .push(" AND (ts, id) < (")
+                .push_bind(cursor.timestamp()?)
+                .push(", ")
+                .push_bind(cursor.id)
+                .push(")");
+        }
+        query.push(" ORDER BY ts DESC, id DESC LIMIT ");
+        query.push_bind(i64::from(limit) + 1);
+        let rows = query
+            .build()
+            .fetch_all(self.db.pool())
+            .await
+            .map_err(store_err)?;
+        page_from_rows(rows, limit)
+    }
+
+    /// Whether `actor` recorded an activity read for `entity` in the last minute.
+    pub async fn has_recent_activity_read(
+        &self,
+        org: OrgId,
+        actor: AuditActor,
+        entity: &str,
+    ) -> StoreResult<bool> {
+        let actor_id = match actor {
+            AuditActor::User(id) => id.as_uuid().to_string(),
+            AuditActor::ServiceAccount(id) => id.as_uuid().to_string(),
+            AuditActor::Agent(id) => id.as_uuid().to_string(),
+            AuditActor::System | AuditActor::Cli => String::new(),
+        };
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                 SELECT 1 FROM audit_events
+                 WHERE org_id = $1
+                   AND action = 'audit.read'
+                   AND detail->>'entity' = $2
+                   AND actor_kind = $3
+                   AND COALESCE(actor_user_id::text, actor_service_account_id::text,
+                                actor_session_id::text, '') = $4
+                   AND ts > now() - interval '1 minute'
+             )",
+        )
+        .bind(org.as_uuid())
+        .bind(entity)
+        .bind(actor.kind())
+        .bind(actor_id)
+        .fetch_one(self.db.pool())
+        .await
+        .map_err(store_err)?;
+        Ok(exists)
+    }
+}
+
+fn page_from_rows(rows: Vec<PgRow>, limit: u32) -> StoreResult<AuditPage> {
+    let mut events = Vec::with_capacity(rows.len().min(limit as usize));
+    for row in &rows {
+        events.push(event_from_row(row)?);
+    }
+    let has_more = events.len() > limit as usize;
+    if has_more {
+        events.truncate(limit as usize);
+    }
+    let next_cursor = if has_more {
+        events.last().map(|event| {
+            AuditCursor {
+                ts_micros: unix_micros(event.ts),
+                id: event.id,
+            }
+            .encode()
+        })
+    } else {
+        None
+    };
+    Ok(AuditPage {
+        events,
+        next_cursor,
+    })
 }
 
 fn store_err(error: sqlx::Error) -> StoreError {

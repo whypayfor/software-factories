@@ -8,7 +8,9 @@ Audit detail never contains secrets, tokens, API keys, password hashes, prompt t
 
 ## Reading
 
-`GET /v1/audit` returns the caller's org's events newest first. It requires the `audit.view` permission (`sf_core::authz::Permission::AuditView`). Filters are query parameters:
+`GET /v1/audit` returns the caller's org's events newest first. It requires the `audit.view` permission (`sf_core::authz::Permission::AuditView`), held by Owners. Reading and exporting are themselves recorded as `audit.read` and `audit.exported`, once per request.
+
+Filters are query parameters:
 
 | Filter | Meaning |
 |---|---|
@@ -44,9 +46,20 @@ Each page is `{"events": [...], "next_cursor": "..."}`; `next_cursor` is `null` 
 }
 ```
 
-`GET /v1/audit/export?format=jsonl` accepts the same filters and streams one JSON object per line with the same shape.
+`GET /v1/audit/export?format=jsonl` accepts the same filters and streams one JSON object per line with the same shape. It also requires `audit.view`.
 
-Reading and exporting are themselves recorded as `audit.read` and `audit.exported`, once per request.
+## Activity
+
+`GET /v1/activity?entity=<kind>:<id>` returns the same event shape and pagination as `GET /v1/audit`, restricted to events about one entity, newest first. It accepts `entity`, `include_agents`, `limit` and `cursor`. Agent events are included only with `include_agents=true`.
+
+| Entity | Events included | Who may read |
+|---|---|---|
+| `user:<id>` | Where the user is the actor or the target. | Holders of `members.manage` and the user themselves. |
+| `minion:<id>` | Events targeting the minion, plus events whose actor is its service account. | Anyone who can edit the minion. |
+| `computer:<id>` | Events whose target or context computer is that computer. | Anyone who may manage that computer. |
+| `session:<id>` | Events whose target or context session is that session. | Anyone who may view that session. |
+
+Anything else, another organisation, or an entity the caller may not read returns 404. Reading activity is recorded as `audit.read` with the entity in the detail, at most once per caller and entity per minute.
 
 The CLI exposes the same filters:
 
@@ -54,13 +67,13 @@ The CLI exposes the same filters:
 sf audit list [--actor ACTOR] [--actor-kind KIND]
               [--on-behalf-of PRINCIPAL] [--include-agents]
               [--action ACTION] [--target TARGET]
-              [--session SESSION] [--computer COMPUTER]
+              [--session SESSION] [--computer COMPUTER] [--entity KIND:ID]
               [--since RFC3339] [--until RFC3339] [--limit N] [--cursor CURSOR]
               [--json]
 sf audit export [same filters]
 ```
 
-`sf audit list` prints a table, or the raw JSON response with `--json`. `sf audit export` writes JSON Lines to standard output.
+`sf audit list` prints a table, or the raw JSON response with `--json`. `--entity KIND:ID` uses `GET /v1/activity` instead of the full audit log. `sf audit export` writes JSON Lines to standard output.
 
 ## Actions
 
@@ -107,7 +120,7 @@ sf audit export [same filters]
 | `node.disconnected` | node id | none. |
 | `node.computers_reconciled` | node id | `reported`, `failed`, `destroyed`, `updated` counts. |
 | `instance.bootstrapped` | org id | `admin_email`, `org`, `project`. Never the API key or join token. |
-| `audit.read` | org id | `filters`, `count`. |
+| `audit.read` | org id | `filters`, `count`; for activity reads, `entity`. |
 | `audit.exported` | org id | `filters`, `format` (`jsonl`). |
 | `member.invited` | invite id | `email`, `role`. Never the invite token. |
 | `member.invite_revoked` | invite id | none. |

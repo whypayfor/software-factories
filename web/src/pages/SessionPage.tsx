@@ -28,6 +28,7 @@ import {
 import { Button } from '../components/ui/button'
 import { Textarea } from '../components/ui/textarea'
 import { useSessionStream } from '../hooks/useSessionStream'
+import type { ActivityTarget } from '../lib/activity'
 import { buildChangeList } from '../lib/changes'
 import { chatReducer, initialChatState } from '../lib/chatTranscript'
 import { sessionStatusLabel } from '../lib/format'
@@ -216,6 +217,14 @@ function SessionView({ slug, sessionId }: { slug: string; sessionId: string }) {
     [chat.transcript.items],
   )
   const session = sessionQuery.data
+  const sessionActivityTarget: ActivityTarget | null = session
+    ? {
+        kind: 'session',
+        id: session.id,
+        createdBy: session.created_by,
+        requestedByUserId: session.requested_by_user_id,
+      }
+    : null
   const status = chat.transcript.status ?? session?.status
   const active = isActiveStatus(status)
   const terminal = isTerminalStatus(status)
@@ -647,6 +656,7 @@ function SessionView({ slug, sessionId }: { slug: string; sessionId: string }) {
             <WorkspacePanel
               width={panelWidth}
               computerId={session?.computer_id ?? null}
+              sessionTarget={sessionActivityTarget}
               activeTab={panelTab}
               onTabChange={setPanelTab}
               changes={changes}

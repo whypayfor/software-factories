@@ -129,6 +129,9 @@ struct AuditFilterArgs {
     /// Computer id
     #[arg(long)]
     computer: Option<String>,
+    /// Entity to read activity for, as kind:id (user, minion, computer, session)
+    #[arg(long)]
+    entity: Option<String>,
     /// Earliest timestamp, RFC 3339
     #[arg(long)]
     since: Option<String>,
@@ -1140,6 +1143,7 @@ fn audit_filters(args: AuditFilterArgs) -> AuditFilters {
         target: args.target,
         session: args.session,
         computer: args.computer,
+        entity: args.entity,
         since: args.since,
         until: args.until,
         limit: args.limit,

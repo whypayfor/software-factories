@@ -2498,6 +2498,118 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn audit_entity_reads_use_activity_endpoint_and_paginate() {
+        let item_one = json!({
+            "id": 1,
+            "ts": "2026-01-01T00:00:00Z",
+            "actor": {"kind": "user", "id": "usr_1", "display": "Ada"},
+            "on_behalf_of": null,
+            "credential": null,
+            "action": "session.created",
+            "target": "ses_1",
+            "detail": {"model": "test/model"},
+            "ip": null,
+            "user_agent": null,
+        });
+        let item_two = json!({
+            "id": 2,
+            "ts": "2025-12-31T00:00:00Z",
+            "actor": {"kind": "user", "id": "usr_1", "display": "Ada"},
+            "on_behalf_of": null,
+            "credential": null,
+            "action": "session.ended",
+            "target": "ses_1",
+            "detail": {"status": "completed", "reason": null},
+            "ip": null,
+            "user_agent": null,
+        });
+        let (base, recorded) = start_mock(move |request| {
+            if request.method == "GET" && request.path == "/v1/activity" {
+                let query = request.query.as_deref().unwrap_or("");
+                if query.contains("cursor=") {
+                    MockReply::json(
+                        200,
+                        json!({"events": [item_two.clone()], "next_cursor": null}),
+                    )
+                } else {
+                    MockReply::json(
+                        200,
+                        json!({
+                            "events": [item_one.clone()],
+                            "next_cursor": "1700000000000000:1",
+                        }),
+                    )
+                }
+            } else {
+                MockReply::empty(404)
+            }
+        })
+        .await;
+        let client = Client::new(base, "key");
+        let filters = AuditFilters {
+            entity: Some("session:ses_1".to_owned()),
+            include_agents: Some(true),
+            limit: Some(1),
+            cursor: Some("1699999999999999:9".to_owned()),
+            ..AuditFilters::default()
+        };
+        let mut out = Vec::new();
+        audit_list(&client, &filters, true, &mut out)
+            .await
+            .expect("lists activity");
+        let response: Value = serde_json::from_slice(&out).expect("json");
+        assert_eq!(response["events"][0]["action"], "session.ended");
+
+        let export_filters = AuditFilters {
+            entity: Some("session:ses_1".to_owned()),
+            include_agents: Some(true),
+            ..AuditFilters::default()
+        };
+        let mut out = Vec::new();
+        audit_export(&client, &export_filters, &mut out)
+            .await
+            .expect("exports activity");
+        let text = String::from_utf8(out).expect("utf8");
+        let lines: Vec<Value> = text
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("json line"))
+            .collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0]["action"], "session.created");
+        assert_eq!(lines[1]["action"], "session.ended");
+
+        let requests = recorded.lock().expect("recorded lock").clone();
+        assert_eq!(requests.len(), 3);
+        for request in &requests {
+            assert_eq!(request.path, "/v1/activity");
+            let query = request.query.as_deref().unwrap_or("");
+            assert!(query.contains("entity=session%3Ases_1"));
+            assert!(query.contains("include_agents=true"));
+        }
+        assert!(
+            requests[0]
+                .query
+                .as_deref()
+                .unwrap_or("")
+                .contains("limit=1")
+        );
+        assert!(
+            requests[1]
+                .query
+                .as_deref()
+                .unwrap_or("")
+                .contains("limit=500")
+        );
+        assert!(
+            requests[2]
+                .query
+                .as_deref()
+                .unwrap_or("")
+                .contains("cursor=")
+        );
+    }
+
+    #[tokio::test]
     async fn computers_ls_and_cp_transfer_files_and_send_expected_requests() {
         let computer_id = ComputerId::new();
         let (base, recorded) = start_mock(move |request| {

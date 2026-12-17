@@ -2,12 +2,15 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useState, type CSSProperties } from 'react'
 import { getComputer, startComputer } from '../api'
 import { useAuth } from '../auth'
+import { canReadActivity, type ActivityTarget } from '../lib/activity'
 import type { ChangedFile } from '../lib/changes'
 import {
   resolveComputerAvailability,
   type ComputerAvailability,
 } from '../lib/computerState'
 import { cn } from '../lib/utils'
+import { useWhoami } from '../hooks/useWhoami'
+import { ActivitySection } from './ActivitySection'
 import { ChangesTab } from './ChangesTab'
 import { ComputerStateNotice } from './ComputerStateNotice'
 import { FilesTab } from './FilesTab'
@@ -15,11 +18,12 @@ import { TerminalView } from './TerminalView'
 import { Button } from './ui/button'
 import { Tabs } from './ui/tabs'
 
-export type WorkspaceTab = 'changes' | 'terminal' | 'files'
+export type WorkspaceTab = 'changes' | 'terminal' | 'files' | 'activity'
 
 interface WorkspacePanelProps {
   width: number
   computerId: string | null
+  sessionTarget: ActivityTarget | null
   activeTab: WorkspaceTab
   onTabChange: (tab: WorkspaceTab) => void
   changes: ChangedFile[]
@@ -34,6 +38,7 @@ interface WorkspacePanelProps {
 export function WorkspacePanel({
   width,
   computerId,
+  sessionTarget,
   activeTab,
   onTabChange,
   changes,
@@ -45,8 +50,11 @@ export function WorkspacePanel({
   onClose,
 }: WorkspacePanelProps) {
   const { apiKey } = useAuth()
+  const whoami = useWhoami().data
   const queryClient = useQueryClient()
   const [terminalMounted, setTerminalMounted] = useState(false)
+  const canSeeActivity =
+    sessionTarget !== null && canReadActivity(whoami, sessionTarget)
   const [unavailable, setUnavailable] = useState<{
     computerId: string | null
     message: string
@@ -212,6 +220,9 @@ export function WorkspacePanel({
             },
             { value: 'terminal', label: 'Terminal' },
             { value: 'files', label: 'Files' },
+            ...(canSeeActivity
+              ? [{ value: 'activity' as const, label: 'Activity' }]
+              : []),
           ]}
         />
       </div>
@@ -227,6 +238,11 @@ export function WorkspacePanel({
         {activeTab === 'files' ? (
           <div className="flex h-full min-h-0 flex-col">
             {renderFiles()}
+          </div>
+        ) : null}
+        {activeTab === 'activity' && sessionTarget ? (
+          <div className="h-full min-h-0 overflow-y-auto p-3">
+            <ActivitySection target={sessionTarget} whoami={whoami} />
           </div>
         ) : null}
         {terminalMounted ? (

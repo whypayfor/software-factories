@@ -483,6 +483,8 @@ pub struct AuditFilters {
     pub session: Option<String>,
     /// Computer id.
     pub computer: Option<String>,
+    /// Entity for scoped activity reads, as `kind:id`.
+    pub entity: Option<String>,
     /// Earliest timestamp.
     pub since: Option<String>,
     /// Latest timestamp.
@@ -978,11 +980,55 @@ impl Client {
         format!("?{query}")
     }
 
+    fn activity_query(entity: &str, filters: &AuditFilters, limit: Option<u32>) -> String {
+        let mut pairs: Vec<(&str, String)> = vec![("entity", entity.to_owned())];
+        if let Some(include_agents) = filters.include_agents {
+            pairs.push(("include_agents", include_agents.to_string()));
+        }
+        if let Some(cursor) = filters.cursor.as_ref().filter(|value| !value.is_empty()) {
+            pairs.push(("cursor", cursor.clone()));
+        }
+        if let Some(limit) = limit.or(filters.limit) {
+            pairs.push(("limit", limit.to_string()));
+        }
+        let query = pairs
+            .into_iter()
+            .map(|(key, value)| format!("{key}={}", Self::encoded_query_value(&value)))
+            .collect::<Vec<_>>()
+            .join("&");
+        format!("?{query}")
+    }
+
+    async fn list_activity_page(
+        &self,
+        entity: &str,
+        filters: &AuditFilters,
+        limit: u32,
+    ) -> Result<AuditListResponse, ClientError> {
+        let query = Self::activity_query(entity, filters, Some(limit));
+        let response = self.get(&format!("/v1/activity{query}")).send().await?;
+        Self::decode(response).await
+    }
+
+    /// Lists activity events for one entity in the caller's org.
+    pub async fn list_activity(
+        &self,
+        entity: &str,
+        filters: &AuditFilters,
+    ) -> Result<AuditListResponse, ClientError> {
+        let query = Self::activity_query(entity, filters, None);
+        let response = self.get(&format!("/v1/activity{query}")).send().await?;
+        Self::decode(response).await
+    }
+
     /// Lists audit events for the caller's org.
     pub async fn list_audit(
         &self,
         filters: &AuditFilters,
     ) -> Result<AuditListResponse, ClientError> {
+        if let Some(entity) = filters.entity.as_deref().filter(|value| !value.is_empty()) {
+            return self.list_activity(entity, filters).await;
+        }
         let query = Self::audit_query(filters);
         let response = self.get(&format!("/v1/audit{query}")).send().await?;
         Self::decode(response).await
@@ -1031,6 +1077,25 @@ impl Client {
         filters: &AuditFilters,
         out: &mut impl Write,
     ) -> Result<(), ClientError> {
+        if let Some(entity) = filters.entity.as_deref().filter(|value| !value.is_empty()) {
+            let mut cursor = filters.cursor.clone();
+            loop {
+                let mut page_filters = filters.clone();
+                page_filters.cursor = cursor;
+                let page = self.list_activity_page(entity, &page_filters, 500).await?;
+                for item in page.events {
+                    let line = serde_json::to_string(&item)
+                        .map_err(|error| ClientError::Decode(error.to_string()))?;
+                    writeln!(out, "{line}")?;
+                }
+                match page.next_cursor {
+                    Some(next) => cursor = Some(next),
+                    None => break,
+                }
+            }
+            out.flush()?;
+            return Ok(());
+        }
         let query = Self::audit_query(filters);
         let response = self.get(&format!("/v1/audit/export{query}")).send().await?;
         let response = check_status(response).await?;

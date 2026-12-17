@@ -188,7 +188,11 @@ impl BuiltinRole {
                 .filter(|p| {
                     !matches!(
                         p,
-                        P::InstanceManage | P::OrgsCreate | P::OrgSettingsManage | P::BudgetsManage
+                        P::InstanceManage
+                            | P::OrgsCreate
+                            | P::OrgSettingsManage
+                            | P::BudgetsManage
+                            | P::AuditView
                     )
                 })
                 .collect(),
@@ -253,6 +257,8 @@ mod tests {
         assert!(member.is_subset(&admin));
         assert!(!owner.contains(&Permission::InstanceManage));
         assert!(!admin.contains(&Permission::BudgetsManage));
+        assert!(!admin.contains(&Permission::AuditView));
+        assert!(owner.contains(&Permission::AuditView));
         assert!(
             !BuiltinRole::Viewer
                 .permissions()

@@ -43,8 +43,8 @@ pub mod usage_ledger;
 
 pub use api_keys::ApiKeys;
 pub use audit::{
-    AuditAction, AuditActor, AuditContext, AuditCredential, AuditCursor, AuditEventRow,
-    AuditFilter, AuditLog, AuditPage, UnknownAuditAction,
+    ActivityEntity, AuditAction, AuditActor, AuditContext, AuditCredential, AuditCursor,
+    AuditEventRow, AuditFilter, AuditLog, AuditPage, UnknownAuditAction,
 };
 pub use blob_store::FsBlobStore;
 pub use computers::{ComputerRow, Computers, NewComputer};
