@@ -1,4 +1,4 @@
-import { readFile } from 'node:fs/promises'
+import { mkdir, readFile } from 'node:fs/promises'
 import { test, expect, type APIRequestContext, type Page } from '@playwright/test'
 import { readStackConfig, skipReason, type StackConfig } from './stack-env'
 
@@ -19,12 +19,12 @@ test.describe('web UI end to end', () => {
 
   async function deleteSecretsNamed(
     request: APIRequestContext,
-    owner: 'me' | 'org',
+    owner: string,
     name: string,
   ): Promise<void> {
     const cfg = stack()
     const listed = await request.get(
-      `${cfg.baseURL}/v1/secrets?owner=${owner}`,
+      `${cfg.baseURL}/v1/secrets?owner=${encodeURIComponent(owner)}`,
       { headers: authHeaders() },
     )
     if (!listed.ok()) return
@@ -36,6 +36,125 @@ test.describe('web UI end to end', () => {
         headers: authHeaders(),
       })
     }
+  }
+
+  interface MinionApiRecord {
+    id: string
+    name: string
+    service_account_id: string
+    is_default: boolean
+    locked: boolean
+    access: Array<{
+      subject_kind: string
+      subject_id: string
+      display_name: string
+    }>
+    editors: Array<{ user: string; display_name: string }>
+    computer: {
+      image?: string
+      resources?: { vcpus?: number; memory_mib?: number; disk_gib?: number }
+      egress?: { default: string; allow_hosts: string[]; deny_hosts: string[] }
+    }
+    default_model: string | null
+    instructions: string
+    can_edit: boolean
+  }
+
+  async function createMinionViaApi(
+    request: APIRequestContext,
+    body: Record<string, unknown>,
+  ): Promise<MinionApiRecord> {
+    const cfg = stack()
+    const response = await request.post(`${cfg.baseURL}/v1/minions`, {
+      headers: authHeaders(),
+      data: body,
+    })
+    expect(response.status(), await response.text()).toBe(201)
+    return (await response.json()) as MinionApiRecord
+  }
+
+  async function getMinionViaApi(
+    request: APIRequestContext,
+    minionId: string,
+  ): Promise<MinionApiRecord> {
+    const cfg = stack()
+    const response = await request.get(
+      `${cfg.baseURL}/v1/minions/${minionId}`,
+      { headers: authHeaders() },
+    )
+    expect(response.status(), await response.text()).toBe(200)
+    return (await response.json()) as MinionApiRecord
+  }
+
+  async function listMinionsViaApi(
+    request: APIRequestContext,
+  ): Promise<MinionApiRecord[]> {
+    const cfg = stack()
+    const response = await request.get(`${cfg.baseURL}/v1/minions`, {
+      headers: authHeaders(),
+    })
+    expect(response.status(), await response.text()).toBe(200)
+    const body = (await response.json()) as { minions: MinionApiRecord[] }
+    return body.minions
+  }
+
+  async function deleteMinionViaApi(
+    request: APIRequestContext,
+    minionId: string,
+  ): Promise<void> {
+    const cfg = stack()
+    let response = await request.delete(
+      `${cfg.baseURL}/v1/minions/${minionId}`,
+      { headers: authHeaders() },
+    )
+    if (response.status() === 409) {
+      const deadline = Date.now() + 30_000
+      while (Date.now() < deadline && response.status() === 409) {
+        await new Promise((resolve) => setTimeout(resolve, 500))
+        response = await request.delete(`${cfg.baseURL}/v1/minions/${minionId}`, {
+          headers: authHeaders(),
+        })
+      }
+    }
+    expect([204, 404]).toContain(response.status())
+  }
+
+  async function saveShots(page: Page, name: string): Promise<void> {
+    await mkdir('/tmp/sf-shots/minions', { recursive: true })
+    const originalViewport = page.viewportSize() ?? {
+      width: 1280,
+      height: 900,
+    }
+    await page.evaluate(() => {
+      window.scrollTo(0, 0)
+    })
+    for (const scheme of ['dark', 'light'] as const) {
+      await page.emulateMedia({ colorScheme: scheme })
+      for (const width of [1280, 380]) {
+        await page.setViewportSize({
+          width,
+          height: width === 380 ? 800 : 900,
+        })
+        await page.waitForTimeout(120)
+        await page.screenshot({
+          path: `/tmp/sf-shots/minions/${name}-${scheme}-${width}.png`,
+          fullPage: true,
+        })
+      }
+    }
+    await page.emulateMedia({ colorScheme: null })
+    await page.setViewportSize(originalViewport)
+  }
+
+  async function saveSection(page: Page, buttonName: string): Promise<void> {
+    const responsePromise = page.waitForResponse(
+      (response) =>
+        /\/v1\/minions\/mnn_/.test(response.url()) &&
+        response.request().method() === 'PATCH',
+    )
+    await page.getByRole('button', { name: buttonName }).click()
+    const response = await responsePromise
+    expect(response.status(), await response.text()).toBe(200)
   }
 
   async function deleteOwnApiKeysNamed(
@@ -1371,13 +1490,20 @@ test.describe('web UI end to end', () => {
     ).toBeVisible()
     await expect(page.getByText(/Secrets never enter a computer/)).toBeVisible()
 
-    for (const name of ['Minions', 'Nodes']) {
-      await nav.getByRole('link', { name, exact: true }).click()
-      await expect(
-        page.getByRole('heading', { name, exact: true }),
-      ).toBeVisible()
-      await expect(page.getByText('Not available yet.')).toBeVisible()
-    }
+    await nav.getByRole('link', { name: 'Nodes', exact: true }).click()
+    await expect(
+      page.getByRole('heading', { name: 'Nodes', exact: true }),
+    ).toBeVisible()
+    await expect(page.getByText('Not available yet.')).toBeVisible()
+
+    await nav.getByRole('link', { name: 'Minions', exact: true }).click()
+    await expect(page).toHaveURL(/\/p\/default\/settings\/minions$/)
+    await expect(
+      page.getByRole('heading', { name: 'Minions', exact: true }),
+    ).toBeVisible()
+    await expect(
+      page.getByRole('button', { name: 'New minion' }),
+    ).toBeVisible()
 
     await page.goto(`${cfg.baseURL}/p/default/minions`)
     await expect(page).toHaveURL(/\/p\/default\/settings\/minions$/)
@@ -2007,6 +2133,482 @@ test.describe('web UI end to end', () => {
     await page.goto(`${cfg.baseURL}/p/default/settings/api-keys`)
     await expect(
       page.getByRole('heading', { name: 'API keys' }),
+    ).toBeVisible()
+    await expectNoHorizontalScroll(page)
+  })
+
+  test('minions owner creates edits each section adds a secret grants a team and locks', async ({
+    page,
+    request,
+  }) => {
+    const cfg = stack()
+    const stamp = Date.now()
+    const teamName = `minions-team-${stamp}`
+    const minionName = `minion-${stamp}`
+    const secretName = `E2E_MINION_${stamp}`
+    const secretMarker = `MARKER-minion-secret-${stamp}`
+    const instructions = `Standing instruction ${stamp}`
+    let serviceAccountId: string | null = null
+    let teamId: string | null = null
+    try {
+      await ensureProvider(request)
+      const teamResponse = await request.post(`${cfg.baseURL}/v1/teams`, {
+        headers: authHeaders(),
+        data: { name: teamName },
+      })
+      expect(teamResponse.status(), await teamResponse.text()).toBe(201)
+      teamId = ((await teamResponse.json()) as { id: string }).id
+      const orgSecretResponse = await request.post(
+        `${cfg.baseURL}/v1/secrets?owner=org`,
+        {
+          headers: authHeaders(),
+          data: {
+            name: secretName,
+            value: `org-${secretMarker}`,
+            hosts: ['api.example.com'],
+            injection: {
+              kind: 'header',
+              header: 'authorization',
+              prefix: 'Bearer ',
+            },
+          },
+        },
+      )
+      expect(
+        orgSecretResponse.status(),
+        await orgSecretResponse.text(),
+      ).toBe(201)
+
+      await signInWithApiKey(page)
+      await page.goto(`${cfg.baseURL}/p/default/settings/minions`)
+      await expect(
+        page.getByRole('heading', { name: 'Minions', exact: true }),
+      ).toBeVisible()
+      await expect(
+        page.getByRole('group', { name: 'Minion Default' }),
+      ).toBeVisible()
+      await saveShots(page, 'minions-list')
+
+      await page.getByRole('button', { name: 'New minion' }).click()
+      const newForm = page
+        .locator('form')
+        .filter({ has: page.getByRole('button', { name: 'Create minion' }) })
+      await newForm.getByLabel('Name', { exact: true }).fill(minionName)
+      await newForm.getByLabel('Description', { exact: true }).fill('Builds releases')
+      await page.getByRole('button', { name: 'Default model' }).click()
+      await page
+        .getByRole('option', { name: cfg.model, exact: true })
+        .click()
+      await saveShots(page, 'minion-new-form')
+      await page.getByRole('button', { name: 'Create minion' }).click()
+      await expect(page).toHaveURL(
+        /\/p\/default\/settings\/minions\/mnn_[0-9a-f]+$/,
+      )
+      const minionId = page.url().split('/').pop() ?? ''
+      expect(minionId).toBeTruthy()
+      const created = await getMinionViaApi(request, minionId)
+      serviceAccountId = created.service_account_id
+      await expect(
+        page.getByRole('heading', { name: minionName, exact: true }),
+      ).toBeVisible()
+
+      await page
+        .getByLabel('Description', { exact: true })
+        .fill('Builds and ships releases')
+      await page.getByLabel('Standing instructions').fill(instructions)
+      await expect(page.getByText(/\/ 20000/)).toBeVisible()
+      await saveSection(page, 'Save general')
+      await saveShots(page, 'minion-general')
+
+      const accessSelect = page.getByLabel('Add person or team')
+      await accessSelect.selectOption({ label: teamName })
+      await page.getByRole('button', { name: 'Add access' }).click()
+      await expect(
+        page.getByText(teamName, { exact: true }),
+      ).toBeVisible()
+      await saveShots(page, 'minion-access')
+
+      await page.getByLabel('Image').fill('ghcr.io/acme/dev:1')
+      await page.getByLabel('vCPUs').fill('0')
+      await page.getByRole('button', { name: 'Save computers' }).click()
+      await expect(
+        page.getByText('vcpus must be between 1 and 64'),
+      ).toBeVisible()
+      await page.getByLabel('vCPUs').fill('4')
+      await page.getByLabel('Memory (MiB)').fill('1024')
+      await page.getByLabel('Disk (GiB)').fill('5')
+      await page.getByRole('button', { name: 'Deny all' }).click()
+      await page.getByLabel('Allow hosts').fill('example.com')
+      await saveSection(page, 'Save computers')
+      await saveShots(page, 'minion-computers')
+
+      await page.getByRole('button', { name: 'New secret' }).click()
+      const secretForm = page
+        .locator('form')
+        .filter({ has: page.getByRole('button', { name: 'Create secret' }) })
+      await secretForm.getByLabel('Name', { exact: true }).fill(secretName)
+      await secretForm.getByLabel('Value', { exact: true }).fill(secretMarker)
+      await secretForm
+        .getByLabel('Hosts', { exact: true })
+        .fill('api.example.com')
+      await page.getByRole('button', { name: 'Create secret' }).click()
+      const secretCard = page.getByRole('group', {
+        name: `Secret ${secretName}`,
+      })
+      await expect(secretCard).toBeVisible()
+      await expect(
+        page.getByText("overridden by this minion's secret"),
+      ).toBeVisible()
+      expect(await pageLeaksValue(page, secretMarker)).toBe(false)
+      await saveShots(page, 'minion-secrets')
+
+      await page.getByLabel('Add editor').selectOption({ label: cfg.email })
+      await page.getByRole('button', { name: 'Add editor' }).click()
+      await expect(
+        page.getByRole('button', { name: `Remove editor ${cfg.email}` }),
+      ).toBeVisible()
+      const lockSwitch = page.getByRole('switch', { name: 'Lock minion' })
+      await expect(lockSwitch).toHaveAttribute('aria-checked', 'false')
+      await lockSwitch.click()
+      await expect(lockSwitch).toHaveAttribute('aria-checked', 'true')
+      await saveShots(page, 'minion-locked')
+
+      const saved = await getMinionViaApi(request, minionId)
+      expect(saved.locked).toBe(true)
+      expect(saved.default_model).toBe(cfg.model)
+      expect(saved.instructions).toBe(instructions)
+      expect(
+        saved.access.some(
+          (entry) =>
+            entry.subject_kind === 'team' && entry.display_name === teamName,
+        ),
+      ).toBe(true)
+      expect(
+        saved.access.some((entry) => entry.subject_kind === 'user'),
+      ).toBe(true)
+      expect(saved.computer.image).toBe('ghcr.io/acme/dev:1')
+      expect(saved.computer.resources).toEqual({
+        vcpus: 4,
+        memory_mib: 1024,
+        disk_gib: 5,
+      })
+      expect(saved.computer.egress).toEqual({
+        default: 'deny',
+        allow_hosts: ['example.com'],
+        deny_hosts: [],
+      })
+      expect(
+        saved.editors.some((editor) => editor.display_name === cfg.email),
+      ).toBe(true)
+
+      const minions = await listMinionsViaApi(request)
+      const defaultMinion = minions.find((minion) => minion.is_default)
+      expect(defaultMinion).toBeTruthy()
+      await page.goto(
+        `${cfg.baseURL}/p/default/settings/minions/${defaultMinion?.id}`,
+      )
+      await expect(
+        page.getByRole('heading', { name: 'Default', exact: true }),
+      ).toBeVisible()
+      await expect(page.getByLabel('Name', { exact: true })).toBeDisabled()
+      await expect(
+        page.getByText('The Default minion cannot be renamed.'),
+      ).toBeVisible()
+      await expect(
+        page.getByRole('heading', { name: 'Danger' }),
+      ).toHaveCount(0)
+      await expect(
+        page.getByRole('button', { name: 'Delete minion' }),
+      ).toHaveCount(0)
+      await saveShots(page, 'minion-default')
+
+      await page.goto(
+        `${cfg.baseURL}/p/default/settings/minions/${minionId}`,
+      )
+      await expect(
+        page.getByRole('heading', { name: minionName, exact: true }),
+      ).toBeVisible()
+      await page.getByRole('button', { name: 'Delete minion' }).click()
+      const dialog = page.getByRole('dialog', { name: 'Delete minion?' })
+      await expect(dialog).toContainText(minionName)
+      await saveShots(page, 'minion-delete-dialog')
+      await dialog.getByRole('button', { name: 'Delete minion' }).click()
+      await expect(page).toHaveURL(
+        /\/p\/default\/settings\/minions$/,
+      )
+      await expect(
+        page.getByRole('group', { name: `Minion ${minionName}` }),
+      ).toHaveCount(0)
+    } finally {
+      if (serviceAccountId) {
+        await deleteSecretsNamed(
+          request,
+          `service_account:${serviceAccountId}`,
+          secretName,
+        ).catch(() => undefined)
+      }
+      await deleteSecretsNamed(request, 'org', secretName).catch(
+        () => undefined,
+      )
+      for (const minion of await listMinionsViaApi(request).catch(() => [])) {
+        if (minion.name === minionName) {
+          await deleteMinionViaApi(request, minion.id).catch(() => undefined)
+        }
+      }
+      if (teamId) {
+        await request
+          .delete(`${cfg.baseURL}/v1/teams/${teamId}`, {
+            headers: authHeaders(),
+          })
+          .catch(() => undefined)
+      }
+    }
+  })
+
+  test('a chat started with Run as a minion shows it and records the minion as creator', async ({
+    page,
+    request,
+  }) => {
+    const cfg = stack()
+    const stamp = Date.now()
+    const minionName = `run-as-${stamp}`
+    const minion = await createMinionViaApi(request, {
+      name: minionName,
+      description: 'Runs chats for the test',
+      default_model: cfg.model,
+    })
+    let sessionId: string | null = null
+    try {
+      await ensureProvider(request)
+      await signInWithApiKey(page)
+      await page.getByRole('button', { name: /Options/ }).click()
+      const runAs = page.getByLabel('Run as')
+      await expect(
+        runAs.locator('option').filter({ hasText: minionName }),
+      ).toHaveCount(1)
+      await runAs.selectOption({ label: minionName })
+      const modelChip = page.getByRole('button', { name: 'Model' })
+      await expect(modelChip).toContainText(cfg.model)
+      await page
+        .getByLabel('Prompt')
+        .fill(`Say hello as ${minionName}`)
+      const requestPromise = page.waitForRequest(
+        (request) =>
+          request.method() === 'POST' &&
+          request.url().endsWith('/v1/projects/default/sessions'),
+      )
+      await page.getByRole('button', { name: 'Send' }).click()
+      const sessionRequest = await requestPromise
+      const body = sessionRequest.postDataJSON() as {
+        minion?: string
+        model?: string
+      }
+      expect(body.minion).toBe(minion.id)
+      expect(body.model).toBe(cfg.model)
+      await expect(page).toHaveURL(/\/p\/default\/sessions\/ses_/)
+      sessionId = /\/sessions\/([^/]+)$/.exec(page.url())?.[1] ?? null
+      await expect(
+        page.getByRole('main').getByText('Hello from the fake provider.', {
+          exact: true,
+        }),
+      ).toBeVisible()
+      await expect(page.getByText(`as ${minionName}`, { exact: true })).toBeVisible()
+      await saveShots(page, 'chat-as-minion')
+      expect(sessionId).toBeTruthy()
+      const sessionResponse = await request.get(
+        `${cfg.baseURL}/v1/sessions/${sessionId}`,
+        { headers: authHeaders() },
+      )
+      expect(sessionResponse.status(), await sessionResponse.text()).toBe(200)
+      const session = (await sessionResponse.json()) as {
+        created_by: { kind: string; id: string }
+      }
+      expect(session.created_by).toEqual({
+        kind: 'service_account',
+        id: minion.service_account_id,
+      })
+      await expect(page.getByPlaceholder('Chat ended')).toBeVisible()
+    } finally {
+      if (sessionId) await destroySessionComputer(request, sessionId)
+      await deleteMinionViaApi(request, minion.id).catch(() => undefined)
+    }
+  })
+
+  test('a member sees only minions they may use and cannot edit them', async ({
+    browser,
+    request,
+  }) => {
+    const cfg = stack()
+    const stamp = Date.now()
+    const email = `e2e-minion-member-${stamp}@example.com`
+    const sharedName = `shared-${stamp}`
+    const hiddenName = `hidden-${stamp}`
+    const shared = await createMinionViaApi(request, {
+      name: sharedName,
+      description: 'Shared with one member',
+      default_model: cfg.model,
+    })
+    const hidden = await createMinionViaApi(request, {
+      name: hiddenName,
+      description: 'Not shared',
+      default_model: cfg.model,
+    })
+    const context = await browser.newContext()
+    try {
+      await ensureProvider(request)
+      const invited = await request.post(`${cfg.baseURL}/v1/invites`, {
+        headers: authHeaders(),
+        data: { email, role: 'member' },
+      })
+      expect(invited.status(), await invited.text()).toBe(201)
+      const invite = (await invited.json()) as { token: string }
+      const memberPage = await context.newPage()
+      await memberPage.goto(
+        `${cfg.baseURL}/accept-invite?token=${invite.token}`,
+      )
+      await expect(
+        memberPage.getByRole('heading', { name: 'Accept invite' }),
+      ).toBeVisible()
+      await memberPage.getByLabel('Name').fill('Minion Member')
+      await memberPage
+        .getByLabel('Password')
+        .fill('e2e-minions-password')
+      await memberPage
+        .getByRole('button', { name: 'Accept invite' })
+        .click()
+      await expect(memberPage).toHaveURL(/\/p\/default$/)
+
+      const membersResponse = await request.get(`${cfg.baseURL}/v1/members`, {
+        headers: authHeaders(),
+      })
+      expect(membersResponse.status(), await membersResponse.text()).toBe(200)
+      const members = (await membersResponse.json()) as {
+        members: Array<{ user: string; email: string }>
+      }
+      const member = members.members.find((entry) => entry.email === email)
+      expect(member).toBeTruthy()
+      const grant = await request.put(
+        `${cfg.baseURL}/v1/minions/${shared.id}/access/user/${member?.user}`,
+        { headers: authHeaders() },
+      )
+      expect(grant.status(), await grant.text()).toBe(204)
+
+      await memberPage.goto(
+        `${cfg.baseURL}/p/default/settings/minions`,
+      )
+      await expect(
+        memberPage.getByRole('heading', { name: 'Minions', exact: true }),
+      ).toBeVisible()
+      await expect(
+        memberPage.getByRole('group', { name: 'Minion Default' }),
+      ).toBeVisible()
+      await expect(
+        memberPage.getByRole('group', { name: `Minion ${sharedName}` }),
+      ).toBeVisible()
+      await expect(
+        memberPage.getByRole('group', { name: `Minion ${hiddenName}` }),
+      ).toHaveCount(0)
+      await saveShots(memberPage, 'minions-member-list')
+
+      await memberPage
+        .getByRole('group', { name: `Minion ${sharedName}` })
+        .getByRole('link')
+        .click()
+      await expect(
+        memberPage.getByRole('heading', { name: sharedName, exact: true }),
+      ).toBeVisible()
+      await expect(
+        memberPage
+          .getByText('You can use this minion but not change it.', {
+            exact: true,
+          })
+          .first(),
+      ).toBeVisible()
+      await expect(
+        memberPage.getByLabel('Name', { exact: true }),
+      ).toBeDisabled()
+      await expect(
+        memberPage.getByRole('button', { name: 'Save general' }),
+      ).toHaveCount(0)
+      await expect(
+        memberPage.getByRole('button', { name: 'Add access' }),
+      ).toHaveCount(0)
+      await expect(
+        memberPage.getByRole('button', { name: 'New secret' }),
+      ).toHaveCount(0)
+      await expect(
+        memberPage.getByRole('switch', { name: 'Lock minion' }),
+      ).toBeDisabled()
+      await expect(
+        memberPage.getByRole('button', { name: 'Delete minion' }),
+      ).toBeDisabled()
+      await saveShots(memberPage, 'minions-member-readonly')
+
+      await memberPage.goto(`${cfg.baseURL}/p/default`)
+      await memberPage.getByRole('button', { name: /Options/ }).click()
+      const runAs = memberPage.getByLabel('Run as')
+      await expect(
+        runAs.locator('option').filter({ hasText: sharedName }),
+      ).toHaveCount(1)
+      await expect(
+        runAs.locator('option').filter({ hasText: hiddenName }),
+      ).toHaveCount(0)
+      await expect(
+        runAs.locator('option').filter({ hasText: 'Default' }),
+      ).toHaveCount(1)
+      await runAs.selectOption({ label: sharedName })
+      const modelChip = memberPage.getByRole('button', { name: 'Model' })
+      await expect(modelChip).toContainText(cfg.model)
+      await expect(modelChip).toBeDisabled()
+      await saveShots(memberPage, 'composer-run-as-member')
+      await expectNoHorizontalScroll(memberPage)
+    } finally {
+      await context.close()
+      await deleteMinionViaApi(request, shared.id).catch(() => undefined)
+      await deleteMinionViaApi(request, hidden.id).catch(() => undefined)
+      const membersResponse = await request.get(`${cfg.baseURL}/v1/members`, {
+        headers: authHeaders(),
+      })
+      if (membersResponse.ok()) {
+        const body = (await membersResponse.json()) as {
+          members: Array<{ user: string; email: string }>
+        }
+        const found = body.members.find((entry) => entry.email === email)
+        if (found) {
+          await request.delete(
+            `${cfg.baseURL}/v1/members/${found.user}`,
+            { headers: authHeaders() },
+          )
+        }
+      }
+    }
+  })
+
+  test('minions pages fit a 380 px viewport', async ({ page, request }) => {
+    const cfg = stack()
+    await ensureProvider(request)
+    const defaultMinion = (await listMinionsViaApi(request)).find(
+      (minion) => minion.is_default,
+    )
+    expect(defaultMinion).toBeTruthy()
+    await page.setViewportSize({ width: 380, height: 800 })
+    await signInWithApiKey(page)
+    await page.goto(`${cfg.baseURL}/p/default/settings/minions`)
+    await expect(
+      page.getByRole('heading', { name: 'Minions', exact: true }),
+    ).toBeVisible()
+    await expectNoHorizontalScroll(page)
+    await page.getByRole('button', { name: 'New minion' }).click()
+    await expect(
+      page.getByRole('button', { name: 'Create minion' }),
+    ).toBeVisible()
+    await expectNoHorizontalScroll(page)
+    await page.getByRole('button', { name: 'Cancel' }).click()
+    await page.goto(
+      `${cfg.baseURL}/p/default/settings/minions/${defaultMinion?.id}`,
+    )
+    await expect(
+      page.getByRole('heading', { name: 'Default', exact: true }),
     ).toBeVisible()
     await expectNoHorizontalScroll(page)
   })

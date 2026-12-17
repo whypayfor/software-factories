@@ -539,6 +539,24 @@ impl MinionStore {
         .execute(&mut *tx)
         .await
         .store()?;
+        let creator_access = match created_by {
+            Some(user) => {
+                sqlx::query(
+                    "INSERT INTO minion_access (minion_id, subject_kind, subject_id)
+                     VALUES ($1, 'user', $2)",
+                )
+                .bind(minion_id.as_uuid())
+                .bind(user.as_uuid())
+                .execute(&mut *tx)
+                .await
+                .store()?;
+                json!({
+                    "subject_kind": "user",
+                    "subject_id": user.to_string(),
+                })
+            }
+            None => Value::Null,
+        };
         AuditLog::new(self.db.clone())
             .record(
                 &mut tx,
@@ -553,6 +571,7 @@ impl MinionStore {
                     "computer": computer_value,
                     "locked": new.locked,
                     "service_account_id": service_account_id.to_string(),
+                    "creator_access": creator_access,
                 }),
                 context,
             )
@@ -1264,4 +1283,115 @@ pub fn validate_default_model(model: Option<&str>) -> Result<(), MinionError> {
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::Value;
+
+    use super::*;
+    use crate::{
+        audit::{AuditAction, AuditActor, AuditContext},
+        tenancy::Tenancy,
+        testing::test_db,
+    };
+
+    fn new_minion(name: &str) -> NewMinion {
+        NewMinion {
+            name: name.to_owned(),
+            description: String::new(),
+            default_model: None,
+            instructions: String::new(),
+            computer: MinionComputer::default(),
+            locked: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn creating_a_minion_grants_and_records_creator_access() {
+        let Some(db) = test_db().await else { return };
+        let tenancy = Tenancy::new(db.clone());
+        let store = MinionStore::new(db.clone());
+        let org = tenancy
+            .create_org("acme", "Acme")
+            .await
+            .expect("creates org");
+        let user = tenancy
+            .create_user("owner@example.com", "Owner", false)
+            .await
+            .expect("creates user");
+        let record = store
+            .create_audited(
+                org.id,
+                AuditActor::User(user.id),
+                Some(user.id),
+                new_minion("builder"),
+                &AuditContext::default(),
+            )
+            .await
+            .expect("creates minion");
+        assert_eq!(
+            record.access,
+            vec![MinionAccessRecord {
+                subject: MinionSubject::User(user.id),
+                display_name: "Owner".to_owned(),
+            }]
+        );
+        let rows: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM minion_access
+             WHERE minion_id = $1 AND subject_kind = 'user' AND subject_id = $2",
+        )
+        .bind(record.id.as_uuid())
+        .bind(user.id.as_uuid())
+        .fetch_one(db.pool())
+        .await
+        .expect("counts access rows");
+        assert_eq!(rows, 1);
+        let detail: Value =
+            sqlx::query_scalar("SELECT detail FROM audit_events WHERE action = $1 AND target = $2")
+                .bind(AuditAction::MinionCreated.as_str())
+                .bind(record.id.to_string())
+                .fetch_one(db.pool())
+                .await
+                .expect("reads audit detail");
+        assert_eq!(detail["creator_access"]["subject_kind"], "user");
+        assert_eq!(detail["creator_access"]["subject_id"], user.id.to_string());
+    }
+
+    #[tokio::test]
+    async fn creating_a_minion_without_a_user_creator_adds_no_access() {
+        let Some(db) = test_db().await else { return };
+        let tenancy = Tenancy::new(db.clone());
+        let store = MinionStore::new(db.clone());
+        let org = tenancy
+            .create_org("acme", "Acme")
+            .await
+            .expect("creates org");
+        let record = store
+            .create_audited(
+                org.id,
+                AuditActor::Cli,
+                None,
+                new_minion("automation"),
+                &AuditContext::default(),
+            )
+            .await
+            .expect("creates minion");
+        assert!(record.access.is_empty());
+        let rows: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM minion_access WHERE minion_id = $1")
+                .bind(record.id.as_uuid())
+                .fetch_one(db.pool())
+                .await
+                .expect("counts access rows");
+        assert_eq!(rows, 0);
+        let detail: Value =
+            sqlx::query_scalar("SELECT detail FROM audit_events WHERE action = $1 AND target = $2")
+                .bind(AuditAction::MinionCreated.as_str())
+                .bind(record.id.to_string())
+                .fetch_one(db.pool())
+                .await
+                .expect("reads audit detail");
+        assert!(detail["creator_access"].is_null());
+    }
 }

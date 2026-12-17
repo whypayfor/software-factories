@@ -60,10 +60,6 @@ export function canSeeSettingsPage(
     case 'audit':
       return hasPermission(whoami, SETTINGS_PERMISSIONS.auditView)
     case 'minions':
-      return (
-        hasPermission(whoami, SETTINGS_PERMISSIONS.membersManage) ||
-        hasPermission(whoami, SETTINGS_PERMISSIONS.secretsManage)
-      )
     case 'secrets':
       return true
     case 'nodes':

@@ -74,6 +74,7 @@ export interface InboxResponse {
 
 export interface CreateSessionRequest {
   model: string
+  minion?: string
   prompt?: string
   title?: string
   end_when_idle?: boolean
@@ -469,6 +470,11 @@ export type SecretInjection =
   | { kind: 'header'; header: string; prefix: string }
   | { kind: 'basic_auth'; username: string }
 
+export type SecretOwner =
+  | 'me'
+  | 'org'
+  | `service_account:${string}`
+
 export interface SecretRecord {
   id: string
   org_id: string
@@ -494,6 +500,60 @@ export interface UpdateSecretRequest {
   value?: string
   hosts?: string[]
   injection?: SecretInjection
+}
+
+export interface MinionComputerDefaults {
+  image?: string
+  resources?: Partial<Resources>
+  egress?: EgressPolicy
+}
+
+export interface MinionAccessEntry {
+  subject_kind: 'user' | 'team'
+  subject_id: string
+  display_name: string
+}
+
+export interface MinionEditor {
+  user: string
+  display_name: string
+}
+
+export interface MinionRecord {
+  id: string
+  org_id: string
+  service_account_id: string
+  name: string
+  description: string
+  default_model: string | null
+  instructions: string
+  computer: MinionComputerDefaults
+  locked: boolean
+  is_default: boolean
+  created_by: string | null
+  created_at: string
+  updated_at: string
+  access: MinionAccessEntry[]
+  editors: MinionEditor[]
+  can_edit: boolean
+}
+
+export interface CreateMinionRequest {
+  name: string
+  description?: string
+  default_model?: string | null
+  instructions?: string
+  computer?: MinionComputerDefaults
+  locked?: boolean
+}
+
+export interface UpdateMinionRequest {
+  name?: string
+  description?: string
+  default_model?: string | null
+  instructions?: string
+  computer?: MinionComputerDefaults
+  locked?: boolean
 }
 
 export interface AuditActor {

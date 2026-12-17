@@ -166,7 +166,7 @@ export function computerStateDot(state: string): number {
   }
 }
 
-function parseOptionalInteger(value: string): number | null | 'invalid' {
+export function parseOptionalInteger(value: string): number | null | 'invalid' {
   const trimmed = value.trim()
   if (trimmed === '') return null
   if (!/^\d+$/.test(trimmed)) return 'invalid'
