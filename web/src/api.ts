@@ -1,6 +1,7 @@
 import type {
   AcceptInviteRequest,
   AcceptedInvite,
+  ActivityFilters,
   ApiKeyRecord,
   AuditFilters,
   AuditResponse,
@@ -916,6 +917,20 @@ export function removeMinionEditor(
     `/v1/minions/${encodeURIComponent(minionId)}/editors/${encodeURIComponent(userId)}`,
     { method: 'DELETE' },
   )
+}
+
+export function listActivity(
+  apiKey: string,
+  filters: ActivityFilters,
+): Promise<AuditResponse> {
+  const params = new URLSearchParams()
+  params.set('entity', filters.entity)
+  if (filters.include_agents !== undefined) {
+    params.set('include_agents', String(filters.include_agents))
+  }
+  if (filters.limit !== undefined) params.set('limit', String(filters.limit))
+  if (filters.cursor) params.set('cursor', filters.cursor)
+  return request<AuditResponse>(apiKey, `/v1/activity?${params.toString()}`)
 }
 
 export function listAuditEvents(

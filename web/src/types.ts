@@ -52,6 +52,7 @@ export interface SessionResponse {
   model: string
   status: SessionStatus
   title: string
+  requested_by_user_id?: string | null
   created_at: string
 }
 
@@ -583,6 +584,13 @@ export interface AuditEvent {
 export interface AuditResponse {
   events: AuditEvent[]
   next_cursor: string | null
+}
+
+export interface ActivityFilters {
+  entity: string
+  include_agents?: boolean
+  limit?: number
+  cursor?: string
 }
 
 export interface AuditFilters {

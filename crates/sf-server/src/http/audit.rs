@@ -11,9 +11,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sf_core::{
     authz::{Permission, Principal},
-    ids::{ComputerId, SessionId},
+    ids::{ComputerId, OrgId, ServiceAccountId, SessionId, UserId},
 };
-use sf_db::{AuditAction, AuditActor, AuditCursor, AuditEventRow, AuditFilter};
+use sf_db::{
+    ActivityEntity, AuditAction, AuditActor, AuditCursor, AuditEventRow, AuditFilter, MinionId,
+};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use super::{AppState, auth::Auth, error::ApiError};
@@ -21,6 +23,14 @@ use super::{AppState, auth::Auth, error::ApiError};
 const DEFAULT_LIMIT: u32 = 100;
 const MAX_LIMIT: u32 = 500;
 const EXPORT_PAGE: u32 = 500;
+
+#[derive(Debug, Default, Deserialize)]
+pub(super) struct ActivityQuery {
+    entity: Option<String>,
+    include_agents: Option<bool>,
+    limit: Option<u32>,
+    cursor: Option<String>,
+}
 
 #[derive(Debug, Default, Deserialize)]
 pub(super) struct AuditQuery {
@@ -338,6 +348,177 @@ pub(super) async fn export(
         .header(header::CONTENT_TYPE, "application/x-ndjson")
         .body(Body::from_stream(stream))
         .map_err(|error| ApiError::Internal(Box::new(error)))
+}
+
+enum ResolvedActivity {
+    User(UserId),
+    Minion {
+        id: MinionId,
+        service_account: ServiceAccountId,
+    },
+    Computer(ComputerId),
+    Session(SessionId),
+}
+
+impl ResolvedActivity {
+    fn entity_string(&self) -> String {
+        match self {
+            Self::User(id) => format!("user:{id}"),
+            Self::Minion { id, .. } => format!("minion:{id}"),
+            Self::Computer(id) => format!("computer:{id}"),
+            Self::Session(id) => format!("session:{id}"),
+        }
+    }
+
+    fn into_db(self) -> ActivityEntity {
+        match self {
+            Self::User(id) => ActivityEntity::User(id),
+            Self::Minion {
+                id,
+                service_account,
+            } => ActivityEntity::Minion {
+                id,
+                service_account,
+            },
+            Self::Computer(id) => ActivityEntity::Computer(id),
+            Self::Session(id) => ActivityEntity::Session(id),
+        }
+    }
+}
+
+async fn resolve_activity(
+    state: &AppState,
+    auth: &Auth,
+    org: OrgId,
+    raw: Option<&str>,
+) -> Result<ResolvedActivity, ApiError> {
+    let raw = raw.ok_or(ApiError::NotFound)?;
+    let (kind, raw_id) = raw.split_once(':').ok_or(ApiError::NotFound)?;
+    match kind {
+        "user" => {
+            let user = raw_id.parse::<UserId>().map_err(|_| ApiError::NotFound)?;
+            match state.org_store().get_member(org, user).await {
+                Ok(_) => {}
+                Err(sf_db::OrgError::NotFound) => return Err(ApiError::NotFound),
+                Err(error) => return Err(error.into()),
+            }
+            let self_read = auth.0.principal == Principal::User(user);
+            if !auth.0.can(Permission::MembersManage, None) && !self_read {
+                return Err(ApiError::NotFound);
+            }
+            Ok(ResolvedActivity::User(user))
+        }
+        "minion" => {
+            let id = raw_id.parse::<MinionId>().map_err(|_| ApiError::NotFound)?;
+            let minion = state
+                .minion_store()
+                .get(org, id)
+                .await?
+                .ok_or(ApiError::NotFound)?;
+            if !super::minions::can_edit_minion(state, auth, org, &minion).await? {
+                return Err(ApiError::NotFound);
+            }
+            Ok(ResolvedActivity::Minion {
+                id,
+                service_account: minion.service_account_id,
+            })
+        }
+        "computer" => {
+            let id = raw_id
+                .parse::<ComputerId>()
+                .map_err(|_| ApiError::NotFound)?;
+            let computer = state.computers.get(id).await?.ok_or(ApiError::NotFound)?;
+            if computer.org_id != org
+                || !auth
+                    .0
+                    .can(Permission::ComputersManage, Some(computer.project_id))
+            {
+                return Err(ApiError::NotFound);
+            }
+            Ok(ResolvedActivity::Computer(id))
+        }
+        "session" => {
+            let id = raw_id
+                .parse::<SessionId>()
+                .map_err(|_| ApiError::NotFound)?;
+            let session = state.sessions.get(id).await?.ok_or(ApiError::NotFound)?;
+            if session.org_id != org {
+                return Err(ApiError::NotFound);
+            }
+            let extras = state.sessions.extras(id).await?.unwrap_or_default();
+            let view_all = auth
+                .0
+                .can(Permission::SessionsViewAll, Some(session.project_id));
+            let view_own = auth
+                .0
+                .can(Permission::SessionsViewOwn, Some(session.project_id));
+            let owned = session.created_by == auth.0.principal
+                || matches!(
+                    auth.0.principal,
+                    Principal::User(user) if extras.requested_by == Some(user)
+                );
+            if !view_all && !(view_own && owned) {
+                return Err(ApiError::NotFound);
+            }
+            Ok(ResolvedActivity::Session(id))
+        }
+        _ => Err(ApiError::NotFound),
+    }
+}
+
+/// Reads events scoped to one entity for the caller's org, newest first.
+pub(super) async fn activity(
+    State(state): State<AppState>,
+    auth: Auth,
+    query: Result<Query<ActivityQuery>, QueryRejection>,
+) -> Result<Json<AuditResponse>, ApiError> {
+    let Query(query) =
+        query.map_err(|_| ApiError::BadRequest("invalid query parameters".to_owned()))?;
+    let org = auth.0.org.ok_or(ApiError::NotFound)?;
+    let resolved = resolve_activity(&state, &auth, org, query.entity.as_deref()).await?;
+    let limit = match query.limit {
+        Some(0) => return Err(ApiError::BadRequest("limit must be positive".to_owned())),
+        Some(limit) => limit.min(MAX_LIMIT),
+        None => DEFAULT_LIMIT,
+    };
+    let cursor = match query.cursor.as_deref() {
+        Some(raw) => Some(
+            AuditCursor::parse(raw)
+                .ok_or_else(|| ApiError::BadRequest("invalid cursor".to_owned()))?,
+        ),
+        None => None,
+    };
+    let include_agents = query.include_agents.unwrap_or(false);
+    let entity_string = resolved.entity_string();
+    let page = state
+        .audit
+        .list_activity(org, resolved.into_db(), include_agents, cursor, limit)
+        .await?;
+    let count = page.events.len();
+    let actor = AuditActor::from_principal(auth.0.principal);
+    if !state
+        .audit
+        .has_recent_activity_read(org, actor, &entity_string)
+        .await?
+    {
+        crate::audit::record_now(
+            &state.audit,
+            Some(org),
+            actor,
+            AuditAction::AuditRead,
+            &org.to_string(),
+            serde_json::json!({
+                "entity": entity_string,
+                "count": count,
+            }),
+            &auth.audit_context(None, None),
+        )
+        .await?;
+    }
+    Ok(Json(AuditResponse {
+        events: page.events.into_iter().map(item_from_row).collect(),
+        next_cursor: page.next_cursor,
+    }))
 }
 
 fn encode_export_lines(events: Vec<AuditEventRow>) -> Result<String, ApiError> {
@@ -4093,5 +4274,814 @@ mod tests {
         assert_eq!(event.actor_kind, "service_account");
         assert_eq!(event.actor_id, Some(service_account.to_string()));
         assert_eq!(event.credential_kind.as_deref(), Some("api_key"));
+    }
+}
+
+#[cfg(test)]
+mod activity_tests {
+    use axum::http::StatusCode;
+    use serde_json::{Value, json};
+    use sf_core::{
+        authz::{BuiltinRole, Principal},
+        ids::{ComputerId, ServiceAccountId, SessionId, UserId},
+    };
+    use sf_db::{ApiKeys, AuditAction, AuditActor, AuditContext, MinionId};
+    use time::OffsetDateTime;
+    use uuid::Uuid;
+
+    use crate::http::test_support::{RouteEnv, request, send_json, test_env};
+
+    async fn create_user_with_role(
+        env: &RouteEnv,
+        email: &str,
+        display_name: &str,
+        role: BuiltinRole,
+    ) -> (UserId, String) {
+        let user = env
+            .state
+            .tenancy
+            .create_user(email, display_name, false)
+            .await
+            .expect("creates user");
+        env.state
+            .tenancy
+            .bind_role(env.org, None, Principal::User(user.id), role)
+            .await
+            .expect("binds role");
+        let (_, key) = ApiKeys::new(env.db.clone())
+            .create(env.org, Principal::User(user.id), "test-key", None, None)
+            .await
+            .expect("creates key");
+        (user.id, key)
+    }
+
+    async fn plant_event(
+        env: &RouteEnv,
+        org: sf_core::ids::OrgId,
+        actor: AuditActor,
+        action: AuditAction,
+        target: &str,
+        detail: Value,
+        context: &AuditContext,
+    ) -> i64 {
+        let mut tx = env.db.pool().begin().await.expect("begins tx");
+        let id = env
+            .state
+            .audit
+            .record(&mut tx, Some(org), actor, action, target, detail, context)
+            .await
+            .expect("records event");
+        tx.commit().await.expect("commits tx");
+        id
+    }
+
+    async fn plant_simple(
+        env: &RouteEnv,
+        actor: AuditActor,
+        action: AuditAction,
+        target: &str,
+        marker: &str,
+    ) -> i64 {
+        plant_event(
+            env,
+            env.org,
+            actor,
+            action,
+            target,
+            json!({"marker": marker}),
+            &AuditContext::default(),
+        )
+        .await
+    }
+
+    fn events_text(body: &Value) -> String {
+        body["events"]
+            .as_array()
+            .expect("events array")
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn event_ids(body: &Value) -> Vec<i64> {
+        body["events"]
+            .as_array()
+            .expect("events array")
+            .iter()
+            .map(|event| event["id"].as_i64().expect("id"))
+            .collect()
+    }
+
+    async fn create_minion(env: &RouteEnv, name: &str) -> (MinionId, ServiceAccountId) {
+        let (status, created) = send_json(
+            &env.state,
+            "POST",
+            "/v1/minions",
+            Some(&env.owner_key),
+            Some(&json!({"name": name})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "response was {created}");
+        let id = created["id"]
+            .as_str()
+            .expect("minion id")
+            .parse()
+            .expect("minion id parses");
+        let service_account = created["service_account_id"]
+            .as_str()
+            .expect("service account id")
+            .parse()
+            .expect("service account id parses");
+        (id, service_account)
+    }
+
+    async fn create_computer(env: &RouteEnv) -> ComputerId {
+        let (status, created) = send_json(
+            &env.state,
+            "POST",
+            "/v1/projects/web/computers",
+            Some(&env.owner_key),
+            Some(&json!({"resources": {"vcpus": 1, "memory_mib": 512, "disk_gib": 1}})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "response was {created}");
+        created["id"]
+            .as_str()
+            .expect("computer id")
+            .parse()
+            .expect("computer id parses")
+    }
+
+    #[tokio::test]
+    async fn user_activity_includes_actor_and_target_events_and_hides_others() {
+        let Some(env) = test_env().await else { return };
+        let (admin_id, admin_key) =
+            create_user_with_role(&env, "admin@example.com", "Admin", BuiltinRole::Admin).await;
+        let member_actor = plant_simple(
+            &env,
+            AuditActor::User(env.member_user),
+            AuditAction::ProviderCreated,
+            "prov_member_actor",
+            "member-actor",
+        )
+        .await;
+        let member_target = plant_simple(
+            &env,
+            AuditActor::User(env.owner_user),
+            AuditAction::MemberRoleChanged,
+            &env.member_user.to_string(),
+            "member-target",
+        )
+        .await;
+        let neighbour = plant_simple(
+            &env,
+            AuditActor::User(env.owner_user),
+            AuditAction::MemberRoleChanged,
+            &env.viewer_user.to_string(),
+            "neighbour-target",
+        )
+        .await;
+        let foreign = plant_event(
+            &env,
+            env.other_org,
+            AuditActor::User(env.other_user),
+            AuditAction::ProviderCreated,
+            &env.member_user.to_string(),
+            json!({"marker": "foreign-org"}),
+            &AuditContext::default(),
+        )
+        .await;
+
+        let (status, owner_body) = send_json(
+            &env.state,
+            "GET",
+            &format!("/v1/activity?entity=user:{}", env.member_user),
+            Some(&env.owner_key),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "body was {owner_body}");
+        let owner_ids = event_ids(&owner_body);
+        assert!(owner_ids.contains(&member_actor));
+        assert!(owner_ids.contains(&member_target));
+        assert!(!owner_ids.contains(&neighbour));
+        assert!(!owner_ids.contains(&foreign));
+        let owner_text = events_text(&owner_body);
+        assert!(!owner_text.contains("neighbour-target"));
+        assert!(!owner_text.contains("foreign-org"));
+
+        let (status, admin_body) = send_json(
+            &env.state,
+            "GET",
+            &format!("/v1/activity?entity=user:{}", env.member_user),
+            Some(&admin_key),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "body was {admin_body}");
+        let admin_ids = event_ids(&admin_body);
+        assert!(admin_ids.contains(&member_actor));
+        assert!(admin_ids.contains(&member_target));
+        assert!(!admin_ids.contains(&neighbour));
+
+        let (status, self_body) = send_json(
+            &env.state,
+            "GET",
+            &format!("/v1/activity?entity=user:{}", env.member_user),
+            Some(&env.member_key),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "body was {self_body}");
+        assert!(event_ids(&self_body).contains(&member_actor));
+
+        let (status, _) = send_json(
+            &env.state,
+            "GET",
+            &format!("/v1/activity?entity=user:{}", env.viewer_user),
+            Some(&env.member_key),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        let (status, _) = send_json(
+            &env.state,
+            "GET",
+            &format!("/v1/activity?entity=user:{}", env.member_user),
+            Some(&env.viewer_key),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        let (status, viewer_self) = send_json(
+            &env.state,
+            "GET",
+            &format!("/v1/activity?entity=user:{}", env.viewer_user),
+            Some(&env.viewer_key),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "body was {viewer_self}");
+        assert!(event_ids(&viewer_self).contains(&neighbour));
+
+        let (status, _) = send_json(
+            &env.state,
+            "GET",
+            &format!("/v1/activity?entity=user:{}", env.other_user),
+            Some(&env.owner_key),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        for entity in [
+            "",
+            "entity=",
+            "entity=bogus",
+            "entity=user:not-an-id",
+            "entity=owner:usr_1",
+            "entity=user:00000000-0000-0000-0000-000000000000",
+        ] {
+            let (status, _) = send_json(
+                &env.state,
+                "GET",
+                &format!("/v1/activity?{entity}"),
+                Some(&env.owner_key),
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "entity was {entity}");
+        }
+
+        let (status, _) =
+            send_json(&env.state, "GET", "/v1/audit", Some(&env.owner_key), None).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = send_json(&env.state, "GET", "/v1/audit", Some(&admin_key), None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let response = request(
+            &env.state,
+            "GET",
+            "/v1/audit/export?format=jsonl",
+            Some(&admin_key),
+            None,
+            &[],
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let _ = admin_id;
+    }
+
+    #[tokio::test]
+    async fn minion_activity_includes_target_and_service_account_actor_only_for_editors() {
+        let Some(env) = test_env().await else { return };
+        let (_admin_id, admin_key) =
+            create_user_with_role(&env, "admin@example.com", "Admin", BuiltinRole::Admin).await;
+        let (minion_id, service_account) = create_minion(&env, "activity-minion").await;
+        let (neighbour_id, _) = create_minion(&env, "neighbour-minion").await;
+        let service_actor = plant_simple(
+            &env,
+            AuditActor::ServiceAccount(service_account),
+            AuditAction::SessionCreated,
+            "ses_minion_actor",
+            "service-actor",
+        )
+        .await;
+        let neighbour_event = plant_simple(
+            &env,
+            AuditActor::User(env.owner_user),
+            AuditAction::MinionUpdated,
+            &neighbour_id.to_string(),
+            "neighbour-minion",
+        )
+        .await;
+
+        for (key, expected) in [
+            (&env.owner_key, StatusCode::OK),
+            (&admin_key, StatusCode::OK),
+            (&env.member_key, StatusCode::NOT_FOUND),
+            (&env.viewer_key, StatusCode::NOT_FOUND),
+            (&env.other_org_key, StatusCode::NOT_FOUND),
+        ] {
+            let (status, body) = send_json(
+                &env.state,
+                "GET",
+                &format!("/v1/activity?entity=minion:{minion_id}"),
+                Some(key),
+                None,
+            )
+            .await;
+            assert_eq!(status, expected, "body was {body}");
+            if expected == StatusCode::OK {
+                let ids = event_ids(&body);
+                assert!(ids.contains(&service_actor));
+                assert!(!ids.contains(&neighbour_event));
+                let text = events_text(&body);
+                assert!(text.contains("minion.created"));
+                assert!(text.contains("service-actor"));
+                assert!(!text.contains("neighbour-minion"));
+            }
+        }
+
+        let (status, granted) = send_json(
+            &env.state,
+            "PUT",
+            &format!("/v1/minions/{minion_id}/editors/{}", env.member_user),
+            Some(&env.owner_key),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "body was {granted}");
+        let (status, member_body) = send_json(
+            &env.state,
+            "GET",
+            &format!("/v1/activity?entity=minion:{minion_id}"),
+            Some(&env.member_key),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "body was {member_body}");
+        assert!(event_ids(&member_body).contains(&service_actor));
+
+        let (status, locked) = send_json(
+            &env.state,
+            "PATCH",
+            &format!("/v1/minions/{minion_id}"),
+            Some(&env.owner_key),
+            Some(&json!({"locked": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "body was {locked}");
+        let (status, _) = send_json(
+            &env.state,
+            "GET",
+            &format!("/v1/activity?entity=minion:{minion_id}"),
+            Some(&admin_key),
+            None,
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::NOT_FOUND,
+            "a locked minion excludes admins"
+        );
+        let (status, _) = send_json(
+            &env.state,
+            "GET",
+            &format!("/v1/activity?entity=minion:{minion_id}"),
+            Some(&env.member_key),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = send_json(
+            &env.state,
+            "GET",
+            &format!("/v1/activity?entity=minion:{minion_id}"),
+            Some(&env.owner_key),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn computer_activity_matches_target_and_context_for_managers_only() {
+        let Some(env) = test_env().await else { return };
+        let (_admin_id, admin_key) =
+            create_user_with_role(&env, "admin@example.com", "Admin", BuiltinRole::Admin).await;
+        env.state
+            .pools
+            .create_pool(None, "default")
+            .await
+            .expect("creates pool");
+        let computer = create_computer(&env).await;
+        let neighbour = create_computer(&env).await;
+        let context_event = plant_event(
+            &env,
+            env.org,
+            AuditActor::User(env.owner_user),
+            AuditAction::SessionCreated,
+            &SessionId::new().to_string(),
+            json!({"marker": "context-computer"}),
+            &AuditContext {
+                computer_id: Some(computer),
+                ..AuditContext::default()
+            },
+        )
+        .await;
+        let neighbour_event = plant_event(
+            &env,
+            env.org,
+            AuditActor::User(env.owner_user),
+            AuditAction::SessionCreated,
+            &SessionId::new().to_string(),
+            json!({"marker": "neighbour-computer"}),
+            &AuditContext {
+                computer_id: Some(neighbour),
+                ..AuditContext::default()
+            },
+        )
+        .await;
+
+        for (key, expected) in [
+            (&env.owner_key, StatusCode::OK),
+            (&admin_key, StatusCode::OK),
+            (&env.member_key, StatusCode::OK),
+            (&env.viewer_key, StatusCode::NOT_FOUND),
+            (&env.other_org_key, StatusCode::NOT_FOUND),
+        ] {
+            let (status, body) = send_json(
+                &env.state,
+                "GET",
+                &format!("/v1/activity?entity=computer:{computer}"),
+                Some(key),
+                None,
+            )
+            .await;
+            assert_eq!(status, expected, "body was {body}");
+            if expected == StatusCode::OK {
+                let ids = event_ids(&body);
+                assert!(ids.contains(&context_event));
+                assert!(!ids.contains(&neighbour_event));
+                let text = events_text(&body);
+                assert!(text.contains("computer.created"));
+                assert!(text.contains("context-computer"));
+                assert!(!text.contains("neighbour-computer"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn session_activity_matches_target_and_context_and_includes_agents_on_request() {
+        let Some(env) = test_env().await else { return };
+        let (_admin_id, admin_key) =
+            create_user_with_role(&env, "admin@example.com", "Admin", BuiltinRole::Admin).await;
+        let member_session = env
+            .create_session(env.org, env.project, env.member_user, "Member chat")
+            .await;
+        let owner_session = env
+            .create_session(env.org, env.project, env.owner_user, "Owner chat")
+            .await;
+        let context_event = plant_event(
+            &env,
+            env.org,
+            AuditActor::User(env.owner_user),
+            AuditAction::SessionEnded,
+            "other-target",
+            json!({"marker": "context-session"}),
+            &AuditContext {
+                session_id: Some(member_session.id),
+                ..AuditContext::default()
+            },
+        )
+        .await;
+        let agent_event = plant_event(
+            &env,
+            env.org,
+            AuditActor::Agent(member_session.id),
+            AuditAction::AgentToolCall,
+            "cmp_agent_target",
+            json!({"marker": "agent-session"}),
+            &AuditContext {
+                session_id: Some(member_session.id),
+                ..AuditContext::default()
+            },
+        )
+        .await;
+        let neighbour_event = plant_event(
+            &env,
+            env.org,
+            AuditActor::User(env.owner_user),
+            AuditAction::SessionEnded,
+            "other-target",
+            json!({"marker": "neighbour-session"}),
+            &AuditContext {
+                session_id: Some(owner_session.id),
+                ..AuditContext::default()
+            },
+        )
+        .await;
+
+        let (status, owner_body) = send_json(
+            &env.state,
+            "GET",
+            &format!("/v1/activity?entity=session:{}", member_session.id),
+            Some(&env.owner_key),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "body was {owner_body}");
+        let ids = event_ids(&owner_body);
+        assert!(ids.contains(&context_event));
+        assert!(!ids.contains(&agent_event));
+        assert!(!ids.contains(&neighbour_event));
+        let text = events_text(&owner_body);
+        assert!(text.contains("session.created"));
+        assert!(text.contains("context-session"));
+        assert!(!text.contains("agent-session"));
+        assert!(!text.contains("neighbour-session"));
+
+        let (status, with_agents) = send_json(
+            &env.state,
+            "GET",
+            &format!(
+                "/v1/activity?entity=session:{}&include_agents=true",
+                member_session.id
+            ),
+            Some(&env.owner_key),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "body was {with_agents}");
+        assert!(event_ids(&with_agents).contains(&agent_event));
+        let agent_item = with_agents["events"]
+            .as_array()
+            .expect("events")
+            .iter()
+            .find(|event| event["id"].as_i64() == Some(agent_event))
+            .expect("agent event present");
+        assert_eq!(agent_item["actor"]["kind"], "agent");
+        assert_eq!(agent_item["actor"]["id"], member_session.id.to_string());
+
+        for (key, expected) in [
+            (&env.owner_key, StatusCode::OK),
+            (&admin_key, StatusCode::OK),
+            (&env.member_key, StatusCode::OK),
+            (&env.viewer_key, StatusCode::OK),
+            (&env.other_org_key, StatusCode::NOT_FOUND),
+        ] {
+            let (status, body) = send_json(
+                &env.state,
+                "GET",
+                &format!("/v1/activity?entity=session:{}", member_session.id),
+                Some(key),
+                None,
+            )
+            .await;
+            assert_eq!(status, expected, "body was {body}");
+        }
+        let (status, _) = send_json(
+            &env.state,
+            "GET",
+            &format!("/v1/activity?entity=session:{}", owner_session.id),
+            Some(&env.member_key),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _) = send_json(
+            &env.state,
+            "GET",
+            &format!("/v1/activity?entity=session:{}", owner_session.id),
+            Some(&admin_key),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn activity_paginates_newest_first_with_cursors() {
+        let Some(env) = test_env().await else { return };
+        sqlx::query("DELETE FROM audit_events")
+            .execute(env.db.pool())
+            .await
+            .expect("clears fixture audit events");
+        let base = OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(1_700_000_000);
+        let mut planted = Vec::new();
+        for index in 0..5 {
+            let id = plant_simple(
+                &env,
+                AuditActor::User(env.owner_user),
+                AuditAction::MemberRoleChanged,
+                &env.member_user.to_string(),
+                &format!("event-{index}"),
+            )
+            .await;
+            sqlx::query("UPDATE audit_events SET ts = $2 WHERE id = $1")
+                .bind(id)
+                .bind(base + time::Duration::seconds(index))
+                .execute(env.db.pool())
+                .await
+                .expect("sets timestamp");
+            planted.push(id);
+        }
+        let entity = format!("user:{}", env.member_user);
+        let (status, first) = send_json(
+            &env.state,
+            "GET",
+            &format!("/v1/activity?entity={entity}&limit=2"),
+            Some(&env.owner_key),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "body was {first}");
+        let first_ids = event_ids(&first);
+        assert_eq!(first_ids, vec![planted[4], planted[3]]);
+        let cursor = first["next_cursor"]
+            .as_str()
+            .expect("next cursor")
+            .to_owned();
+        let (status, second) = send_json(
+            &env.state,
+            "GET",
+            &format!("/v1/activity?entity={entity}&limit=2&cursor={cursor}"),
+            Some(&env.owner_key),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "body was {second}");
+        let second_ids = event_ids(&second);
+        assert_eq!(second_ids, vec![planted[2], planted[1]]);
+        let cursor = second["next_cursor"]
+            .as_str()
+            .expect("next cursor")
+            .to_owned();
+        let (status, third) = send_json(
+            &env.state,
+            "GET",
+            &format!("/v1/activity?entity={entity}&limit=2&cursor={cursor}"),
+            Some(&env.owner_key),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "body was {third}");
+        assert_eq!(event_ids(&third), vec![planted[0]]);
+        assert!(third["next_cursor"].is_null());
+
+        let (status, _) = send_json(
+            &env.state,
+            "GET",
+            &format!("/v1/activity?entity={entity}&limit=0"),
+            Some(&env.owner_key),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _) = send_json(
+            &env.state,
+            "GET",
+            &format!("/v1/activity?entity={entity}&cursor=nope"),
+            Some(&env.owner_key),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn activity_audit_read_is_recorded_at_most_once_per_minute() {
+        let Some(env) = test_env().await else { return };
+        let (admin_id, admin_key) =
+            create_user_with_role(&env, "admin@example.com", "Admin", BuiltinRole::Admin).await;
+        sqlx::query("DELETE FROM audit_events")
+            .execute(env.db.pool())
+            .await
+            .expect("clears fixture audit events");
+        plant_simple(
+            &env,
+            AuditActor::User(env.owner_user),
+            AuditAction::MemberRoleChanged,
+            &env.member_user.to_string(),
+            "rate-limit-event",
+        )
+        .await;
+        let entity = format!("user:{}", env.member_user);
+        let path = format!("/v1/activity?entity={entity}");
+
+        let (status, body) = send_json(&env.state, "GET", &path, Some(&env.owner_key), None).await;
+        assert_eq!(status, StatusCode::OK, "body was {body}");
+        let reads_for = |actor: Uuid| {
+            let db = env.db.clone();
+            let entity = entity.clone();
+            async move {
+                sqlx::query_scalar::<_, String>(
+                    "SELECT detail::text FROM audit_events
+                     WHERE action = 'audit.read'
+                       AND detail->>'entity' = $1
+                       AND actor_user_id = $2
+                     ORDER BY id ASC",
+                )
+                .bind(entity)
+                .bind(actor)
+                .fetch_all(db.pool())
+                .await
+                .expect("reads audit.read rows")
+            }
+        };
+        let owner_reads = reads_for(env.owner_user.as_uuid()).await;
+        assert_eq!(owner_reads.len(), 1);
+        let detail: Value = serde_json::from_str(&owner_reads[0]).expect("detail json");
+        assert_eq!(detail["entity"], entity);
+        assert_eq!(detail["count"], 1);
+
+        let (status, _) = send_json(&env.state, "GET", &path, Some(&env.owner_key), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(reads_for(env.owner_user.as_uuid()).await.len(), 1);
+
+        sqlx::query(
+            "UPDATE audit_events SET ts = now() - interval '2 minutes'
+             WHERE action = 'audit.read' AND detail->>'entity' = $1 AND actor_user_id = $2",
+        )
+        .bind(&entity)
+        .bind(env.owner_user.as_uuid())
+        .execute(env.db.pool())
+        .await
+        .expect("ages audit.read row");
+        let (status, _) = send_json(&env.state, "GET", &path, Some(&env.owner_key), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(reads_for(env.owner_user.as_uuid()).await.len(), 2);
+
+        let (status, _) = send_json(&env.state, "GET", &path, Some(&admin_key), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(reads_for(admin_id.as_uuid()).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn admin_cannot_read_audit_but_can_read_activity_of_managed_entities() {
+        let Some(env) = test_env().await else { return };
+        let (_admin_id, admin_key) =
+            create_user_with_role(&env, "admin@example.com", "Admin", BuiltinRole::Admin).await;
+        let (minion_id, _) = create_minion(&env, "admin-activity-minion").await;
+        env.state
+            .pools
+            .create_pool(None, "default")
+            .await
+            .expect("creates pool");
+        let computer = create_computer(&env).await;
+        let session = env
+            .create_session(env.org, env.project, env.owner_user, "Admin visible chat")
+            .await;
+        let (status, _) = send_json(&env.state, "GET", "/v1/audit", Some(&admin_key), None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let response = request(
+            &env.state,
+            "GET",
+            "/v1/audit/export?format=jsonl",
+            Some(&admin_key),
+            None,
+            &[],
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        for entity in [
+            format!("user:{}", env.member_user),
+            format!("minion:{minion_id}"),
+            format!("computer:{computer}"),
+            format!("session:{}", session.id),
+        ] {
+            let (status, body) = send_json(
+                &env.state,
+                "GET",
+                &format!("/v1/activity?entity={entity}"),
+                Some(&admin_key),
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "entity {entity}: {body}");
+        }
     }
 }

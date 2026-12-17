@@ -2,6 +2,7 @@ import { useQuery } from '@tanstack/react-query'
 import { Link, useParams } from '@tanstack/react-router'
 import { getMinion, listMembers, listTeams } from '../api'
 import { useAuth } from '../auth'
+import { ActivitySection } from '../components/ActivitySection'
 import { MinionAccessSection } from '../components/minions/MinionAccessSection'
 import { MinionComputersSection } from '../components/minions/MinionComputersSection'
 import { MinionDangerSection } from '../components/minions/MinionDangerSection'
@@ -132,6 +133,10 @@ export function MinionPage() {
         minion={minion}
         members={members}
         canViewMembers={canViewMembers}
+      />
+      <ActivitySection
+        target={{ kind: 'minion', id: minion.id, canEdit: minion.can_edit }}
+        whoami={whoamiQuery.data}
       />
       <MinionDangerSection slug={slug} minion={minion} />
     </div>

@@ -30,7 +30,6 @@ const ownerPermissions = [
 ]
 
 const adminPermissions = [
-  'audit.view',
   'members.manage',
   'members.view',
   'pools.manage',
@@ -81,7 +80,7 @@ describe('settings navigation permissions', () => {
     )
   })
 
-  it('shows organisation pages to an admin', () => {
+  it('shows organisation pages except audit log to an admin', () => {
     const groups = settingsGroups(whoami(adminPermissions))
     expect(groups.map((group) => group.id)).toEqual([
       'you',
@@ -89,6 +88,11 @@ describe('settings navigation permissions', () => {
       'identity',
       'instance',
     ])
+    expect(groups[1]?.items.map((item) => item.id)).toEqual([
+      'people',
+      'providers',
+    ])
+    expect(canSeeSettingsPage(whoami(adminPermissions), 'audit')).toBe(false)
   })
 
   it('hides restricted organisation and instance entries from members but keeps minions and personal secrets', () => {
