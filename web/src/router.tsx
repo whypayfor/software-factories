@@ -18,6 +18,8 @@ import { ComputersPage } from './pages/ComputersPage'
 import { HomePage } from './pages/HomePage'
 import { HomeRedirect } from './pages/HomeRedirect'
 import { InboxPage } from './pages/InboxPage'
+import { MinionPage } from './pages/MinionPage'
+import { MinionsPage } from './pages/MinionsPage'
 import { MorePage } from './pages/MorePage'
 import { PeoplePage } from './pages/PeoplePage'
 import { PlaceholderSettingsPage } from './pages/PlaceholderSettingsPage'
@@ -155,12 +157,13 @@ const auditRoute = createRoute({
 const minionsSettingsRoute = createRoute({
   getParentRoute: () => projectRoute,
   path: '/settings/minions',
-  component: () => (
-    <PlaceholderSettingsPage
-      title="Minions"
-      description="Organisation-level identities that shared work runs as, with their own credentials, secrets and computers."
-    />
-  ),
+  component: MinionsPage,
+})
+
+const minionSettingsRoute = createRoute({
+  getParentRoute: () => projectRoute,
+  path: '/settings/minions/$minionId',
+  component: MinionPage,
 })
 
 const secretsRoute = createRoute({
@@ -215,6 +218,7 @@ const routeTree = rootRoute.addChildren([
     providersRoute,
     auditRoute,
     minionsSettingsRoute,
+    minionSettingsRoute,
     secretsRoute,
     nodesRoute,
     moreRoute,

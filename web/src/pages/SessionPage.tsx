@@ -15,6 +15,7 @@ import {
   cancelSession,
   decideApproval,
   getSession,
+  listMinions,
   sendPrompt,
 } from '../api'
 import { useAuth } from '../auth'
@@ -136,6 +137,24 @@ function SessionView({ slug, sessionId }: { slug: string; sessionId: string }) {
     enabled: apiKey !== null && sessionId !== '',
     refetchInterval: 2000,
   })
+
+  const minionsQuery = useQuery({
+    queryKey: ['minions', apiKey],
+    queryFn: () => listMinions(apiKey ?? ''),
+    enabled:
+      apiKey !== null &&
+      sessionQuery.data?.created_by.kind === 'service_account',
+  })
+
+  const sessionMinion = useMemo(() => {
+    const session = sessionQuery.data
+    if (!session || session.created_by.kind !== 'service_account') return null
+    return (
+      (minionsQuery.data ?? []).find(
+        (minion) => minion.service_account_id === session.created_by.id,
+      ) ?? null
+    )
+  }, [sessionQuery.data, minionsQuery.data])
 
   const handleEvent = useCallback(
     (event: SessionEvent) => {
@@ -455,6 +474,9 @@ function SessionView({ slug, sessionId }: { slug: string; sessionId: string }) {
             ) : null}
             {session?.model ? (
               <span className="break-all">{session.model}</span>
+            ) : null}
+            {sessionMinion ? (
+              <span className="break-words">as {sessionMinion.name}</span>
             ) : null}
             <span>{formatCost(chat.transcript.totalCostMicros)}</span>
             {stream.error ? (

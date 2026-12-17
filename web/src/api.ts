@@ -8,6 +8,7 @@ import type {
   CreateApiKeyRequest,
   CreateComputerRequest,
   CreateInviteRequest,
+  CreateMinionRequest,
   CreateOwnApiKeyRequest,
   CreateProviderRequest,
   CreateSecretRequest,
@@ -21,6 +22,7 @@ import type {
   LoginRequest,
   LoginResponse,
   Member,
+  MinionRecord,
   ModelInfo,
   OrgRole,
   OwnApiKey,
@@ -29,6 +31,7 @@ import type {
   Provider,
   RoleBinding,
   RoleBindingRequest,
+  SecretOwner,
   SecretRecord,
   ServiceAccount,
   SessionEventsResponse,
@@ -37,6 +40,7 @@ import type {
   StopMode,
   Team,
   TestProviderResponse,
+  UpdateMinionRequest,
   UpdateProviderRequest,
   UpdateSecretRequest,
   Whoami,
@@ -766,24 +770,28 @@ export function revokeOwnApiKey(
 
 export async function listSecrets(
   apiKey: string,
-  owner: 'me' | 'org',
+  owner: SecretOwner,
 ): Promise<SecretRecord[]> {
   const body = await request<{ secrets: SecretRecord[] }>(
     apiKey,
-    `/v1/secrets?owner=${owner}`,
+    `/v1/secrets?owner=${encodeURIComponent(owner)}`,
   )
   return body.secrets
 }
 
 export function createSecret(
   apiKey: string,
-  owner: 'me' | 'org',
+  owner: SecretOwner,
   body: CreateSecretRequest,
 ): Promise<SecretRecord> {
-  return request<SecretRecord>(apiKey, `/v1/secrets?owner=${owner}`, {
-    method: 'POST',
-    body: JSON.stringify(body),
-  })
+  return request<SecretRecord>(
+    apiKey,
+    `/v1/secrets?owner=${encodeURIComponent(owner)}`,
+    {
+      method: 'POST',
+      body: JSON.stringify(body),
+    },
+  )
 }
 
 export function updateSecret(
@@ -805,6 +813,107 @@ export function deleteSecret(
   return request<void>(
     apiKey,
     `/v1/secrets/${encodeURIComponent(secretId)}`,
+    { method: 'DELETE' },
+  )
+}
+
+export async function listMinions(apiKey: string): Promise<MinionRecord[]> {
+  const body = await request<{ minions: MinionRecord[] }>(
+    apiKey,
+    '/v1/minions',
+  )
+  return body.minions
+}
+
+export function createMinion(
+  apiKey: string,
+  body: CreateMinionRequest,
+): Promise<MinionRecord> {
+  return request<MinionRecord>(apiKey, '/v1/minions', {
+    method: 'POST',
+    body: JSON.stringify(body),
+  })
+}
+
+export function getMinion(
+  apiKey: string,
+  minionId: string,
+): Promise<MinionRecord> {
+  return request<MinionRecord>(
+    apiKey,
+    `/v1/minions/${encodeURIComponent(minionId)}`,
+  )
+}
+
+export function updateMinion(
+  apiKey: string,
+  minionId: string,
+  body: UpdateMinionRequest,
+): Promise<MinionRecord> {
+  return request<MinionRecord>(
+    apiKey,
+    `/v1/minions/${encodeURIComponent(minionId)}`,
+    { method: 'PATCH', body: JSON.stringify(body) },
+  )
+}
+
+export function deleteMinion(
+  apiKey: string,
+  minionId: string,
+): Promise<void> {
+  return request<void>(
+    apiKey,
+    `/v1/minions/${encodeURIComponent(minionId)}`,
+    { method: 'DELETE' },
+  )
+}
+
+export function grantMinionAccess(
+  apiKey: string,
+  minionId: string,
+  subjectKind: 'user' | 'team',
+  subjectId: string,
+): Promise<void> {
+  return request<void>(
+    apiKey,
+    `/v1/minions/${encodeURIComponent(minionId)}/access/${subjectKind}/${encodeURIComponent(subjectId)}`,
+    { method: 'PUT' },
+  )
+}
+
+export function revokeMinionAccess(
+  apiKey: string,
+  minionId: string,
+  subjectKind: 'user' | 'team',
+  subjectId: string,
+): Promise<void> {
+  return request<void>(
+    apiKey,
+    `/v1/minions/${encodeURIComponent(minionId)}/access/${subjectKind}/${encodeURIComponent(subjectId)}`,
+    { method: 'DELETE' },
+  )
+}
+
+export function addMinionEditor(
+  apiKey: string,
+  minionId: string,
+  userId: string,
+): Promise<void> {
+  return request<void>(
+    apiKey,
+    `/v1/minions/${encodeURIComponent(minionId)}/editors/${encodeURIComponent(userId)}`,
+    { method: 'PUT' },
+  )
+}
+
+export function removeMinionEditor(
+  apiKey: string,
+  minionId: string,
+  userId: string,
+): Promise<void> {
+  return request<void>(
+    apiKey,
+    `/v1/minions/${encodeURIComponent(minionId)}/editors/${encodeURIComponent(userId)}`,
     { method: 'DELETE' },
   )
 }

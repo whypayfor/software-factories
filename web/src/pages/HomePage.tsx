@@ -1,28 +1,32 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link, useNavigate, useParams } from '@tanstack/react-router'
 import {
-  useEffect,
   useMemo,
-  useRef,
   useState,
   type FormEvent,
   type KeyboardEvent,
 } from 'react'
-import { createSession, getSetup, listModels } from '../api'
+import {
+  createSession,
+  getSetup,
+  listMinions,
+  listModels,
+  listTeams,
+} from '../api'
 import { useAuth } from '../auth'
 import { Dither } from '../components/Dither'
+import { ModelPicker } from '../components/ModelPicker'
 import { Button, buttonVariants } from '../components/ui/button'
 import { Input } from '../components/ui/input'
 import { Label } from '../components/ui/label'
 import { SegmentedControl } from '../components/ui/segmented'
+import { useWhoami } from '../hooks/useWhoami'
 import { looksBigRequest } from '../lib/home'
+import { minionsForCaller } from '../lib/minions'
 import {
-  filterModelOptions,
-  modelChipLabel,
   modelOptionsFromModels,
   readStoredModel,
   resolveModelChoice,
-  typedModelChoice,
   writeStoredModel,
   type ModelStorage,
 } from '../lib/model'
@@ -32,6 +36,10 @@ import {
   setupChecklistState,
   type SetupChecklistState,
 } from '../lib/setup'
+import {
+  SETTINGS_PERMISSIONS,
+  hasPermission,
+} from '../lib/settings'
 import { cn } from '../lib/utils'
 import type { CreateSessionRequest, SetupStatus } from '../types'
 
@@ -164,19 +172,18 @@ export function HomePage() {
   const navigate = useNavigate()
   const queryClient = useQueryClient()
 
+  const whoamiQuery = useWhoami()
   const [prompt, setPrompt] = useState('')
   const [modelInput, setModelInput] = useState(() =>
     readStoredModel(browserStorage()),
   )
-  const [modelPickerOpen, setModelPickerOpen] = useState(false)
-  const [pickerText, setPickerText] = useState('')
+  const [runAsMinionId, setRunAsMinionId] = useState('')
+  const [minionModelInput, setMinionModelInput] = useState('')
   const [optionsOpen, setOptionsOpen] = useState(false)
   const [spendCap, setSpendCap] = useState('')
   const [keepComputer, setKeepComputer] = useState(false)
   const [formError, setFormError] = useState<string | null>(null)
   const [bigHintDismissed, setBigHintDismissed] = useState(false)
-  const pickerRef = useRef<HTMLDivElement | null>(null)
-  const pickerInputRef = useRef<HTMLInputElement | null>(null)
 
   const setupQuery = useQuery({
     queryKey: ['setup', apiKey],
@@ -206,28 +213,48 @@ export function HomePage() {
     [modelsQuery.data],
   )
 
-  useEffect(() => {
-    if (!modelPickerOpen) return
-    function handlePointer(event: MouseEvent) {
-      if (!pickerRef.current?.contains(event.target as Node)) {
-        setModelPickerOpen(false)
-      }
-    }
-    document.addEventListener('mousedown', handlePointer)
-    return () => document.removeEventListener('mousedown', handlePointer)
-  }, [modelPickerOpen])
+  const minionsQuery = useQuery({
+    queryKey: ['minions', apiKey],
+    queryFn: () => listMinions(apiKey ?? ''),
+    enabled: apiKey !== null,
+  })
 
-  useEffect(() => {
-    if (modelPickerOpen) pickerInputRef.current?.focus()
-  }, [modelPickerOpen])
+  const canManageMinions =
+    hasPermission(
+      whoamiQuery.data,
+      SETTINGS_PERMISSIONS.serviceAccountsManage,
+    ) && whoamiQuery.data?.principal.kind === 'user'
+  const teamsQuery = useQuery({
+    queryKey: ['teams', apiKey],
+    queryFn: () => listTeams(apiKey ?? ''),
+    enabled:
+      apiKey !== null &&
+      canManageMinions &&
+      (optionsOpen || runAsMinionId !== ''),
+  })
 
-  const model = modelsQuery.isSuccess
+  const usableMinions = useMemo(
+    () =>
+      minionsForCaller(
+        minionsQuery.data ?? [],
+        whoamiQuery.data,
+        teamsQuery.data ?? [],
+      ),
+    [minionsQuery.data, whoamiQuery.data, teamsQuery.data],
+  )
+
+  const selectedMinion =
+    usableMinions.find((minion) => minion.id === runAsMinionId) ?? null
+  const userModel = modelsQuery.isSuccess
     ? resolveModelChoice(modelOptions, modelInput)
     : modelInput
+  const chatModel = selectedMinion
+    ? selectedMinion.can_edit
+      ? minionModelInput
+      : (selectedMinion.default_model ?? '')
+    : userModel
   const checklist = setupChecklistState(setupQuery.data)
   const showBigHint = looksBigRequest(prompt) && !bigHintDismissed
-  const visibleModelOptions = filterModelOptions(modelOptions, pickerText)
-  const typedChoice = typedModelChoice(modelOptions, pickerText)
 
   const createMutation = useMutation({
     mutationFn: (body: CreateSessionRequest) =>
@@ -244,40 +271,33 @@ export function HomePage() {
   })
 
   function chooseModel(value: string) {
-    setModelInput(value)
-    writeStoredModel(browserStorage(), value)
-    setPickerText('')
-    setModelPickerOpen(false)
+    if (selectedMinion) {
+      setMinionModelInput(value)
+    } else {
+      setModelInput(value)
+      writeStoredModel(browserStorage(), value)
+    }
+    setFormError(null)
   }
 
-  function toggleModelPicker() {
-    if (modelPickerOpen) {
-      setModelPickerOpen(false)
-      return
-    }
-    setPickerText('')
-    setModelPickerOpen(true)
-  }
-
-  function handlePickerKeyDown(event: KeyboardEvent<HTMLInputElement>) {
-    if (event.key === 'Escape') {
-      setModelPickerOpen(false)
-      return
-    }
-    if (event.key === 'Enter') {
-      event.preventDefault()
-      const value = pickerText.trim()
-      if (value) chooseModel(value)
-    }
+  function chooseRunAs(value: string) {
+    setRunAsMinionId(value)
+    const next = usableMinions.find((minion) => minion.id === value)
+    setMinionModelInput(next?.default_model ?? '')
+    setFormError(null)
   }
 
   function submitComposer() {
     if (checklist.composerDisabled || createMutation.isPending) return
     const trimmedPrompt = prompt.trim()
     if (!trimmedPrompt) return
-    const trimmedModel = model.trim()
+    const trimmedModel = chatModel.trim()
     if (!trimmedModel) {
-      setFormError('model is required')
+      setFormError(
+        selectedMinion
+          ? 'choose a model for this minion'
+          : 'model is required',
+      )
       return
     }
     let maxCostMicros: number | undefined
@@ -288,12 +308,13 @@ export function HomePage() {
       return
     }
     setFormError(null)
-    writeStoredModel(browserStorage(), trimmedModel)
+    if (!selectedMinion) writeStoredModel(browserStorage(), trimmedModel)
     const body: CreateSessionRequest = {
       model: trimmedModel,
       prompt: trimmedPrompt,
       end_when_idle: !keepComputer,
     }
+    if (selectedMinion) body.minion = selectedMinion.id
     if (maxCostMicros !== undefined) body.max_cost_micros = maxCostMicros
     createMutation.mutate(body)
   }
@@ -381,87 +402,16 @@ export function HomePage() {
             ) : null}
             <div className="mt-2 flex flex-wrap items-center gap-2">
               <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
-                <div ref={pickerRef} className="relative">
-                  <button
-                    type="button"
-                    aria-label="Model"
-                    aria-haspopup="listbox"
-                    aria-expanded={modelPickerOpen}
-                    disabled={modelsQuery.isPending}
-                    onClick={toggleModelPicker}
-                    className="inline-flex h-7 max-w-60 items-center gap-1.5 rounded-[3px] border border-line bg-panel px-2 font-mono text-[10.5px] text-fg transition-colors outline-none hover:bg-panel2 focus-visible:ring-1 focus-visible:ring-acc disabled:cursor-not-allowed disabled:opacity-50"
-                  >
-                    <span className="truncate">
-                      {modelChipLabel(model, modelsQuery.isPending)}
-                    </span>
-                    <span aria-hidden="true">▾</span>
-                  </button>
-                  {modelPickerOpen ? (
-                    <div className="absolute bottom-full left-0 z-20 mb-1 w-72 max-w-[calc(100vw-3rem)] rounded-[4px] border border-line bg-panel p-1">
-                      <input
-                        ref={pickerInputRef}
-                        type="text"
-                        aria-label="Model name"
-                        value={pickerText}
-                        onChange={(event) => setPickerText(event.target.value)}
-                        onKeyDown={handlePickerKeyDown}
-                        placeholder="Type a model, e.g. provider/model"
-                        className="mb-1 h-7 w-full rounded-[3px] border border-line bg-bg px-2 font-mono text-[10.5px] text-fg outline-none placeholder:text-mut focus-visible:ring-1 focus-visible:ring-acc"
-                      />
-                      <div
-                        role="listbox"
-                        aria-label="Models"
-                        className="max-h-56 overflow-y-auto"
-                      >
-                        {typedChoice ? (
-                          <button
-                            type="button"
-                            role="option"
-                            aria-selected={false}
-                            onClick={() => chooseModel(typedChoice)}
-                            className="block w-full truncate rounded-[3px] px-2 py-1.5 text-left font-mono text-[10.5px] text-fg transition-colors hover:bg-panel2"
-                          >
-                            Use {typedChoice}
-                          </button>
-                        ) : null}
-                        {visibleModelOptions.map((option) => (
-                          <button
-                            key={option.value}
-                            type="button"
-                            role="option"
-                            aria-selected={option.value === model}
-                            onClick={() => chooseModel(option.value)}
-                            className={cn(
-                              'block w-full truncate rounded-[3px] px-2 py-1.5 text-left font-mono text-[10.5px] transition-colors',
-                              option.value === model
-                                ? 'bg-panel2 text-fg'
-                                : 'text-mut hover:bg-panel2 hover:text-fg',
-                            )}
-                          >
-                            {option.value}
-                          </button>
-                        ))}
-                        {modelOptions.length === 0 && !typedChoice ? (
-                          <p className="px-2 py-1.5 text-[11px] text-mut">
-                            Type a model name to use it.
-                          </p>
-                        ) : null}
-                      </div>
-                    </div>
-                  ) : null}
-                </div>
-
-                <button
-                  type="button"
-                  disabled
-                  title="Minions are coming"
-                  className="inline-flex h-7 items-center rounded-[3px] border border-line bg-panel px-2 font-mono text-[10.5px] text-mut opacity-60"
-                >
-                  as: me
-                </button>
-                <span className="font-mono text-[10px] text-mut">
-                  minions are coming
-                </span>
+                <ModelPicker
+                  models={modelOptions}
+                  model={chatModel}
+                  onChange={chooseModel}
+                  pending={modelsQuery.isPending}
+                  disabled={Boolean(selectedMinion && !selectedMinion.can_edit)}
+                  allowNone={selectedMinion !== null}
+                  ariaLabel="Model"
+                  placement="up"
+                />
 
                 <button
                   type="button"
@@ -499,7 +449,7 @@ export function HomePage() {
                     checklist.composerDisabled ||
                     createMutation.isPending ||
                     prompt.trim() === '' ||
-                    model.trim() === ''
+                    chatModel.trim() === ''
                   }
                   className="grid size-[22px] shrink-0 place-items-center rounded-[3px] bg-acc text-[12px] font-semibold text-acc-fg transition-opacity outline-none focus-visible:ring-1 focus-visible:ring-acc disabled:cursor-not-allowed disabled:opacity-40"
                 >
@@ -510,6 +460,28 @@ export function HomePage() {
 
             {optionsOpen ? (
               <div className="mt-3 grid gap-3 border-t border-line pt-3 sm:grid-cols-2">
+                <div className="space-y-1.5">
+                  <Label htmlFor="composer-run-as">Run as</Label>
+                  <select
+                    id="composer-run-as"
+                    value={runAsMinionId}
+                    onChange={(event) => chooseRunAs(event.target.value)}
+                    disabled={checklist.composerDisabled}
+                    className="h-8 w-full min-w-0 rounded-[4px] border border-line bg-panel px-2 font-mono text-[11px] text-fg outline-none focus-visible:border-acc focus-visible:ring-1 focus-visible:ring-acc disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    <option value="">You</option>
+                    {usableMinions.map((minion) => (
+                      <option key={minion.id} value={minion.id}>
+                        {minion.name}
+                      </option>
+                    ))}
+                  </select>
+                  <p className="text-[10.5px] text-mut">
+                    {selectedMinion
+                      ? `This chat runs as ${selectedMinion.name}.`
+                      : 'Private chat runs as you.'}
+                  </p>
+                </div>
                 <div className="space-y-1.5">
                   <Label htmlFor="composer-spend-cap">
                     Spend cap in dollars (optional)
