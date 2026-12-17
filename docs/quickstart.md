@@ -34,7 +34,7 @@ Still in the first terminal:
 scripts/build-guest-image
 ```
 
-This downloads the Firecracker guest kernel to `.sf/guest/vmlinux` and builds `.sf/guest/rootfs.ext4` with the `sf-guest` agent and a development toolchain, plus `.sf/guest/agent.ext4`, a read-only Nix store image carrying OpenCode. It needs network access the first time to fetch the kernel and Nix packages, and only runs on x86_64. Rebuild it whenever `sf-guest` changes.
+This builds the guest kernel with `nix build .#guest-kernel` from Firecracker's CI Linux 6.1 config with FUSE enabled (`nix/guest-kernel`) and copies the uncompressed `vmlinux` to `.sf/guest/vmlinux`, then builds `.sf/guest/rootfs.ext4` with the `sf-guest` agent and a development toolchain, plus `.sf/guest/agent.ext4`, a read-only Nix store image carrying OpenCode. It needs network access the first time to fetch Nix packages and kernel sources, and only runs on x86_64. Rebuild it whenever `sf-guest` or the kernel derivation changes; a stamp file `.sf/guest/vmlinux.stamp` records the kernel store path.
 
 ## 3. Set up and run the control plane
 

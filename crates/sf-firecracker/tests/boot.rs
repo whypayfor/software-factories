@@ -314,6 +314,46 @@ async fn guest_has_a_usable_toolchain() {
 }
 
 #[tokio::test]
+async fn guest_kernel_has_fuse() {
+    let Some(harness) = harness() else { return };
+    let config = harness.config.clone();
+    let _state = harness.state;
+    tokio::time::timeout(TEST_TIMEOUT, async move {
+        let backend = FirecrackerBackend::new(config).expect("create backend");
+        let id = ComputerId::new();
+        backend.create(id, spec()).await.expect("create");
+        let boot_started = Instant::now();
+        backend.start(id).await.expect("start");
+        let boot_elapsed = boot_started.elapsed();
+        eprintln!("fuse kernel boot={boot_elapsed:?}");
+
+        let mut link = connect(&backend, id).await;
+        let (_, stderr, code) = exec(&mut link, 2, &["sh", "-c", "test -e /dev/fuse"]).await;
+        assert_eq!(
+            code,
+            0,
+            "/dev/fuse missing: {}",
+            String::from_utf8_lossy(&stderr)
+        );
+        let (stdout, stderr, code) = exec(
+            &mut link,
+            4,
+            &["sh", "-c", "grep -w fuse /proc/filesystems"],
+        )
+        .await;
+        assert_eq!(
+            code,
+            0,
+            "fuse filesystem not registered: {}",
+            String::from_utf8_lossy(&stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&stdout).trim(), "nodev\tfuse");
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test]
 async fn grows_root_filesystem_to_requested_disk_size() {
     let Some(harness) = harness() else { return };
     let config = harness.config.clone();

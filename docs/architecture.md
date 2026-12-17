@@ -46,7 +46,7 @@ The decisions behind this design are recorded in [decisions.md](decisions.md). T
 | `sf-server` | lib | HTTP API, auth, scheduler, session orchestration, node hub. | all libs above |
 | `sf-firecracker` | lib | `ComputeBackend` for Firecracker and jailer. | `sf-core`, `sf-compute` |
 | `sf-node` | bin | Node agent. | `sf-core`, `sf-proto`, `sf-compute`, `sf-firecracker` |
-| `sf-guest` | bin | Guest agent. Statically linked (musl). | `sf-core`, `sf-proto` |
+| `sf-guest` | bin | Guest agent. Statically linked (glibc). | `sf-core`, `sf-proto` |
 | `sf-cli` | bin `sf` | `sf server …` and the API client commands. | everything except `sf-guest` |
 
 A crate must not depend on anything outside its "may depend on" column. `sf-guest` in particular stays small: it ships inside every computer.
@@ -78,7 +78,7 @@ Ephemeral and persistent computers differ only in `Retention`. A node advertises
 
 **Pools** group nodes. A pool belongs to the instance (shared capacity) or to one org (private capacity, including an org's own hosts attached to the hosted service).
 
-**Environments** define what a fresh computer contains: a base (our Nix-built default image or any OCI image), an optional flake or package list, and a setup script. A build runs in a builder computer and produces a snapshot; new computers boot from the latest one. Nix store paths are delivered as read-only block devices: a shared public base plus a per-environment closure, never the host's whole store.
+**Environments** define what a fresh computer contains: a base (our Nix-built default image or any OCI image), an optional flake or package list, and a setup script. A build runs in a builder computer and produces a snapshot; new computers boot from the latest one. Nix store paths are delivered as read-only block devices: a shared public base plus a per-environment closure, never the host's whole store. Computers boot the Linux 6.1 kernel built in Nix (`nix/guest-kernel`) from Firecracker's CI guest config with `CONFIG_FUSE_FS=y` added.
 
 **Secrets** never enter a computer. Each secret is bound to hosts; the node's egress proxy attaches it to requests for those hosts and to no others. For HTTPS it terminates TLS with a per-node certificate authority that the computer is set up to trust, only for hosts that have a secret; every other connection is tunnelled untouched. The control plane sends a computer's secrets to its node in `SetComputerSecrets`; the node holds them in memory only and reports each use for the audit log. Secrets exist at three levels (personal, organisation, minion), and a minion's secret overrides an organisation secret of the same name.
 

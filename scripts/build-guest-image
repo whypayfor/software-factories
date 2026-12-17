@@ -3,8 +3,6 @@ set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
 out="$root/.sf/guest"
-kernel_url="https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/v1.15/x86_64/vmlinux-6.1.155"
-kernel_sha256="e20e46d0c36c55c0d1014eb20576171b3f3d922260d9f792017aeff53af3d4f2"
 free_mib=512
 agent_free_mib=128
 
@@ -15,11 +13,14 @@ fi
 
 mkdir -p "$out"
 
-if [ ! -f "$out/vmlinux" ]; then
-  echo "fetching guest kernel"
-  curl -fsSL -o "$out/vmlinux.tmp" "$kernel_url"
-  echo "$kernel_sha256  $out/vmlinux.tmp" | sha256sum -c - >/dev/null
+kernel_path="$(cd "$root" && nix build --quiet --no-link --print-out-paths .#guest-kernel)"
+kernel_stamp="$out/vmlinux.stamp"
+if [ ! -f "$out/vmlinux" ] || [ ! -f "$kernel_stamp" ] || [ "$(cat "$kernel_stamp")" != "$kernel_path" ]; then
+  echo "installing guest kernel from $kernel_path"
+  install -m 0644 "$kernel_path/vmlinux" "$out/vmlinux.tmp"
   mv "$out/vmlinux.tmp" "$out/vmlinux"
+  printf '%s\n' "$kernel_path" > "$kernel_stamp.tmp"
+  mv "$kernel_stamp.tmp" "$kernel_stamp"
 fi
 
 echo "building sf-guest"

@@ -28,5 +28,10 @@
           PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD = "1";
         };
       });
+      packages.x86_64-linux =
+        let pkgs = nixpkgs.legacyPackages.x86_64-linux;
+        in {
+          guest-kernel = pkgs.callPackage ./nix/guest-kernel { };
+        };
     };
 }
