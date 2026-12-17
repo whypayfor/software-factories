@@ -56,7 +56,7 @@ pub use goals::{
     GoalAgentRecord, GoalCounts, GoalError, GoalId, GoalMemberRecord, GoalRecord, GoalRole,
     GoalStatus, GoalStore, GoalTaskId, GoalTaskRecord, GoalVisibility, NewGoal, NewGoalTask,
     Placement, StartGoalAgent, StartedAgent, TaskAgentRecord, TaskCounts, TaskStatus, UpdateGoal,
-    UpdateGoalTask,
+    UpdateGoalTask, WakeupKind, truncate_wakeup_result,
 };
 pub use inbox::{InboxItem, InboxKind, InboxListing};
 pub use job_queue::PgJobQueue;

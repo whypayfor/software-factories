@@ -1071,6 +1071,7 @@ async fn assert_agent_starts_session(
         gateway_api: sf_proto::GatewayApi::default(),
         cwd: cwd.into(),
         instructions: "always verify changes before finishing.".into(),
+        goal_tools: false,
     })
     .await
     .expect("send session start");

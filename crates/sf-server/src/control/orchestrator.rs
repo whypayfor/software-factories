@@ -15,7 +15,7 @@ use sf_core::{
     store::{BusMessage, EventBus, EventStore, Job, JobQueue, StoreError, StoreResult},
 };
 use sf_db::{
-    AuditAction, AuditActor, AuditContext, Computers, NewComputer, NewSession,
+    AuditAction, AuditActor, AuditContext, Computers, GoalRole, NewComputer, NewSession,
     ProviderKind as DbProviderKind, Providers, Sessions,
 };
 use sf_gateway::token::TokenSigner;
@@ -373,25 +373,43 @@ impl SessionOrchestrator {
         let Some(stored) = self.sessions.get(session).await? else {
             return Err(OrchestratorError::NotFound);
         };
-        let node_id = self
-            .node_for_session(&stored)
-            .await?
-            .ok_or(OrchestratorError::NotRunning)?;
-        if !self.hub.is_connected(node_id) {
+        if stored.status.is_terminal() {
+            return Ok(());
+        }
+        let extras = self.sessions.extras(session).await?.unwrap_or_default();
+        let goal_agent = extras.goal_id.is_some() && extras.goal_role == Some(GoalRole::Agent);
+        let node_id = self.node_for_session(&stored).await?;
+        if let Some(node_id) = node_id
+            && self.hub.is_connected(node_id)
+        {
+            let result = self
+                .hub
+                .send_command(
+                    node_id,
+                    Command::CancelRun {
+                        session_id: session,
+                    },
+                    COMMAND_TIMEOUT,
+                )
+                .await;
+            match result {
+                Ok(outcome) => {
+                    if !goal_agent {
+                        command_outcome(outcome)?;
+                    }
+                }
+                Err(error) => {
+                    if !goal_agent {
+                        return Err(map_hub_error(error));
+                    }
+                }
+            }
+        } else if !goal_agent {
             return Err(OrchestratorError::NotRunning);
         }
-        let outcome = self
-            .hub
-            .send_command(
-                node_id,
-                Command::CancelRun {
-                    session_id: session,
-                },
-                COMMAND_TIMEOUT,
-            )
-            .await
-            .map_err(map_hub_error)?;
-        command_outcome(outcome)?;
+        if goal_agent {
+            self.end_session_cancelled(session).await?;
+        }
         let mut audit_context = context.clone();
         audit_context.session_id = Some(session);
         audit_context.computer_id = stored.computer_id;
@@ -405,6 +423,28 @@ impl SessionOrchestrator {
             &audit_context,
         )
         .await?;
+        Ok(())
+    }
+
+    async fn end_session_cancelled(&self, session: SessionId) -> StoreResult<()> {
+        let reason = "cancelled";
+        let event = NewSessionEvent {
+            run_id: None,
+            ts: OffsetDateTime::now_utc(),
+            body: EventBody::SessionEnded {
+                status: SessionStatus::Cancelled,
+                reason: Some(reason.to_owned()),
+            },
+        };
+        let stored = self.event_store.append(session, vec![event]).await?;
+        if let Some(last) = stored.last() {
+            self.event_bus
+                .publish(session, BusMessage::Appended { last_seq: last.seq })
+                .await?;
+        }
+        self.sessions
+            .set_status_ended(session, SessionStatus::Cancelled, Some(reason))
+            .await?;
         Ok(())
     }
 
@@ -645,12 +685,9 @@ impl SessionOrchestrator {
                 .await;
         };
         let gateway_api = self.gateway_api_for(&session).await?;
-        let instructions = self
-            .sessions
-            .extras(session.id)
-            .await?
-            .unwrap_or_default()
-            .instructions;
+        let extras = self.sessions.extras(session.id).await?.unwrap_or_default();
+        let instructions = extras.instructions;
+        let goal_tools = extras.goal_id.is_some();
         let token = self.signer.mint(
             session.id,
             OffsetDateTime::now_utc() + self.config.token_ttl,
@@ -669,6 +706,7 @@ impl SessionOrchestrator {
             gateway_api,
             cwd,
             instructions,
+            goal_tools,
         };
         match self.hub.send_command(node_id, command, START_TIMEOUT).await {
             Ok(CommandOutcome::Ok) => self.jobs.complete(job.id).await,
@@ -1980,6 +2018,7 @@ mod tests {
             gateway_api,
             cwd,
             instructions,
+            goal_tools,
         } = start
         else {
             panic!("expected a session start request");
@@ -1988,6 +2027,7 @@ mod tests {
         assert_eq!(agent, "opencode");
         assert_eq!(model, "test/model");
         assert_eq!(instructions, "");
+        assert!(!goal_tools);
         assert_eq!(gateway_url, GATEWAY_URL);
         assert_eq!(gateway_api, GatewayApi::OpenAiChat);
         assert_eq!(cwd, std::env::temp_dir().to_string_lossy());

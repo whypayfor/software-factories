@@ -430,10 +430,15 @@ impl Sessions {
                  ended_at = CASE
                      WHEN $3 THEN COALESCE(ended_at, now())
                      ELSE ended_at
+                 END,
+                 idle_since = CASE
+                     WHEN $3 THEN NULL
+                     WHEN $2 = 'idle' THEN COALESCE(idle_since, now())
+                     ELSE NULL
                  END
              WHERE id = $1
                AND status NOT IN ('completed', 'cancelled', 'failed')
-             RETURNING org_id, computer_id, goal_id, goal_task_id",
+             RETURNING org_id, computer_id, goal_id, goal_role, goal_task_id",
         )
         .bind(id.as_uuid())
         .bind(session_status_as_str(status))
@@ -454,6 +459,13 @@ impl Sessions {
                 .try_get::<Option<Uuid>, _>("goal_id")
                 .store()?
                 .map(GoalId::from_uuid);
+            let goal_role = row
+                .try_get::<Option<String>, _>("goal_role")
+                .store()?
+                .map(|name| {
+                    GoalRole::from_db(&name).map_err(|error| StoreError::Backend(Box::new(error)))
+                })
+                .transpose()?;
             let goal_task_id = row
                 .try_get::<Option<Uuid>, _>("goal_task_id")
                 .store()?
@@ -503,6 +515,19 @@ impl Sessions {
                     }
                 }
             }
+            if let Some(goal_id) = goal_id
+                && goal_role == Some(GoalRole::Agent)
+            {
+                crate::goals::queue_agent_ended_wakeup(
+                    &mut tx,
+                    goal_id,
+                    id,
+                    goal_task_id,
+                    status,
+                    reason,
+                )
+                .await?;
+            }
             let context = AuditContext {
                 session_id: Some(id),
                 computer_id,
@@ -539,6 +564,27 @@ impl Sessions {
              ORDER BY created_at ASC, id ASC",
         )
         .bind(computer.as_uuid())
+        .fetch_all(self.db.pool())
+        .await
+        .store()?;
+        rows.iter().map(session_from_row).collect()
+    }
+
+    /// Lists idle goal agent sessions that became idle at or before `before`.
+    pub async fn list_idle_goal_agents(&self, before: OffsetDateTime) -> StoreResult<Vec<Session>> {
+        let rows = sqlx::query(
+            "SELECT id, org_id, project_id, computer_id, created_by_user_id,
+                    created_by_service_account_id, agent, model, status, policy, title,
+                    created_at
+             FROM sessions
+             WHERE goal_id IS NOT NULL
+               AND goal_role = 'agent'
+               AND status = 'idle'
+               AND idle_since IS NOT NULL
+               AND idle_since <= $1
+             ORDER BY idle_since ASC, id ASC",
+        )
+        .bind(before)
         .fetch_all(self.db.pool())
         .await
         .store()?;

@@ -26,6 +26,7 @@ use crate::{
         OrchestratorConfig, Reaper, SecretDeliverer, SessionOrchestrator, ingest::ControlEvents,
         scheduler::Scheduler,
     },
+    goals::{GoalMcpState, WakeupDeliverer, router as goal_router},
     http::{
         AppState,
         auth::Authenticator,
@@ -126,6 +127,7 @@ pub struct Server {
     scheduler: Scheduler,
     orchestrator: Arc<SessionOrchestrator>,
     reaper: Reaper,
+    wakeup_deliverer: WakeupDeliverer,
     _blob_store: Arc<dyn BlobStore>,
 }
 
@@ -162,6 +164,11 @@ impl Server {
         let reaper_task = tokio::spawn(async move {
             reaper.run(reaper_shutdown).await;
         });
+        let wakeups_shutdown = shutdown.clone();
+        let wakeups = self.wakeup_deliverer;
+        let wakeups_task = tokio::spawn(async move {
+            wakeups.run(wakeups_shutdown).await;
+        });
         let serve_shutdown = shutdown.clone();
         let serve = axum::serve(
             listener,
@@ -174,6 +181,7 @@ impl Server {
         let _ = scheduler_task.await;
         let _ = orchestrator_task.await;
         let _ = reaper_task.await;
+        let _ = wakeups_task.await;
         serve.map_err(AppError::Io)
     }
 }
@@ -371,9 +379,10 @@ pub async fn build(config: ServerConfig) -> Result<Server, AppError> {
     ));
     let gateway_state = GatewayState {
         backend: gateway_backend,
-        signer,
+        signer: Arc::clone(&signer),
         http: reqwest::Client::new(),
     };
+    let wakeup_deliverer = WakeupDeliverer::new(db.clone());
     let authenticator: Arc<dyn Authenticator> = Arc::new(PgAuthenticator::new(db.clone()));
     let state = AppState {
         authenticator,
@@ -396,9 +405,11 @@ pub async fn build(config: ServerConfig) -> Result<Server, AppError> {
         default_min_isolation: config.default_min_isolation,
         default_egress: config.default_egress,
     };
-    let router = api_router(state)
-        .merge(node_router(hub))
-        .nest("/gateway", gateway_router(gateway_state));
+    let goal_state = GoalMcpState::new(state.clone(), signer);
+    let router = api_router(state).merge(node_router(hub)).nest(
+        "/gateway",
+        gateway_router(gateway_state).merge(goal_router(goal_state)),
+    );
     let web_source = WebSource::select(config.web_dir);
     let web_description = web_source
         .as_ref()
@@ -414,6 +425,7 @@ pub async fn build(config: ServerConfig) -> Result<Server, AppError> {
         scheduler,
         orchestrator,
         reaper,
+        wakeup_deliverer,
         _blob_store: blob_store,
     })
 }

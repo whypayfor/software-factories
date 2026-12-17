@@ -503,6 +503,7 @@ impl Dispatcher {
                 gateway_api,
                 cwd,
                 instructions,
+                goal_tools,
             } => {
                 let request = GuestRequest::SessionStart {
                     session_id,
@@ -513,6 +514,7 @@ impl Dispatcher {
                     gateway_api,
                     cwd,
                     instructions,
+                    goal_tools,
                 };
                 match self.guests.send_request(computer_id, request).await {
                     Ok(()) => {
@@ -1319,6 +1321,7 @@ mod tests {
                             gateway_api: sf_proto::GatewayApi::default(),
                             cwd: "/workspace".to_owned(),
                             instructions: "node-forwards-instructions-188".to_owned(),
+                            goal_tools: false,
                         },
                     )
                     .await,
@@ -1379,6 +1382,7 @@ mod tests {
                         gateway_api: sf_proto::GatewayApi::default(),
                         cwd: "/workspace".to_owned(),
                         instructions: "node-forwards-instructions-188".to_owned(),
+                        goal_tools: false,
                     },
                     GuestRequest::SessionPrompt {
                         session_id,

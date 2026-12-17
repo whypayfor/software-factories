@@ -1002,6 +1002,7 @@ mod tests {
                         gateway_api: sf_proto::GatewayApi::default(),
                         cwd: "/workspace".to_owned(),
                         instructions: String::new(),
+                        goal_tools: false,
                     },
                 )
                 .await;

@@ -425,6 +425,9 @@ pub enum Command {
         /// Standing instructions for the agent; never logged.
         #[serde(default)]
         instructions: String,
+        /// Whether the agent may use the goal board tools.
+        #[serde(default)]
+        goal_tools: bool,
     },
     /// Send a prompt to a session.
     Prompt {
@@ -495,6 +498,7 @@ mod tests {
             gateway_api: crate::GatewayApi::default(),
             cwd: "/workspace".to_owned(),
             instructions: "always run the checks".to_owned(),
+            goal_tools: true,
         };
         let msg = ControlMessage::Command {
             command_id: 4,
@@ -504,7 +508,7 @@ mod tests {
         let back: ControlMessage = serde_json::from_value(json.clone()).expect("deserializes");
         assert_eq!(back, msg);
 
-        let mut legacy = json;
+        let mut legacy = json.clone();
         legacy["command"]
             .as_object_mut()
             .expect("command object")
@@ -518,5 +522,21 @@ mod tests {
             panic!("expected start session");
         };
         assert_eq!(instructions, "");
+
+        let mut legacy_goal_tools = json;
+        legacy_goal_tools["command"]
+            .as_object_mut()
+            .expect("command object")
+            .remove("goal_tools");
+        let back: ControlMessage =
+            serde_json::from_value(legacy_goal_tools).expect("deserializes legacy");
+        let ControlMessage::Command {
+            command: Command::StartSession { goal_tools, .. },
+            ..
+        } = back
+        else {
+            panic!("expected start session");
+        };
+        assert!(!goal_tools);
     }
 }
