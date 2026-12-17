@@ -549,4 +549,134 @@ test.describe('github settings and callbacks', () => {
       await context.close()
     }
   })
+  test('goal pull requests tab shows opened, refreshed and unknown rows', async ({
+    page,
+    request,
+  }) => {
+    const cfg = stack()
+    fake.addRepository('acme/site', 'main', ['feature', 'broken'])
+    const created = await request.post(
+      `${cfg.baseURL}/v1/projects/default/goals`,
+      {
+        headers: authHeaders(),
+        data: { name: 'Pull request goal', visibility: 'private' },
+      },
+    )
+    expect(created.status(), await created.text()).toBe(201)
+    const goalId = ((await created.json()) as { id: string }).id
+    const task = await request.post(`${cfg.baseURL}/v1/goals/${goalId}/tasks`, {
+      headers: authHeaders(),
+      data: { title: 'Checkout page' },
+    })
+    expect(task.status(), await task.text()).toBe(201)
+    const opened = await request.post(
+      `${cfg.baseURL}/v1/goals/${goalId}/pull-requests`,
+      {
+        headers: authHeaders(),
+        data: {
+          repository: 'acme/site',
+          head: 'feature',
+          title: 'Add checkout page',
+          task: 1,
+        },
+      },
+    )
+    expect(opened.status(), await opened.text()).toBe(201)
+    const record = (await opened.json()) as {
+      id: string
+      number: number
+      url: string
+      state: string
+    }
+    expect(record.state).toBe('open')
+    expect(record.number).toBe(1)
+
+    await signInWithApiKey(page)
+    await page.goto(`${cfg.baseURL}/p/default/goals/${goalId}`)
+    await page.getByRole('tab', { name: 'Pull requests' }).click()
+    const row = page.locator(`li[data-pull-request-id="${record.id}"]`)
+    await expect(row).toBeVisible()
+    const link = row.getByRole('link', { name: 'acme/site#1' })
+    await expect(link).toHaveAttribute('target', '_blank')
+    await expect(link).toHaveAttribute('rel', 'noopener noreferrer')
+    await expect(link).toHaveAttribute('href', record.url)
+    await expect(row).toContainText('Add checkout page')
+    await expect(row).toContainText('T-1')
+    await expect(row).toContainText('opened by a person')
+    await expect(row).toContainText('open')
+    await expect(row).toContainText('checks none')
+    await expect(row).toContainText('review none')
+
+    const pull = fake.pullRequests.find(
+      (entry) => entry.repository === 'acme/site' && entry.headRef === 'feature',
+    )
+    expect(pull).toBeTruthy()
+    fake.updatePullRequest(pull!.nodeId, {
+      merged: true,
+      state: 'closed',
+      checksState: 'FAILURE',
+      reviewDecision: 'CHANGES_REQUESTED',
+    })
+    await row.getByRole('button', { name: 'Refresh' }).click()
+    await expect(row).toContainText('merged')
+    await expect(row).toContainText('checks failed')
+    await expect(row).toContainText('changes requested')
+
+    fake.queuePullRequestOutcome('server_error_after_create')
+    const unknownResponse = await request.post(
+      `${cfg.baseURL}/v1/goals/${goalId}/pull-requests`,
+      {
+        headers: authHeaders(),
+        data: {
+          repository: 'acme/site',
+          head: 'broken',
+          title: 'Broken change',
+        },
+      },
+    )
+    expect(unknownResponse.status(), await unknownResponse.text()).toBe(201)
+    const unknown = (await unknownResponse.json()) as {
+      id: string
+      state: string
+    }
+    expect(unknown.state).toBe('unknown')
+    await page.reload()
+    await page.getByRole('tab', { name: 'Pull requests' }).click()
+    const unknownRow = page.locator(`li[data-pull-request-id="${unknown.id}"]`)
+    await expect(unknownRow).toBeVisible()
+    await expect(unknownRow).toContainText('Broken change')
+    await expect(unknownRow).toContainText('unknown')
+    await expect(unknownRow).toContainText('did not clearly confirm')
+
+    await mkdir('/tmp/sf-shots/prs', { recursive: true })
+    const originalViewport = page.viewportSize() ?? {
+      width: 1280,
+      height: 900,
+    }
+    for (const scheme of ['dark', 'light'] as const) {
+      await page.emulateMedia({ colorScheme: scheme })
+      await page.setViewportSize({ width: 1280, height: 900 })
+      await page.waitForTimeout(150)
+      await page.screenshot({
+        path: `/tmp/sf-shots/prs/goal-pull-requests-${scheme}-1280.png`,
+        fullPage: true,
+      })
+      await page.setViewportSize({ width: 380, height: 800 })
+      const dialog = page.getByRole('dialog', { name: 'Goal panel' })
+      if (!(await dialog.isVisible())) {
+        const openPanel = page.getByRole('button', { name: 'Goal panel' })
+        if (await openPanel.isVisible()) await openPanel.click()
+      }
+      await expect(dialog).toBeVisible()
+      await page.waitForTimeout(150)
+      await page.screenshot({
+        path: `/tmp/sf-shots/prs/goal-pull-requests-${scheme}-380.png`,
+        fullPage: true,
+      })
+      await dialog.getByRole('button', { name: 'Close' }).click()
+    }
+    await page.emulateMedia({ colorScheme: null })
+    await page.setViewportSize(originalViewport)
+  })
+
 })

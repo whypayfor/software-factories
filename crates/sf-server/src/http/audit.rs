@@ -676,7 +676,7 @@ mod tests {
         },
         github::{
             TEST_PRIVATE_KEY_PEM,
-            fake::{FakeInstallation, FakeServer},
+            fake::{FakeInstallation, FakePullRequestOutcome, FakeServer},
         },
         http::test_support::{RouteEnv, request, send_json, test_env},
         nodes::{NodeEvents, NodeRegistry, router as node_router},
@@ -1437,6 +1437,63 @@ mod tests {
         let mut expected: Vec<&str> = expected.to_vec();
         expected.sort_unstable();
         assert_eq!(actual, expected, "detail was {detail}");
+    }
+
+    async fn link_audit_fake_github(env: &AuditEnv, fake: &FakeServer, installation_id: i64) {
+        fake.fake.add_installation(FakeInstallation::org(
+            installation_id,
+            601,
+            "acme-audit",
+            None,
+        ));
+        sqlx::query("DELETE FROM github_installations")
+            .execute(env.env.db.pool())
+            .await
+            .expect("clears installations");
+        sqlx::query("DELETE FROM github_app")
+            .execute(env.env.db.pool())
+            .await
+            .expect("clears app");
+        env.env
+            .state
+            .github_store()
+            .create_app_audited(
+                NewGithubApp {
+                    app_id: 9101,
+                    slug: "audit-app".to_owned(),
+                    client_id: "Iv1.audit".to_owned(),
+                    bot_user_id: 9102,
+                    web_url: fake.base_url.clone(),
+                    api_url: format!("{}/api/v3", fake.base_url),
+                    private_key: TEST_PRIVATE_KEY_PEM.to_owned(),
+                    client_secret: "audit-client-secret".to_owned(),
+                    webhook_secret: "audit-webhook-secret".to_owned(),
+                    webhooks_enabled: false,
+                    created_by: env.env.owner_user,
+                },
+                AuditActor::System,
+                &AuditContext::default(),
+            )
+            .await
+            .expect("creates audit app");
+        env.env
+            .state
+            .github_store()
+            .link_installation_audited(
+                NewGithubInstallation {
+                    installation_id,
+                    org_id: env.env.org,
+                    account_id: 601,
+                    account_login: "acme-audit".to_owned(),
+                    account_kind: GithubAccountKind::Organization,
+                    suspended_at: None,
+                    linked_by: env.env.owner_user,
+                },
+                AuditActor::System,
+                &AuditContext::default(),
+            )
+            .await
+            .expect("links audit installation");
     }
 
     async fn perform_action(env: &mut AuditEnv, action: AuditAction) -> (Db, ExpectedAudit) {
@@ -3909,6 +3966,168 @@ mod tests {
                         AuditActor::System,
                         "7101".to_owned(),
                         vec!["installation_id", "permissions", "expires_at"],
+                        None,
+                        Some(org),
+                    ),
+                )
+            }
+            AuditAction::PullRequestOpened => {
+                let fake = FakeServer::start().await;
+                link_audit_fake_github(env, &fake, 7201).await;
+                fake.fake
+                    .add_repository("acme/audit-repo", 901, "main", &["feature"]);
+                let goal_id = env.create_private_goal("Audit pull request").await;
+                let (status, body) = send_json(
+                    &env.env.state,
+                    "POST",
+                    &format!("/v1/goals/{goal_id}/pull-requests"),
+                    Some(&env.env.owner_key),
+                    Some(&json!({
+                        "repository": "acme/audit-repo",
+                        "head": "feature",
+                        "title": "Audit PR",
+                        "body": "Body",
+                    })),
+                )
+                .await;
+                assert_eq!(status, StatusCode::CREATED, "response was {body}");
+                (
+                    db,
+                    expected(
+                        AuditActor::User(owner),
+                        goal_id,
+                        vec![
+                            "pull_request_id",
+                            "repository",
+                            "number",
+                            "head",
+                            "base",
+                            "task",
+                            "url",
+                            "existing",
+                        ],
+                        Some("api_key"),
+                        Some(org),
+                    ),
+                )
+            }
+            AuditAction::PullRequestOpenRefused => {
+                sqlx::query("DELETE FROM github_installations")
+                    .execute(env.env.db.pool())
+                    .await
+                    .expect("clears installations");
+                sqlx::query("DELETE FROM github_app")
+                    .execute(env.env.db.pool())
+                    .await
+                    .expect("clears app");
+                let goal_id = env.create_private_goal("Audit refused pull request").await;
+                let (status, body) = send_json(
+                    &env.env.state,
+                    "POST",
+                    &format!("/v1/goals/{goal_id}/pull-requests"),
+                    Some(&env.env.owner_key),
+                    Some(&json!({
+                        "repository": "acme/audit-repo",
+                        "head": "feature",
+                        "title": "Audit PR",
+                    })),
+                )
+                .await;
+                assert_eq!(status, StatusCode::CONFLICT, "response was {body}");
+                (
+                    db,
+                    expected(
+                        AuditActor::User(owner),
+                        goal_id,
+                        vec!["reason", "repository", "head", "task"],
+                        Some("api_key"),
+                        Some(org),
+                    ),
+                )
+            }
+            AuditAction::PullRequestOutcomeUnknown => {
+                let fake = FakeServer::start().await;
+                link_audit_fake_github(env, &fake, 7202).await;
+                fake.fake
+                    .add_repository("acme/audit-repo", 902, "main", &["feature"]);
+                fake.fake
+                    .queue_pull_request_outcome(FakePullRequestOutcome::ServerErrorAfterCreate);
+                let goal_id = env.create_private_goal("Audit unknown pull request").await;
+                let (status, body) = send_json(
+                    &env.env.state,
+                    "POST",
+                    &format!("/v1/goals/{goal_id}/pull-requests"),
+                    Some(&env.env.owner_key),
+                    Some(&json!({
+                        "repository": "acme/audit-repo",
+                        "head": "feature",
+                        "title": "Audit PR",
+                    })),
+                )
+                .await;
+                assert_eq!(status, StatusCode::CREATED, "response was {body}");
+                assert_eq!(body["state"], "unknown");
+                (
+                    db,
+                    expected(
+                        AuditActor::User(owner),
+                        goal_id,
+                        vec![
+                            "pull_request_id",
+                            "request_id",
+                            "repository",
+                            "head",
+                            "task",
+                            "error",
+                        ],
+                        Some("api_key"),
+                        Some(org),
+                    ),
+                )
+            }
+            AuditAction::PullRequestReconciled => {
+                let fake = FakeServer::start().await;
+                link_audit_fake_github(env, &fake, 7203).await;
+                fake.fake
+                    .add_repository("acme/audit-repo", 903, "main", &["feature"]);
+                fake.fake
+                    .queue_pull_request_outcome(FakePullRequestOutcome::ServerErrorAfterCreate);
+                let goal_id = env
+                    .create_private_goal("Audit reconciled pull request")
+                    .await;
+                let (status, body) = send_json(
+                    &env.env.state,
+                    "POST",
+                    &format!("/v1/goals/{goal_id}/pull-requests"),
+                    Some(&env.env.owner_key),
+                    Some(&json!({
+                        "repository": "acme/audit-repo",
+                        "head": "feature",
+                        "title": "Audit PR",
+                    })),
+                )
+                .await;
+                assert_eq!(status, StatusCode::CREATED, "response was {body}");
+                assert_eq!(body["state"], "unknown");
+                let poller = crate::github::pull_requests::PullRequestPoller::new(
+                    env.env.state.github_store(),
+                    sf_db::GoalPullRequestStore::new(env.env.db.clone()),
+                    env.env.state.audit.clone(),
+                );
+                poller.poll_once().await.expect("reconciles");
+                (
+                    db,
+                    expected(
+                        AuditActor::System,
+                        goal_id,
+                        vec![
+                            "pull_request_id",
+                            "request_id",
+                            "repository",
+                            "number",
+                            "task",
+                            "outcome",
+                        ],
                         None,
                         Some(org),
                     ),

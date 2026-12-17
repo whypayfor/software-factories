@@ -4,17 +4,20 @@ use axum::{
     Json,
     extract::{Path, State, rejection::JsonRejection},
     http::StatusCode,
+    response::{IntoResponse, Response},
 };
 use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::json;
 use sf_core::{
     authz::{Permission, Principal},
-    ids::{ComputerId, GoalId, GoalTaskId, OrgId, ProjectId, SessionId, UserId},
+    ids::{ComputerId, GoalId, GoalTaskId, OrgId, ProjectId, PullRequestId, SessionId, UserId},
     session::SessionStatus,
 };
 use sf_db::{
-    AuditAction, AuditActor, GoalAgentRecord, GoalError, GoalRecord, GoalRole, GoalStatus,
-    GoalTaskRecord, GoalVisibility, MinionId, MinionRecord, NewGoal, NewGoalTask, Placement,
-    TaskStatus, UpdateGoal, UpdateGoalTask, WakeupKind,
+    AuditAction, AuditActor, GoalAgentRecord, GoalError, GoalPullRequestRecord,
+    GoalPullRequestStore, GoalRecord, GoalRole, GoalStatus, GoalTaskRecord, GoalVisibility,
+    MinionId, MinionRecord, NewGoal, NewGoalTask, Placement, TaskStatus, UpdateGoal,
+    UpdateGoalTask, WakeupKind,
 };
 use time::OffsetDateTime;
 
@@ -154,6 +157,16 @@ pub(super) struct TaskAgentResponse {
 }
 
 #[derive(Serialize)]
+pub(super) struct TaskPullRequestResponse {
+    id: PullRequestId,
+    repository: String,
+    number: Option<i32>,
+    title: String,
+    state: &'static str,
+    url: String,
+}
+
+#[derive(Serialize)]
 pub(super) struct TaskResponse {
     id: GoalTaskId,
     goal_id: GoalId,
@@ -172,6 +185,7 @@ pub(super) struct TaskResponse {
     updated_at: OffsetDateTime,
     depends_on: Vec<i32>,
     agent: Option<TaskAgentResponse>,
+    pull_request: Option<TaskPullRequestResponse>,
 }
 
 impl TaskResponse {
@@ -194,6 +208,14 @@ impl TaskResponse {
             agent: record.agent.map(|agent| TaskAgentResponse {
                 session_id: agent.session_id,
                 status: agent.status,
+            }),
+            pull_request: record.pull_request.map(|pull| TaskPullRequestResponse {
+                id: pull.id,
+                repository: pull.repository,
+                number: pull.number,
+                title: pull.title,
+                state: pull.state.as_str(),
+                url: pull.url,
             }),
         }
     }
@@ -391,6 +413,79 @@ pub(super) struct ThreadSessionResponse {
 pub(super) struct GoalThreadResponse {
     sessions: Vec<ThreadSessionResponse>,
     pending_messages: Vec<GoalMessageResponse>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct OpenPullRequestRequest {
+    repository: String,
+    head: String,
+    #[serde(default)]
+    base: Option<String>,
+    title: String,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    draft: Option<bool>,
+    #[serde(default)]
+    task: Option<i32>,
+}
+
+#[derive(Serialize)]
+pub(super) struct PullRequestResponse {
+    id: PullRequestId,
+    goal_id: GoalId,
+    repository: String,
+    number: Option<i32>,
+    title: String,
+    state: &'static str,
+    draft: bool,
+    checks: &'static str,
+    review: &'static str,
+    task: Option<i32>,
+    task_id: Option<GoalTaskId>,
+    session_id: Option<SessionId>,
+    url: String,
+    head: String,
+    base: String,
+    head_sha: String,
+    request_id: String,
+    failure_reason: Option<String>,
+    #[serde(with = "time::serde::rfc3339")]
+    created_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339")]
+    synced_at: OffsetDateTime,
+}
+
+impl PullRequestResponse {
+    fn from_record(record: GoalPullRequestRecord) -> Self {
+        Self {
+            id: record.id,
+            goal_id: record.goal_id,
+            repository: record.repository,
+            number: record.number,
+            title: record.title,
+            state: record.state.as_str(),
+            draft: record.draft,
+            checks: record.checks.as_str(),
+            review: record.review.as_str(),
+            task: record.task_number,
+            task_id: record.task_id,
+            session_id: record.session_id,
+            url: record.url,
+            head: record.head_ref,
+            base: record.base_ref,
+            head_sha: record.head_sha,
+            request_id: record.request_id,
+            failure_reason: record.failure_reason,
+            created_at: record.created_at,
+            synced_at: record.synced_at,
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub(super) struct PullRequestsResponse {
+    pull_requests: Vec<PullRequestResponse>,
 }
 
 fn parse_visibility(raw: &str) -> Result<GoalVisibility, ApiError> {
@@ -1241,6 +1336,127 @@ pub(super) async fn cancel_thread(
         .await
         .map_err(ApiError::from)?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Lists the pull requests tracked on a goal board.
+pub(super) async fn list_pull_requests(
+    State(state): State<AppState>,
+    auth: Auth,
+    Path(raw_id): Path<String>,
+) -> Result<Json<PullRequestsResponse>, ApiError> {
+    let (org, goal) = load_goal(&state, &auth, &raw_id).await?;
+    let pull_requests = GoalPullRequestStore::new(state.db.clone())
+        .list_for_goal(org, goal.id)
+        .await?
+        .into_iter()
+        .map(PullRequestResponse::from_record)
+        .collect();
+    Ok(Json(PullRequestsResponse { pull_requests }))
+}
+
+fn pull_request_refusal(reason: &str, message: &str) -> Response {
+    (
+        StatusCode::CONFLICT,
+        Json(json!({
+            "error": {"code": reason, "message": message}
+        })),
+    )
+        .into_response()
+}
+
+/// Opens a pull request for a goal as a person.
+pub(super) async fn open_pull_request(
+    State(state): State<AppState>,
+    auth: Auth,
+    Path(raw_id): Path<String>,
+    payload: Result<Json<OpenPullRequestRequest>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let (org, goal) = load_goal(&state, &auth, &raw_id).await?;
+    if !can_change_goal(&goal, &auth) {
+        return Err(ApiError::Forbidden);
+    }
+    let Json(request) =
+        payload.map_err(|_| ApiError::BadRequest("invalid request body".to_owned()))?;
+    let result = crate::github::pull_requests::open_pull_request(
+        &state,
+        org,
+        &goal,
+        crate::github::pull_requests::OpenPullRequestInput {
+            repository: request.repository,
+            head: request.head,
+            base: request.base,
+            title: request.title,
+            body: request.body,
+            draft: request.draft.unwrap_or(false),
+            task: request.task,
+        },
+        auth.0.principal,
+        None,
+        AuditActor::from_principal(auth.0.principal),
+        &auth.audit_context(None, None),
+    )
+    .await;
+    match result {
+        Ok(result) => Ok((
+            StatusCode::CREATED,
+            Json(PullRequestResponse::from_record(result.record)),
+        )
+            .into_response()),
+        Err(crate::github::pull_requests::OpenPullRequestError::Refused { reason, message }) => {
+            Ok(pull_request_refusal(reason, &message))
+        }
+        Err(crate::github::pull_requests::OpenPullRequestError::GithubRefused {
+            message, ..
+        }) => Ok(pull_request_refusal("github_refused", &message)),
+        Err(crate::github::pull_requests::OpenPullRequestError::BadRequest(message)) => {
+            Err(ApiError::BadRequest(message))
+        }
+        Err(crate::github::pull_requests::OpenPullRequestError::Conflict(message)) => {
+            Err(ApiError::Conflict(message))
+        }
+        Err(crate::github::pull_requests::OpenPullRequestError::Github(message)) => {
+            Err(ApiError::Internal(Box::new(std::io::Error::other(message))))
+        }
+        Err(crate::github::pull_requests::OpenPullRequestError::Store(error)) => {
+            Err(ApiError::from(error))
+        }
+    }
+}
+
+/// Polls one tracked pull request against GitHub now.
+pub(super) async fn refresh_pull_request(
+    State(state): State<AppState>,
+    auth: Auth,
+    Path((raw_id, raw_pr)): Path<(String, String)>,
+) -> Result<Json<PullRequestResponse>, ApiError> {
+    let (org, goal) = load_goal(&state, &auth, &raw_id).await?;
+    if !can_change_goal(&goal, &auth) {
+        return Err(ApiError::Forbidden);
+    }
+    let id = raw_pr
+        .parse::<PullRequestId>()
+        .map_err(|_| ApiError::BadRequest("invalid pull request id".to_owned()))?;
+    let poller = crate::github::pull_requests::PullRequestPoller::new(
+        state.github_store(),
+        GoalPullRequestStore::new(state.db.clone()),
+        state.audit.clone(),
+    );
+    let record = poller
+        .refresh_one(org, goal.id, id)
+        .await
+        .map_err(|error| match error {
+            crate::github::pull_requests::PullRequestSyncError::NotFound => ApiError::NotFound,
+            crate::github::pull_requests::PullRequestSyncError::Conflict(message) => {
+                ApiError::Conflict(message)
+            }
+            crate::github::pull_requests::PullRequestSyncError::Github(message) => {
+                ApiError::Conflict(message)
+            }
+            crate::github::pull_requests::PullRequestSyncError::Store(error) => {
+                ApiError::from(error)
+            }
+        })?;
+    Ok(Json(PullRequestResponse::from_record(record)))
 }
 
 #[cfg(test)]

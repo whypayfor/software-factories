@@ -4,6 +4,8 @@
 pub mod client;
 /// GitHub App JWT signing.
 pub mod jwt;
+/// Pull request opening, reconciliation and polling.
+pub(crate) mod pull_requests;
 /// GitHub host rules, secret delivery and commit identity.
 pub(crate) mod rules;
 /// In-memory installation token cache.

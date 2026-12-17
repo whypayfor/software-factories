@@ -913,6 +913,58 @@ export interface GoalTaskAgent {
   status: SessionStatus
 }
 
+export type GoalPullRequestState =
+  | 'opening'
+  | 'unknown'
+  | 'open'
+  | 'closed'
+  | 'merged'
+  | 'failed'
+
+export type GoalPullRequestChecks =
+  | 'none'
+  | 'pending'
+  | 'success'
+  | 'failure'
+
+export type GoalPullRequestReview =
+  | 'none'
+  | 'review_required'
+  | 'approved'
+  | 'changes_requested'
+
+export interface GoalPullRequest {
+  id: string
+  goal_id: string
+  repository: string
+  number: number | null
+  title: string
+  state: GoalPullRequestState
+  draft: boolean
+  checks: GoalPullRequestChecks
+  review: GoalPullRequestReview
+  task: number | null
+  task_id: string | null
+  session_id: string | null
+  url: string
+  head: string
+  base: string
+  head_sha: string
+  request_id: string
+  failure_reason: string | null
+  created_at: string
+  synced_at: string
+}
+
+export interface GoalTaskPullRequest {
+  id: string
+  repository: string
+  number: number | null
+  title: string
+  state: GoalPullRequestState
+  url: string
+}
+
 export interface GoalTask {
   id: string
   goal_id: string
@@ -929,6 +981,7 @@ export interface GoalTask {
   updated_at: string
   depends_on: number[]
   agent: GoalTaskAgent | null
+  pull_request: GoalTaskPullRequest | null
 }
 
 export interface CreateGoalTaskRequest {

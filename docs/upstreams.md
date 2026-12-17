@@ -15,7 +15,7 @@ To see what changed: `gh api repos/OWNER/REPO/compare/LAST_REVIEWED...HEAD --jq 
 |---|---|---|
 | An idle session costs almost nothing: a waiting session is saved state, not a running process (they report about 42 KiB per waiting session, with in-memory history and a simulated provider). | Suspend idle computers to disk and resume on the next prompt; baseline in `docs/research/08-scale-baseline.md`. Our unit is a microVM with a coding agent, so the comparable target is memory per *suspended* session. | Measuring (#213) |
 | A published table of what survives each failure: client disconnect, lost reply, restart, deploy, cancellation. | The kill tests in the scale baseline, then a "What survives" section in `docs/architecture.md`. | Measuring (#213) |
-| An external action whose result is not known is recorded as `unknown` with a receipt and is never retried blindly. | Server-side pull request creation and other boundary actions (decision 25). | Decision 35; built with the GitHub pull request work |
+| An external action whose result is not known is recorded as `unknown` with a receipt and is never retried blindly. | Server-side pull request creation and other boundary actions (decision 25). | Built (#230) |
 | A session in flight stays pinned to the version of the package it started with across deploys. | Environments and image upgrades. | Not started |
 | Evaluations with a hard spend ceiling, and a compare command. | `bench/`. | Not started |
 | Each capacity number is published with its method, date, hardware and caveats. | Every number in `docs/research/` and benchmark reports. | Adopted |

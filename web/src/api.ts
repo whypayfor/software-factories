@@ -32,6 +32,7 @@ import type {
   GoalFileListResponse,
   GoalMember,
   GoalMessage,
+  GoalPullRequest,
   GoalTask,
   GoalThread,
   JoinTokenRecord,
@@ -1170,6 +1171,29 @@ export async function listGoalAgents(
     `/v1/goals/${encodeURIComponent(goalId)}/agents`,
   )
   return body.agents
+}
+
+export async function listGoalPullRequests(
+  apiKey: string,
+  goalId: string,
+): Promise<GoalPullRequest[]> {
+  const body = await request<{ pull_requests: GoalPullRequest[] }>(
+    apiKey,
+    `/v1/goals/${encodeURIComponent(goalId)}/pull-requests`,
+  )
+  return body.pull_requests
+}
+
+export function refreshGoalPullRequest(
+  apiKey: string,
+  goalId: string,
+  pullRequestId: string,
+): Promise<GoalPullRequest> {
+  return request<GoalPullRequest>(
+    apiKey,
+    `/v1/goals/${encodeURIComponent(goalId)}/pull-requests/${encodeURIComponent(pullRequestId)}/refresh`,
+    { method: 'POST' },
+  )
 }
 
 export function startGoalAgent(

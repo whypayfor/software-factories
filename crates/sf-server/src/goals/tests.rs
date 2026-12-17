@@ -16,8 +16,9 @@ use sf_core::{
     },
 };
 use sf_db::{
-    ApiKeys, Computers, GoalPromptPart, GoalStore, MinionId, ModelPriceRow, ProviderKind, Sessions,
-    WakeupKind, insert_test_node, insert_test_pool,
+    ApiKeys, AuditActor, AuditContext, Computers, GithubAccountKind, GoalPromptPart,
+    GoalPullRequestStore, GoalStore, MinionId, ModelPriceRow, NewGithubApp, NewGithubInstallation,
+    ProviderKind, Sessions, WakeupKind, insert_test_node, insert_test_pool,
 };
 use sf_gateway::token::TokenSigner;
 use sf_proto::node::{Command, CommandOutcome, ControlMessage};
@@ -34,6 +35,10 @@ use crate::{
         Reaper,
         ingest::ControlEvents,
         test_support::{create_computer, test_spec},
+    },
+    github::{
+        TEST_PRIVATE_KEY_PEM,
+        fake::{FakeInstallation, FakeServer},
     },
     http::test_support::{RouteEnv, request, send_json, test_env},
     nodes::{NodeEvents, hub::LinkOutgoing},
@@ -384,6 +389,7 @@ async fn endpoint_refuses_bad_tokens_and_lists_role_tools_after_initialize() {
         names,
         vec![
             "board_read",
+            "pull_request_open",
             "task_create",
             "task_update",
             "agent_start",
@@ -400,7 +406,15 @@ async fn endpoint_refuses_bad_tokens_and_lists_role_tools_after_initialize() {
         .iter()
         .map(|tool| tool["name"].as_str().expect("tool name"))
         .collect();
-    assert_eq!(names, vec!["board_read", "task_report", "ask_orchestrator"]);
+    assert_eq!(
+        names,
+        vec![
+            "board_read",
+            "pull_request_open",
+            "task_report",
+            "ask_orchestrator",
+        ]
+    );
 
     let (status, _, _) = mcp_request(&state, "GET", Some(&token), None).await;
     assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
@@ -2689,4 +2703,119 @@ async fn delivered_wakeup_reads_task_status_at_delivery_and_truncates_last_messa
         "prompt was {prompt}"
     );
     assert!(!prompt.contains("Task status: in_progress"));
+}
+
+#[tokio::test]
+async fn pull_request_open_tool_defaults_agent_task_and_board_read_lists_it() {
+    let Some(env) = test_env().await else { return };
+    let goal = create_goal(
+        &env,
+        json!({"name": "Tool pull requests", "visibility": "private"}),
+    )
+    .await;
+    create_task(&env, goal, json!({"title": "Add endpoint"})).await;
+    let task = task_id(&env, goal, 1).await;
+    let agent = insert_goal_session(&env, goal, "agent", SessionStatus::Idle, Some(task)).await;
+    let fake = FakeServer::start().await;
+    fake.fake
+        .add_installation(FakeInstallation::org(7101, 601, "acme-tools", None));
+    fake.fake
+        .add_repository("acme/tool-repo", 902, "main", &["feature"]);
+    env.state
+        .github_store()
+        .create_app_audited(
+            NewGithubApp {
+                app_id: 9201,
+                slug: "software-factory".to_owned(),
+                client_id: "Iv1.test-client".to_owned(),
+                bot_user_id: 9202,
+                web_url: fake.base_url.clone(),
+                api_url: format!("{}/api/v3", fake.base_url),
+                private_key: TEST_PRIVATE_KEY_PEM.to_owned(),
+                client_secret: "client-secret".to_owned(),
+                webhook_secret: "webhook-secret".to_owned(),
+                webhooks_enabled: false,
+                created_by: env.owner_user,
+            },
+            AuditActor::System,
+            &AuditContext::default(),
+        )
+        .await
+        .expect("creates app");
+    env.state
+        .github_store()
+        .link_installation_audited(
+            NewGithubInstallation {
+                installation_id: 7101,
+                org_id: env.org,
+                account_id: 601,
+                account_login: "acme-tools".to_owned(),
+                account_kind: GithubAccountKind::Organization,
+                suspended_at: None,
+                linked_by: env.owner_user,
+            },
+            AuditActor::System,
+            &AuditContext::default(),
+        )
+        .await
+        .expect("links installation");
+    let state = mcp_state(&env);
+    let token = valid_token(agent);
+    let (is_error, text) = tool_call(
+        &state,
+        &token,
+        "pull_request_open",
+        json!({
+            "repository": "acme/tool-repo",
+            "head": "feature",
+            "title": "Tool pull request",
+            "body": "Body",
+        }),
+    )
+    .await;
+    assert!(!is_error, "error was {text}");
+    assert!(text.contains("acme/tool-repo#1"), "text was {text}");
+    let pulls = GoalPullRequestStore::new(env.db.clone())
+        .list_for_goal(env.org, goal)
+        .await
+        .expect("lists pulls");
+    assert_eq!(pulls.len(), 1);
+    assert_eq!(pulls[0].task_number, Some(1));
+    assert_eq!(pulls[0].session_id, Some(agent));
+    assert_eq!(pulls[0].state, sf_db::PullRequestState::Open);
+    let (actor_kind, actor_session) =
+        audit_actor(&env, "pull_request.opened", &goal.to_string()).await;
+    assert_eq!(actor_kind, "agent");
+    assert_eq!(actor_session, Some(agent.as_uuid()));
+    let (is_error, repeat) = tool_call(
+        &state,
+        &token,
+        "pull_request_open",
+        json!({
+            "repository": "acme/tool-repo",
+            "head": "feature",
+            "title": "Tool pull request",
+        }),
+    )
+    .await;
+    assert!(!is_error, "error was {repeat}");
+    assert!(repeat.contains("already tracked"), "text was {repeat}");
+    assert_eq!(fake.fake.pull_request_requests().len(), 1);
+    let (is_error, board) = tool_call(&state, &token, "board_read", json!({})).await;
+    assert!(!is_error, "error was {board}");
+    let board: Value = serde_json::from_str(&board).expect("board is json");
+    assert_eq!(board["pull_requests"].as_array().expect("prs").len(), 1);
+    let pull = &board["pull_requests"][0];
+    assert_eq!(pull["repository"], "acme/tool-repo");
+    assert_eq!(pull["number"], 1);
+    assert_eq!(pull["title"], "Tool pull request");
+    assert_eq!(pull["state"], "open");
+    assert_eq!(pull["draft"], false);
+    assert_eq!(pull["checks"], "none");
+    assert_eq!(pull["review"], "none");
+    assert_eq!(pull["task"], 1);
+    assert_eq!(
+        pull["url"],
+        format!("{}/acme/tool-repo/pull/1", fake.base_url)
+    );
 }

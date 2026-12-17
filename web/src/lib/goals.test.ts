@@ -5,6 +5,9 @@ import {
   buildCreateGoalRequest,
   canContinueGoalSetup,
   goalPollInterval,
+  goalPullRequestChecksLabel,
+  goalPullRequestReviewLabel,
+  goalPullRequestSentence,
   goalTaskProgress,
   goalWaitingCount,
   hasLiveGoalAgents,
@@ -234,5 +237,43 @@ describe('goal display logic', () => {
     expect(goalPollInterval(live, true)).toBe(4000)
     expect(goalPollInterval(live, false)).toBe(false)
     expect(goalPollInterval(ended, true)).toBe(false)
+  })
+})
+
+
+describe('goal pull request presentation', () => {
+  it('labels checks and review quietly', () => {
+    expect(goalPullRequestChecksLabel('none')).toBe('checks none')
+    expect(goalPullRequestChecksLabel('pending')).toBe('checks pending')
+    expect(goalPullRequestChecksLabel('success')).toBe('checks passed')
+    expect(goalPullRequestChecksLabel('failure')).toBe('checks failed')
+    expect(goalPullRequestReviewLabel('none')).toBe('review none')
+    expect(goalPullRequestReviewLabel('review_required')).toBe(
+      'review required',
+    )
+    expect(goalPullRequestReviewLabel('approved')).toBe('review approved')
+    expect(goalPullRequestReviewLabel('changes_requested')).toBe(
+      'changes requested',
+    )
+  })
+
+  it('explains unknown and failed rows in a sentence', () => {
+    expect(
+      goalPullRequestSentence({ state: 'unknown', failure_reason: null }),
+    ).toContain('did not clearly confirm')
+    expect(
+      goalPullRequestSentence({
+        state: 'failed',
+        failure_reason: 'Resource not accessible by integration',
+      }),
+    ).toBe(
+      'Opening this pull request failed: Resource not accessible by integration.',
+    )
+    expect(
+      goalPullRequestSentence({ state: 'failed', failure_reason: null }),
+    ).toBe('Opening this pull request failed.')
+    expect(
+      goalPullRequestSentence({ state: 'open', failure_reason: null }),
+    ).toBeNull()
   })
 })

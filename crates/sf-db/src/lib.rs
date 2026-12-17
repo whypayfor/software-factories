@@ -36,6 +36,8 @@ pub mod pool;
 pub mod pools;
 /// Postgres model provider credentials and prices.
 pub mod providers;
+/// Postgres-backed pull requests tracked on goal boards.
+pub mod pull_requests;
 /// Postgres secrets repository with encrypted values and resolution.
 pub mod secrets;
 /// Postgres session repository.
@@ -92,6 +94,11 @@ pub use pool::{Db, DbError};
 pub use pools::{find_pool, has_online_node_for_org};
 pub use providers::{
     ModelPriceRow, ProviderKind, ProviderRow, Providers, ResolvedProvider, SecretKey,
+};
+pub use pull_requests::{
+    GoalPullRequestRecord, GoalPullRequestStore, GoalTaskPullRequestRecord, NewGoalPullRequest,
+    OpenedPullRequest, PolledPullRequestUpdate, PullRequestChecks, PullRequestId,
+    PullRequestReview, PullRequestState, ReconciledPullRequest,
 };
 pub use secrets::{
     SecretMaterial, SecretOwner, SecretOwnerKind, SecretRow, SecretValidationError, Secrets,

@@ -57,6 +57,100 @@ pub struct ManifestApp {
     pub pem: String,
 }
 
+/// A repository covered by an installation, as returned by the REST API.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GithubRepository {
+    /// GitHub's numeric repository id.
+    pub id: i64,
+    /// Owner and repository name, such as `octo/repo`.
+    pub full_name: String,
+    /// The repository's default branch.
+    pub default_branch: String,
+}
+
+/// A pull request returned by the REST API.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GithubPullRequest {
+    /// GitHub's GraphQL node id.
+    pub node_id: String,
+    /// Pull request number within the repository.
+    pub number: i32,
+    /// Web URL.
+    pub url: String,
+    /// REST state, normally `open` or `closed`.
+    pub state: String,
+    /// Whether the pull request was merged.
+    pub merged: bool,
+    /// Whether the pull request is a draft.
+    pub draft: bool,
+    /// Title.
+    pub title: String,
+    /// Head branch name.
+    pub head_ref: String,
+    /// Head commit sha.
+    pub head_sha: String,
+    /// Base branch name.
+    pub base_ref: String,
+}
+
+/// One pull request returned by the GraphQL poller query.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PolledPullRequest {
+    /// GraphQL node id.
+    pub node_id: String,
+    /// Pull request number.
+    pub number: i32,
+    /// Web URL.
+    pub url: String,
+    /// GraphQL state, normally `OPEN` or `CLOSED`.
+    pub state: String,
+    /// Whether the pull request was merged.
+    pub merged: bool,
+    /// Whether the pull request is a draft.
+    pub draft: bool,
+    /// Review decision string, when set.
+    pub review_decision: Option<String>,
+    /// Head commit sha.
+    pub head_sha: String,
+    /// Combined check rollup state, when present.
+    pub checks_state: Option<String>,
+}
+
+/// Result of one GraphQL nodes query, including rate-limit headers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PullRequestPollResponse {
+    /// Nodes returned, in the order requested, skipping deleted nodes.
+    pub nodes: Vec<PolledPullRequest>,
+    /// Remaining REST/GraphQL requests, when reported.
+    pub rate_remaining: Option<i64>,
+    /// Hourly request limit, when reported.
+    pub rate_limit: Option<i64>,
+    /// When the rate limit window resets, when reported.
+    pub rate_reset: Option<OffsetDateTime>,
+}
+
+/// How a create-pull-request call failed.
+#[derive(Debug, thiserror::Error)]
+pub enum PullRequestRequestError {
+    /// The request may have been applied, but its result is not known.
+    #[error("github request outcome is unknown: {0}")]
+    Unknown(String),
+    /// GitHub definitely refused the request.
+    #[error("{message}")]
+    Refused {
+        /// HTTP status, or 0 when no request was sent.
+        status: u16,
+        /// GitHub's message.
+        message: String,
+    },
+    /// GitHub reports a pull request for this head already exists.
+    #[error("a pull request already exists for this head")]
+    AlreadyExists,
+    /// GitHub returned a response the client could not understand.
+    #[error("invalid github response: {0}")]
+    Invalid(&'static str),
+}
+
 /// A GitHub App installation as reported by GitHub.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstallationInfo {
@@ -193,11 +287,79 @@ struct RawRepositories {
     repositories: Vec<InstallationRepository>,
 }
 
+#[derive(Debug, Deserialize)]
+struct RawRepository {
+    id: i64,
+    full_name: String,
+    default_branch: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawPullRequest {
+    node_id: String,
+    number: i32,
+    html_url: String,
+    state: String,
+    #[serde(default)]
+    merged: bool,
+    #[serde(default)]
+    draft: bool,
+    title: String,
+    head: RawPullRef,
+    base: RawPullRef,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawPullRef {
+    #[serde(rename = "ref")]
+    ref_name: String,
+    #[serde(default)]
+    sha: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawGraphqlResponse {
+    data: Option<RawGraphqlData>,
+    #[serde(default)]
+    errors: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawGraphqlData {
+    #[serde(default)]
+    nodes: Vec<Option<RawGraphqlPullRequest>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawGraphqlPullRequest {
+    id: String,
+    number: i32,
+    url: String,
+    state: String,
+    #[serde(default)]
+    merged: bool,
+    #[serde(default, rename = "isDraft")]
+    draft: bool,
+    #[serde(default, rename = "reviewDecision")]
+    review_decision: Option<String>,
+    #[serde(default, rename = "headRefOid")]
+    head_sha: String,
+    #[serde(default, rename = "statusCheckRollup")]
+    status_check_rollup: Option<RawCheckRollup>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawCheckRollup {
+    #[serde(default)]
+    state: Option<String>,
+}
+
 /// A small client for the GitHub web and API endpoints used by the control plane.
 pub struct GithubClient {
     http: reqwest::Client,
     web_url: String,
     api_url: String,
+    graphql_url: String,
 }
 
 impl GithubClient {
@@ -214,10 +376,19 @@ impl GithubClient {
             .timeout(Duration::from_secs(15))
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
+        let api_url = api_url.trim_end_matches('/').to_owned();
+        let graphql_url = if api_url == "https://api.github.com" {
+            "https://api.github.com/graphql".to_owned()
+        } else if let Some(base) = api_url.strip_suffix("/api/v3") {
+            format!("{base}/api/graphql")
+        } else {
+            format!("{api_url}/graphql")
+        };
         Ok(Self {
             http,
             web_url: web_url.trim_end_matches('/').to_owned(),
-            api_url: api_url.trim_end_matches('/').to_owned(),
+            api_url,
+            graphql_url,
         })
     }
 
@@ -415,6 +586,287 @@ impl GithubClient {
         })
     }
 
+    /// Fetches a repository with an installation token.
+    pub async fn get_repository(
+        &self,
+        token: &str,
+        owner: &str,
+        repo: &str,
+    ) -> Result<GithubRepository, GithubError> {
+        let url = join_url(&self.api_url, &["repos", owner, repo])?;
+        let request = self
+            .request(Method::GET, url)
+            .bearer_auth(token)
+            .build()
+            .map_err(GithubError::Http)?;
+        let raw: RawRepository = send_json(self.http.execute(request)).await?;
+        Ok(GithubRepository {
+            id: raw.id,
+            full_name: raw.full_name,
+            default_branch: raw.default_branch,
+        })
+    }
+
+    /// Returns whether an installation token can read a branch from a repository.
+    pub async fn branch_exists(
+        &self,
+        token: &str,
+        owner: &str,
+        repo: &str,
+        branch: &str,
+    ) -> Result<bool, GithubError> {
+        let url = join_url(&self.api_url, &["repos", owner, repo, "branches", branch])?;
+        let request = self
+            .request(Method::GET, url)
+            .bearer_auth(token)
+            .build()
+            .map_err(GithubError::Http)?;
+        let response = self.http.execute(request).await?;
+        if response.status().as_u16() == 404 {
+            return Ok(false);
+        }
+        if response.status().is_success() {
+            Ok(true)
+        } else {
+            Err(GithubError::Status(response.status().as_u16()))
+        }
+    }
+
+    /// Finds a pull request on a repository by head branch.
+    pub async fn find_pull_request_by_head(
+        &self,
+        token: &str,
+        owner: &str,
+        repo: &str,
+        head: &str,
+        open_only: bool,
+    ) -> Result<Option<GithubPullRequest>, GithubError> {
+        let mut url = join_url(&self.api_url, &["repos", owner, repo, "pulls"])?;
+        url.query_pairs_mut()
+            .append_pair("state", if open_only { "open" } else { "all" })
+            .append_pair("head", &format!("{owner}:{head}"));
+        let request = self
+            .request(Method::GET, url)
+            .bearer_auth(token)
+            .build()
+            .map_err(GithubError::Http)?;
+        let response = self.http.execute(request).await?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(GithubError::Status(status.as_u16()));
+        }
+        let raws: Vec<RawPullRequest> = response
+            .json()
+            .await
+            .map_err(|_| GithubError::InvalidResponse("invalid pull request list"))?;
+        let wanted_state = if open_only { Some("open") } else { None };
+        Ok(raws.into_iter().map(pull_request_from_raw).find(|pull| {
+            pull.head_ref == head
+                && wanted_state.is_none_or(|state| pull.state.eq_ignore_ascii_case(state))
+        }))
+    }
+
+    /// Creates a pull request and classifies the outcome for decision 35.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_pull_request(
+        &self,
+        token: &str,
+        owner: &str,
+        repo: &str,
+        head: &str,
+        base: &str,
+        title: &str,
+        body: &str,
+        draft: bool,
+    ) -> Result<GithubPullRequest, PullRequestRequestError> {
+        let url = join_url(&self.api_url, &["repos", owner, repo, "pulls"])
+            .map_err(|_| PullRequestRequestError::Invalid("invalid github url"))?;
+        let request = self
+            .request(Method::POST, url)
+            .bearer_auth(token)
+            .timeout(pr_request_timeout())
+            .json(&serde_json::json!({
+                "title": title,
+                "head": head,
+                "base": base,
+                "body": body,
+                "draft": draft,
+            }))
+            .build()
+            .map_err(|_| PullRequestRequestError::Invalid("invalid github request"))?;
+        let response = match self.http.execute(request).await {
+            Ok(response) => response,
+            Err(error) => {
+                if error.is_connect() && !error.is_timeout() {
+                    return Err(PullRequestRequestError::Refused {
+                        status: 0,
+                        message: error.to_string(),
+                    });
+                }
+                return Err(PullRequestRequestError::Unknown(error.to_string()));
+            }
+        };
+        let status = response.status();
+        if status.is_success() {
+            let raw: RawPullRequest = response.json().await.map_err(|_| {
+                PullRequestRequestError::Unknown("invalid github response after create".to_owned())
+            })?;
+            return Ok(pull_request_from_raw(raw));
+        }
+        let text = response.text().await.unwrap_or_default();
+        if status.as_u16() == 422 && text.to_ascii_lowercase().contains("already exists") {
+            return Err(PullRequestRequestError::AlreadyExists);
+        }
+        if status.is_server_error() {
+            return Err(PullRequestRequestError::Unknown(format!(
+                "github returned status {}",
+                status.as_u16()
+            )));
+        }
+        let message = github_error_message(&text)
+            .unwrap_or_else(|| format!("github returned status {}", status.as_u16()));
+        Err(PullRequestRequestError::Refused {
+            status: status.as_u16(),
+            message,
+        })
+    }
+
+    /// Mints an installation token limited to one repository and pull request writes.
+    pub async fn create_pull_request_token(
+        &self,
+        app_jwt: &str,
+        installation_id: i64,
+        repository: &str,
+    ) -> Result<InstallationAccessToken, GithubError> {
+        self.mint_installation_token(
+            app_jwt,
+            installation_id,
+            serde_json::json!({
+                "repositories": [repository],
+                "permissions": {"pull_requests": "write"},
+            }),
+        )
+        .await
+    }
+
+    /// Mints an installation token with read-only contents, pull requests, checks and statuses.
+    pub async fn create_read_installation_token(
+        &self,
+        app_jwt: &str,
+        installation_id: i64,
+    ) -> Result<InstallationAccessToken, GithubError> {
+        self.mint_installation_token(
+            app_jwt,
+            installation_id,
+            serde_json::json!({
+                "permissions": {
+                    "contents": "read",
+                    "pull_requests": "read",
+                    "checks": "read",
+                    "statuses": "read",
+                }
+            }),
+        )
+        .await
+    }
+
+    async fn mint_installation_token(
+        &self,
+        app_jwt: &str,
+        installation_id: i64,
+        body: serde_json::Value,
+    ) -> Result<InstallationAccessToken, GithubError> {
+        let id = installation_id.to_string();
+        let url = join_url(
+            &self.api_url,
+            &["app", "installations", &id, "access_tokens"],
+        )?;
+        let request = self
+            .request(Method::POST, url)
+            .bearer_auth(app_jwt)
+            .json(&body)
+            .build()
+            .map_err(GithubError::Http)?;
+        let response = send_json::<RawAccessToken>(self.http.execute(request)).await?;
+        let expires_at = response
+            .expires_at
+            .ok_or(GithubError::InvalidResponse("expires_at missing"))?;
+        let expires_at = OffsetDateTime::parse(&expires_at, &Rfc3339)
+            .map_err(|_| GithubError::InvalidResponse("invalid expires_at"))?;
+        Ok(InstallationAccessToken {
+            token: response.token,
+            expires_at,
+        })
+    }
+
+    /// Runs one GraphQL nodes query over pull request node ids.
+    pub async fn query_pull_requests(
+        &self,
+        token: &str,
+        node_ids: &[String],
+    ) -> Result<PullRequestPollResponse, GithubError> {
+        let url = Url::parse(&self.graphql_url).map_err(|_| GithubError::InvalidUrl)?;
+        let query = "query($ids: [ID!]!) { nodes(ids: $ids) { ... on PullRequest { id number url state merged isDraft reviewDecision headRefOid statusCheckRollup { state } } } }";
+        let request = self
+            .request(Method::POST, url)
+            .bearer_auth(token)
+            .json(&serde_json::json!({
+                "query": query,
+                "variables": {"ids": node_ids},
+            }))
+            .build()
+            .map_err(GithubError::Http)?;
+        let response = self.http.execute(request).await?;
+        let header_i64 = |name: &str| -> Option<i64> {
+            response
+                .headers()
+                .get(name)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.parse::<i64>().ok())
+        };
+        let rate_remaining = header_i64("x-ratelimit-remaining");
+        let rate_limit = header_i64("x-ratelimit-limit");
+        let rate_reset = header_i64("x-ratelimit-reset")
+            .and_then(|seconds| OffsetDateTime::from_unix_timestamp(seconds).ok());
+        let status = response.status();
+        if !status.is_success() {
+            return Err(GithubError::Status(status.as_u16()));
+        }
+        let raw: RawGraphqlResponse = response
+            .json()
+            .await
+            .map_err(|_| GithubError::InvalidResponse("invalid graphql response"))?;
+        let data = raw
+            .data
+            .ok_or(GithubError::InvalidResponse(if raw.errors.is_some() {
+                "graphql errors"
+            } else {
+                "graphql data missing"
+            }))?;
+        let nodes = data
+            .nodes
+            .into_iter()
+            .flatten()
+            .map(|node| PolledPullRequest {
+                node_id: node.id,
+                number: node.number,
+                url: node.url,
+                state: node.state,
+                merged: node.merged,
+                draft: node.draft,
+                review_decision: node.review_decision,
+                head_sha: node.head_sha,
+                checks_state: node.status_check_rollup.and_then(|rollup| rollup.state),
+            })
+            .collect();
+        Ok(PullRequestPollResponse {
+            nodes,
+            rate_remaining,
+            rate_limit,
+            rate_reset,
+        })
+    }
+
     fn request(&self, method: Method, url: Url) -> reqwest::RequestBuilder {
         self.http
             .request(method, url)
@@ -450,6 +902,41 @@ async fn send_json<T: DeserializeOwned>(
         .json::<T>()
         .await
         .map_err(|_| GithubError::InvalidResponse("invalid json"))
+}
+
+fn pull_request_from_raw(raw: RawPullRequest) -> GithubPullRequest {
+    GithubPullRequest {
+        node_id: raw.node_id,
+        number: raw.number,
+        url: raw.html_url,
+        state: raw.state,
+        merged: raw.merged,
+        draft: raw.draft,
+        title: raw.title,
+        head_ref: raw.head.ref_name,
+        head_sha: raw.head.sha,
+        base_ref: raw.base.ref_name,
+    }
+}
+
+fn github_error_message(body: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(body).ok()?;
+    value
+        .get("message")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|message| !message.is_empty())
+        .map(str::to_owned)
+}
+
+#[cfg(not(test))]
+fn pr_request_timeout() -> Duration {
+    Duration::from_secs(15)
+}
+
+#[cfg(test)]
+fn pr_request_timeout() -> Duration {
+    Duration::from_millis(250)
 }
 
 fn installation_from_raw(raw: RawInstallation) -> Result<InstallationInfo, GithubError> {

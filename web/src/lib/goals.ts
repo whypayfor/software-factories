@@ -2,6 +2,10 @@ import type {
   Goal,
   GoalAgent,
   GoalCounts,
+  GoalPullRequest,
+  GoalPullRequestChecks,
+  GoalPullRequestReview,
+  GoalPullRequestState,
   GoalStatus,
   GoalTask,
   GoalTaskCounts,
@@ -373,4 +377,59 @@ export function updateGoalErrorMessage(
   fallback = 'Could not save the goal.',
 ): string {
   return startAgentErrorMessage(error, fallback)
+}
+
+
+export function goalPullRequestStateLabel(state: GoalPullRequestState): string {
+  return state
+}
+
+export function goalPullRequestChecksLabel(
+  checks: GoalPullRequestChecks,
+): string {
+  switch (checks) {
+    case 'none':
+      return 'checks none'
+    case 'pending':
+      return 'checks pending'
+    case 'success':
+      return 'checks passed'
+    case 'failure':
+      return 'checks failed'
+  }
+}
+
+export function goalPullRequestReviewLabel(
+  review: GoalPullRequestReview,
+): string {
+  switch (review) {
+    case 'none':
+      return 'review none'
+    case 'review_required':
+      return 'review required'
+    case 'approved':
+      return 'review approved'
+    case 'changes_requested':
+      return 'changes requested'
+  }
+}
+
+export function goalPullRequestSentence(
+  pull: Pick<GoalPullRequest, 'state' | 'failure_reason'>,
+): string | null {
+  if (pull.state === 'unknown') {
+    return 'GitHub did not clearly confirm whether this pull request was opened; the server is checking before it can be retried.'
+  }
+  if (pull.state === 'failed') {
+    const reason = pull.failure_reason?.trim()
+    if (reason) {
+      const sentence = reason.endsWith('.') ? reason : `${reason}.`
+      return `Opening this pull request failed: ${sentence}`
+    }
+    return 'Opening this pull request failed.'
+  }
+  if (pull.state === 'opening') {
+    return 'The server is opening this pull request.'
+  }
+  return null
 }

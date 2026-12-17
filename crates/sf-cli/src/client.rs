@@ -17,7 +17,7 @@ use sf_core::{
     compute::{EgressPolicy, Resources, StopMode},
     ids::{
         ApprovalId, ComputerId, GoalFileObjectId, GoalId, GoalTaskId, NodeId, OrgId, PoolId,
-        ProjectId, RunId, SecretId, ServiceAccountId, SessionId, TeamId, UserId,
+        ProjectId, PullRequestId, RunId, SecretId, ServiceAccountId, SessionId, TeamId, UserId,
     },
     session::{EventBody, SessionEvent, SessionStatus},
 };
@@ -621,6 +621,59 @@ pub struct GoalTaskResponse {
     pub depends_on: Vec<i32>,
     /// Assigned agent.
     pub agent: Option<GoalTaskAgentResponse>,
+}
+
+/// A pull request tracked on a goal board.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoalPullRequestResponse {
+    /// Pull request id.
+    pub id: PullRequestId,
+    /// Owning goal.
+    pub goal_id: GoalId,
+    /// Repository full name.
+    pub repository: String,
+    /// GitHub pull request number, when known.
+    pub number: Option<i32>,
+    /// Title.
+    pub title: String,
+    /// Lifecycle state.
+    pub state: String,
+    /// Draft flag.
+    pub draft: bool,
+    /// Checks state.
+    pub checks: String,
+    /// Review decision.
+    pub review: String,
+    /// Task number, when tied to one.
+    pub task: Option<i32>,
+    /// Task id, when tied to one.
+    pub task_id: Option<GoalTaskId>,
+    /// Session that opened it, when opened by a goal session.
+    pub session_id: Option<SessionId>,
+    /// Web URL.
+    pub url: String,
+    /// Head branch.
+    pub head: String,
+    /// Base branch.
+    pub base: String,
+    /// Head commit sha.
+    pub head_sha: String,
+    /// Request id receipt.
+    pub request_id: String,
+    /// Failure reason, when failed.
+    pub failure_reason: Option<String>,
+    /// Creation time.
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+    /// Last sync time.
+    #[serde(with = "time::serde::rfc3339")]
+    pub synced_at: OffsetDateTime,
+}
+
+/// Envelope for goal pull request lists.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+struct GoalPullRequestsEnvelope {
+    pull_requests: Vec<GoalPullRequestResponse>,
 }
 
 /// Body for `POST /v1/goals/{id}/tasks`.
@@ -1949,6 +2002,19 @@ impl Client {
         let response = self.get(&format!("/v1/goals/{goal}/tasks")).send().await?;
         let envelope: GoalTasksEnvelope = Self::decode(response).await?;
         Ok(envelope.tasks)
+    }
+
+    /// Lists pull requests tracked on a goal board.
+    pub async fn list_goal_pull_requests(
+        &self,
+        goal: GoalId,
+    ) -> Result<Vec<GoalPullRequestResponse>, ClientError> {
+        let response = self
+            .get(&format!("/v1/goals/{goal}/pull-requests"))
+            .send()
+            .await?;
+        let envelope: GoalPullRequestsEnvelope = Self::decode(response).await?;
+        Ok(envelope.pull_requests)
     }
 
     /// Creates a task on a goal board.
