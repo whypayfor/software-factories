@@ -344,6 +344,7 @@ impl SessionHost {
             thought: String::new(),
             tool_calls: HashMap::new(),
             approvals: HashMap::new(),
+            saw_output: false,
             internal_tx,
         };
         tokio::spawn(async move {
@@ -624,6 +625,7 @@ struct SessionActor {
     thought: String,
     tool_calls: HashMap<String, ToolCallState>,
     approvals: HashMap<ApprovalId, PendingApproval>,
+    saw_output: bool,
     internal_tx: mpsc::Sender<Internal>,
 }
 
@@ -799,6 +801,7 @@ impl SessionActor {
             return Err("a run is already in progress".to_string());
         }
         self.run = Some(RunState { run_id });
+        self.saw_output = false;
         self.emit_durable(Some(run_id), EventBody::RunStarted).await;
         self.emit_durable(
             Some(run_id),
@@ -841,6 +844,30 @@ impl SessionActor {
         self.flush_messages(Some(run.run_id)).await;
         match result {
             Ok(value) => match parse_stop_reason(&value) {
+                Ok(StopReason::Refusal) => {
+                    self.emit_durable(
+                        Some(run.run_id),
+                        EventBody::RunFailed {
+                            error: "the model refused the request".to_owned(),
+                        },
+                    )
+                    .await;
+                }
+                Ok(stop_reason)
+                    if !self.saw_output
+                        && !matches!(
+                            stop_reason,
+                            StopReason::Cancelled | StopReason::BudgetExhausted
+                        ) =>
+                {
+                    self.emit_durable(
+                        Some(run.run_id),
+                        EventBody::RunFailed {
+                            error: "turn produced no assistant output and no tool call".to_owned(),
+                        },
+                    )
+                    .await;
+                }
                 Ok(stop_reason) => {
                     self.emit_durable(Some(run.run_id), EventBody::RunCompleted { stop_reason })
                         .await;
@@ -940,6 +967,7 @@ impl SessionActor {
                 if let Some(text) = text_content(update.get("content"))
                     && !text.is_empty()
                 {
+                    self.saw_output = true;
                     self.emit_live(EventBody::MessageDelta {
                         role: Role::Assistant,
                         channel: Channel::Text,
@@ -955,6 +983,7 @@ impl SessionActor {
                 if let Some(text) = text_content(update.get("content"))
                     && !text.is_empty()
                 {
+                    self.saw_output = true;
                     self.emit_live(EventBody::MessageDelta {
                         role: Role::Assistant,
                         channel: Channel::Thought,
@@ -990,6 +1019,7 @@ impl SessionActor {
         let Some(tool_call_id) = update.get("toolCallId").and_then(Value::as_str) else {
             return;
         };
+        self.saw_output = true;
         let entry = self.tool_calls.entry(tool_call_id.to_string()).or_default();
         entry.apply(update, &self.cwd);
         let title = entry.title.clone();
@@ -1019,6 +1049,7 @@ impl SessionActor {
         let Some(entries) = update.get("entries").and_then(Value::as_array) else {
             return;
         };
+        self.saw_output = true;
         let entries: Vec<PlanEntry> = entries
             .iter()
             .map(|entry| PlanEntry {

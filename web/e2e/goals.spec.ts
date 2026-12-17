@@ -703,6 +703,29 @@ test.describe('goals web UI', () => {
       await expect(page.locator('li[data-task-number="1"]')).toContainText(
         'Add retry to uploader',
       )
+      await expect
+        .poll(async () => {
+          const response = await request.get(
+            `${cfg.baseURL}/v1/goals/${goalId}/tasks`,
+            { headers: authHeaders() },
+          )
+          const body = (await response.json()) as {
+            tasks: Array<{ number: number; status: string }>
+          }
+          return body.tasks.find((task) => task.number === 1)?.status
+        })
+        .toBe('in_review')
+      const completedTaskRow = page.locator('li[data-task-number="1"]')
+      await expect(completedTaskRow).toContainText('in review')
+      await completedTaskRow
+        .getByRole('button', { name: 'Edit', exact: true })
+        .click()
+      await expect(completedTaskRow).toContainText(
+        'Added retry with backoff to the uploader.',
+      )
+      await completedTaskRow
+        .getByRole('button', { name: 'Close', exact: true })
+        .click()
       await saveThreadShots(page, 'thread-board-tools')
 
       const added = await request.post(

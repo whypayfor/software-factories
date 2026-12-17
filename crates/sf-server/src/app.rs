@@ -872,6 +872,51 @@ mod tests {
         format!("http://{addr}")
     }
 
+    async fn seed_test_model(db: &Db) {
+        let tenancy = Tenancy::new(db.clone());
+        let org = tenancy
+            .get_org_by_slug("acme")
+            .await
+            .expect("gets org")
+            .expect("org exists");
+        let providers = Providers::new(
+            db.clone(),
+            SecretKey::from_hex(SECRET_HEX).expect("valid secret key"),
+        );
+        if providers
+            .list(org.id)
+            .await
+            .expect("lists providers")
+            .iter()
+            .any(|provider| provider.name == "test")
+        {
+            return;
+        }
+        let id = providers
+            .create(
+                Some(org.id),
+                "test",
+                ProviderKind::OpenAiCompatible,
+                Some("http://example.test/v1"),
+                "secret",
+            )
+            .await
+            .expect("creates test provider");
+        let price = ModelPriceRow {
+            input_micros_per_mtok: 1_000_000,
+            cached_input_micros_per_mtok: 0,
+            output_micros_per_mtok: 2_000_000,
+        };
+        providers
+            .replace_provider_prices(
+                id,
+                ProviderKind::OpenAiCompatible,
+                &[("model".to_owned(), price), ("other".to_owned(), price)],
+            )
+            .await
+            .expect("stores test prices");
+    }
+
     #[tokio::test]
     async fn whole_server_runs_session_through_node_and_streams_events() {
         let Some(db) = test_db().await else { return };
@@ -882,6 +927,7 @@ mod tests {
         let boot = bootstrap(&db, "admin@example.com", "acme", "web")
             .await
             .expect("bootstraps");
+        seed_test_model(&db).await;
         let server = RunningServer::start(&db, IsolationLevel::Container).await;
         let base = format!("http://{}", server.addr);
         let client = reqwest::Client::new();
@@ -1405,6 +1451,7 @@ mod tests {
         let boot = bootstrap(&db, "admin@example.com", "acme", "web")
             .await
             .expect("bootstraps");
+        seed_test_model(&db).await;
         let client = reqwest::Client::new();
         for default in [EgressDefault::Allow, EgressDefault::Deny] {
             let server =

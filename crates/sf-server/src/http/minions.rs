@@ -734,7 +734,7 @@ mod tests {
         ids::{ComputerId, ServiceAccountId, SessionId, TeamId},
         session::SessionStatus,
     };
-    use sf_db::{ApiKeys, MinionId};
+    use sf_db::{ApiKeys, MinionId, ModelPriceRow, ProviderKind};
 
     use crate::http::test_support::{RouteEnv, request, send_json, test_env};
 
@@ -746,6 +746,46 @@ mod tests {
             .create_pool(None, "default")
             .await
             .expect("creates pool");
+    }
+
+    async fn seed_test_models(env: &RouteEnv) {
+        if env
+            .state
+            .providers
+            .list(env.org)
+            .await
+            .expect("lists providers")
+            .iter()
+            .any(|provider| provider.name == "test")
+        {
+            return;
+        }
+        let id = env
+            .state
+            .providers
+            .create(
+                Some(env.org),
+                "test",
+                ProviderKind::OpenAiCompatible,
+                Some("http://example.test/v1"),
+                "secret",
+            )
+            .await
+            .expect("creates test provider");
+        let price = ModelPriceRow {
+            input_micros_per_mtok: 1_000_000,
+            cached_input_micros_per_mtok: 0,
+            output_micros_per_mtok: 2_000_000,
+        };
+        env.state
+            .providers
+            .replace_provider_prices(
+                id,
+                ProviderKind::OpenAiCompatible,
+                &[("model".to_owned(), price), ("other".to_owned(), price)],
+            )
+            .await
+            .expect("stores test prices");
     }
 
     async fn create_user_with_role(
@@ -1405,6 +1445,7 @@ mod tests {
     async fn use_access_direct_and_through_a_team_is_enforced() {
         let Some(env) = test_env().await else { return };
         create_pool(&env).await;
+        seed_test_models(&env).await;
         let id = create_minion(
             &env,
             &json!({"name": "shared-minion", "default_model": "test/model"}),
@@ -1547,6 +1588,7 @@ mod tests {
     async fn minion_session_uses_service_account_model_instructions_and_secrets() {
         let Some(env) = test_env().await else { return };
         create_pool(&env).await;
+        seed_test_models(&env).await;
         let id = create_minion(
             &env,
             &json!({
@@ -1843,6 +1885,7 @@ mod tests {
     async fn minion_computer_defaults_apply_and_requests_override_them() {
         let Some(env) = test_env().await else { return };
         create_pool(&env).await;
+        seed_test_models(&env).await;
         let id = create_minion(
             &env,
             &json!({
@@ -1994,6 +2037,7 @@ mod tests {
     async fn deleting_a_minion_revokes_keys_and_is_refused_while_sessions_run() {
         let Some(env) = test_env().await else { return };
         create_pool(&env).await;
+        seed_test_models(&env).await;
         let id = create_minion(
             &env,
             &json!({"name": "deletable", "default_model": "test/model"}),

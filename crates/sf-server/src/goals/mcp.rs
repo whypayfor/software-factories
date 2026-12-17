@@ -169,6 +169,7 @@ async fn authenticate(state: &GoalMcpState, headers: &HeaderMap) -> Result<ToolC
         requested_by: extras.requested_by,
         task_number: extras.goal_task_number,
         task_id: extras.goal_task_id,
+        model: session.model,
         computer_id: session.computer_id,
     })
 }

@@ -609,8 +609,12 @@ impl Sessions {
             if let (Some(goal_id), Some(goal_task_id)) = (goal_id, goal_task_id) {
                 let task_status = match status {
                     SessionStatus::Completed => Some("in_review"),
-                    SessionStatus::Cancelled | SessionStatus::Failed => Some("blocked"),
-                    _ => None,
+                    SessionStatus::Failed => Some("blocked"),
+                    SessionStatus::Cancelled
+                    | SessionStatus::Starting
+                    | SessionStatus::Running
+                    | SessionStatus::Idle
+                    | SessionStatus::AwaitingApproval => None,
                 };
                 if let Some(task_status) = task_status {
                     let updated = sqlx::query(

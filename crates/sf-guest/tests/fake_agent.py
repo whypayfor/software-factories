@@ -194,6 +194,10 @@ def handle_prompt(prompt_id, text):
         sys.exit(1)
     elif text == "boom":
         error(prompt_id, -32000, "boom")
+    elif text == "empty":
+        respond(prompt_id, {"stopReason": "end_turn"})
+    elif text == "refusal":
+        respond(prompt_id, {"stopReason": "refusal"})
     elif text == "broke":
         error(prompt_id, -32603, "Internal error: budget exhausted")
     else:

@@ -1,7 +1,5 @@
 //! Goal thread messages, orchestrator startup and its standing brief.
 
-use std::collections::BTreeSet;
-
 use sf_core::{
     ids::{GoalId, OrgId, UserId},
     store::JobQueue,
@@ -14,45 +12,10 @@ use super::start::{GoalStartError, build_orchestrator_start, ensure_shared_compu
 use crate::http::AppState;
 
 /// Standing instructions written by the server for every goal orchestrator.
-pub(crate) const ORCHESTRATOR_BRIEF: &str = "You are the orchestrator of a goal. You coordinate the work and do not do the work itself; the board is the source of truth. Call board_read before planning and again after every [board update]. Break the outcome into tasks with task_create before starting agents. Start one agent per task with agent_start and a self-contained prompt, because the agent sees nothing of this thread. Choose fresh placement for isolated or risky work and shared placement for small or related work. Agents and spend are limited; a refused tool call says why. Stop idle agents you no longer need with agent_stop. Mark tasks done only after checking the result. Ask the people in the thread when a decision is theirs, and otherwise keep going. Messages from people arrive prefixed with their name. When you restart you have no memory of the earlier thread and must rebuild your picture from the board.";
+pub(crate) const ORCHESTRATOR_BRIEF: &str = "You are the orchestrator of a goal. You coordinate the work and do not do the work itself; the board is the source of truth. Call board_read before planning and again after every [board update]. Break the outcome into tasks with task_create before starting agents. Start one agent per task with agent_start and a self-contained prompt, because the agent sees nothing of this thread. Leave `model` out of `agent_start` unless there is a reason to choose another. Wait for the `[board update]` after starting or messaging an agent instead of checking on it. Choose fresh placement for isolated or risky work and shared placement for small or related work. Agents and spend are limited; a refused tool call says why. Stop idle agents you no longer need with agent_stop. Mark tasks done only after checking the result. Ask the people in the thread when a decision is theirs, and otherwise keep going. Messages from people arrive prefixed with their name. When you restart you have no memory of the earlier thread and must rebuild your picture from the board.";
 
 const NO_MODEL_REASON: &str =
     "no model could be resolved for the orchestrator; set an orchestrator model on the goal";
-
-async fn first_available_model(
-    state: &AppState,
-    org: OrgId,
-) -> Result<Option<String>, GoalStartError> {
-    let rows = state
-        .providers
-        .list_enabled(org)
-        .await
-        .map_err(|error| GoalStartError::from(GoalError::from(error)))?;
-    let mut models = BTreeSet::new();
-    for row in rows {
-        let mut names = BTreeSet::new();
-        for (model, _) in state
-            .providers
-            .prices_for_provider(row.id)
-            .await
-            .map_err(|error| GoalStartError::from(GoalError::from(error)))?
-        {
-            names.insert(model);
-        }
-        for (model, _) in state
-            .providers
-            .prices_for_kind(row.kind)
-            .await
-            .map_err(|error| GoalStartError::from(GoalError::from(error)))?
-        {
-            names.insert(model);
-        }
-        for model in names {
-            models.insert(format!("{}/{}", row.name, model));
-        }
-    }
-    Ok(models.into_iter().next())
-}
 
 async fn resolve_model(
     state: &AppState,
@@ -60,21 +23,29 @@ async fn resolve_model(
     goal: &GoalRecord,
     minion: Option<&MinionRecord>,
 ) -> Result<String, GoalStartError> {
-    if let Some(model) = goal.orchestrator_model.as_deref() {
-        let trimmed = model.trim();
-        if !trimmed.is_empty() {
-            return Ok(trimmed.to_owned());
-        }
+    let available = super::models::available_models(state, org)
+        .await
+        .map_err(|error| GoalStartError::from(GoalError::from(error)))?;
+    if let Some(model) = goal
+        .orchestrator_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+    {
+        return super::models::validate_model(model, &available).map_err(GoalStartError::Conflict);
     }
     if let Some(minion) = minion {
-        return minion
+        let model = minion
             .default_model
-            .clone()
-            .filter(|model| !model.trim().is_empty())
-            .ok_or_else(|| GoalStartError::Conflict(NO_MODEL_REASON.to_owned()));
+            .as_deref()
+            .map(str::trim)
+            .filter(|model| !model.is_empty())
+            .ok_or_else(|| GoalStartError::Conflict(NO_MODEL_REASON.to_owned()))?;
+        return super::models::validate_model(model, &available).map_err(GoalStartError::Conflict);
     }
-    first_available_model(state, org)
-        .await?
+    available
+        .into_iter()
+        .next()
         .ok_or_else(|| GoalStartError::Conflict(NO_MODEL_REASON.to_owned()))
 }
 
@@ -175,6 +146,8 @@ mod tests {
             "Break the outcome into tasks with task_create before starting agents",
             "Start one agent per task with agent_start and a self-contained prompt",
             "the agent sees nothing of this thread",
+            "Leave `model` out of `agent_start` unless there is a reason to choose another",
+            "Wait for the `[board update]` after starting or messaging an agent instead of checking on it",
             "Choose fresh placement for isolated or risky work and shared placement for small or related work",
             "Agents and spend are limited; a refused tool call says why",
             "Stop idle agents you no longer need with agent_stop",

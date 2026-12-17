@@ -771,6 +771,47 @@ mod tests {
     impl AuditEnv {
         async fn start() -> Option<Self> {
             let env = test_env().await?;
+            let provider_id = env
+                .state
+                .providers
+                .create(
+                    Some(env.org),
+                    "test",
+                    ProviderKind::OpenAiCompatible,
+                    Some("http://example.test/v1"),
+                    "secret",
+                )
+                .await
+                .expect("creates test provider");
+            let price = ModelPriceRow {
+                input_micros_per_mtok: 1_000_000,
+                cached_input_micros_per_mtok: 0,
+                output_micros_per_mtok: 2_000_000,
+            };
+            env.state
+                .providers
+                .replace_provider_prices(
+                    provider_id,
+                    ProviderKind::OpenAiCompatible,
+                    &[("model".to_owned(), price), ("other".to_owned(), price)],
+                )
+                .await
+                .expect("stores test prices");
+            sqlx::query("ALTER TABLE audit_events DISABLE TRIGGER audit_events_append_only")
+                .execute(env.db.pool())
+                .await
+                .expect("disables append-only trigger for test setup");
+            sqlx::query(
+                "DELETE FROM audit_events WHERE action = 'provider.created' AND target = $1",
+            )
+            .bind(provider_id.to_string())
+            .execute(env.db.pool())
+            .await
+            .expect("removes seed provider audit event");
+            sqlx::query("ALTER TABLE audit_events ENABLE TRIGGER audit_events_append_only")
+                .execute(env.db.pool())
+                .await
+                .expect("re-enables append-only trigger");
             let pool = env
                 .state
                 .pools

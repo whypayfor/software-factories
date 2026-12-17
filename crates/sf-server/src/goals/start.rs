@@ -15,10 +15,14 @@ use sf_db::{
 };
 use sf_proto::node::{Command, CommandOutcome};
 
+use super::models;
 use crate::http::{AppState, error::ApiError};
 
 const START_COMPUTER_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_IMAGE: &str = "sf/dev";
+
+/// Standing instructions written by the server for every goal task agent.
+pub(crate) const AGENT_BRIEF: &str = "You are a goal agent working on one task of a goal. When the work is done, call task_report with status in_review (or done if the prompt says so) and a result of a few sentences saying what was done and where it is. When you cannot proceed, call task_report with status blocked and why, or ask_orchestrator. Do not start other agents.";
 
 /// Errors raised while starting a goal agent.
 #[derive(Debug, thiserror::Error)]
@@ -74,6 +78,8 @@ pub(crate) struct GoalStartRequest {
     pub title: Option<String>,
     /// Model as `provider/model`.
     pub model: Option<String>,
+    /// Model used when `model` is missing, after the minion's default.
+    pub fallback_model: Option<String>,
     /// Placement override.
     pub placement: Option<Placement>,
     /// Extra standing instructions.
@@ -199,44 +205,72 @@ async fn prepare_goal_session(
     actor: AuditActor,
     context: &AuditContext,
 ) -> Result<PreparedGoalSession, GoalStartError> {
-    if !allow_model_override
-        && let Some(record) = minion
-        && let Some(requested) = request
-            .model
-            .as_deref()
-            .filter(|model| !model.trim().is_empty())
-        && record.default_model.as_deref() != Some(requested)
-    {
-        crate::audit::record_denied(
-            &state.audit,
-            Some(org),
-            actor,
-            AuditAction::GoalAgentStarted,
-            &goal.id.to_string(),
-            context,
-            "model_override",
-        )
-        .await?;
-        return Err(GoalStartError::Forbidden("model_override".to_owned()));
-    }
-    let model = match request.model.as_deref() {
-        Some(model) if !model.trim().is_empty() => model.to_owned(),
+    let requested_model = match request.model.as_deref() {
+        Some(model) if !model.trim().is_empty() => Some(model),
         Some(_) => {
             return Err(GoalStartError::BadRequest(
                 "model must not be empty".to_owned(),
             ));
         }
-        None => match minion.and_then(|record| record.default_model.clone()) {
-            Some(model) => model,
-            None if minion.is_some() => {
-                return Err(GoalStartError::BadRequest("model is required".to_owned()));
-            }
-            None => {
-                return Err(GoalStartError::BadRequest(
-                    "model must not be empty".to_owned(),
-                ));
-            }
-        },
+        None => None,
+    };
+    if let Some(requested) = requested_model {
+        let normalized = models::normalize_model(requested);
+        if !allow_model_override
+            && let Some(record) = minion
+            && record
+                .default_model
+                .as_deref()
+                .map(models::normalize_model)
+                .as_deref()
+                != Some(normalized.as_str())
+        {
+            crate::audit::record_denied(
+                &state.audit,
+                Some(org),
+                actor,
+                AuditAction::GoalAgentStarted,
+                &goal.id.to_string(),
+                context,
+                "model_override",
+            )
+            .await?;
+            return Err(GoalStartError::Forbidden("model_override".to_owned()));
+        }
+    }
+    let raw_model = match requested_model {
+        Some(model) => model.to_owned(),
+        None => minion
+            .and_then(|record| record.default_model.as_deref())
+            .map(str::trim)
+            .filter(|model| !model.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                request
+                    .fallback_model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|model| !model.is_empty())
+                    .map(str::to_owned)
+            })
+            .ok_or_else(|| GoalStartError::BadRequest("model is required".to_owned()))?,
+    };
+    let available = models::available_models(state, org).await?;
+    let model =
+        models::validate_model(&raw_model, &available).map_err(GoalStartError::BadRequest)?;
+    let task_line = match request.task {
+        Some(number) => state
+            .goal_store()
+            .list_tasks(org, goal.id)
+            .await?
+            .into_iter()
+            .find(|task| task.number == number)
+            .map(|task| format!("You are working on T-{} \"{}\".", task.number, task.title)),
+        None => None,
+    };
+    let brief = match task_line {
+        Some(line) => format!("{line}\n\n{AGENT_BRIEF}"),
+        None => AGENT_BRIEF.to_owned(),
     };
     let resources = resolve_resources(minion, None)?;
     let boot = goal_boot(goal);
@@ -253,7 +287,8 @@ async fn prepare_goal_session(
         .clone()
         .unwrap_or_else(|| default_title(request.prompt.as_deref()));
     let base_instructions = minion.map_or("", |record| record.instructions.as_str());
-    let instructions = append_instructions(base_instructions, request.instructions.as_deref());
+    let instructions = append_instructions(&brief, Some(base_instructions));
+    let instructions = append_instructions(&instructions, request.instructions.as_deref());
     let instructions = append_instructions(&instructions, Some(super::GOAL_FILES_INSTRUCTIONS));
     let policy = Policy {
         min_isolation: Some(state.default_min_isolation),
@@ -518,4 +553,25 @@ pub(crate) async fn start_goal_agent(
         .await?;
     }
     Ok(started)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AGENT_BRIEF;
+
+    #[test]
+    fn agent_brief_pins_the_key_agent_rules() {
+        for statement in [
+            "You are a goal agent working on one task of a goal",
+            "When the work is done, call task_report with status in_review (or done if the prompt says so)",
+            "a result of a few sentences saying what was done and where it is",
+            "When you cannot proceed, call task_report with status blocked and why, or ask_orchestrator",
+            "Do not start other agents",
+        ] {
+            assert!(
+                AGENT_BRIEF.contains(statement),
+                "brief is missing: {statement}"
+            );
+        }
+    }
 }

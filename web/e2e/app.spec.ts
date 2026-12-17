@@ -828,12 +828,12 @@ test.describe('web UI end to end', () => {
     await ensureProvider(request)
     await signInWithApiKey(page)
     await page.getByRole('button', { name: 'Model' }).click()
-    await page.getByLabel('Model name').fill('fake/hand-typed-model')
+    await page.getByLabel('Model name').fill('sf/fake/fake-model#low')
     await page
-      .getByRole('option', { name: 'Use fake/hand-typed-model' })
+      .getByRole('option', { name: 'Use sf/fake/fake-model#low' })
       .click()
     await expect(page.getByRole('button', { name: 'Model' })).toContainText(
-      'fake/hand-typed-model',
+      'sf/fake/fake-model#low',
     )
     await page.getByLabel('Prompt').fill('Say hello for the typed model test')
     await page.getByRole('button', { name: 'Send' }).click()

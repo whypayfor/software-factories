@@ -1556,7 +1556,7 @@ mod tests {
             "SELECT id, chain_seq, hash
              FROM audit_events
              WHERE org_id = $1
-             ORDER BY id ASC",
+             ORDER BY chain_seq ASC NULLS LAST, id ASC",
         )
         .bind(org.as_uuid())
         .fetch_all(db.pool())

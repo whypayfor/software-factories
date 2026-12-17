@@ -2136,6 +2136,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn session_empty_turn_emits_run_failed() {
+        if !enter_fake_agent("server::tests::session_empty_turn_emits_run_failed") {
+            return;
+        }
+        tokio::time::timeout(TEST_TIMEOUT, async {
+            let host = Arc::new(SessionHost::new());
+            let mut client = SessionClient::new(host);
+            let session_id = SessionId::new();
+            client.start_session(session_id, "test-model").await;
+            client.prompt(session_id, RunId::new(), "empty").await;
+            client
+                .wait_for_last(|body| matches!(body, EventBody::RunFailed { .. }))
+                .await;
+
+            let bodies = client.bodies();
+            assert_eq!(bodies.len(), 4);
+            assert!(matches!(
+                &bodies[3],
+                EventBody::RunFailed { error }
+                    if error.contains("no assistant output") && error.contains("no tool call")
+            ));
+            client.finish().await;
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[tokio::test]
+    async fn session_refusal_emits_run_failed() {
+        if !enter_fake_agent("server::tests::session_refusal_emits_run_failed") {
+            return;
+        }
+        tokio::time::timeout(TEST_TIMEOUT, async {
+            let host = Arc::new(SessionHost::new());
+            let mut client = SessionClient::new(host);
+            let session_id = SessionId::new();
+            client.start_session(session_id, "test-model").await;
+            client.prompt(session_id, RunId::new(), "refusal").await;
+            client
+                .wait_for_last(|body| matches!(body, EventBody::RunFailed { .. }))
+                .await;
+
+            let bodies = client.bodies();
+            assert_eq!(bodies.len(), 4);
+            assert!(matches!(
+                &bodies[3],
+                EventBody::RunFailed { error } if error.contains("refused")
+            ));
+            client.finish().await;
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[tokio::test]
     async fn second_prompt_during_run_is_refused() {
         if !enter_fake_agent("server::tests::second_prompt_during_run_is_refused") {
             return;

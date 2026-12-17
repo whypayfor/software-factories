@@ -20,7 +20,7 @@ use time::OffsetDateTime;
 
 use super::{AppState, auth::Auth, error::ApiError, minions};
 use crate::goals::{
-    GoalRunIdentity, GoalStartRequest, actor_display_name, cancel_turn, post_message,
+    GoalRunIdentity, GoalStartRequest, actor_display_name, cancel_turn, models, post_message,
     start_goal_agent,
 };
 
@@ -518,6 +518,17 @@ pub(super) async fn list(
     Ok(Json(GoalsResponse { goals }))
 }
 
+async fn validate_goal_orchestrator_model(
+    state: &AppState,
+    org: OrgId,
+    model: String,
+) -> Result<String, ApiError> {
+    let available = models::available_models(state, org)
+        .await
+        .map_err(ApiError::from)?;
+    models::validate_model(&model, &available).map_err(ApiError::BadRequest)
+}
+
 /// Creates a goal in the project.
 pub(super) async fn create(
     State(state): State<AppState>,
@@ -574,6 +585,10 @@ pub(super) async fn create(
         Some(raw) => parse_placement(raw)?,
         None => Placement::Fresh,
     };
+    let orchestrator_model = match request.orchestrator_model {
+        Some(model) => Some(validate_goal_orchestrator_model(&state, org, model).await?),
+        None => None,
+    };
     let goal = state
         .goal_store()
         .create_audited(
@@ -586,7 +601,7 @@ pub(super) async fn create(
                 visibility,
                 minion_id,
                 image,
-                orchestrator_model: request.orchestrator_model,
+                orchestrator_model,
                 default_placement,
                 max_agents: request.max_agents.unwrap_or(5),
                 max_cost_micros: request.max_cost_micros,
@@ -653,6 +668,13 @@ pub(super) async fn update(
         Some(None) => Some(None),
         None => None,
     };
+    let orchestrator_model = match request.orchestrator_model {
+        Some(Some(model)) => Some(Some(
+            validate_goal_orchestrator_model(&state, org, model).await?,
+        )),
+        Some(None) => Some(None),
+        None => None,
+    };
     let actor = AuditActor::from_principal(auth.0.principal);
     let updated = state
         .goal_store()
@@ -667,7 +689,7 @@ pub(super) async fn update(
                 max_agents: request.max_agents,
                 max_cost_micros: request.max_cost_micros,
                 image,
-                orchestrator_model: request.orchestrator_model,
+                orchestrator_model,
             },
             &auth.audit_context(None, None),
         )
@@ -1077,6 +1099,17 @@ pub(super) async fn start_agent(
         },
     };
     let actor = AuditActor::from_principal(auth.0.principal);
+    let fallback_model = match goal
+        .orchestrator_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+    {
+        Some(model) => Some(model.to_owned()),
+        None => models::first_available_model(&state, org)
+            .await
+            .map_err(ApiError::from)?,
+    };
     let started = start_goal_agent(
         &state,
         org,
@@ -1087,6 +1120,7 @@ pub(super) async fn start_agent(
             prompt: request.prompt,
             title: request.title,
             model: request.model,
+            fallback_model,
             placement,
             instructions: request.instructions,
         },
@@ -1220,7 +1254,7 @@ mod tests {
         ids::{ComputerId, GoalId, SessionId},
         session::SessionStatus,
     };
-    use sf_db::{Computers, MinionId, Sessions};
+    use sf_db::{Computers, MinionId, ModelPriceRow, ProviderKind, Sessions};
 
     use crate::http::test_support::{RouteEnv, request, send_json, test_env};
 
@@ -1232,7 +1266,48 @@ mod tests {
             .expect("creates pool");
     }
 
+    async fn seed_test_models(env: &RouteEnv) {
+        if env
+            .state
+            .providers
+            .list(env.org)
+            .await
+            .expect("lists providers")
+            .iter()
+            .any(|provider| provider.name == "test")
+        {
+            return;
+        }
+        let id = env
+            .state
+            .providers
+            .create(
+                Some(env.org),
+                "test",
+                ProviderKind::OpenAiCompatible,
+                Some("http://example.test/v1"),
+                "secret",
+            )
+            .await
+            .expect("creates test provider");
+        let price = ModelPriceRow {
+            input_micros_per_mtok: 1_000_000,
+            cached_input_micros_per_mtok: 0,
+            output_micros_per_mtok: 2_000_000,
+        };
+        env.state
+            .providers
+            .replace_provider_prices(
+                id,
+                ProviderKind::OpenAiCompatible,
+                &[("model".to_owned(), price), ("other".to_owned(), price)],
+            )
+            .await
+            .expect("stores test prices");
+    }
+
     async fn create_goal(env: &RouteEnv, token: &str, body: Value) -> GoalId {
+        seed_test_models(env).await;
         let (status, goal) = send_json(
             &env.state,
             "POST",
@@ -1583,6 +1658,17 @@ mod tests {
         assert_eq!(task["session_id"], session_id.to_string());
         assert_eq!(task["agent"]["session_id"], session_id.to_string());
         assert_eq!(task["agent"]["status"], "starting");
+        let instructions: String =
+            sqlx::query_scalar("SELECT instructions FROM sessions WHERE id = $1")
+                .bind(session_id.as_uuid())
+                .fetch_one(env.db.pool())
+                .await
+                .expect("reads instructions");
+        assert!(
+            instructions.contains("T-1 \"Do it\""),
+            "instructions were {instructions}"
+        );
+        assert!(instructions.contains(crate::goals::start::AGENT_BRIEF));
 
         let (status, body) = send_json(
             &env.state,
@@ -1922,7 +2008,18 @@ mod tests {
         assert_eq!(row.1, Some(service_account.as_uuid()));
         assert_eq!(row.2, Some(env.owner_user.as_uuid()));
         assert_eq!(row.3, "test/model");
-        assert!(row.4.starts_with("MINION-INSTR\n\nEXTRA-INSTR\n\n"));
+        let brief = crate::goals::start::AGENT_BRIEF;
+        assert!(row.4.contains(brief), "instructions were {}", row.4);
+        let brief_at = row.4.find(brief).expect("brief present");
+        let minion_at = row
+            .4
+            .find("MINION-INSTR")
+            .expect("minion instructions present");
+        let extra_at = row
+            .4
+            .find("EXTRA-INSTR")
+            .expect("caller instructions present");
+        assert!(brief_at < minion_at && minion_at < extra_at);
         assert!(row.4.contains("git checkout must not live in `/goal`"));
         assert_eq!(row.5, "agent");
         let (status, session) = send_json(

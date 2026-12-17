@@ -19,6 +19,8 @@ The orchestrator is an agent that people talk to. It decides what to do, but it 
 
 A goal has at most one live orchestrator, a session with `goal_role = 'orchestrator'`. The first message to the goal thread creates it, and the next message after it ended or failed creates a new one. It runs as the goal runs, on the goal's shared computer in `/workspace/orchestrator`, with its own working directory. Its model is the goal's `orchestrator_model` when set, otherwise the minion's default model for a shared goal or the first available model for a private goal; if none can be resolved the message is refused with a reason. The server writes its standing brief and appends the minion's instructions. The orchestrator does not count towards `max_agents`, is not ended by the 30 minute idle rule, and its cost counts towards the goal's spend cap. When a goal becomes `done` or `archived`, the server ends its orchestrator and every live agent and discards undelivered wake-ups.
 
+Every model named anywhere a session is created, or on a goal's orchestrator, must be one the organisation can use right now, matching `GET /v1/models`. Before checking, a leading `sf/` and a trailing `#variant` are dropped. An unknown model is refused with a message listing up to ten valid ids. A goal agent started without a model uses the minion's default model when there is one, then for the tool the calling orchestrator's model and for the HTTP route the goal's `orchestrator_model` or the default a plain chat gets. Goal agents get a short server-written brief before the minion's and caller's instructions: they work on one task (named by number and title when tied), report `in_review` or `done` with a short result or `blocked` with a reason or question, and do not start other agents. The orchestrator's brief tells it to leave `model` out of `agent_start` unless there is a reason to choose another, and to wait for the `[board update]` after starting or messaging an agent instead of checking on it.
+
 ## Records
 
 | Record | What it is |
@@ -63,7 +65,7 @@ A request over a limit is refused with a reason the orchestrator can read and ac
 
 ## Agent lifetime
 
-A goal agent does not end when its turn finishes. It stays idle and keeps its slot until it is stopped (`agent_stop`, the session cancel route or another stop), fails, or has been idle for 30 minutes, when the server ends it as `completed`. When an agent ends while its task is still `in_progress`, the task becomes `in_review` if the agent completed and `blocked` if it was cancelled or failed. A fresh computer is destroyed when its agent ends.
+A goal agent does not end when its turn finishes. It stays idle and keeps its slot until it is stopped (`agent_stop`, the session cancel route or another stop), fails, or has been idle for 30 minutes, when the server ends it as `completed`. A task whose agent is stopped by the orchestrator or by a person with the cancel route keeps its status; only an agent that fails or ends on the idle limit moves an `in_progress` task, to `blocked` or `in_review`. `agent_stop` returns the task's current status. A fresh computer is destroyed when its agent ends. A turn whose model call fails is reported as failed, as is a turn that produced no assistant output and no tool call at all: the transcript gets an error event, the inbox item is `failed`, and the goal wake-up says `turn failed: <reason>`.
 
 ## Orchestrator tools
 
@@ -84,7 +86,7 @@ A tool failure is a successful JSON-RPC response with `isError: true` and a plai
 
 ## Wake-ups
 
-The server queues a wake-up row in `goal_wakeups` when a goal agent finishes a turn and becomes idle, ends (with how it ended), calls `task_report` or `ask_orchestrator`, when a person changes a task or the goal's status or limits through the HTTP API, or when a person sends a message to the goal thread.
+The server queues a wake-up row in `goal_wakeups` when a goal agent finishes a turn and becomes idle, ends (with how it ended), calls `task_report` or `ask_orchestrator`, when a person changes a task or the goal's status or limits through the HTTP API, or when a person sends a message to the goal thread. A wake-up for an agent the orchestrator itself stopped is not queued. After a successful turn the wake-up carries the agent's last message (truncated to 1,000 characters) after `Last message:`. The task status in a wake-up line is read when the prompt is built, not when the wake-up was queued, so it is never stale.
 
 People post messages to `POST /v1/goals/{id}/messages`; the message is stored as a `message` wake-up with its author and limited to 32 KiB. `GET /v1/goals/{id}/thread` returns the goal's orchestrator sessions oldest first and the messages not yet delivered. `POST /v1/goals/{id}/thread/cancel` cancels the orchestrator's current turn without ending the session. Members can read and stream every orchestrator session.
 
