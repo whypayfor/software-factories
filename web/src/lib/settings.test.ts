@@ -5,6 +5,7 @@ import {
   settingsBackTarget,
   settingsGroups,
   settingsPageForPath,
+  settingsPath,
 } from './settings'
 
 function whoami(
@@ -76,7 +77,10 @@ describe('settings navigation permissions', () => {
       'minions',
       'secrets',
     ])
-    expect(groups[3]?.items.map((item) => item.id)).toEqual(['nodes'])
+    expect(groups[3]?.items.map((item) => item.id)).toEqual([
+      'nodes',
+      'github',
+    ])
     expect(settingsGroups(whoami([], true)).map((group) => group.id)).toEqual(
       ['you', 'identity', 'instance'],
     )
@@ -108,7 +112,10 @@ describe('settings navigation permissions', () => {
       'minions',
       'secrets',
     ])
-    expect(groups[2]?.items.map((item) => item.id)).toEqual(['nodes'])
+    expect(groups[2]?.items.map((item) => item.id)).toEqual([
+      'nodes',
+      'github',
+    ])
     expect(canSeeSettingsPage(whoami(memberPermissions), 'people')).toBe(false)
     expect(canSeeSettingsPage(whoami(memberPermissions), 'providers')).toBe(
       false,
@@ -117,6 +124,7 @@ describe('settings navigation permissions', () => {
     expect(canSeeSettingsPage(whoami(memberPermissions), 'minions')).toBe(true)
     expect(canSeeSettingsPage(whoami(memberPermissions), 'secrets')).toBe(true)
     expect(canSeeSettingsPage(whoami(memberPermissions), 'nodes')).toBe(true)
+    expect(canSeeSettingsPage(whoami(memberPermissions), 'github')).toBe(true)
   })
 
   it('shows People, minions, personal secrets and nodes to a viewer with pools.view', () => {
@@ -132,7 +140,10 @@ describe('settings navigation permissions', () => {
       'minions',
       'secrets',
     ])
-    expect(groups[3]?.items.map((item) => item.id)).toEqual(['nodes'])
+    expect(groups[3]?.items.map((item) => item.id)).toEqual([
+      'nodes',
+      'github',
+    ])
     expect(canSeeSettingsPage(whoami(viewerPermissions), 'people')).toBe(true)
     expect(canSeeSettingsPage(whoami(viewerPermissions), 'minions')).toBe(true)
     expect(canSeeSettingsPage(whoami(viewerPermissions), 'secrets')).toBe(true)
@@ -140,13 +151,18 @@ describe('settings navigation permissions', () => {
     expect(canSeeSettingsPage(whoami(viewerPermissions), 'audit')).toBe(false)
   })
 
-  it('shows minions and personal settings when there are no permissions', () => {
+  it('shows minions, personal settings and GitHub when there are no permissions', () => {
     const groups = settingsGroups(whoami([]))
-    expect(groups.map((group) => group.id)).toEqual(['you', 'identity'])
+    expect(groups.map((group) => group.id)).toEqual([
+      'you',
+      'identity',
+      'instance',
+    ])
     expect(groups[1]?.items.map((item) => item.id)).toEqual([
       'minions',
       'secrets',
     ])
+    expect(groups[2]?.items.map((item) => item.id)).toEqual(['github'])
     expect(settingsGroups(null).map((group) => group.id)).toEqual(['you'])
   })
 })
@@ -164,6 +180,11 @@ describe('settings routing helpers', () => {
     expect(settingsPageForPath('web', '/p/web/settings/api-keys')).toBe(
       'api-keys',
     )
+    expect(settingsPageForPath('web', '/p/web/settings/github')).toBe(
+      'github',
+    )
+    expect(settingsPageForPath('web', '/settings/github')).toBe('github')
+    expect(settingsPath('web', 'github')).toBe('/settings/github')
     expect(settingsPageForPath('web', '/p/web/chats')).toBeNull()
   })
 
