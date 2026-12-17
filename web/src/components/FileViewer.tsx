@@ -1,19 +1,17 @@
 import { useEffect, useMemo, useState } from 'react'
-import { fetchFileBlob, fetchFileBytes } from '../api'
+import type { FileContentResult } from '../api'
 import {
-  classifyFile,
+  DEFAULT_FILE_PREVIEW_POLICY,
   formatBytes,
   formatMode,
-  imageMimeType,
   initialTextRange,
-  isImageName,
   MAX_IMAGE_BYTES,
   nextTextRange,
   parseContentRange,
   rangeHeader,
+  type FilePreviewPolicy,
 } from '../lib/files'
 import { formatDateTime } from '../lib/format'
-import type { FileEntry } from '../types'
 import { Button } from './ui/button'
 
 type ViewerState =
@@ -29,24 +27,36 @@ type ViewerState =
       loadMoreError: string | null
     }
 
+export interface FileViewerEntry {
+  name: string
+  size: number
+  mode: number
+  modified: string
+}
+
+export interface FileViewerSource {
+  fetchBytes: (path: string, range?: string) => Promise<FileContentResult>
+  fetchBlob: (path: string) => Promise<Blob>
+}
+
 interface FileViewerProps {
-  apiKey: string
-  computerId: string
   path: string
-  entry: FileEntry
-  changed: boolean
-  revision: number
+  entry: FileViewerEntry
+  source: FileViewerSource
+  preview?: FilePreviewPolicy
+  changed?: boolean
+  revision?: number
   onClose: () => void
-  onShowChanges: () => void
+  onShowChanges?: () => void
 }
 
 export function FileViewer({
-  apiKey,
-  computerId,
   path,
   entry,
-  changed,
-  revision,
+  source,
+  preview = DEFAULT_FILE_PREVIEW_POLICY,
+  changed = false,
+  revision = 0,
   onClose,
   onShowChanges,
 }: FileViewerProps) {
@@ -58,16 +68,18 @@ export function FileViewer({
     let objectUrl: string | null = null
 
     const load = async () => {
-      if (isImageName(entry.name) && entry.size >= MAX_IMAGE_BYTES) {
+      const imageMime = preview.imageMimeType(entry.name)
+      if (imageMime !== null && entry.size >= MAX_IMAGE_BYTES) {
         if (!cancelled) setState({ status: 'binary' })
         return
       }
-      if (isImageName(entry.name) && entry.size < MAX_IMAGE_BYTES) {
+      if (imageMime !== null && entry.size < MAX_IMAGE_BYTES) {
         try {
-          const result = await fetchFileBytes(apiKey, computerId, path)
+          const result = await source.fetchBytes(path)
           if (cancelled) return
-          const mime = imageMimeType(entry.name) ?? 'application/octet-stream'
-          const blob = new Blob([new Uint8Array(result.bytes)], { type: mime })
+          const blob = new Blob([new Uint8Array(result.bytes)], {
+            type: imageMime,
+          })
           objectUrl = URL.createObjectURL(blob)
           setState({ status: 'image', url: objectUrl })
         } catch (error) {
@@ -83,16 +95,14 @@ export function FileViewer({
       }
       try {
         const range = initialTextRange(entry.size)
-        const result = await fetchFileBytes(
-          apiKey,
-          computerId,
+        const result = await source.fetchBytes(
           path,
           range ? rangeHeader(range) : undefined,
         )
         if (cancelled) return
         const totalSize =
           parseContentRange(result.contentRange)?.total ?? entry.size
-        const kind = classifyFile(entry.name, totalSize, result.bytes)
+        const kind = preview.classify(entry.name, totalSize, result.bytes)
         if (kind === 'binary') {
           setState({ status: 'binary' })
           return
@@ -120,7 +130,7 @@ export function FileViewer({
       cancelled = true
       if (objectUrl) URL.revokeObjectURL(objectUrl)
     }
-  }, [apiKey, computerId, path, entry.name, entry.size, revision])
+  }, [path, entry.name, entry.size, revision, preview, source])
 
   const textLines = useMemo(() => {
     if (state.status !== 'text') return []
@@ -139,12 +149,7 @@ export function FileViewer({
     const previous = state
     setState({ ...state, loadingMore: true, loadMoreError: null })
     try {
-      const result = await fetchFileBytes(
-        apiKey,
-        computerId,
-        path,
-        rangeHeader(range),
-      )
+      const result = await source.fetchBytes(path, rangeHeader(range))
       const totalSize =
         parseContentRange(result.contentRange)?.total ?? previous.totalSize
       const merged = new Uint8Array(previous.bytes.length + result.bytes.length)
@@ -170,7 +175,7 @@ export function FileViewer({
   async function handleDownload() {
     setDownloadError(null)
     try {
-      const blob = await fetchFileBlob(apiKey, computerId, path)
+      const blob = await source.fetchBlob(path)
       const url = URL.createObjectURL(blob)
       const link = document.createElement('a')
       link.href = url
@@ -227,7 +232,7 @@ export function FileViewer({
           <span>{formatDateTime(entry.modified)}</span>
         </div>
         <div className="flex flex-wrap items-center gap-1.5">
-          {changed ? (
+          {changed && onShowChanges ? (
             <Button size="sm" variant="ghost" onClick={onShowChanges}>
               Show changes
             </Button>

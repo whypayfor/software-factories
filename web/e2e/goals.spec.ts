@@ -1,4 +1,4 @@
-import { mkdir } from 'node:fs/promises'
+import { mkdir, readFile } from 'node:fs/promises'
 import { test, expect, type APIRequestContext, type Page } from '@playwright/test'
 import { readStackConfig, skipReason, type StackConfig } from './stack-env'
 
@@ -128,6 +128,34 @@ test.describe('goals web UI', () => {
         await page.waitForTimeout(180)
         await page.screenshot({
           path: `/tmp/sf-shots/thread/${name}-${scheme}-${width}.png`,
+          fullPage: true,
+        })
+      }
+    }
+    await page.emulateMedia({ colorScheme: null })
+    await page.setViewportSize(originalViewport)
+  }
+
+  async function saveFileShots(
+    page: Page,
+    name: string,
+    widths: number[] = [1280],
+  ): Promise<void> {
+    await mkdir('/tmp/sf-shots/files', { recursive: true })
+    const originalViewport = page.viewportSize() ?? {
+      width: 1280,
+      height: 900,
+    }
+    for (const scheme of ['dark', 'light'] as const) {
+      await page.emulateMedia({ colorScheme: scheme })
+      for (const width of widths) {
+        await page.setViewportSize({
+          width,
+          height: width === 380 ? 800 : 900,
+        })
+        await page.waitForTimeout(150)
+        await page.screenshot({
+          path: `/tmp/sf-shots/files/${name}-${scheme}-${width}.png`,
           fullPage: true,
         })
       }
@@ -284,7 +312,7 @@ test.describe('goals web UI', () => {
       await expect(
         page.getByRole('tab', { name: /Pull requests/ }),
       ).toBeDisabled()
-      await expect(page.getByRole('tab', { name: /Files/ })).toBeDisabled()
+      await expect(page.getByRole('tab', { name: /Files/ })).toBeEnabled()
       await expect(
         page.getByRole('heading', { name: 'What should this goal reach?' }),
       ).toBeVisible()
@@ -872,4 +900,434 @@ test.describe('goals web UI', () => {
       }
     }
   })
+
+
+  test('goal files: upload, folders, move by link, preview, download, delete and quota refusal', async ({
+    page,
+    request,
+  }) => {
+    const cfg = stack()
+    await signInWithApiKey(page)
+    const created = await request.post(
+      `${cfg.baseURL}/v1/projects/default/goals`,
+      {
+        headers: authHeaders(),
+        data: { name: 'Files goal', visibility: 'private' },
+      },
+    )
+    expect(created.status(), await created.text()).toBe(201)
+    const goalId = ((await created.json()) as { id: string }).id
+
+    await page.goto(`${cfg.baseURL}/p/default/goals/${goalId}`)
+    await expect(
+      page.getByRole('heading', { name: 'Files goal', exact: true }),
+    ).toBeVisible()
+    await page.getByRole('tab', { name: 'Files', exact: true }).click()
+    await expect(
+      page.getByText('This folder is empty. Upload files or drag them here.'),
+    ).toBeVisible()
+    await expect(
+      page.getByText(/Files here are shared by every agent on the goal at/),
+    ).toBeVisible()
+    await saveFileShots(page, 'empty', [1280])
+
+    const uploadInput = page.getByLabel('Upload files')
+    await uploadInput.setInputFiles([
+      {
+        name: 'notes.txt',
+        mimeType: 'text/plain',
+        buffer: Buffer.from('alpha\nbeta\n'),
+      },
+      {
+        name: 'data.json',
+        mimeType: 'application/json',
+        buffer: Buffer.from('{"ok":true}\n'),
+      },
+    ])
+    await expect(page.locator('[data-file-path="/notes.txt"]')).toBeVisible()
+    await expect(page.locator('[data-file-path="/data.json"]')).toBeVisible()
+
+    const releaseUploads: Array<() => void> = []
+    const uploadRoute = '**/v1/goals/*/files/content*'
+    await page.route(uploadRoute, async (route) => {
+      if (!route.request().url().includes('progress.txt')) {
+        await route.continue()
+        return
+      }
+      await new Promise<void>((resolve) => {
+        releaseUploads.push(resolve)
+      })
+      await route.continue()
+    })
+    await uploadInput.setInputFiles({
+      name: 'progress.txt',
+      mimeType: 'text/plain',
+      buffer: Buffer.from('progress\n'),
+    })
+    await expect(
+      page.getByText(/Uploading progress\.txt/),
+    ).toBeVisible({ timeout: 10_000 })
+    await expect.poll(() => releaseUploads.length > 0).toBe(true)
+    await saveFileShots(page, 'upload-progress', [1280])
+    for (const release of releaseUploads) release()
+    await expect(
+      page.locator('[data-file-path="/progress.txt"]'),
+    ).toBeVisible()
+    await page.unroute(uploadRoute)
+
+    await page.getByRole('button', { name: 'New folder' }).click()
+    const folderDialog = page.getByRole('dialog', { name: 'New folder' })
+    await expect(folderDialog).toBeVisible()
+    await folderDialog.getByLabel('Folder name').fill('archive')
+    await folderDialog.getByRole('button', { name: 'Create folder' }).click()
+    await expect(folderDialog).toHaveCount(0)
+    await expect(page.locator('[data-file-path="/archive"]')).toBeVisible()
+
+    const notesRow = page.locator('[data-file-path="/notes.txt"]')
+    await notesRow.getByRole('button', { name: 'Rename notes.txt' }).click()
+    const renameDialog = page.getByRole('dialog', { name: 'Rename or move' })
+    await expect(renameDialog).toBeVisible()
+    await renameDialog.getByLabel('New path').fill('/archive/notes.txt')
+    await renameDialog.getByRole('button', { name: 'Save' }).click()
+    await expect(renameDialog).toHaveCount(0)
+    await expect(page.locator('[data-file-path="/notes.txt"]')).toHaveCount(0)
+    await expect(page.locator('[data-file-path="/archive"]')).toBeVisible()
+
+    const rootOrder = await page
+      .locator('[data-file-path]')
+      .evaluateAll((elements) =>
+        elements.map((element) => element.getAttribute('data-file-path')),
+      )
+    expect(rootOrder).toEqual(['/archive', '/data.json', '/progress.txt'])
+    await saveFileShots(page, 'listing', [1280])
+
+    await page
+      .locator('[data-file-path="/archive"]')
+      .getByRole('button', { name: 'archive', exact: true })
+      .click()
+    await expect(page.locator('[data-file-path="/archive/notes.txt"]')).toBeVisible()
+    await page
+      .locator('[data-file-path="/archive/notes.txt"]')
+      .getByRole('button', { name: 'notes.txt', exact: true })
+      .click()
+    await expect
+      .poll(() => {
+        const url = new URL(page.url())
+        return {
+          dir: url.searchParams.get('dir'),
+          file: url.searchParams.get('file'),
+        }
+      })
+      .toEqual({ dir: '/archive', file: '/archive/notes.txt' })
+    await expect(page.getByText('alpha', { exact: true })).toBeVisible()
+    await expect(page.getByText('beta', { exact: true })).toBeVisible()
+    await saveFileShots(page, 'preview', [1280])
+
+    const fileLink = page.url()
+    await page.goto(fileLink)
+    await expect(
+      page.getByRole('heading', { name: 'Files goal', exact: true }),
+    ).toBeVisible()
+    await expect(page.getByText('alpha', { exact: true })).toBeVisible()
+    await expect(
+      page.getByRole('button', { name: 'Download' }),
+    ).toBeVisible()
+    const [download] = await Promise.all([
+      page.waitForEvent('download'),
+      page.getByRole('button', { name: 'Download' }).click(),
+    ])
+    const downloadPath = await download.path()
+    expect(downloadPath).toBeTruthy()
+    const downloaded = await readFile(downloadPath ?? '')
+    expect(downloaded.equals(Buffer.from('alpha\nbeta\n'))).toBe(true)
+    await page.getByRole('button', { name: 'Close' }).click()
+    await expect(page.locator('[data-file-path="/archive/notes.txt"]')).toBeVisible()
+
+    const directoryNav = page.getByRole('navigation', {
+      name: 'Current directory',
+    })
+    await directoryNav.getByRole('button', { name: '/', exact: true }).click()
+    await expect(page.locator('[data-file-path="/archive"]')).toBeVisible()
+    await page
+      .locator('[data-file-path="/archive"]')
+      .getByRole('button', { name: 'Delete archive' })
+      .click()
+    const blockedDelete = page.getByRole('dialog', {
+      name: 'Delete directory?',
+    })
+    await expect(blockedDelete).toBeVisible()
+    await blockedDelete.getByRole('button', { name: 'Delete', exact: true }).click()
+    await expect(blockedDelete.getByRole('alert')).toContainText(
+      'directory is not empty',
+    )
+    await blockedDelete.getByRole('button', { name: 'Cancel' }).click()
+    await expect(blockedDelete).toHaveCount(0)
+
+    await page
+      .locator('[data-file-path="/archive"]')
+      .getByRole('button', { name: 'archive', exact: true })
+      .click()
+    await page
+      .locator('[data-file-path="/archive/notes.txt"]')
+      .getByRole('button', { name: 'Delete notes.txt' })
+      .click()
+    const deleteFileDialog = page.getByRole('dialog', { name: 'Delete file?' })
+    await deleteFileDialog
+      .getByRole('button', { name: 'Delete', exact: true })
+      .click()
+    await expect(deleteFileDialog).toHaveCount(0)
+    await expect(
+      page.getByText('This folder is empty. Upload files or drag them here.'),
+    ).toBeVisible()
+    await directoryNav.getByRole('button', { name: '/', exact: true }).click()
+    await page
+      .locator('[data-file-path="/archive"]')
+      .getByRole('button', { name: 'Delete archive' })
+      .click()
+    const deleteEmptyDialog = page.getByRole('dialog', {
+      name: 'Delete directory?',
+    })
+    await deleteEmptyDialog
+      .getByRole('button', { name: 'Delete', exact: true })
+      .click()
+    await expect(deleteEmptyDialog).toHaveCount(0)
+    await expect(page.locator('[data-file-path="/archive"]')).toHaveCount(0)
+
+    const listed = await request.get(
+      `${cfg.baseURL}/v1/goals/${goalId}/files?dir=/`,
+      { headers: authHeaders() },
+    )
+    expect(listed.status(), await listed.text()).toBe(200)
+    const usage = ((await listed.json()) as {
+      usage: { used_entries: number }
+    }).usage
+    const patched = await request.patch(`${cfg.baseURL}/v1/goals/${goalId}`, {
+      headers: authHeaders(),
+      data: { quota_entries: usage.used_entries },
+    })
+    expect(patched.status(), await patched.text()).toBe(200)
+
+    await uploadInput.setInputFiles({
+      name: 'blocked.txt',
+      mimeType: 'text/plain',
+      buffer: Buffer.from('too many entries\n'),
+    })
+    await expect(page.getByRole('alert')).toContainText('quota exceeded')
+    await expect(
+      page.getByRole('meter', { name: 'Entries usage' }),
+    ).toHaveAttribute('aria-valuemax', String(usage.used_entries))
+    await saveFileShots(page, 'refusal', [1280])
+
+    const restored = await request.patch(`${cfg.baseURL}/v1/goals/${goalId}`, {
+      headers: authHeaders(),
+      data: { quota_entries: 50_000 },
+    })
+    expect(restored.status(), await restored.text()).toBe(200)
+
+    await page.setViewportSize({ width: 380, height: 800 })
+    await expectNoHorizontalScroll(page)
+    await page
+      .locator('header[aria-label="Goal status"]')
+      .getByRole('button', { name: 'Goal panel' })
+      .click()
+    const panelDialog = page.getByRole('dialog', { name: 'Goal panel' })
+    await expect(panelDialog).toBeVisible()
+    await expect(
+      panelDialog.locator('[data-file-path="/data.json"]'),
+    ).toBeVisible()
+    await saveFileShots(page, 'phone', [380])
+    await panelDialog
+      .locator('[data-file-path="/data.json"]')
+      .getByRole('button', { name: 'data.json', exact: true })
+      .click()
+    await expect(
+      panelDialog.getByText('{"ok":true}', { exact: true }),
+    ).toBeVisible()
+    await expect(panelDialog.getByRole('button', { name: 'Back' })).toBeVisible()
+    await saveFileShots(page, 'phone-preview', [380])
+    await panelDialog.getByRole('button', { name: 'Back' }).click()
+    await expect(
+      panelDialog.locator('[data-file-path="/data.json"]'),
+    ).toBeVisible()
+    await panelDialog.getByRole('button', { name: 'Close' }).click()
+    await expect(panelDialog).toHaveCount(0)
+  })
+
+  test('goal files: agent-authored file and read-only viewer', async ({
+    page,
+    request,
+  }) => {
+    const cfg = stack()
+    await waitForSetupNode(request)
+    await ensureProvider(request)
+    await signInWithApiKey(page)
+    const minion = await defaultMinion(request)
+    const email = `e2e-files-viewer-${Date.now()}@example.com`
+    const password = 'e2e-files-viewer-password'
+    let goalId = ''
+    let memberUserId = ''
+    try {
+      const invited = await request.post(`${cfg.baseURL}/v1/invites`, {
+        headers: authHeaders(),
+        data: { email, role: 'viewer' },
+      })
+      expect(invited.status(), await invited.text()).toBe(201)
+      const invite = (await invited.json()) as { token: string }
+      const accepted = await request.post(`${cfg.baseURL}/v1/invites/accept`, {
+        data: {
+          token: invite.token,
+          display_name: 'Files Viewer',
+          password,
+        },
+      })
+      expect(accepted.status(), await accepted.text()).toBe(200)
+      memberUserId = (
+        (await accepted.json()) as { user: { id: string } }
+      ).user.id
+      const loggedIn = await request.post(`${cfg.baseURL}/v1/auth/login`, {
+        data: { email, password },
+      })
+      expect(loggedIn.status(), await loggedIn.text()).toBe(200)
+      const viewerToken = ((await loggedIn.json()) as { token: string }).token
+
+      const created = await request.post(
+        `${cfg.baseURL}/v1/projects/default/goals`,
+        {
+          headers: authHeaders(),
+          data: {
+            name: 'Shared files goal',
+            visibility: 'shared',
+            minion: minion.id,
+          },
+        },
+      )
+      expect(created.status(), await created.text()).toBe(201)
+      goalId = ((await created.json()) as { id: string }).id
+      const task = await request.post(
+        `${cfg.baseURL}/v1/goals/${goalId}/tasks`,
+        {
+          headers: authHeaders(),
+          data: { title: 'Write agent note' },
+        },
+      )
+      expect(task.status(), await task.text()).toBe(201)
+      const started = await request.post(
+        `${cfg.baseURL}/v1/goals/${goalId}/agents`,
+        {
+          headers: authHeaders(),
+          data: {
+            task: 1,
+            prompt: "run-shell: printf 'from agent\\n' > /goal/agent-note.txt",
+            title: 'Note agent',
+            placement: 'shared',
+            model: cfg.model,
+          },
+        },
+      )
+      expect(started.status(), await started.text()).toBe(201)
+      await expect
+        .poll(
+          async () => {
+            const response = await request.get(
+              `${cfg.baseURL}/v1/goals/${goalId}/files?dir=/`,
+              { headers: authHeaders() },
+            )
+            if (!response.ok()) return null
+            const body = (await response.json()) as {
+              entries: Array<{
+                path: string
+                modified_by: {
+                  kind: string
+                  task_number?: number
+                } | null
+              }>
+            }
+            const entry = body.entries.find(
+              (item) => item.path === '/agent-note.txt',
+            )
+            if (!entry) return null
+            return {
+              kind: entry.modified_by?.kind ?? null,
+              task_number: entry.modified_by?.task_number ?? null,
+            }
+          },
+          { timeout: 90_000 },
+        )
+        .toEqual({ kind: 'agent', task_number: 1 })
+
+      await page.goto(`${cfg.baseURL}/p/default/goals/${goalId}?dir=/`)
+      await expect(
+        page.getByRole('heading', {
+          name: 'Shared files goal',
+          exact: true,
+        }),
+      ).toBeVisible()
+      const agentRow = page.locator('[data-file-path="/agent-note.txt"]')
+      await expect(agentRow).toBeVisible({ timeout: 30_000 })
+      await expect(agentRow).toContainText('Note agent')
+      await expect(agentRow).toContainText('T-1')
+      await agentRow.getByRole('button', { name: /Note agent/ }).click()
+      await expect(page).toHaveURL(/agent=ses_/)
+      await expect(
+        page.getByRole('region', { name: 'Agent chat' }),
+      ).toBeVisible()
+
+      await page.evaluate(() => window.localStorage.clear())
+      await page.goto(cfg.baseURL)
+      await page
+        .getByRole('button', { name: 'Use an API key instead' })
+        .click()
+      await page.getByLabel('API key').fill(viewerToken)
+      await page.getByRole('button', { name: 'Sign in' }).click()
+      await expect(page).toHaveURL(/\/p\/default$/)
+      await page.goto(`${cfg.baseURL}/p/default/goals/${goalId}?dir=/`)
+      await expect(
+        page.getByRole('heading', {
+          name: 'Shared files goal',
+          exact: true,
+        }),
+      ).toBeVisible()
+      const viewerRow = page.locator('[data-file-path="/agent-note.txt"]')
+      await expect(viewerRow).toBeVisible()
+      await expect(
+        page.getByRole('button', { name: 'Upload' }),
+      ).toHaveCount(0)
+      await expect(
+        page.getByRole('button', { name: 'New folder' }),
+      ).toHaveCount(0)
+      await expect(
+        page.getByRole('button', { name: /^Rename / }),
+      ).toHaveCount(0)
+      await expect(
+        page.getByRole('button', { name: /^Delete / }),
+      ).toHaveCount(0)
+      await viewerRow
+        .getByRole('button', { name: 'agent-note.txt', exact: true })
+        .click()
+      await expect(page.getByText('from agent', { exact: true })).toBeVisible()
+      await expect(
+        page.getByRole('button', { name: 'Download' }),
+      ).toBeVisible()
+    } finally {
+      if (goalId) {
+        await cleanupGoalAgents(request, goalId)
+      }
+      const membersResponse = await request.get(`${cfg.baseURL}/v1/members`, {
+        headers: authHeaders(),
+      })
+      if (membersResponse.ok()) {
+        const body = (await membersResponse.json()) as {
+          members: Array<{ user: string; email: string }>
+        }
+        const member = body.members.find((entry) => entry.email === email)
+        if (member || memberUserId) {
+          await request.delete(
+            `${cfg.baseURL}/v1/members/${member?.user || memberUserId}`,
+            { headers: authHeaders() },
+          )
+        }
+      }
+    }
+  })
+
 })
