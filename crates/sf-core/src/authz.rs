@@ -132,6 +132,12 @@ permissions! {
     ApprovalsDecide => "approvals.decide",
     /// Read the audit log.
     AuditView => "audit.view",
+    /// Create goals.
+    GoalsCreate => "goals.create",
+    /// See every shared goal in scope.
+    GoalsViewAll => "goals.view_all",
+    /// Change any goal in scope.
+    GoalsManageAll => "goals.manage_all",
 }
 
 /// The four built-in roles. Custom roles can be added later as rows of
@@ -165,6 +171,7 @@ impl BuiltinRole {
             P::SessionsViewOwn,
             P::PolicyView,
             P::UsageViewOwn,
+            P::GoalsCreate,
         ];
         let viewer = [
             P::MembersView,
@@ -175,6 +182,7 @@ impl BuiltinRole {
             P::SessionsViewAll,
             P::PolicyView,
             P::UsageViewOwn,
+            P::GoalsViewAll,
         ];
         match self {
             Self::Owner => P::ALL

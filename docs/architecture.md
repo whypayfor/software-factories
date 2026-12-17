@@ -103,6 +103,10 @@ ACP agent ──stdio──► sf-guest ──guest link──► sf-node ──
 - Tool output over 64 KiB is stored in the `BlobStore` and referenced from the event.
 - If a node's heartbeats stop for longer than its lease, its computers are marked lost. A session on a lost computer is restored from the last snapshot on another node and resumed from the stored transcript.
 
+## Goals
+
+A **goal** is shared outcome-level work owned by a project. It has members, a board of numbered tasks with dependencies, and agent sessions that work on those tasks under limits on concurrent agents and total spend. A private goal runs as its creator; a shared goal runs as its minion, with the person who asked recorded as the requester. Agents run either on a fresh ephemeral computer destroyed when the session ends or on the goal's persistent shared computer with a working directory per session. The records, permissions and limits are described in [design/goals.md](design/goals.md).
+
 ## Inference gateway
 
 Agents call models only through the gateway, using a short-lived token scoped to one session. Provider credentials never enter a computer. For each call the gateway:

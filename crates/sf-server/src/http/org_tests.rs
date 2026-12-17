@@ -1488,6 +1488,7 @@ async fn service_accounts_crud_keys_and_audit() {
         json!([
             "computers.view",
             "environments.view",
+            "goals.view_all",
             "members.view",
             "policy.view",
             "pools.view",

@@ -1,0 +1,2171 @@
+//! Postgres-backed goals, members, tasks and goal agents.
+
+pub use sf_core::ids::{GoalId, GoalTaskId};
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+use serde_json::{Value, json};
+use sf_core::{
+    authz::Principal,
+    compute::{BootSource, ComputerSpec, EgressPolicy, IsolationLevel, Resources, Retention},
+    ids::{ComputerId, OrgId, PoolId, ProjectId, SessionId, UserId},
+    policy::Policy,
+    session::{Session, SessionStatus},
+    store::{StoreError, StoreResult},
+};
+use sqlx::{Postgres, Row, Transaction, postgres::PgRow};
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use crate::{
+    audit::{AuditAction, AuditActor, AuditContext, AuditLog},
+    minions::MinionId,
+    pool::{Db, store_error},
+};
+
+const MAX_NAME_CHARS: usize = 200;
+const MAX_TASK_TITLE_CHARS: usize = 500;
+const FRESH_TTL_SECS: u64 = 3600;
+const SHARED_IDLE_SUSPEND_SECS: u64 = 1800;
+
+trait StoreExt<T> {
+    fn store(self) -> StoreResult<T>;
+}
+
+impl<T> StoreExt<T> for Result<T, sqlx::Error> {
+    fn store(self) -> StoreResult<T> {
+        self.map_err(store_error)
+    }
+}
+
+/// Errors from goal operations.
+#[derive(Debug, thiserror::Error)]
+pub enum GoalError {
+    /// The goal, task or member does not exist.
+    #[error("not found")]
+    NotFound,
+    /// The action conflicts with current state or a limit.
+    #[error("{0}")]
+    Conflict(String),
+    /// The request is invalid.
+    #[error("{0}")]
+    BadRequest(String),
+    /// The storage backend failed.
+    #[error(transparent)]
+    Store(StoreError),
+}
+
+impl From<StoreError> for GoalError {
+    fn from(error: StoreError) -> Self {
+        match error {
+            StoreError::NotFound => Self::NotFound,
+            StoreError::Conflict(message) => Self::Conflict(message),
+            other => Self::Store(other),
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("unknown {kind}: {value}")]
+struct UnknownGoalValue {
+    kind: &'static str,
+    value: String,
+}
+
+fn unknown(kind: &'static str, value: &str) -> GoalError {
+    GoalError::Store(StoreError::Backend(Box::new(UnknownGoalValue {
+        kind,
+        value: value.to_owned(),
+    })))
+}
+
+/// Who can see a goal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GoalVisibility {
+    /// Only the creator and goal managers.
+    Private,
+    /// Goal members and viewers of all goals.
+    Shared,
+}
+
+impl GoalVisibility {
+    /// Stored string form.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Private => "private",
+            Self::Shared => "shared",
+        }
+    }
+
+    /// Parses a stored string.
+    pub fn from_db(value: &str) -> Result<Self, GoalError> {
+        match value {
+            "private" => Ok(Self::Private),
+            "shared" => Ok(Self::Shared),
+            other => Err(unknown("goal visibility", other)),
+        }
+    }
+}
+
+/// Lifecycle state of a goal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GoalStatus {
+    /// Accepting new agents.
+    Active,
+    /// No new agents start, running ones finish.
+    Paused,
+    /// Finished.
+    Done,
+    /// Archived for good.
+    Archived,
+}
+
+impl GoalStatus {
+    /// Stored string form.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Paused => "paused",
+            Self::Done => "done",
+            Self::Archived => "archived",
+        }
+    }
+
+    /// Parses a stored string.
+    pub fn from_db(value: &str) -> Result<Self, GoalError> {
+        match value {
+            "active" => Ok(Self::Active),
+            "paused" => Ok(Self::Paused),
+            "done" => Ok(Self::Done),
+            "archived" => Ok(Self::Archived),
+            other => Err(unknown("goal status", other)),
+        }
+    }
+}
+
+/// Where a goal agent's computer comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Placement {
+    /// A new ephemeral computer per agent.
+    Fresh,
+    /// The goal's persistent shared computer.
+    Shared,
+}
+
+impl Placement {
+    /// Stored string form.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Fresh => "fresh",
+            Self::Shared => "shared",
+        }
+    }
+
+    /// Parses a stored string.
+    pub fn from_db(value: &str) -> Result<Self, GoalError> {
+        match value {
+            "fresh" => Ok(Self::Fresh),
+            "shared" => Ok(Self::Shared),
+            other => Err(unknown("placement", other)),
+        }
+    }
+}
+
+/// Status of a goal task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TaskStatus {
+    /// Not started.
+    Todo,
+    /// An agent is working on it.
+    InProgress,
+    /// Waiting on something.
+    Blocked,
+    /// An agent finished and a person should review.
+    InReview,
+    /// Finished.
+    Done,
+    /// Cancelled.
+    Cancelled,
+}
+
+impl TaskStatus {
+    /// Stored string form.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Todo => "todo",
+            Self::InProgress => "in_progress",
+            Self::Blocked => "blocked",
+            Self::InReview => "in_review",
+            Self::Done => "done",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    /// Parses a stored string.
+    pub fn from_db(value: &str) -> Result<Self, GoalError> {
+        match value {
+            "todo" => Ok(Self::Todo),
+            "in_progress" => Ok(Self::InProgress),
+            "blocked" => Ok(Self::Blocked),
+            "in_review" => Ok(Self::InReview),
+            "done" => Ok(Self::Done),
+            "cancelled" => Ok(Self::Cancelled),
+            other => Err(unknown("task status", other)),
+        }
+    }
+}
+
+/// The role a session holds on a goal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GoalRole {
+    /// The goal's orchestrator session.
+    Orchestrator,
+    /// An agent working on a task.
+    Agent,
+}
+
+impl GoalRole {
+    /// Stored string form.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Orchestrator => "orchestrator",
+            Self::Agent => "agent",
+        }
+    }
+
+    /// Parses a stored string.
+    pub fn from_db(value: &str) -> Result<Self, GoalError> {
+        match value {
+            "orchestrator" => Ok(Self::Orchestrator),
+            "agent" => Ok(Self::Agent),
+            other => Err(unknown("goal role", other)),
+        }
+    }
+}
+
+/// Task counts by status.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TaskCounts {
+    /// Tasks still to do.
+    pub todo: i64,
+    /// Tasks in progress.
+    pub in_progress: i64,
+    /// Blocked tasks.
+    pub blocked: i64,
+    /// Tasks waiting for review.
+    pub in_review: i64,
+    /// Done tasks.
+    pub done: i64,
+    /// Cancelled tasks.
+    pub cancelled: i64,
+}
+
+impl TaskCounts {
+    fn add(&mut self, status: TaskStatus, count: i64) {
+        match status {
+            TaskStatus::Todo => self.todo = count,
+            TaskStatus::InProgress => self.in_progress = count,
+            TaskStatus::Blocked => self.blocked = count,
+            TaskStatus::InReview => self.in_review = count,
+            TaskStatus::Done => self.done = count,
+            TaskStatus::Cancelled => self.cancelled = count,
+        }
+    }
+}
+
+/// Summary counts for one goal.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GoalCounts {
+    /// Tasks grouped by status.
+    pub tasks: TaskCounts,
+    /// Sessions on the goal whose status is not terminal.
+    pub agents_running: i64,
+    /// Sum of session costs in micro-dollars.
+    pub cost_micros: i64,
+}
+
+/// One member of a goal with their display fields.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GoalMemberRecord {
+    /// Member user.
+    pub user: UserId,
+    /// User display name.
+    pub display_name: String,
+    /// User email.
+    pub email: String,
+    /// User who added the member.
+    pub added_by: Option<UserId>,
+    /// Time the member was added.
+    pub added_at: OffsetDateTime,
+}
+
+/// A goal row with its members and counts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GoalRecord {
+    /// Goal id.
+    pub id: GoalId,
+    /// Owning org.
+    pub org_id: OrgId,
+    /// Owning project.
+    pub project_id: ProjectId,
+    /// Display name.
+    pub name: String,
+    /// Visibility.
+    pub visibility: GoalVisibility,
+    /// Minion the goal runs as, required for shared goals.
+    pub minion_id: Option<MinionId>,
+    /// Lifecycle status.
+    pub status: GoalStatus,
+    /// Prebuilt image reference, or `None` for the default image.
+    pub image: Option<String>,
+    /// Default placement for agents.
+    pub default_placement: Placement,
+    /// Maximum live agents.
+    pub max_agents: i32,
+    /// Total spend cap in micro-dollars.
+    pub max_cost_micros: Option<i64>,
+    /// Persistent computer shared by shared-placement agents.
+    pub shared_computer_id: Option<ComputerId>,
+    /// Next task number to allocate.
+    pub next_task_number: i32,
+    /// User who created the goal.
+    pub created_by: UserId,
+    /// Creation time.
+    pub created_at: OffsetDateTime,
+    /// Last update time.
+    pub updated_at: OffsetDateTime,
+    /// When the goal was closed.
+    pub closed_at: Option<OffsetDateTime>,
+    /// Members of the goal.
+    pub members: Vec<GoalMemberRecord>,
+    /// Task and agent counts.
+    pub counts: GoalCounts,
+}
+
+/// Fields needed to create a goal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewGoal {
+    /// Owning project.
+    pub project_id: ProjectId,
+    /// Display name.
+    pub name: String,
+    /// Visibility.
+    pub visibility: GoalVisibility,
+    /// Minion id for a shared goal.
+    pub minion_id: Option<MinionId>,
+    /// Prebuilt image reference.
+    pub image: Option<String>,
+    /// Default placement for agents.
+    pub default_placement: Placement,
+    /// Maximum live agents.
+    pub max_agents: i32,
+    /// Total spend cap in micro-dollars.
+    pub max_cost_micros: Option<i64>,
+}
+
+/// Fields to change on a goal. Omitted fields stay unchanged.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UpdateGoal {
+    /// New display name.
+    pub name: Option<String>,
+    /// New status.
+    pub status: Option<GoalStatus>,
+    /// New default placement.
+    pub default_placement: Option<Placement>,
+    /// New maximum live agents.
+    pub max_agents: Option<i32>,
+    /// New spend cap; `Some(None)` clears it.
+    pub max_cost_micros: Option<Option<i64>>,
+    /// New image; `Some(None)` clears it.
+    pub image: Option<Option<String>>,
+}
+
+/// The agent working on a task, when one is assigned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TaskAgentRecord {
+    /// Session id.
+    pub session_id: SessionId,
+    /// Session status.
+    pub status: SessionStatus,
+}
+
+/// A task on a goal board.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GoalTaskRecord {
+    /// Task id.
+    pub id: GoalTaskId,
+    /// Owning goal.
+    pub goal_id: GoalId,
+    /// Number within the goal.
+    pub number: i32,
+    /// Title.
+    pub title: String,
+    /// Description.
+    pub description: String,
+    /// Current status.
+    pub status: TaskStatus,
+    /// Ordering position.
+    pub position: f64,
+    /// Result handed back by the agent.
+    pub result: String,
+    /// Session working on the task.
+    pub session_id: Option<SessionId>,
+    /// User who created the task.
+    pub created_by_user_id: Option<UserId>,
+    /// Session that created the task.
+    pub created_by_session_id: Option<SessionId>,
+    /// Creation time.
+    pub created_at: OffsetDateTime,
+    /// Last update time.
+    pub updated_at: OffsetDateTime,
+    /// Numbers of tasks this task depends on.
+    pub depends_on: Vec<i32>,
+    /// Live agent working on the task, when any.
+    pub agent: Option<TaskAgentRecord>,
+}
+
+/// Fields needed to create a task.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewGoalTask {
+    /// Title.
+    pub title: String,
+    /// Description.
+    pub description: String,
+    /// Task numbers this task depends on.
+    pub depends_on: Vec<i32>,
+    /// Task number to place this task after.
+    pub after: Option<i32>,
+}
+
+/// Fields to change on a task.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UpdateGoalTask {
+    /// New title.
+    pub title: Option<String>,
+    /// New description.
+    pub description: Option<String>,
+    /// New status.
+    pub status: Option<TaskStatus>,
+    /// New result.
+    pub result: Option<String>,
+    /// Replacement dependency numbers.
+    pub depends_on: Option<Vec<i32>>,
+    /// Task number to reorder this task after.
+    pub after: Option<i32>,
+}
+
+/// A goal session as shown in the agents list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GoalAgentRecord {
+    /// Session id.
+    pub id: SessionId,
+    /// Role on the goal.
+    pub role: GoalRole,
+    /// Session title.
+    pub title: String,
+    /// Session status.
+    pub status: SessionStatus,
+    /// Model as `provider/model`.
+    pub model: String,
+    /// Task number the session is tied to.
+    pub task_number: Option<i32>,
+    /// Computer the session runs on.
+    pub computer_id: Option<ComputerId>,
+    /// Placement used for the computer.
+    pub placement: Placement,
+    /// Spend in micro-dollars.
+    pub cost_micros: i64,
+    /// Creation time.
+    pub created_at: OffsetDateTime,
+    /// End time, once terminal.
+    pub ended_at: Option<OffsetDateTime>,
+}
+
+/// Everything needed to start an agent on a goal.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StartGoalAgent {
+    /// Placement to use.
+    pub placement: Placement,
+    /// Who creates the session and computer.
+    pub created_by: Principal,
+    /// Person who requested it, when acting as a minion.
+    pub requested_by: Option<UserId>,
+    /// Standing instructions stored with the session.
+    pub instructions: String,
+    /// ACP agent name.
+    pub agent: String,
+    /// Model as `provider/model`.
+    pub model: String,
+    /// Session title.
+    pub title: String,
+    /// Base policy before applying the remaining spend cap.
+    pub policy: Policy,
+    /// Optional first prompt.
+    pub prompt: Option<String>,
+    /// Task number to start on.
+    pub task_number: Option<i32>,
+    /// Boot source for a newly created computer.
+    pub boot: BootSource,
+    /// Resources for a newly created computer.
+    pub resources: Resources,
+    /// Egress policy for a newly created computer.
+    pub egress: EgressPolicy,
+    /// Minimum isolation for a newly created computer.
+    pub min_isolation: IsolationLevel,
+}
+
+/// Result of starting a goal agent.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StartedAgent {
+    /// The created session.
+    pub session: Session,
+    /// The computer the session runs on.
+    pub computer_id: ComputerId,
+    /// Placement that was used.
+    pub placement: Placement,
+    /// Task number the session was tied to.
+    pub task_number: Option<i32>,
+}
+
+/// A Postgres-backed repository for goal boards.
+#[derive(Clone)]
+pub struct GoalStore {
+    db: Db,
+}
+
+impl GoalStore {
+    /// Creates a goal repository backed by `db`.
+    #[must_use]
+    pub fn new(db: Db) -> Self {
+        Self { db }
+    }
+
+    /// Returns one goal in `org`, including members and counts.
+    pub async fn get(&self, org: OrgId, id: GoalId) -> Result<Option<GoalRecord>, GoalError> {
+        let row = sqlx::query(
+            "SELECT id, org_id, project_id, name, visibility, minion_id, status, image,
+                    default_placement, max_agents, max_cost_micros, shared_computer_id,
+                    next_task_number, created_by, created_at, updated_at, closed_at
+             FROM goals
+             WHERE id = $1 AND org_id = $2",
+        )
+        .bind(id.as_uuid())
+        .bind(org.as_uuid())
+        .fetch_optional(self.db.pool())
+        .await
+        .store()?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let mut goal = goal_base_from_row(&row)?;
+        self.fill_goal(&mut goal).await?;
+        Ok(Some(goal))
+    }
+
+    /// Lists goals in `project`, newest first.
+    pub async fn list_for_project(&self, project: ProjectId) -> Result<Vec<GoalRecord>, GoalError> {
+        let rows = sqlx::query(
+            "SELECT id, org_id, project_id, name, visibility, minion_id, status, image,
+                    default_placement, max_agents, max_cost_micros, shared_computer_id,
+                    next_task_number, created_by, created_at, updated_at, closed_at
+             FROM goals
+             WHERE project_id = $1
+             ORDER BY created_at DESC, id DESC",
+        )
+        .bind(project.as_uuid())
+        .fetch_all(self.db.pool())
+        .await
+        .store()?;
+        let mut goals = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let mut goal = goal_base_from_row(row)?;
+            self.fill_goal(&mut goal).await?;
+            goals.push(goal);
+        }
+        Ok(goals)
+    }
+
+    async fn fill_goal(&self, goal: &mut GoalRecord) -> Result<(), GoalError> {
+        goal.members = self.members_for(goal.id).await?;
+        goal.counts = self.counts_for(goal.id).await?;
+        Ok(())
+    }
+
+    async fn members_for(&self, goal_id: GoalId) -> Result<Vec<GoalMemberRecord>, GoalError> {
+        let rows = sqlx::query(
+            "SELECT m.user_id, u.display_name, u.email, m.added_by, m.added_at
+             FROM goal_members m
+             JOIN users u ON u.id = m.user_id
+             WHERE m.goal_id = $1
+             ORDER BY u.display_name, m.user_id",
+        )
+        .bind(goal_id.as_uuid())
+        .fetch_all(self.db.pool())
+        .await
+        .store()?;
+        let mut members = Vec::with_capacity(rows.len());
+        for row in &rows {
+            members.push(GoalMemberRecord {
+                user: UserId::from_uuid(row.try_get::<Uuid, _>("user_id").store()?),
+                display_name: row.try_get("display_name").store()?,
+                email: row.try_get("email").store()?,
+                added_by: row
+                    .try_get::<Option<Uuid>, _>("added_by")
+                    .store()?
+                    .map(UserId::from_uuid),
+                added_at: row.try_get("added_at").store()?,
+            });
+        }
+        Ok(members)
+    }
+
+    async fn counts_for(&self, goal_id: GoalId) -> Result<GoalCounts, GoalError> {
+        let rows = sqlx::query(
+            "SELECT status, count(*)::bigint AS count
+             FROM goal_tasks
+             WHERE goal_id = $1
+             GROUP BY status",
+        )
+        .bind(goal_id.as_uuid())
+        .fetch_all(self.db.pool())
+        .await
+        .store()?;
+        let mut tasks = TaskCounts::default();
+        for row in &rows {
+            let status_name: String = row.try_get("status").store()?;
+            let status = TaskStatus::from_db(&status_name)?;
+            let count: i64 = row.try_get("count").store()?;
+            tasks.add(status, count);
+        }
+        let totals = sqlx::query(
+            "SELECT count(*) FILTER (
+                        WHERE status NOT IN ('completed', 'cancelled', 'failed')
+                    )::bigint AS agents_running,
+                    COALESCE(sum(cost_micros), 0)::bigint AS cost_micros
+             FROM sessions
+             WHERE goal_id = $1",
+        )
+        .bind(goal_id.as_uuid())
+        .fetch_one(self.db.pool())
+        .await
+        .store()?;
+        Ok(GoalCounts {
+            tasks,
+            agents_running: totals.try_get("agents_running").store()?,
+            cost_micros: totals.try_get("cost_micros").store()?,
+        })
+    }
+
+    /// Creates a goal and its creator membership, recording the change.
+    pub async fn create_audited(
+        &self,
+        org: OrgId,
+        actor: AuditActor,
+        created_by: UserId,
+        new: NewGoal,
+        context: &AuditContext,
+    ) -> Result<GoalRecord, GoalError> {
+        let name = validate_goal_name(&new.name)?;
+        validate_max_agents(new.max_agents)?;
+        if let Some(cost) = new.max_cost_micros
+            && cost < 0
+        {
+            return Err(GoalError::BadRequest(
+                "max_cost_micros must not be negative".to_owned(),
+            ));
+        }
+        match (new.visibility, new.minion_id) {
+            (GoalVisibility::Shared, None) => {
+                return Err(GoalError::BadRequest(
+                    "shared goals require a minion".to_owned(),
+                ));
+            }
+            (GoalVisibility::Private, Some(_)) => {
+                return Err(GoalError::BadRequest(
+                    "private goals must not name a minion".to_owned(),
+                ));
+            }
+            _ => {}
+        }
+        let id = GoalId::new();
+        let mut tx = self.db.pool().begin().await.store()?;
+        sqlx::query(
+            "INSERT INTO goals
+             (id, org_id, project_id, name, visibility, minion_id, status, image,
+              default_placement, max_agents, max_cost_micros, created_by)
+             VALUES ($1, $2, $3, $4, $5, $6, 'active', $7, $8, $9, $10, $11)",
+        )
+        .bind(id.as_uuid())
+        .bind(org.as_uuid())
+        .bind(new.project_id.as_uuid())
+        .bind(&name)
+        .bind(new.visibility.as_str())
+        .bind(new.minion_id.map(|value| value.as_uuid()))
+        .bind(&new.image)
+        .bind(new.default_placement.as_str())
+        .bind(new.max_agents)
+        .bind(new.max_cost_micros)
+        .bind(created_by.as_uuid())
+        .execute(&mut *tx)
+        .await
+        .store()?;
+        sqlx::query(
+            "INSERT INTO goal_members (goal_id, user_id, added_by)
+             VALUES ($1, $2, $2)",
+        )
+        .bind(id.as_uuid())
+        .bind(created_by.as_uuid())
+        .execute(&mut *tx)
+        .await
+        .store()?;
+        AuditLog::new(self.db.clone())
+            .record(
+                &mut tx,
+                Some(org),
+                actor,
+                AuditAction::GoalCreated,
+                &id.to_string(),
+                json!({
+                    "name": name,
+                    "visibility": new.visibility.as_str(),
+                    "minion_id": new.minion_id.map(|value| value.to_string()),
+                    "image": new.image,
+                    "default_placement": new.default_placement.as_str(),
+                    "max_agents": new.max_agents,
+                    "max_cost_micros": new.max_cost_micros,
+                }),
+                context,
+            )
+            .await?;
+        tx.commit().await.store()?;
+        self.get(org, id).await?.ok_or(GoalError::NotFound)
+    }
+
+    /// Updates the given fields of a goal and records what changed.
+    pub async fn update_audited(
+        &self,
+        org: OrgId,
+        actor: AuditActor,
+        id: GoalId,
+        update: UpdateGoal,
+        context: &AuditContext,
+    ) -> Result<GoalRecord, GoalError> {
+        if let Some(name) = &update.name {
+            let _ = validate_goal_name(name)?;
+        }
+        if let Some(max_agents) = update.max_agents {
+            validate_max_agents(max_agents)?;
+        }
+        if let Some(Some(cost)) = update.max_cost_micros
+            && cost < 0
+        {
+            return Err(GoalError::BadRequest(
+                "max_cost_micros must not be negative".to_owned(),
+            ));
+        }
+        let mut tx = self.db.pool().begin().await.store()?;
+        let row = sqlx::query(
+            "SELECT id, org_id, project_id, name, visibility, minion_id, status, image,
+                    default_placement, max_agents, max_cost_micros, shared_computer_id,
+                    next_task_number, created_by, created_at, updated_at, closed_at
+             FROM goals
+             WHERE id = $1 AND org_id = $2
+             FOR UPDATE",
+        )
+        .bind(id.as_uuid())
+        .bind(org.as_uuid())
+        .fetch_optional(&mut *tx)
+        .await
+        .store()?
+        .ok_or(GoalError::NotFound)?;
+        let existing = goal_base_from_row(&row)?;
+        let new_name = match &update.name {
+            Some(name) => validate_goal_name(name)?,
+            None => existing.name.clone(),
+        };
+        let new_status = update.status.unwrap_or(existing.status);
+        let new_placement = update
+            .default_placement
+            .unwrap_or(existing.default_placement);
+        let new_max_agents = update.max_agents.unwrap_or(existing.max_agents);
+        let new_max_cost = match update.max_cost_micros {
+            Some(value) => value,
+            None => existing.max_cost_micros,
+        };
+        let new_image = match update.image {
+            Some(value) => value,
+            None => existing.image.clone(),
+        };
+        let mut changed = Vec::new();
+        if new_name != existing.name {
+            changed.push("name");
+        }
+        if new_status != existing.status {
+            changed.push("status");
+        }
+        if new_placement != existing.default_placement {
+            changed.push("default_placement");
+        }
+        if new_max_agents != existing.max_agents {
+            changed.push("max_agents");
+        }
+        if new_max_cost != existing.max_cost_micros {
+            changed.push("max_cost_micros");
+        }
+        if new_image != existing.image {
+            changed.push("image");
+        }
+        if changed.is_empty() {
+            tx.commit().await.store()?;
+            return self.get(org, id).await?.ok_or(GoalError::NotFound);
+        }
+        sqlx::query(
+            "UPDATE goals
+             SET name = $2,
+                 status = $3,
+                 default_placement = $4,
+                 max_agents = $5,
+                 max_cost_micros = $6,
+                 image = $7,
+                 updated_at = now(),
+                 closed_at = CASE
+                     WHEN $3 IN ('done', 'archived') THEN COALESCE(closed_at, now())
+                     ELSE NULL
+                 END
+             WHERE id = $1",
+        )
+        .bind(id.as_uuid())
+        .bind(&new_name)
+        .bind(new_status.as_str())
+        .bind(new_placement.as_str())
+        .bind(new_max_agents)
+        .bind(new_max_cost)
+        .bind(&new_image)
+        .execute(&mut *tx)
+        .await
+        .store()?;
+        let mut before = serde_json::Map::new();
+        let mut after = serde_json::Map::new();
+        if new_name != existing.name {
+            before.insert("name".to_owned(), json!(existing.name));
+            after.insert("name".to_owned(), json!(new_name));
+        }
+        if new_status != existing.status {
+            before.insert("status".to_owned(), json!(existing.status.as_str()));
+            after.insert("status".to_owned(), json!(new_status.as_str()));
+        }
+        if new_placement != existing.default_placement {
+            before.insert(
+                "default_placement".to_owned(),
+                json!(existing.default_placement.as_str()),
+            );
+            after.insert(
+                "default_placement".to_owned(),
+                json!(new_placement.as_str()),
+            );
+        }
+        if new_max_agents != existing.max_agents {
+            before.insert("max_agents".to_owned(), json!(existing.max_agents));
+            after.insert("max_agents".to_owned(), json!(new_max_agents));
+        }
+        if new_max_cost != existing.max_cost_micros {
+            before.insert(
+                "max_cost_micros".to_owned(),
+                json!(existing.max_cost_micros),
+            );
+            after.insert("max_cost_micros".to_owned(), json!(new_max_cost));
+        }
+        if new_image != existing.image {
+            before.insert("image".to_owned(), json!(existing.image));
+            after.insert("image".to_owned(), json!(new_image));
+        }
+        AuditLog::new(self.db.clone())
+            .record(
+                &mut tx,
+                Some(org),
+                actor,
+                AuditAction::GoalUpdated,
+                &id.to_string(),
+                json!({
+                    "changed": changed,
+                    "before": Value::Object(before),
+                    "after": Value::Object(after),
+                }),
+                context,
+            )
+            .await?;
+        tx.commit().await.store()?;
+        self.get(org, id).await?.ok_or(GoalError::NotFound)
+    }
+
+    /// Adds an org member to a shared goal. Returns whether the membership was new.
+    pub async fn add_member_audited(
+        &self,
+        org: OrgId,
+        actor: AuditActor,
+        id: GoalId,
+        user: UserId,
+        added_by: Option<UserId>,
+        context: &AuditContext,
+    ) -> Result<bool, GoalError> {
+        let mut tx = self.db.pool().begin().await.store()?;
+        let row = sqlx::query(
+            "SELECT visibility
+             FROM goals
+             WHERE id = $1 AND org_id = $2
+             FOR UPDATE",
+        )
+        .bind(id.as_uuid())
+        .bind(org.as_uuid())
+        .fetch_optional(&mut *tx)
+        .await
+        .store()?
+        .ok_or(GoalError::NotFound)?;
+        let visibility_name: String = row.try_get("visibility").store()?;
+        if GoalVisibility::from_db(&visibility_name)? != GoalVisibility::Shared {
+            return Err(GoalError::BadRequest(
+                "members are only available on shared goals".to_owned(),
+            ));
+        }
+        ensure_user_member(&mut tx, org, user).await?;
+        let result = sqlx::query(
+            "INSERT INTO goal_members (goal_id, user_id, added_by)
+             VALUES ($1, $2, $3)
+             ON CONFLICT (goal_id, user_id) DO NOTHING",
+        )
+        .bind(id.as_uuid())
+        .bind(user.as_uuid())
+        .bind(added_by.map(|value| value.as_uuid()))
+        .execute(&mut *tx)
+        .await
+        .store()?;
+        let inserted = result.rows_affected() > 0;
+        if inserted {
+            AuditLog::new(self.db.clone())
+                .record(
+                    &mut tx,
+                    Some(org),
+                    actor,
+                    AuditAction::GoalMemberAdded,
+                    &id.to_string(),
+                    json!({"user": user.to_string()}),
+                    context,
+                )
+                .await?;
+        }
+        tx.commit().await.store()?;
+        Ok(inserted)
+    }
+
+    /// Removes a member from a shared goal.
+    pub async fn remove_member_audited(
+        &self,
+        org: OrgId,
+        actor: AuditActor,
+        id: GoalId,
+        user: UserId,
+        context: &AuditContext,
+    ) -> Result<(), GoalError> {
+        let mut tx = self.db.pool().begin().await.store()?;
+        let row = sqlx::query(
+            "SELECT visibility, created_by
+             FROM goals
+             WHERE id = $1 AND org_id = $2
+             FOR UPDATE",
+        )
+        .bind(id.as_uuid())
+        .bind(org.as_uuid())
+        .fetch_optional(&mut *tx)
+        .await
+        .store()?
+        .ok_or(GoalError::NotFound)?;
+        let visibility_name: String = row.try_get("visibility").store()?;
+        if GoalVisibility::from_db(&visibility_name)? != GoalVisibility::Shared {
+            return Err(GoalError::BadRequest(
+                "members are only available on shared goals".to_owned(),
+            ));
+        }
+        let creator = UserId::from_uuid(row.try_get::<Uuid, _>("created_by").store()?);
+        if creator == user {
+            return Err(GoalError::Conflict(
+                "goal creator cannot be removed".to_owned(),
+            ));
+        }
+        let result = sqlx::query(
+            "DELETE FROM goal_members
+             WHERE goal_id = $1 AND user_id = $2",
+        )
+        .bind(id.as_uuid())
+        .bind(user.as_uuid())
+        .execute(&mut *tx)
+        .await
+        .store()?;
+        if result.rows_affected() == 0 {
+            return Err(GoalError::NotFound);
+        }
+        AuditLog::new(self.db.clone())
+            .record(
+                &mut tx,
+                Some(org),
+                actor,
+                AuditAction::GoalMemberRemoved,
+                &id.to_string(),
+                json!({"user": user.to_string()}),
+                context,
+            )
+            .await?;
+        tx.commit().await.store()?;
+        Ok(())
+    }
+
+    /// Lists tasks of a goal ordered by position.
+    pub async fn list_tasks(
+        &self,
+        org: OrgId,
+        goal_id: GoalId,
+    ) -> Result<Vec<GoalTaskRecord>, GoalError> {
+        let rows = sqlx::query(
+            "SELECT t.id, t.goal_id, t.number, t.title, t.description, t.status,
+                    t.position, t.result, t.session_id, t.created_by_user_id,
+                    t.created_by_session_id, t.created_at, t.updated_at,
+                    s.status AS agent_status
+             FROM goal_tasks t
+             JOIN goals g ON g.id = t.goal_id
+             LEFT JOIN sessions s ON s.id = t.session_id
+             WHERE t.goal_id = $1 AND g.org_id = $2
+             ORDER BY t.position ASC, t.id ASC",
+        )
+        .bind(goal_id.as_uuid())
+        .bind(org.as_uuid())
+        .fetch_all(self.db.pool())
+        .await
+        .store()?;
+        let mut tasks = Vec::with_capacity(rows.len());
+        for row in &rows {
+            tasks.push(task_from_row(row)?);
+        }
+        let deps = sqlx::query(
+            "SELECT d.task_id, t.number AS depends_number
+             FROM goal_task_deps d
+             JOIN goal_tasks t ON t.id = d.depends_on_task_id
+             WHERE t.goal_id = $1
+             ORDER BY t.number ASC",
+        )
+        .bind(goal_id.as_uuid())
+        .fetch_all(self.db.pool())
+        .await
+        .store()?;
+        let mut by_task: HashMap<Uuid, Vec<i32>> = HashMap::new();
+        for row in &deps {
+            let task_id: Uuid = row.try_get("task_id").store()?;
+            let number: i32 = row.try_get("depends_number").store()?;
+            by_task.entry(task_id).or_default().push(number);
+        }
+        for task in &mut tasks {
+            task.depends_on = by_task.remove(&task.id.as_uuid()).unwrap_or_default();
+        }
+        Ok(tasks)
+    }
+
+    /// Creates a task, allocating its number in the goal transaction.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_task_audited(
+        &self,
+        org: OrgId,
+        actor: AuditActor,
+        goal_id: GoalId,
+        created_by_user_id: Option<UserId>,
+        created_by_session_id: Option<SessionId>,
+        new: NewGoalTask,
+        context: &AuditContext,
+    ) -> Result<GoalTaskRecord, GoalError> {
+        let title = validate_task_title(&new.title)?;
+        let mut tx = self.db.pool().begin().await.store()?;
+        let row = sqlx::query(
+            "SELECT next_task_number
+             FROM goals
+             WHERE id = $1 AND org_id = $2
+             FOR UPDATE",
+        )
+        .bind(goal_id.as_uuid())
+        .bind(org.as_uuid())
+        .fetch_optional(&mut *tx)
+        .await
+        .store()?
+        .ok_or(GoalError::NotFound)?;
+        let number: i32 = row.try_get("next_task_number").store()?;
+        let existing = load_number_ids(&mut tx, goal_id).await?;
+        let mut dep_ids = Vec::new();
+        let mut seen = BTreeSet::new();
+        for dep in &new.depends_on {
+            let dep_id = existing
+                .get(dep)
+                .copied()
+                .ok_or_else(|| GoalError::BadRequest("unknown dependency task".to_owned()))?;
+            if seen.insert(*dep) {
+                dep_ids.push(dep_id);
+            }
+        }
+        let position = compute_position(&mut tx, goal_id, None, new.after).await?;
+        let id = GoalTaskId::new();
+        sqlx::query(
+            "UPDATE goals
+             SET next_task_number = $2, updated_at = now()
+             WHERE id = $1",
+        )
+        .bind(goal_id.as_uuid())
+        .bind(number + 1)
+        .execute(&mut *tx)
+        .await
+        .store()?;
+        sqlx::query(
+            "INSERT INTO goal_tasks
+             (id, goal_id, number, title, description, status, position, result,
+              created_by_user_id, created_by_session_id)
+             VALUES ($1, $2, $3, $4, $5, 'todo', $6, '', $7, $8)",
+        )
+        .bind(id.as_uuid())
+        .bind(goal_id.as_uuid())
+        .bind(number)
+        .bind(&title)
+        .bind(&new.description)
+        .bind(position)
+        .bind(created_by_user_id.map(|value| value.as_uuid()))
+        .bind(created_by_session_id.map(|value| value.as_uuid()))
+        .execute(&mut *tx)
+        .await
+        .store()?;
+        for dep_id in &dep_ids {
+            sqlx::query(
+                "INSERT INTO goal_task_deps (task_id, depends_on_task_id)
+                 VALUES ($1, $2)",
+            )
+            .bind(id.as_uuid())
+            .bind(dep_id)
+            .execute(&mut *tx)
+            .await
+            .store()?;
+        }
+        AuditLog::new(self.db.clone())
+            .record(
+                &mut tx,
+                Some(org),
+                actor,
+                AuditAction::GoalTaskCreated,
+                &goal_id.to_string(),
+                json!({
+                    "task_id": id.to_string(),
+                    "number": number,
+                    "title": title,
+                }),
+                context,
+            )
+            .await?;
+        tx.commit().await.store()?;
+        self.task_by_number(org, goal_id, number)
+            .await?
+            .ok_or(GoalError::NotFound)
+    }
+
+    /// Updates a task and records what changed.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_task_audited(
+        &self,
+        org: OrgId,
+        actor: AuditActor,
+        goal_id: GoalId,
+        number: i32,
+        update: UpdateGoalTask,
+        context: &AuditContext,
+    ) -> Result<GoalTaskRecord, GoalError> {
+        if let Some(title) = &update.title {
+            let _ = validate_task_title(title)?;
+        }
+        let mut tx = self.db.pool().begin().await.store()?;
+        let goal_row = sqlx::query(
+            "SELECT id
+             FROM goals
+             WHERE id = $1 AND org_id = $2
+             FOR UPDATE",
+        )
+        .bind(goal_id.as_uuid())
+        .bind(org.as_uuid())
+        .fetch_optional(&mut *tx)
+        .await
+        .store()?
+        .ok_or(GoalError::NotFound)?;
+        let _ = goal_row;
+        let row = sqlx::query(
+            "SELECT t.id, t.goal_id, t.number, t.title, t.description, t.status,
+                    t.position, t.result, t.session_id, t.created_by_user_id,
+                    t.created_by_session_id, t.created_at, t.updated_at,
+                    s.status AS agent_status
+             FROM goal_tasks t
+             LEFT JOIN sessions s ON s.id = t.session_id
+             WHERE t.goal_id = $1 AND t.number = $2
+             FOR UPDATE OF t",
+        )
+        .bind(goal_id.as_uuid())
+        .bind(number)
+        .fetch_optional(&mut *tx)
+        .await
+        .store()?
+        .ok_or(GoalError::NotFound)?;
+        let existing = task_from_row(&row)?;
+        let existing_deps = load_task_dep_numbers(&mut tx, existing.id).await?;
+        let new_title = match &update.title {
+            Some(title) => validate_task_title(title)?,
+            None => existing.title.clone(),
+        };
+        let new_description = update
+            .description
+            .clone()
+            .unwrap_or_else(|| existing.description.clone());
+        let new_status = update.status.unwrap_or(existing.status);
+        let new_result = update
+            .result
+            .clone()
+            .unwrap_or_else(|| existing.result.clone());
+        let mut new_deps = existing_deps.clone();
+        let mut deps_changed = false;
+        if let Some(numbers) = &update.depends_on {
+            let existing_ids = load_number_ids(&mut tx, goal_id).await?;
+            let mut seen = BTreeSet::new();
+            let mut sorted = numbers.clone();
+            sorted.sort_unstable();
+            for dep in &sorted {
+                if *dep == number {
+                    return Err(GoalError::BadRequest(
+                        "a task cannot depend on itself".to_owned(),
+                    ));
+                }
+                if !existing_ids.contains_key(dep) {
+                    return Err(GoalError::BadRequest("unknown dependency task".to_owned()));
+                }
+                seen.insert(*dep);
+            }
+            let mut normalized: Vec<i32> = seen.into_iter().collect();
+            normalized.sort_unstable();
+            let mut old_sorted = existing_deps.clone();
+            old_sorted.sort_unstable();
+            deps_changed = normalized != old_sorted;
+            new_deps = normalized;
+            if deps_changed && dependency_cycle(&mut tx, goal_id, existing.id, &new_deps).await? {
+                return Err(GoalError::BadRequest("dependency cycle".to_owned()));
+            }
+        }
+        let new_position = match update.after {
+            Some(after) => {
+                if after == number {
+                    return Err(GoalError::BadRequest(
+                        "a task cannot be placed after itself".to_owned(),
+                    ));
+                }
+                compute_position(&mut tx, goal_id, Some(number), Some(after)).await?
+            }
+            None => existing.position,
+        };
+        let mut changed = Vec::new();
+        if new_title != existing.title {
+            changed.push("title");
+        }
+        if new_description != existing.description {
+            changed.push("description");
+        }
+        if new_status != existing.status {
+            changed.push("status");
+        }
+        if new_result != existing.result {
+            changed.push("result");
+        }
+        if deps_changed {
+            changed.push("depends_on");
+        }
+        if new_position != existing.position {
+            changed.push("position");
+        }
+        if changed.is_empty() {
+            tx.commit().await.store()?;
+            return self
+                .task_by_number(org, goal_id, number)
+                .await?
+                .ok_or(GoalError::NotFound);
+        }
+        sqlx::query(
+            "UPDATE goal_tasks
+             SET title = $2,
+                 description = $3,
+                 status = $4,
+                 result = $5,
+                 position = $6,
+                 updated_at = now()
+             WHERE id = $1",
+        )
+        .bind(existing.id.as_uuid())
+        .bind(&new_title)
+        .bind(&new_description)
+        .bind(new_status.as_str())
+        .bind(&new_result)
+        .bind(new_position)
+        .execute(&mut *tx)
+        .await
+        .store()?;
+        if deps_changed {
+            sqlx::query("DELETE FROM goal_task_deps WHERE task_id = $1")
+                .bind(existing.id.as_uuid())
+                .execute(&mut *tx)
+                .await
+                .store()?;
+            let ids = load_number_ids(&mut tx, goal_id).await?;
+            for dep in &new_deps {
+                if let Some(dep_id) = ids.get(dep) {
+                    sqlx::query(
+                        "INSERT INTO goal_task_deps (task_id, depends_on_task_id)
+                         VALUES ($1, $2)",
+                    )
+                    .bind(existing.id.as_uuid())
+                    .bind(dep_id)
+                    .execute(&mut *tx)
+                    .await
+                    .store()?;
+                }
+            }
+        }
+        AuditLog::new(self.db.clone())
+            .record(
+                &mut tx,
+                Some(org),
+                actor,
+                AuditAction::GoalTaskUpdated,
+                &goal_id.to_string(),
+                json!({
+                    "task_id": existing.id.to_string(),
+                    "number": number,
+                    "changed": changed,
+                }),
+                context,
+            )
+            .await?;
+        tx.commit().await.store()?;
+        self.task_by_number(org, goal_id, number)
+            .await?
+            .ok_or(GoalError::NotFound)
+    }
+
+    async fn task_by_number(
+        &self,
+        org: OrgId,
+        goal_id: GoalId,
+        number: i32,
+    ) -> Result<Option<GoalTaskRecord>, GoalError> {
+        let row = sqlx::query(
+            "SELECT t.id, t.goal_id, t.number, t.title, t.description, t.status,
+                    t.position, t.result, t.session_id, t.created_by_user_id,
+                    t.created_by_session_id, t.created_at, t.updated_at,
+                    s.status AS agent_status
+             FROM goal_tasks t
+             JOIN goals g ON g.id = t.goal_id
+             LEFT JOIN sessions s ON s.id = t.session_id
+             WHERE t.goal_id = $1 AND g.org_id = $2 AND t.number = $3",
+        )
+        .bind(goal_id.as_uuid())
+        .bind(org.as_uuid())
+        .bind(number)
+        .fetch_optional(self.db.pool())
+        .await
+        .store()?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let mut task = task_from_row(&row)?;
+        task.depends_on = self.dep_numbers(task.id).await?;
+        Ok(Some(task))
+    }
+
+    async fn dep_numbers(&self, task_id: GoalTaskId) -> Result<Vec<i32>, GoalError> {
+        let rows = sqlx::query(
+            "SELECT t.number
+             FROM goal_task_deps d
+             JOIN goal_tasks t ON t.id = d.depends_on_task_id
+             WHERE d.task_id = $1
+             ORDER BY t.number ASC",
+        )
+        .bind(task_id.as_uuid())
+        .fetch_all(self.db.pool())
+        .await
+        .store()?;
+        let mut numbers = Vec::with_capacity(rows.len());
+        for row in &rows {
+            numbers.push(row.try_get("number").store()?);
+        }
+        Ok(numbers)
+    }
+
+    /// Lists the sessions of a goal.
+    pub async fn list_agents(
+        &self,
+        org: OrgId,
+        goal_id: GoalId,
+    ) -> Result<Vec<GoalAgentRecord>, GoalError> {
+        let rows = sqlx::query(
+            "SELECT s.id, s.goal_role, s.title, s.status, s.model,
+                    t.number AS task_number, s.computer_id,
+                    CASE WHEN c.persistent THEN 'shared' ELSE 'fresh' END AS placement,
+                    s.cost_micros, s.created_at, s.ended_at
+             FROM sessions s
+             JOIN goals g ON g.id = s.goal_id
+             LEFT JOIN goal_tasks t ON t.id = s.goal_task_id
+             LEFT JOIN computers c ON c.id = s.computer_id
+             WHERE s.goal_id = $1 AND g.org_id = $2
+             ORDER BY s.created_at ASC, s.id ASC",
+        )
+        .bind(goal_id.as_uuid())
+        .bind(org.as_uuid())
+        .fetch_all(self.db.pool())
+        .await
+        .store()?;
+        let mut agents = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let role_name: String = row.try_get("goal_role").store()?;
+            let status_name: String = row.try_get("status").store()?;
+            let placement_name: String = row.try_get("placement").store()?;
+            agents.push(GoalAgentRecord {
+                id: SessionId::from_uuid(row.try_get::<Uuid, _>("id").store()?),
+                role: GoalRole::from_db(&role_name)?,
+                title: row.try_get("title").store()?,
+                status: session_status_from_db(&status_name)?,
+                model: row.try_get("model").store()?,
+                task_number: row.try_get("task_number").store()?,
+                computer_id: row
+                    .try_get::<Option<Uuid>, _>("computer_id")
+                    .store()?
+                    .map(ComputerId::from_uuid),
+                placement: Placement::from_db(&placement_name)?,
+                cost_micros: row.try_get("cost_micros").store()?,
+                created_at: row.try_get("created_at").store()?,
+                ended_at: row.try_get("ended_at").store()?,
+            });
+        }
+        Ok(agents)
+    }
+
+    /// Starts a goal agent session, enforcing limits and updating its task in one transaction.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start_agent_audited(
+        &self,
+        org: OrgId,
+        goal_id: GoalId,
+        actor: AuditActor,
+        request: StartGoalAgent,
+        context: &AuditContext,
+    ) -> Result<StartedAgent, GoalError> {
+        let mut tx = self.db.pool().begin().await.store()?;
+        let goal_row = sqlx::query(
+            "SELECT project_id, status, max_agents, max_cost_micros, shared_computer_id
+             FROM goals
+             WHERE id = $1 AND org_id = $2
+             FOR UPDATE",
+        )
+        .bind(goal_id.as_uuid())
+        .bind(org.as_uuid())
+        .fetch_optional(&mut *tx)
+        .await
+        .store()?
+        .ok_or(GoalError::NotFound)?;
+        let project_id = ProjectId::from_uuid(goal_row.try_get::<Uuid, _>("project_id").store()?);
+        let status_name: String = goal_row.try_get("status").store()?;
+        if GoalStatus::from_db(&status_name)? != GoalStatus::Active {
+            return Err(GoalError::Conflict("goal is not active".to_owned()));
+        }
+        let max_agents: i32 = goal_row.try_get("max_agents").store()?;
+        let max_cost_micros: Option<i64> = goal_row.try_get("max_cost_micros").store()?;
+        let shared_computer_id = goal_row
+            .try_get::<Option<Uuid>, _>("shared_computer_id")
+            .store()?
+            .map(ComputerId::from_uuid);
+        let live_agents: i64 = sqlx::query_scalar(
+            "SELECT count(*)
+             FROM sessions
+             WHERE goal_id = $1
+               AND status NOT IN ('completed', 'cancelled', 'failed')",
+        )
+        .bind(goal_id.as_uuid())
+        .fetch_one(&mut *tx)
+        .await
+        .store()?;
+        if live_agents >= i64::from(max_agents) {
+            return Err(GoalError::Conflict("max_agents limit reached".to_owned()));
+        }
+        let cost_micros: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(sum(cost_micros), 0)::bigint
+             FROM sessions
+             WHERE goal_id = $1",
+        )
+        .bind(goal_id.as_uuid())
+        .fetch_one(&mut *tx)
+        .await
+        .store()?;
+        let mut policy = request.policy.clone();
+        if let Some(limit) = max_cost_micros {
+            if cost_micros >= limit {
+                return Err(GoalError::Conflict(
+                    "max_cost_micros limit reached".to_owned(),
+                ));
+            }
+            let remaining = limit - cost_micros;
+            let remaining = u64::try_from(remaining).unwrap_or(0);
+            policy.max_session_cost_micros = Some(match policy.max_session_cost_micros {
+                Some(current) => current.min(remaining),
+                None => remaining,
+            });
+        }
+        let task_id = match request.task_number {
+            Some(number) => Some(lock_available_task(&mut tx, goal_id, number).await?),
+            None => None,
+        };
+        let (computer_id, existing_computer) = match request.placement {
+            Placement::Fresh => {
+                let computer_id = insert_goal_computer(
+                    &mut tx, &self.db, org, project_id, goal_id, &request, true, false, context,
+                )
+                .await?;
+                (computer_id, false)
+            }
+            Placement::Shared => {
+                let existing = match shared_computer_id {
+                    Some(id) => reusable_shared_computer(&mut tx, org, project_id, id).await?,
+                    None => None,
+                };
+                match existing {
+                    Some(id) => (id, true),
+                    None => {
+                        let computer_id = insert_goal_computer(
+                            &mut tx, &self.db, org, project_id, goal_id, &request, false, true,
+                            context,
+                        )
+                        .await?;
+                        sqlx::query(
+                            "UPDATE goals
+                             SET shared_computer_id = $2, updated_at = now()
+                             WHERE id = $1",
+                        )
+                        .bind(goal_id.as_uuid())
+                        .bind(computer_id.as_uuid())
+                        .execute(&mut *tx)
+                        .await
+                        .store()?;
+                        (computer_id, false)
+                    }
+                }
+            }
+        };
+        let session_id = SessionId::new();
+        let policy_value =
+            serde_json::to_value(&policy).map_err(|error| StoreError::Backend(Box::new(error)))?;
+        let (user_id, service_account_id) = principal_columns(request.created_by);
+        let row = sqlx::query(
+            "INSERT INTO sessions
+             (id, org_id, project_id, computer_id, created_by_user_id,
+              created_by_service_account_id, requested_by_user_id, instructions,
+              agent, model, status, policy, title, end_when_idle,
+              goal_id, goal_role, goal_task_id)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'starting', $11, $12,
+                     true, $13, 'agent', $14)
+             RETURNING created_at",
+        )
+        .bind(session_id.as_uuid())
+        .bind(org.as_uuid())
+        .bind(project_id.as_uuid())
+        .bind(computer_id.as_uuid())
+        .bind(user_id)
+        .bind(service_account_id)
+        .bind(request.requested_by.map(|value| value.as_uuid()))
+        .bind(&request.instructions)
+        .bind(&request.agent)
+        .bind(&request.model)
+        .bind(policy_value)
+        .bind(&request.title)
+        .bind(goal_id.as_uuid())
+        .bind(task_id.map(|value| value.as_uuid()))
+        .fetch_one(&mut *tx)
+        .await
+        .store()?;
+        let created_at: OffsetDateTime = row.try_get("created_at").store()?;
+        let mut session_context = context.clone();
+        session_context.session_id = Some(session_id);
+        session_context.computer_id = Some(computer_id);
+        let mut session_detail = json!({
+            "model": request.model,
+            "computer_id": computer_id.to_string(),
+            "spend_cap_micros": policy.max_session_cost_micros,
+            "existing_computer": existing_computer,
+        });
+        if let Some(user) = request.requested_by {
+            session_detail["requested_by"] = json!(user.to_string());
+        }
+        AuditLog::new(self.db.clone())
+            .record(
+                &mut tx,
+                Some(org),
+                AuditActor::from_principal(request.created_by),
+                AuditAction::SessionCreated,
+                &session_id.to_string(),
+                session_detail,
+                &session_context,
+            )
+            .await?;
+        AuditLog::new(self.db.clone())
+            .record(
+                &mut tx,
+                Some(org),
+                actor,
+                AuditAction::GoalAgentStarted,
+                &goal_id.to_string(),
+                json!({
+                    "session_id": session_id.to_string(),
+                    "model": request.model,
+                    "placement": request.placement.as_str(),
+                    "task_number": request.task_number,
+                }),
+                &session_context,
+            )
+            .await?;
+        if let Some(task_id) = task_id {
+            sqlx::query(
+                "UPDATE goal_tasks
+                 SET status = 'in_progress', session_id = $2, updated_at = now()
+                 WHERE id = $1",
+            )
+            .bind(task_id.as_uuid())
+            .bind(session_id.as_uuid())
+            .execute(&mut *tx)
+            .await
+            .store()?;
+        }
+        tx.commit().await.store()?;
+        Ok(StartedAgent {
+            session: Session {
+                id: session_id,
+                org_id: org,
+                project_id,
+                created_by: request.created_by,
+                computer_id: Some(computer_id),
+                agent: request.agent,
+                model: request.model,
+                status: SessionStatus::Starting,
+                policy,
+                title: request.title,
+                created_at,
+            },
+            computer_id,
+            placement: request.placement,
+            task_number: request.task_number,
+        })
+    }
+}
+
+fn goal_base_from_row(row: &PgRow) -> Result<GoalRecord, GoalError> {
+    let visibility_name: String = row.try_get("visibility").store()?;
+    let status_name: String = row.try_get("status").store()?;
+    let placement_name: String = row.try_get("default_placement").store()?;
+    Ok(GoalRecord {
+        id: GoalId::from_uuid(row.try_get::<Uuid, _>("id").store()?),
+        org_id: OrgId::from_uuid(row.try_get::<Uuid, _>("org_id").store()?),
+        project_id: ProjectId::from_uuid(row.try_get::<Uuid, _>("project_id").store()?),
+        name: row.try_get("name").store()?,
+        visibility: GoalVisibility::from_db(&visibility_name)?,
+        minion_id: row
+            .try_get::<Option<Uuid>, _>("minion_id")
+            .store()?
+            .map(MinionId::from_uuid),
+        status: GoalStatus::from_db(&status_name)?,
+        image: row.try_get("image").store()?,
+        default_placement: Placement::from_db(&placement_name)?,
+        max_agents: row.try_get("max_agents").store()?,
+        max_cost_micros: row.try_get("max_cost_micros").store()?,
+        shared_computer_id: row
+            .try_get::<Option<Uuid>, _>("shared_computer_id")
+            .store()?
+            .map(ComputerId::from_uuid),
+        next_task_number: row.try_get("next_task_number").store()?,
+        created_by: UserId::from_uuid(row.try_get::<Uuid, _>("created_by").store()?),
+        created_at: row.try_get("created_at").store()?,
+        updated_at: row.try_get("updated_at").store()?,
+        closed_at: row.try_get("closed_at").store()?,
+        members: Vec::new(),
+        counts: GoalCounts::default(),
+    })
+}
+
+fn task_from_row(row: &PgRow) -> Result<GoalTaskRecord, GoalError> {
+    let status_name: String = row.try_get("status").store()?;
+    let session_id = row
+        .try_get::<Option<Uuid>, _>("session_id")
+        .store()?
+        .map(SessionId::from_uuid);
+    let agent = match (
+        session_id,
+        row.try_get::<Option<String>, _>("agent_status").store()?,
+    ) {
+        (Some(session_id), Some(status_name)) => Some(TaskAgentRecord {
+            session_id,
+            status: session_status_from_db(&status_name)?,
+        }),
+        _ => None,
+    };
+    Ok(GoalTaskRecord {
+        id: GoalTaskId::from_uuid(row.try_get::<Uuid, _>("id").store()?),
+        goal_id: GoalId::from_uuid(row.try_get::<Uuid, _>("goal_id").store()?),
+        number: row.try_get("number").store()?,
+        title: row.try_get("title").store()?,
+        description: row.try_get("description").store()?,
+        status: TaskStatus::from_db(&status_name)?,
+        position: row.try_get("position").store()?,
+        result: row.try_get("result").store()?,
+        session_id,
+        created_by_user_id: row
+            .try_get::<Option<Uuid>, _>("created_by_user_id")
+            .store()?
+            .map(UserId::from_uuid),
+        created_by_session_id: row
+            .try_get::<Option<Uuid>, _>("created_by_session_id")
+            .store()?
+            .map(SessionId::from_uuid),
+        created_at: row.try_get("created_at").store()?,
+        updated_at: row.try_get("updated_at").store()?,
+        depends_on: Vec::new(),
+        agent,
+    })
+}
+
+fn session_status_from_db(value: &str) -> Result<SessionStatus, GoalError> {
+    match value {
+        "starting" => Ok(SessionStatus::Starting),
+        "running" => Ok(SessionStatus::Running),
+        "idle" => Ok(SessionStatus::Idle),
+        "awaiting_approval" => Ok(SessionStatus::AwaitingApproval),
+        "completed" => Ok(SessionStatus::Completed),
+        "cancelled" => Ok(SessionStatus::Cancelled),
+        "failed" => Ok(SessionStatus::Failed),
+        other => Err(unknown("session status", other)),
+    }
+}
+
+fn principal_columns(principal: Principal) -> (Option<Uuid>, Option<Uuid>) {
+    match principal {
+        Principal::User(id) => (Some(id.as_uuid()), None),
+        Principal::ServiceAccount(id) => (None, Some(id.as_uuid())),
+    }
+}
+
+fn validate_goal_name(name: &str) -> Result<String, GoalError> {
+    let trimmed = name.trim();
+    let chars = trimmed.chars().count();
+    if chars == 0 || chars > MAX_NAME_CHARS {
+        return Err(GoalError::BadRequest(format!(
+            "name must be between 1 and {MAX_NAME_CHARS} characters"
+        )));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn validate_max_agents(max_agents: i32) -> Result<(), GoalError> {
+    if !(1..=50).contains(&max_agents) {
+        return Err(GoalError::BadRequest(
+            "max_agents must be between 1 and 50".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_task_title(title: &str) -> Result<String, GoalError> {
+    let trimmed = title.trim();
+    let chars = trimmed.chars().count();
+    if chars == 0 || chars > MAX_TASK_TITLE_CHARS {
+        return Err(GoalError::BadRequest(format!(
+            "title must be between 1 and {MAX_TASK_TITLE_CHARS} characters"
+        )));
+    }
+    Ok(trimmed.to_owned())
+}
+
+async fn ensure_user_member(
+    tx: &mut Transaction<'_, Postgres>,
+    org: OrgId,
+    user: UserId,
+) -> Result<(), GoalError> {
+    let exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT 1
+             FROM role_bindings rb
+             WHERE rb.org_id = $1
+               AND (rb.user_id = $2
+                    OR rb.team_id IN (
+                        SELECT tm.team_id
+                        FROM team_members tm
+                        WHERE tm.user_id = $2
+                    ))
+         )
+         OR EXISTS (
+             SELECT 1
+             FROM team_members tm
+             JOIN teams t ON t.id = tm.team_id
+             WHERE t.org_id = $1 AND tm.user_id = $2
+         )",
+    )
+    .bind(org.as_uuid())
+    .bind(user.as_uuid())
+    .fetch_one(&mut **tx)
+    .await
+    .store()?;
+    if !exists {
+        return Err(GoalError::NotFound);
+    }
+    Ok(())
+}
+
+async fn load_number_ids(
+    tx: &mut Transaction<'_, Postgres>,
+    goal_id: GoalId,
+) -> Result<HashMap<i32, Uuid>, GoalError> {
+    let rows = sqlx::query(
+        "SELECT id, number
+         FROM goal_tasks
+         WHERE goal_id = $1",
+    )
+    .bind(goal_id.as_uuid())
+    .fetch_all(&mut **tx)
+    .await
+    .store()?;
+    let mut map = HashMap::with_capacity(rows.len());
+    for row in &rows {
+        map.insert(
+            row.try_get("number").store()?,
+            row.try_get::<Uuid, _>("id").store()?,
+        );
+    }
+    Ok(map)
+}
+
+async fn load_task_dep_numbers(
+    tx: &mut Transaction<'_, Postgres>,
+    task_id: GoalTaskId,
+) -> Result<Vec<i32>, GoalError> {
+    let rows = sqlx::query(
+        "SELECT t.number
+         FROM goal_task_deps d
+         JOIN goal_tasks t ON t.id = d.depends_on_task_id
+         WHERE d.task_id = $1
+         ORDER BY t.number ASC",
+    )
+    .bind(task_id.as_uuid())
+    .fetch_all(&mut **tx)
+    .await
+    .store()?;
+    let mut numbers = Vec::with_capacity(rows.len());
+    for row in &rows {
+        numbers.push(row.try_get("number").store()?);
+    }
+    Ok(numbers)
+}
+
+async fn compute_position(
+    tx: &mut Transaction<'_, Postgres>,
+    goal_id: GoalId,
+    exclude_number: Option<i32>,
+    after: Option<i32>,
+) -> Result<f64, GoalError> {
+    let rows = sqlx::query(
+        "SELECT number, position
+         FROM goal_tasks
+         WHERE goal_id = $1 AND ($2::int IS NULL OR number <> $2)
+         ORDER BY position ASC, id ASC",
+    )
+    .bind(goal_id.as_uuid())
+    .bind(exclude_number)
+    .fetch_all(&mut **tx)
+    .await
+    .store()?;
+    let Some(after) = after else {
+        let last = rows
+            .last()
+            .map(|row| row.try_get::<f64, _>("position").store())
+            .transpose()?
+            .unwrap_or(0.0);
+        return Ok(last + 1.0);
+    };
+    let Some(index) = rows
+        .iter()
+        .position(|row| row.try_get::<i32, _>("number").ok() == Some(after))
+    else {
+        return Err(GoalError::BadRequest("unknown after task".to_owned()));
+    };
+    let target_position: f64 = rows[index].try_get("position").store()?;
+    if let Some(next) = rows.get(index + 1) {
+        let next_position: f64 = next.try_get("position").store()?;
+        Ok((target_position + next_position) / 2.0)
+    } else {
+        Ok(target_position + 1.0)
+    }
+}
+
+async fn dependency_cycle(
+    tx: &mut Transaction<'_, Postgres>,
+    goal_id: GoalId,
+    current: GoalTaskId,
+    new_dep_numbers: &[i32],
+) -> Result<bool, GoalError> {
+    let ids = load_number_ids(tx, goal_id).await?;
+    let rows = sqlx::query(
+        "SELECT d.task_id, d.depends_on_task_id
+         FROM goal_task_deps d
+         JOIN goal_tasks t ON t.id = d.task_id
+         WHERE t.goal_id = $1",
+    )
+    .bind(goal_id.as_uuid())
+    .fetch_all(&mut **tx)
+    .await
+    .store()?;
+    let mut graph: HashMap<Uuid, Vec<Uuid>> = HashMap::new();
+    for row in &rows {
+        let task_id: Uuid = row.try_get("task_id").store()?;
+        let dep_id: Uuid = row.try_get("depends_on_task_id").store()?;
+        graph.entry(task_id).or_default().push(dep_id);
+    }
+    let mut new_edges = Vec::new();
+    for number in new_dep_numbers {
+        if let Some(id) = ids.get(number) {
+            new_edges.push(*id);
+        }
+    }
+    graph.insert(current.as_uuid(), new_edges);
+    let start = current.as_uuid();
+    let mut stack = vec![start];
+    let mut visited = HashSet::new();
+    while let Some(node) = stack.pop() {
+        let Some(edges) = graph.get(&node) else {
+            continue;
+        };
+        for edge in edges {
+            if *edge == start {
+                return Ok(true);
+            }
+            if visited.insert(*edge) {
+                stack.push(*edge);
+            }
+        }
+    }
+    Ok(false)
+}
+
+async fn reusable_shared_computer(
+    tx: &mut Transaction<'_, Postgres>,
+    org: OrgId,
+    project_id: ProjectId,
+    id: ComputerId,
+) -> Result<Option<ComputerId>, GoalError> {
+    let row = sqlx::query(
+        "SELECT id, state
+         FROM computers
+         WHERE id = $1 AND org_id = $2 AND project_id = $3
+         FOR UPDATE",
+    )
+    .bind(id.as_uuid())
+    .bind(org.as_uuid())
+    .bind(project_id.as_uuid())
+    .fetch_optional(&mut **tx)
+    .await
+    .store()?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let state: String = row.try_get("state").store()?;
+    if matches!(state.as_str(), "destroyed" | "failed") {
+        Ok(None)
+    } else {
+        Ok(Some(id))
+    }
+}
+
+async fn lock_available_task(
+    tx: &mut Transaction<'_, Postgres>,
+    goal_id: GoalId,
+    number: i32,
+) -> Result<GoalTaskId, GoalError> {
+    let row = sqlx::query(
+        "SELECT id, status, session_id
+         FROM goal_tasks
+         WHERE goal_id = $1 AND number = $2
+         FOR UPDATE",
+    )
+    .bind(goal_id.as_uuid())
+    .bind(number)
+    .fetch_optional(&mut **tx)
+    .await
+    .store()?
+    .ok_or(GoalError::NotFound)?;
+    let status_name: String = row.try_get("status").store()?;
+    let status = TaskStatus::from_db(&status_name)?;
+    if !matches!(status, TaskStatus::Todo | TaskStatus::Blocked) {
+        return Err(GoalError::Conflict(
+            "task is not todo or blocked".to_owned(),
+        ));
+    }
+    if let Some(session_id) = row.try_get::<Option<Uuid>, _>("session_id").store()? {
+        let live: Option<bool> = sqlx::query_scalar(
+            "SELECT status NOT IN ('completed', 'cancelled', 'failed') FROM sessions WHERE id = $1",
+        )
+        .bind(session_id)
+        .fetch_optional(&mut **tx)
+        .await
+        .store()?;
+        if live == Some(true) {
+            return Err(GoalError::Conflict(
+                "task already has a live agent".to_owned(),
+            ));
+        }
+    }
+    Ok(GoalTaskId::from_uuid(row.try_get::<Uuid, _>("id").store()?))
+}
+
+async fn default_pool_for_org(
+    tx: &mut Transaction<'_, Postgres>,
+    org: OrgId,
+) -> Result<PoolId, GoalError> {
+    let id: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id
+         FROM pools
+         WHERE org_id = $1 OR org_id IS NULL
+         ORDER BY CASE WHEN org_id = $1 THEN 0 ELSE 1 END, created_at ASC, id ASC
+         LIMIT 1",
+    )
+    .bind(org.as_uuid())
+    .fetch_optional(&mut **tx)
+    .await
+    .store()?;
+    id.map(PoolId::from_uuid)
+        .ok_or_else(|| GoalError::Conflict("no pool available for org".to_owned()))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn insert_goal_computer(
+    tx: &mut Transaction<'_, Postgres>,
+    db: &Db,
+    org: OrgId,
+    project_id: ProjectId,
+    goal_id: GoalId,
+    request: &StartGoalAgent,
+    session_owned: bool,
+    persistent: bool,
+    context: &AuditContext,
+) -> Result<ComputerId, GoalError> {
+    let pool_id = default_pool_for_org(tx, org).await?;
+    let id = ComputerId::new();
+    let retention = if persistent {
+        Retention::Persistent {
+            idle_suspend_secs: SHARED_IDLE_SUSPEND_SECS,
+        }
+    } else {
+        Retention::Ephemeral {
+            ttl_secs: FRESH_TTL_SECS,
+        }
+    };
+    let spec = ComputerSpec {
+        boot: request.boot.clone(),
+        resources: request.resources,
+        retention,
+        egress: request.egress.clone(),
+        env: BTreeMap::new(),
+        min_isolation: request.min_isolation,
+        arch: None,
+        node_selector: BTreeMap::new(),
+    };
+    let detail = computer_created_detail(&spec, request.requested_by);
+    let mut spec_value =
+        serde_json::to_value(&spec).map_err(|error| StoreError::Backend(Box::new(error)))?;
+    if session_owned && let Some(object) = spec_value.as_object_mut() {
+        object.insert("session_owned".to_owned(), Value::Bool(true));
+    }
+    let (user_id, service_account_id) = principal_columns(request.created_by);
+    sqlx::query(
+        "INSERT INTO computers
+         (id, org_id, project_id, pool_id, name, spec, persistent, state,
+          created_by_user_id, created_by_service_account_id, requested_by_user_id, goal_id)
+         VALUES ($1, $2, $3, $4, NULL, $5, $6, 'pending', $7, $8, $9, $10)",
+    )
+    .bind(id.as_uuid())
+    .bind(org.as_uuid())
+    .bind(project_id.as_uuid())
+    .bind(pool_id.as_uuid())
+    .bind(spec_value)
+    .bind(persistent)
+    .bind(user_id)
+    .bind(service_account_id)
+    .bind(request.requested_by.map(|value| value.as_uuid()))
+    .bind(goal_id.as_uuid())
+    .execute(&mut **tx)
+    .await
+    .store()?;
+    let mut audit_context = context.clone();
+    audit_context.computer_id = Some(id);
+    AuditLog::new(db.clone())
+        .record(
+            tx,
+            Some(org),
+            AuditActor::from_principal(request.created_by),
+            AuditAction::ComputerCreated,
+            &id.to_string(),
+            detail,
+            &audit_context,
+        )
+        .await?;
+    Ok(id)
+}
+
+fn computer_created_detail(spec: &ComputerSpec, requested_by: Option<UserId>) -> Value {
+    let image = match &spec.boot {
+        BootSource::Oci { reference, digest } => {
+            if digest.is_empty() {
+                reference.clone()
+            } else {
+                format!("{reference}@{digest}")
+            }
+        }
+        BootSource::Snapshot { id } => id.to_string(),
+    };
+    let lifetime = match spec.retention {
+        Retention::Ephemeral { ttl_secs } => {
+            json!({"persistent": false, "ttl_secs": ttl_secs})
+        }
+        Retention::Persistent { idle_suspend_secs } => {
+            json!({"persistent": true, "idle_suspend_secs": idle_suspend_secs})
+        }
+    };
+    let egress_default = match spec.egress.default {
+        sf_core::compute::EgressDefault::Allow => "allow",
+        sf_core::compute::EgressDefault::Deny => "deny",
+    };
+    let env_names: Vec<&str> = spec.env.keys().map(String::as_str).collect();
+    let mut detail = json!({
+        "image": image,
+        "resources": {
+            "vcpus": spec.resources.vcpus,
+            "memory_mib": spec.resources.memory_mib,
+            "disk_gib": spec.resources.disk_gib,
+        },
+        "lifetime": lifetime,
+        "egress_default": egress_default,
+        "allow_hosts_count": spec.egress.allow_hosts.len(),
+        "deny_hosts_count": spec.egress.deny_hosts.len(),
+        "env_names": env_names,
+    });
+    if let Some(user) = requested_by {
+        detail["requested_by"] = json!(user.to_string());
+    }
+    detail
+}

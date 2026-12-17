@@ -58,6 +58,7 @@ Each page is `{"events": [...], "next_cursor": "..."}`; `next_cursor` is `null` 
 | `minion:<id>` | Events targeting the minion, plus events whose actor is its service account. | Anyone who can edit the minion. |
 | `computer:<id>` | Events whose target or context computer is that computer. | Anyone who may manage that computer. |
 | `session:<id>` | Events whose target or context session is that session. | Anyone who may view that session. |
+| `goal:<id>` | Events targeting the goal. | Members of the goal and holders of `goals.manage_all`. |
 
 Anything else, another organisation, or an entity the caller may not read returns 404. Reading activity is recorded as `audit.read` with the entity in the detail, at most once per caller and entity per minute.
 
@@ -147,6 +148,13 @@ sf audit export [same filters]
 | `project.created` | project id | `slug`, `name`. |
 | `project.renamed` | project id | `slug`, `name`. |
 | `project.archived` | project id | `slug`. |
+| `goal.created` | goal id | `name`, `visibility`, `minion_id`, `image`, `default_placement`, `max_agents`, `max_cost_micros`. Never the instructions text. |
+| `goal.updated` | goal id | `changed` (changed field names among `name`, `status`, `default_placement`, `max_agents`, `max_cost_micros`, `image`), plus `before` and `after` values for the changed fields. |
+| `goal.member_added` | goal id | `user`. |
+| `goal.member_removed` | goal id | `user`. |
+| `goal.task_created` | goal id | `task_id`, `number`, `title`. |
+| `goal.task_updated` | goal id | `task_id`, `number`, `changed` (changed field names among `title`, `description`, `status`, `result`, `depends_on`, `position`). |
+| `goal.agent_started` | goal id | `session_id`, `model`, `placement`, `task_number`. Never the prompt or instructions text. |
 
 Agent audit events use actor kind `agent`, actor id set to the session id, `on_behalf_of` set to the principal the session runs as, and target set to the computer. `agent.tool_call` is written once per tool call id when its status first becomes terminal (`completed` or `failed`), in the same transaction as the event append. `agent.model_call` is not recorded per call because usage is already in the usage ledger and summarised on `agent.run_ended`. Earlier transcript events are not backfilled.
 

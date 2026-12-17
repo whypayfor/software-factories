@@ -12,6 +12,8 @@ pub mod computers;
 pub mod event_bus;
 /// Postgres implementation of the session event log.
 pub mod event_store;
+/// Postgres-backed goals, members, tasks and goal agents.
+pub mod goals;
 /// Inbox queries and dismissal storage.
 pub mod inbox;
 /// Postgres implementation of the job queue.
@@ -50,6 +52,12 @@ pub use blob_store::FsBlobStore;
 pub use computers::{ComputerRow, Computers, NewComputer};
 pub use event_bus::PgEventBus;
 pub use event_store::PgEventStore;
+pub use goals::{
+    GoalAgentRecord, GoalCounts, GoalError, GoalId, GoalMemberRecord, GoalRecord, GoalRole,
+    GoalStatus, GoalStore, GoalTaskId, GoalTaskRecord, GoalVisibility, NewGoal, NewGoalTask,
+    Placement, StartGoalAgent, StartedAgent, TaskAgentRecord, TaskCounts, TaskStatus, UpdateGoal,
+    UpdateGoalTask,
+};
 pub use inbox::{InboxItem, InboxKind, InboxListing};
 pub use job_queue::PgJobQueue;
 pub use login_tokens::{LoginOutcome, LoginSession, LoginTokens};

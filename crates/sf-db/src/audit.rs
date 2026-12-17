@@ -10,7 +10,7 @@ use sqlx::{Postgres, QueryBuilder, Row, Transaction, postgres::PgRow};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use crate::{minions::MinionId, pool::Db};
+use crate::{goals::GoalId, minions::MinionId, pool::Db};
 
 /// Every audited action, named `area.verb`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -151,6 +151,20 @@ pub enum AuditAction {
     MinionEditorAdded,
     /// A minion editor was removed.
     MinionEditorRemoved,
+    /// A goal was created.
+    GoalCreated,
+    /// A goal was updated.
+    GoalUpdated,
+    /// A member was added to a goal.
+    GoalMemberAdded,
+    /// A member was removed from a goal.
+    GoalMemberRemoved,
+    /// A goal task was created.
+    GoalTaskCreated,
+    /// A goal task was updated.
+    GoalTaskUpdated,
+    /// An agent was started on a goal.
+    GoalAgentStarted,
 }
 
 impl AuditAction {
@@ -224,6 +238,13 @@ impl AuditAction {
         Self::MinionAccessRevoked,
         Self::MinionEditorAdded,
         Self::MinionEditorRemoved,
+        Self::GoalCreated,
+        Self::GoalUpdated,
+        Self::GoalMemberAdded,
+        Self::GoalMemberRemoved,
+        Self::GoalTaskCreated,
+        Self::GoalTaskUpdated,
+        Self::GoalAgentStarted,
     ];
 
     /// The stored `area.verb` string.
@@ -298,6 +319,13 @@ impl AuditAction {
             Self::MinionAccessRevoked => "minion.access_revoked",
             Self::MinionEditorAdded => "minion.editor_added",
             Self::MinionEditorRemoved => "minion.editor_removed",
+            Self::GoalCreated => "goal.created",
+            Self::GoalUpdated => "goal.updated",
+            Self::GoalMemberAdded => "goal.member_added",
+            Self::GoalMemberRemoved => "goal.member_removed",
+            Self::GoalTaskCreated => "goal.task_created",
+            Self::GoalTaskUpdated => "goal.task_updated",
+            Self::GoalAgentStarted => "goal.agent_started",
         }
     }
 }
@@ -532,6 +560,8 @@ pub enum ActivityEntity {
     Computer(ComputerId),
     /// A session, matched by target or context session.
     Session(SessionId),
+    /// A goal, matched by target.
+    Goal(GoalId),
 }
 
 /// Append-only repository for audit events.
@@ -848,6 +878,9 @@ impl AuditLog {
                     .push(" OR session_id = ")
                     .push_bind(session.as_uuid())
                     .push(")");
+            }
+            ActivityEntity::Goal(goal) => {
+                query.push(" AND target = ").push_bind(goal.to_string());
             }
         }
         if let Some(cursor) = cursor {

@@ -165,6 +165,14 @@ define_id!(
     /// A budget node in the budget tree.
     BudgetId, "bud"
 );
+define_id!(
+    /// A goal: shared outcome-level work with tasks and agents.
+    GoalId, "goal"
+);
+define_id!(
+    /// A task on a goal board.
+    GoalTaskId, "gtask"
+);
 
 #[cfg(test)]
 mod tests {

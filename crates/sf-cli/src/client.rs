@@ -16,8 +16,8 @@ use sf_core::{
     authz::{BuiltinRole, Principal},
     compute::{EgressPolicy, Resources, StopMode},
     ids::{
-        ApprovalId, ComputerId, NodeId, OrgId, PoolId, ProjectId, RunId, SecretId,
-        ServiceAccountId, SessionId, TeamId, UserId,
+        ApprovalId, ComputerId, GoalId, GoalTaskId, NodeId, OrgId, PoolId, ProjectId, RunId,
+        SecretId, ServiceAccountId, SessionId, TeamId, UserId,
     },
     session::{EventBody, SessionEvent, SessionStatus},
 };
@@ -460,6 +460,272 @@ impl UpdateMinionRequest {
     }
 }
 
+/// Task counts returned with a goal.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoalTaskCountsResponse {
+    /// Tasks to do.
+    pub todo: i64,
+    /// Tasks in progress.
+    pub in_progress: i64,
+    /// Blocked tasks.
+    pub blocked: i64,
+    /// Tasks waiting for review.
+    pub in_review: i64,
+    /// Done tasks.
+    pub done: i64,
+    /// Cancelled tasks.
+    pub cancelled: i64,
+}
+
+/// Counts returned with a goal.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoalCountsResponse {
+    /// Task counts by status.
+    pub tasks: GoalTaskCountsResponse,
+    /// Live sessions on the goal.
+    pub agents_running: i64,
+    /// Total spend in micro-dollars.
+    pub cost_micros: i64,
+}
+
+/// One member of a goal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoalMemberResponse {
+    /// User id.
+    pub user: UserId,
+    /// Display name.
+    pub display_name: String,
+    /// Email address.
+    pub email: String,
+    /// User who added the member.
+    pub added_by: Option<UserId>,
+    /// Time the member was added.
+    #[serde(with = "time::serde::rfc3339")]
+    pub added_at: OffsetDateTime,
+}
+
+/// A goal as returned by the API.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoalResponse {
+    /// Goal id.
+    pub id: GoalId,
+    /// Owning org.
+    pub org_id: OrgId,
+    /// Owning project.
+    pub project_id: ProjectId,
+    /// Name.
+    pub name: String,
+    /// Visibility: `private` or `shared`.
+    pub visibility: String,
+    /// Minion id for a shared goal.
+    pub minion_id: Option<String>,
+    /// Status.
+    pub status: String,
+    /// Prebuilt image reference.
+    pub image: Option<String>,
+    /// Default placement.
+    pub default_placement: String,
+    /// Maximum live agents.
+    pub max_agents: i32,
+    /// Spend cap in micro-dollars.
+    pub max_cost_micros: Option<i64>,
+    /// Shared persistent computer id.
+    pub shared_computer_id: Option<ComputerId>,
+    /// Next task number.
+    pub next_task_number: i32,
+    /// Creator.
+    pub created_by: UserId,
+    /// Creation time.
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+    /// Update time.
+    #[serde(with = "time::serde::rfc3339")]
+    pub updated_at: OffsetDateTime,
+    /// Close time.
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub closed_at: Option<OffsetDateTime>,
+    /// Members.
+    pub members: Vec<GoalMemberResponse>,
+    /// Counts.
+    pub counts: GoalCountsResponse,
+}
+
+/// Body for `POST /v1/projects/{project}/goals`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CreateGoalRequest {
+    /// Goal name.
+    pub name: String,
+    /// Visibility: `private` or `shared`.
+    pub visibility: String,
+    /// Minion id or name for a shared goal.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub minion: Option<String>,
+    /// Prebuilt image reference.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
+    /// Default placement.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_placement: Option<String>,
+    /// Maximum live agents.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_agents: Option<i32>,
+    /// Spend cap in micro-dollars.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_cost_micros: Option<i64>,
+}
+
+/// Agent assigned to a goal task.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoalTaskAgentResponse {
+    /// Session id.
+    pub session_id: SessionId,
+    /// Session status.
+    pub status: SessionStatus,
+}
+
+/// A task on a goal board.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GoalTaskResponse {
+    /// Task id.
+    pub id: GoalTaskId,
+    /// Owning goal.
+    pub goal_id: GoalId,
+    /// Number within the goal.
+    pub number: i32,
+    /// Title.
+    pub title: String,
+    /// Description.
+    pub description: String,
+    /// Status.
+    pub status: String,
+    /// Ordering position.
+    pub position: f64,
+    /// Result.
+    pub result: String,
+    /// Assigned session id.
+    pub session_id: Option<SessionId>,
+    /// Creating user id.
+    pub created_by_user_id: Option<UserId>,
+    /// Creating session id.
+    pub created_by_session_id: Option<SessionId>,
+    /// Creation time.
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+    /// Update time.
+    #[serde(with = "time::serde::rfc3339")]
+    pub updated_at: OffsetDateTime,
+    /// Dependency task numbers.
+    pub depends_on: Vec<i32>,
+    /// Assigned agent.
+    pub agent: Option<GoalTaskAgentResponse>,
+}
+
+/// Body for `POST /v1/goals/{id}/tasks`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CreateGoalTaskRequest {
+    /// Title.
+    pub title: String,
+    /// Description.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Dependency task numbers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub depends_on: Option<Vec<i32>>,
+    /// Task number to place this task after.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub after: Option<i32>,
+}
+
+/// Body for `PATCH /v1/goals/{id}/tasks/{number}`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct UpdateGoalTaskRequest {
+    /// New title.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// New description.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// New status.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    /// New result.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result: Option<String>,
+    /// Replacement dependency numbers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub depends_on: Option<Vec<i32>>,
+    /// Task number to reorder after.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub after: Option<i32>,
+}
+
+impl UpdateGoalTaskRequest {
+    /// Whether no fields are set.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.title.is_none()
+            && self.description.is_none()
+            && self.status.is_none()
+            && self.result.is_none()
+            && self.depends_on.is_none()
+            && self.after.is_none()
+    }
+}
+
+/// A goal session as returned by the agents endpoints.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoalAgentResponse {
+    /// Session id.
+    pub id: SessionId,
+    /// Goal id.
+    pub goal_id: GoalId,
+    /// Role on the goal.
+    pub role: String,
+    /// Title.
+    pub title: String,
+    /// Session status.
+    pub status: SessionStatus,
+    /// Model.
+    pub model: String,
+    /// Task number.
+    pub task_number: Option<i32>,
+    /// Computer id.
+    pub computer_id: Option<ComputerId>,
+    /// Placement.
+    pub placement: String,
+    /// Spend in micro-dollars.
+    pub cost_micros: i64,
+    /// Creation time.
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+    /// End time.
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub ended_at: Option<OffsetDateTime>,
+}
+
+/// Body for `POST /v1/goals/{id}/agents`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct StartGoalAgentRequest {
+    /// Task number to work on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task: Option<i32>,
+    /// Initial prompt.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+    /// Session title.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Model as `provider/model`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Placement: `fresh` or `shared`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub placement: Option<String>,
+    /// Extra instructions.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
+}
+
 /// One entry returned by a computer directory listing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileEntryResponse {
@@ -721,6 +987,16 @@ pub struct Client {
 #[derive(Deserialize)]
 struct MinionsEnvelope {
     minions: Vec<MinionResponse>,
+}
+
+#[derive(Deserialize)]
+struct GoalsEnvelope {
+    goals: Vec<GoalResponse>,
+}
+
+#[derive(Deserialize)]
+struct GoalTasksEnvelope {
+    tasks: Vec<GoalTaskResponse>,
 }
 
 impl Client {
@@ -1431,6 +1707,89 @@ impl Client {
             .await?;
         check_status(response).await?;
         Ok(())
+    }
+
+    /// Lists goals the caller can see in a project.
+    pub async fn list_goals(&self, project: &str) -> Result<Vec<GoalResponse>, ClientError> {
+        let response = self
+            .get(&format!("/v1/projects/{project}/goals"))
+            .send()
+            .await?;
+        let envelope: GoalsEnvelope = Self::decode(response).await?;
+        Ok(envelope.goals)
+    }
+
+    /// Creates a goal in a project.
+    pub async fn create_goal(
+        &self,
+        project: &str,
+        request: &CreateGoalRequest,
+    ) -> Result<GoalResponse, ClientError> {
+        let response = self
+            .post(&format!("/v1/projects/{project}/goals"))
+            .json(request)
+            .send()
+            .await?;
+        Self::decode(response).await
+    }
+
+    /// Fetches one goal.
+    pub async fn get_goal(&self, id: GoalId) -> Result<GoalResponse, ClientError> {
+        let response = self.get(&format!("/v1/goals/{id}")).send().await?;
+        Self::decode(response).await
+    }
+
+    /// Lists tasks on a goal board.
+    pub async fn list_goal_tasks(
+        &self,
+        goal: GoalId,
+    ) -> Result<Vec<GoalTaskResponse>, ClientError> {
+        let response = self.get(&format!("/v1/goals/{goal}/tasks")).send().await?;
+        let envelope: GoalTasksEnvelope = Self::decode(response).await?;
+        Ok(envelope.tasks)
+    }
+
+    /// Creates a task on a goal board.
+    pub async fn create_goal_task(
+        &self,
+        goal: GoalId,
+        request: &CreateGoalTaskRequest,
+    ) -> Result<GoalTaskResponse, ClientError> {
+        let response = self
+            .post(&format!("/v1/goals/{goal}/tasks"))
+            .json(request)
+            .send()
+            .await?;
+        Self::decode(response).await
+    }
+
+    /// Updates one task on a goal board.
+    pub async fn update_goal_task(
+        &self,
+        goal: GoalId,
+        number: i32,
+        request: &UpdateGoalTaskRequest,
+    ) -> Result<GoalTaskResponse, ClientError> {
+        let response = self
+            .patch(&format!("/v1/goals/{goal}/tasks/{number}"))
+            .json(request)
+            .send()
+            .await?;
+        Self::decode(response).await
+    }
+
+    /// Starts an agent on a goal.
+    pub async fn start_goal_agent(
+        &self,
+        goal: GoalId,
+        request: &StartGoalAgentRequest,
+    ) -> Result<GoalAgentResponse, ClientError> {
+        let response = self
+            .post(&format!("/v1/goals/{goal}/agents"))
+            .json(request)
+            .send()
+            .await?;
+        Self::decode(response).await
     }
 
     /// Adds a minion editor.

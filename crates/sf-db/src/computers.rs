@@ -12,6 +12,7 @@ use uuid::Uuid;
 
 use crate::{
     audit::{AuditAction, AuditActor, AuditContext, AuditLog},
+    goals::GoalId,
     pool::{Db, store_error},
 };
 
@@ -58,6 +59,8 @@ pub struct ComputerRow {
     pub created_by: Principal,
     /// The person who requested it when it runs as a minion.
     pub requested_by: Option<UserId>,
+    /// Goal the computer belongs to, when it is a goal computer.
+    pub goal_id: Option<GoalId>,
     /// Creation time.
     pub created_at: OffsetDateTime,
     /// When the computer first reached `running`.
@@ -155,7 +158,7 @@ impl Computers {
              VALUES ($1, $2, $3, $4, $5, $6, $7, 'pending', $8, $9, $10)
              RETURNING id, org_id, project_id, pool_id, node_id, name, spec, persistent,
                        state, state_reason, created_by_user_id, created_by_service_account_id,
-                       requested_by_user_id, created_at, started_at, destroyed_at",
+                       requested_by_user_id, goal_id, created_at, started_at, destroyed_at",
         )
         .bind(id.as_uuid())
         .bind(new.org_id.as_uuid())
@@ -192,7 +195,7 @@ impl Computers {
         let row = sqlx::query(
             "SELECT id, org_id, project_id, pool_id, node_id, name, spec, persistent,
                     state, state_reason, created_by_user_id, created_by_service_account_id,
-                    requested_by_user_id, created_at, started_at, destroyed_at
+                    requested_by_user_id, goal_id, created_at, started_at, destroyed_at
              FROM computers
              WHERE id = $1",
         )
@@ -224,7 +227,7 @@ impl Computers {
         let rows = sqlx::query(
             "SELECT id, org_id, project_id, pool_id, node_id, name, spec, persistent,
                     state, state_reason, created_by_user_id, created_by_service_account_id,
-                    requested_by_user_id, created_at, started_at, destroyed_at
+                    requested_by_user_id, goal_id, created_at, started_at, destroyed_at
              FROM computers
              WHERE project_id = $1 AND state <> 'destroyed'
              ORDER BY created_at DESC, id DESC
@@ -243,7 +246,7 @@ impl Computers {
         let rows = sqlx::query(
             "SELECT id, org_id, project_id, pool_id, node_id, name, spec, persistent,
                     state, state_reason, created_by_user_id, created_by_service_account_id,
-                    requested_by_user_id, created_at, started_at, destroyed_at
+                    requested_by_user_id, goal_id, created_at, started_at, destroyed_at
              FROM computers
              WHERE state = 'pending'
              ORDER BY created_at ASC, id ASC
@@ -343,7 +346,7 @@ impl Computers {
         let rows = sqlx::query(
             "SELECT id, org_id, project_id, pool_id, node_id, name, spec, persistent,
                     state, state_reason, created_by_user_id, created_by_service_account_id,
-                    requested_by_user_id, created_at, started_at, destroyed_at
+                    requested_by_user_id, goal_id, created_at, started_at, destroyed_at
              FROM computers
              WHERE persistent = false AND state NOT IN ('destroyed', 'failed')
              ORDER BY created_at ASC, id ASC",
@@ -359,7 +362,7 @@ impl Computers {
         let rows = sqlx::query(
             "SELECT id, org_id, project_id, pool_id, node_id, name, spec, persistent,
                     state, state_reason, created_by_user_id, created_by_service_account_id,
-                    requested_by_user_id, created_at, started_at, destroyed_at
+                    requested_by_user_id, goal_id, created_at, started_at, destroyed_at
              FROM computers
              WHERE node_id = $1 AND state = 'running'
              ORDER BY created_at ASC, id ASC",
@@ -376,7 +379,7 @@ impl Computers {
         let rows = sqlx::query(
             "SELECT id, org_id, project_id, pool_id, node_id, name, spec, persistent,
                     state, state_reason, created_by_user_id, created_by_service_account_id,
-                    requested_by_user_id, created_at, started_at, destroyed_at
+                    requested_by_user_id, goal_id, created_at, started_at, destroyed_at
              FROM computers
              WHERE org_id = $1 AND state = 'running'
              ORDER BY created_at ASC, id ASC",
@@ -393,7 +396,7 @@ impl Computers {
         let rows = sqlx::query(
             "SELECT id, org_id, project_id, pool_id, node_id, name, spec, persistent,
                     state, state_reason, created_by_user_id, created_by_service_account_id,
-                    requested_by_user_id, created_at, started_at, destroyed_at
+                    requested_by_user_id, goal_id, created_at, started_at, destroyed_at
              FROM computers
              WHERE node_id = $1 AND state NOT IN ('destroyed', 'failed')
              ORDER BY created_at ASC, id ASC",
@@ -637,6 +640,10 @@ fn computer_from_row(row: &PgRow) -> StoreResult<ComputerRow> {
             .try_get::<Option<Uuid>, _>("requested_by_user_id")
             .store()?
             .map(UserId::from_uuid),
+        goal_id: row
+            .try_get::<Option<Uuid>, _>("goal_id")
+            .store()?
+            .map(GoalId::from_uuid),
         created_at: row.try_get("created_at").store()?,
         started_at: row.try_get("started_at").store()?,
         destroyed_at: row.try_get("destroyed_at").store()?,
