@@ -412,7 +412,7 @@ fn can_view_goal(goal: &GoalRecord, auth: &Auth) -> bool {
     }
 }
 
-fn can_change_goal(goal: &GoalRecord, auth: &Auth) -> bool {
+pub(super) fn can_change_goal(goal: &GoalRecord, auth: &Auth) -> bool {
     auth.0
         .can(Permission::GoalsManageAll, Some(goal.project_id))
         || is_goal_member(goal, auth)
@@ -1828,6 +1828,29 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "response was {agents}");
         assert_eq!(agents["agents"][0]["id"], session_id.to_string());
         assert_eq!(agents["agents"][0]["placement"], "fresh");
+        let session_path = format!("/v1/sessions/{session_id}");
+        let (status, _) = send_json(
+            &env.state,
+            "GET",
+            &session_path,
+            Some(&env.member_key),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(
+            add_member(&env, goal, env.member_user).await,
+            StatusCode::CREATED
+        );
+        let (status, seen) = send_json(
+            &env.state,
+            "GET",
+            &session_path,
+            Some(&env.member_key),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "response was {seen}");
     }
 
     #[tokio::test]

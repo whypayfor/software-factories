@@ -178,10 +178,16 @@ async fn load_session(
         return Ok((session, extras));
     }
     auth.require(Permission::SessionsViewOwn, Some(session.project_id))?;
-    if !session_owned_by(&session, &extras, auth) {
-        return Err(ApiError::NotFound);
+    if session_owned_by(&session, &extras, auth) {
+        return Ok((session, extras));
     }
-    Ok((session, extras))
+    if let Some(goal_id) = extras.goal_id
+        && let Some(goal) = state.goal_store().get(session.org_id, goal_id).await?
+        && super::goals::can_change_goal(&goal, auth)
+    {
+        return Ok((session, extras));
+    }
+    Err(ApiError::NotFound)
 }
 
 /// Lists up to 100 sessions in the project, newest first.
