@@ -16,15 +16,15 @@ use sf_core::{
     session::{EventBody, SessionStatus, StopReason},
 };
 use sf_db::MinionId;
-use tokio::io::AsyncRead;
+use tokio::io::{AsyncRead, AsyncReadExt};
 
 use crate::{
     client::{
         AuditFilters, Client, ClientError, ComputerResponse, CreateComputerRequest,
         CreateGoalRequest, CreateGoalTaskRequest, CreateMinionRequest, CreateSecretRequest,
-        CreateSessionRequest, GoalAgentResponse, GoalResponse, GoalTaskResponse, MinionResponse,
-        SecretInjection, SessionResponse, StartGoalAgentRequest, StreamItem, UpdateGoalTaskRequest,
-        UpdateMinionRequest,
+        CreateSessionRequest, GoalAgentResponse, GoalFileEntryResponse, GoalResponse,
+        GoalTaskResponse, MinionResponse, RenameGoalFileRequest, SecretInjection, SessionResponse,
+        StartGoalAgentRequest, StreamItem, UpdateGoalTaskRequest, UpdateMinionRequest,
     },
     config::{Config, ConfigError, write_config},
     exec::{self, ExecError, TunnelEnd},
@@ -1243,6 +1243,141 @@ pub async fn goals_agents_start(
     }
     print_goal_agent(&agent, out)?;
     Ok(())
+}
+
+/// Lists one directory in a goal's file store.
+pub async fn goals_files_ls(
+    client: &Client,
+    goal: GoalId,
+    dir: &str,
+    cursor: Option<&str>,
+    json: bool,
+    out: &mut impl Write,
+) -> Result<(), CommandError> {
+    let listing = client.list_goal_files(goal, dir, cursor).await?;
+    if json {
+        return write_json(out, &listing);
+    }
+    writeln!(out, "KIND\tSIZE\tVERSION\tPATH\tMODIFIED_BY")?;
+    for entry in &listing.entries {
+        writeln!(
+            out,
+            "{}\t{}\t{}\t{}\t{}",
+            entry.kind,
+            entry.size,
+            entry.version,
+            entry.path,
+            goal_file_modified_by(entry)
+        )?;
+    }
+    writeln!(
+        out,
+        "usage: {}/{} bytes, {}/{} entries",
+        listing.usage.used_bytes,
+        listing.usage.quota_bytes,
+        listing.usage.used_entries,
+        listing.usage.quota_entries
+    )?;
+    if let Some(cursor) = listing.next_cursor {
+        writeln!(out, "next_cursor: {cursor}")?;
+    }
+    Ok(())
+}
+
+/// Streams a goal file to `out`.
+pub async fn goals_files_cat(
+    client: &Client,
+    goal: GoalId,
+    path: &str,
+    out: &mut impl Write,
+) -> Result<(), CommandError> {
+    let response = client.download_goal_file(goal, path).await?;
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(ClientError::from)?;
+        out.write_all(&chunk)?;
+    }
+    Ok(())
+}
+
+/// Uploads a local file or standard input to a goal path.
+pub async fn goals_files_put(
+    client: &Client,
+    goal: GoalId,
+    path: &str,
+    source: Option<&Path>,
+    json: bool,
+    out: &mut impl Write,
+) -> Result<(), CommandError> {
+    let bytes = match source {
+        Some(source) if source != Path::new("-") => tokio::fs::read(source).await?,
+        _ => {
+            let mut buffer = Vec::new();
+            tokio::io::stdin().read_to_end(&mut buffer).await?;
+            buffer
+        }
+    };
+    let entry = client.put_goal_file(goal, path, bytes).await?;
+    if json {
+        return write_json(out, &entry);
+    }
+    writeln!(out, "{}\t{}\t{}", entry.path, entry.size, entry.version)?;
+    Ok(())
+}
+
+/// Deletes a file or empty directory in a goal.
+pub async fn goals_files_rm(client: &Client, goal: GoalId, path: &str) -> Result<(), CommandError> {
+    client.delete_goal_file(goal, path).await?;
+    Ok(())
+}
+
+/// Renames a file or directory in a goal.
+pub async fn goals_files_mv(
+    client: &Client,
+    goal: GoalId,
+    from: &str,
+    to: &str,
+    replace: bool,
+    json: bool,
+    out: &mut impl Write,
+) -> Result<(), CommandError> {
+    let entry = client
+        .rename_goal_file(
+            goal,
+            &RenameGoalFileRequest {
+                from: from.to_owned(),
+                to: to.to_owned(),
+                replace,
+            },
+        )
+        .await?;
+    if json {
+        return write_json(out, &entry);
+    }
+    writeln!(out, "{}\t{}", entry.path, entry.version)?;
+    Ok(())
+}
+
+fn goal_file_modified_by(entry: &GoalFileEntryResponse) -> String {
+    match &entry.modified_by {
+        Some(modified) if modified.kind == "agent" => {
+            let session = modified
+                .session_id
+                .map_or_else(|| "-".to_owned(), |id| id.to_string());
+            match modified.task_number {
+                Some(number) => format!("agent {session} T-{number}"),
+                None => format!("agent {session}"),
+            }
+        }
+        Some(modified) if modified.kind == "user" => modified
+            .user_id
+            .map_or_else(|| "user -".to_owned(), |id| format!("user {id}")),
+        Some(modified) if modified.kind == "computer" => modified
+            .computer_id
+            .map_or_else(|| "computer -".to_owned(), |id| format!("computer {id}")),
+        Some(modified) => modified.kind.clone(),
+        None => "-".to_owned(),
+    }
 }
 
 fn print_goal(goal: &GoalResponse, out: &mut impl Write) -> Result<(), CommandError> {

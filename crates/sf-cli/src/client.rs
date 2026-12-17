@@ -16,8 +16,8 @@ use sf_core::{
     authz::{BuiltinRole, Principal},
     compute::{EgressPolicy, Resources, StopMode},
     ids::{
-        ApprovalId, ComputerId, GoalId, GoalTaskId, NodeId, OrgId, PoolId, ProjectId, RunId,
-        SecretId, ServiceAccountId, SessionId, TeamId, UserId,
+        ApprovalId, ComputerId, GoalFileObjectId, GoalId, GoalTaskId, NodeId, OrgId, PoolId,
+        ProjectId, RunId, SecretId, ServiceAccountId, SessionId, TeamId, UserId,
     },
     session::{EventBody, SessionEvent, SessionStatus},
 };
@@ -724,6 +724,86 @@ pub struct StartGoalAgentRequest {
     /// Extra instructions.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub instructions: Option<String>,
+}
+
+/// Who last changed a goal file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoalFileModifiedByResponse {
+    /// `user`, `agent` or `computer`.
+    pub kind: String,
+    /// User id when a person changed it.
+    #[serde(default)]
+    pub user_id: Option<UserId>,
+    /// Session id when an agent changed it.
+    #[serde(default)]
+    pub session_id: Option<SessionId>,
+    /// Task number when an agent worked on a task.
+    #[serde(default)]
+    pub task_number: Option<i32>,
+    /// Computer id when a computer changed it without a live session.
+    #[serde(default)]
+    pub computer_id: Option<ComputerId>,
+}
+
+/// One entry in a goal's file store.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoalFileEntryResponse {
+    /// Absolute path within the goal.
+    pub path: String,
+    /// Entry name.
+    pub name: String,
+    /// `file` or `dir`.
+    pub kind: String,
+    /// Object id for a file.
+    pub object_id: Option<GoalFileObjectId>,
+    /// Size in bytes.
+    pub size: u64,
+    /// SHA-256 in lowercase hex, when known.
+    pub sha256: Option<String>,
+    /// Permission bits.
+    pub mode: u32,
+    /// Version within the goal.
+    pub version: u64,
+    /// Last change time.
+    #[serde(with = "time::serde::rfc3339")]
+    pub modified_at: OffsetDateTime,
+    /// Last writer.
+    pub modified_by: Option<GoalFileModifiedByResponse>,
+}
+
+/// Storage use against a goal's quotas.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoalFileUsageResponse {
+    /// Bytes used.
+    pub used_bytes: u64,
+    /// Entries used.
+    pub used_entries: u64,
+    /// Maximum bytes allowed.
+    pub quota_bytes: u64,
+    /// Maximum entries allowed.
+    pub quota_entries: u64,
+}
+
+/// Response from `GET /v1/goals/{id}/files`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoalFileListResponse {
+    /// Entries in the directory.
+    pub entries: Vec<GoalFileEntryResponse>,
+    /// Cursor when more entries follow.
+    pub next_cursor: Option<String>,
+    /// Usage against both quotas.
+    pub usage: GoalFileUsageResponse,
+}
+
+/// Body for `POST /v1/goals/{id}/files/rename`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RenameGoalFileRequest {
+    /// Source path.
+    pub from: String,
+    /// Destination path.
+    pub to: String,
+    /// Whether to replace an existing destination.
+    pub replace: bool,
 }
 
 /// One entry returned by a computer directory listing.
@@ -1786,6 +1866,86 @@ impl Client {
     ) -> Result<GoalAgentResponse, ClientError> {
         let response = self
             .post(&format!("/v1/goals/{goal}/agents"))
+            .json(request)
+            .send()
+            .await?;
+        Self::decode(response).await
+    }
+
+    /// Lists one directory in a goal's file store.
+    pub async fn list_goal_files(
+        &self,
+        goal: GoalId,
+        dir: &str,
+        cursor: Option<&str>,
+    ) -> Result<GoalFileListResponse, ClientError> {
+        let mut uri = format!(
+            "/v1/goals/{goal}/files?dir={}",
+            Self::encoded_query_value(dir)
+        );
+        if let Some(cursor) = cursor {
+            uri.push_str("&cursor=");
+            uri.push_str(&Self::encoded_query_value(cursor));
+        }
+        let response = self.get(&uri).send().await?;
+        Self::decode(response).await
+    }
+
+    /// Downloads a goal file response stream for reading.
+    pub async fn download_goal_file(
+        &self,
+        goal: GoalId,
+        path: &str,
+    ) -> Result<Response, ClientError> {
+        let response = self
+            .get(&format!(
+                "/v1/goals/{goal}/files/content?path={}",
+                Self::encoded_query_value(path)
+            ))
+            .send()
+            .await?;
+        check_status(response).await
+    }
+
+    /// Uploads a goal file, replacing its contents.
+    pub async fn put_goal_file(
+        &self,
+        goal: GoalId,
+        path: &str,
+        body: Vec<u8>,
+    ) -> Result<GoalFileEntryResponse, ClientError> {
+        let response = self
+            .put(&format!(
+                "/v1/goals/{goal}/files/content?path={}",
+                Self::encoded_query_value(path)
+            ))
+            .body(body)
+            .send()
+            .await?;
+        Self::decode(response).await
+    }
+
+    /// Deletes a goal file or empty directory.
+    pub async fn delete_goal_file(&self, goal: GoalId, path: &str) -> Result<(), ClientError> {
+        let response = self
+            .delete(&format!(
+                "/v1/goals/{goal}/files?path={}",
+                Self::encoded_query_value(path)
+            ))
+            .send()
+            .await?;
+        check_status(response).await?;
+        Ok(())
+    }
+
+    /// Renames a goal file or directory.
+    pub async fn rename_goal_file(
+        &self,
+        goal: GoalId,
+        request: &RenameGoalFileRequest,
+    ) -> Result<GoalFileEntryResponse, ClientError> {
+        let response = self
+            .post(&format!("/v1/goals/{goal}/files/rename"))
             .json(request)
             .send()
             .await?;

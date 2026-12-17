@@ -8,8 +8,8 @@ use serde::Serialize;
 use sf_core::{authz::Principal, ids::OrgId};
 
 use super::{
-    AppState, api_keys, audit, auth::Auth, computers, error::ApiError, exec, files, goals, inbox,
-    invites, login, members, minions, models, nodes, projects, providers, secrets,
+    AppState, api_keys, audit, auth::Auth, computers, error::ApiError, exec, files, goal_files,
+    goals, inbox, invites, login, members, minions, models, nodes, projects, providers, secrets,
     service_accounts, sessions, setup, teams,
 };
 
@@ -132,7 +132,21 @@ pub(super) fn router(state: AppState) -> Router {
             "/v1/projects/{project}/goals",
             get(goals::list).post(goals::create),
         )
-        .route("/v1/goals/{id}", get(goals::get).patch(goals::update))
+        .route(
+            "/v1/goals/{id}",
+            get(goal_files::get_goal).patch(goal_files::update_goal),
+        )
+        .route(
+            "/v1/goals/{id}/files",
+            get(goal_files::list).delete(goal_files::delete),
+        )
+        .route(
+            "/v1/goals/{id}/files/content",
+            get(goal_files::content).put(goal_files::upload),
+        )
+        .route("/v1/goals/{id}/files/mkdir", post(goal_files::mkdir))
+        .route("/v1/goals/{id}/files/rename", post(goal_files::rename))
+        .merge(crate::nodes::goal_file_routes::router())
         .route(
             "/v1/goals/{id}/members",
             get(goals::list_members).post(goals::add_member),

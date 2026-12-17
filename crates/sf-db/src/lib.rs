@@ -12,6 +12,8 @@ pub mod computers;
 pub mod event_bus;
 /// Postgres implementation of the session event log.
 pub mod event_store;
+/// Postgres-backed goal file names, objects, uploads and quotas.
+pub mod goal_files;
 /// Postgres-backed goals, members, tasks and goal agents.
 pub mod goals;
 /// Inbox queries and dismissal storage.
@@ -52,6 +54,12 @@ pub use blob_store::{FsBlobStore, S3BlobStore, S3BlobStoreConfig, S3BlobStoreErr
 pub use computers::{ComputerRow, Computers, NewComputer};
 pub use event_bus::PgEventBus;
 pub use event_store::PgEventStore;
+pub use goal_files::{
+    DEFAULT_DIR_MODE, DEFAULT_FILE_MODE, DEFAULT_QUOTA_BYTES, DEFAULT_QUOTA_ENTRIES,
+    GoalFileAuthor, GoalFileEntry, GoalFileError, GoalFileGcStats, GoalFileKind, GoalFilePage,
+    GoalFileStore, GoalFileUploadRecord, GoalFileUsage, MAX_GOAL_FILE_BYTES, MAX_LIST_LIMIT,
+    NewGoalUpload, PRESIGN_TTL, StartedUpload, goal_file_object_key, validate_goal_file_path,
+};
 pub use goals::{
     GoalAgentRecord, GoalCounts, GoalError, GoalId, GoalMemberRecord, GoalRecord, GoalRole,
     GoalStatus, GoalStore, GoalTaskId, GoalTaskRecord, GoalVisibility, NewGoal, NewGoalTask,

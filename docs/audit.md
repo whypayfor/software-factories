@@ -155,6 +155,10 @@ sf audit export [same filters]
 | `goal.task_created` | goal id | `task_id`, `number`, `title`. |
 | `goal.task_updated` | goal id | `task_id`, `number`, `changed` (changed field names among `title`, `description`, `status`, `result`, `depends_on`, `position`). |
 | `goal.agent_started` | goal id | `session_id`, `model`, `placement`, `task_number`. Never the prompt or instructions text. |
+| `goal_file.written` | goal id | `path`, `size`, `version`. Never file contents. High-volume: agent events are hidden unless `include_agents=true`. |
+| `goal_file.deleted` | goal id | `path`. High-volume: agent events are hidden unless `include_agents=true`. |
+| `goal_file.renamed` | goal id | `from`, `to`. High-volume: agent events are hidden unless `include_agents=true`. |
+| `goal_file.downloaded` | goal id | `path`, `size`. People through the web API only; agent reads are not recorded. |
 
 Agent audit events use actor kind `agent`, actor id set to the session id, `on_behalf_of` set to the principal the session runs as, and target set to the computer. `agent.tool_call` is written once per tool call id when its status first becomes terminal (`completed` or `failed`), in the same transaction as the event append. `agent.model_call` is not recorded per call because usage is already in the usage ledger and summarised on `agent.run_ended`. Earlier transcript events are not backfilled.
 

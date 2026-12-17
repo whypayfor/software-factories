@@ -173,6 +173,14 @@ define_id!(
     /// A task on a goal board.
     GoalTaskId, "gtask"
 );
+define_id!(
+    /// An immutable object holding one version of a goal file.
+    GoalFileObjectId, "gfo"
+);
+define_id!(
+    /// One in-progress upload of a goal file.
+    GoalUploadId, "gup"
+);
 
 #[cfg(test)]
 mod tests {

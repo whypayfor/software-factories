@@ -107,6 +107,8 @@ ACP agent ──stdio──► sf-guest ──guest link──► sf-node ──
 
 A **goal** is shared outcome-level work owned by a project. It has members, a board of numbered tasks with dependencies, and agent sessions that work on those tasks under limits on concurrent agents and total spend. A private goal runs as its creator; a shared goal runs as its minion, with the person who asked recorded as the requester. Agents run either on a fresh ephemeral computer destroyed when the session ends or on the goal's persistent shared computer with a working directory per session. Goal agents stay idle rather than ending after a turn; the server stops them on request, on failure, or after 30 minutes idle. They reach the board through an MCP endpoint on the gateway at `/goal/mcp`, and a background deliverer sends queued wake-ups to the goal's idle orchestrator as one prompt. The records, permissions, tools and limits are described in [design/goals.md](design/goals.md).
 
+Every goal also has a file store: names, versions and quotas are rows in Postgres, contents are immutable objects in the `BlobStore`, and a periodic garbage collection job removes released objects after an hour and never-committed uploads after a day. People reach it through `/v1/goals/{id}/files`; nodes reach it under `/v1/node/computers/{computer_id}/goal-files/` using the node credential as a bearer token, for computers they host that belong to a goal. Web downloads stream through the control plane, while node object reads redirect to a presigned GET when the blob store supports presigning.
+
 ## Inference gateway
 
 Agents call models only through the gateway, using a short-lived token scoped to one session. Provider credentials never enter a computer. For each call the gateway:
@@ -127,7 +129,7 @@ Callers use the traits in `sf_core::store`, never Postgres directly:
 | `EventStore` | partitioned `session_events` table | first thing to outgrow one database |
 | `EventBus` | `LISTEN/NOTIFY` carrying wake-ups only | swap for NATS or Redis at scale |
 | `JobQueue` | `FOR UPDATE SKIP LOCKED` | swap for a dedicated queue |
-| `BlobStore` | local directory or S3-compatible | deployment choice |
+| `BlobStore` | local directory or S3-compatible | deployment choice; goal file contents live under `goals/{goal_id}/objects/{object_id}` |
 | `UsageLedger` | append-only `usage_records` table | hot path of every model call |
 
 Queries use `sqlx::query` and `sqlx::query_as` with runtime checking (no `query!` macros), so the workspace builds without a database. Tests that need Postgres read `SF_TEST_DATABASE_URL` and skip when it is unset.

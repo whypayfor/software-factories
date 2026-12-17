@@ -1190,6 +1190,34 @@ mod tests {
             id
         }
 
+        async fn create_private_goal(&self, name: &str) -> String {
+            let (status, goal) = send_json(
+                &self.env.state,
+                "POST",
+                "/v1/projects/web/goals",
+                Some(&self.env.owner_key),
+                Some(&json!({"name": name, "visibility": "private"})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED, "response was {goal}");
+            goal["id"].as_str().expect("goal id").to_owned()
+        }
+
+        async fn put_goal_file(&self, goal: &str, path: &str, body: &[u8]) {
+            let response = self
+                .client
+                .put(format!(
+                    "http://{}/v1/goals/{goal}/files/content?path={path}",
+                    self.api_addr
+                ))
+                .bearer_auth(&self.env.owner_key)
+                .body(body.to_vec())
+                .send()
+                .await
+                .expect("put goal file sends");
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+
         async fn create_provider_http(
             &self,
             name: &str,
@@ -3381,6 +3409,97 @@ mod tests {
                         AuditActor::User(owner),
                         goal_id,
                         vec!["session_id", "model", "placement", "task_number"],
+                        Some("api_key"),
+                        Some(org),
+                    ),
+                )
+            }
+            AuditAction::GoalFileWritten => {
+                let goal_id = env.create_private_goal("Audit goal file write").await;
+                env.put_goal_file(&goal_id, "/note.txt", b"hello").await;
+                (
+                    db,
+                    expected(
+                        AuditActor::User(owner),
+                        goal_id,
+                        vec!["path", "size", "version"],
+                        Some("api_key"),
+                        Some(org),
+                    ),
+                )
+            }
+            AuditAction::GoalFileDeleted => {
+                let goal_id = env.create_private_goal("Audit goal file delete").await;
+                env.put_goal_file(&goal_id, "/note.txt", b"hello").await;
+                let response = env
+                    .client
+                    .delete(format!(
+                        "http://{}/v1/goals/{goal_id}/files?path=/note.txt",
+                        env.api_addr
+                    ))
+                    .bearer_auth(&env.env.owner_key)
+                    .send()
+                    .await
+                    .expect("delete goal file sends");
+                assert_eq!(response.status(), StatusCode::NO_CONTENT);
+                (
+                    db,
+                    expected(
+                        AuditActor::User(owner),
+                        goal_id,
+                        vec!["path"],
+                        Some("api_key"),
+                        Some(org),
+                    ),
+                )
+            }
+            AuditAction::GoalFileRenamed => {
+                let goal_id = env.create_private_goal("Audit goal file rename").await;
+                env.put_goal_file(&goal_id, "/note.txt", b"hello").await;
+                let response = env
+                    .client
+                    .post(format!(
+                        "http://{}/v1/goals/{goal_id}/files/rename",
+                        env.api_addr
+                    ))
+                    .bearer_auth(&env.env.owner_key)
+                    .json(&json!({"from": "/note.txt", "to": "/renamed.txt"}))
+                    .send()
+                    .await
+                    .expect("rename goal file sends");
+                assert_eq!(response.status(), StatusCode::OK);
+                (
+                    db,
+                    expected(
+                        AuditActor::User(owner),
+                        goal_id,
+                        vec!["from", "to"],
+                        Some("api_key"),
+                        Some(org),
+                    ),
+                )
+            }
+            AuditAction::GoalFileDownloaded => {
+                let goal_id = env.create_private_goal("Audit goal file download").await;
+                env.put_goal_file(&goal_id, "/note.txt", b"hello").await;
+                let response = env
+                    .client
+                    .get(format!(
+                        "http://{}/v1/goals/{goal_id}/files/content?path=/note.txt",
+                        env.api_addr
+                    ))
+                    .bearer_auth(&env.env.owner_key)
+                    .send()
+                    .await
+                    .expect("download goal file sends");
+                assert_eq!(response.status(), StatusCode::OK);
+                let _ = response.bytes().await.expect("download body");
+                (
+                    db,
+                    expected(
+                        AuditActor::User(owner),
+                        goal_id,
+                        vec!["path", "size"],
                         Some("api_key"),
                         Some(org),
                     ),
