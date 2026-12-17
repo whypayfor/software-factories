@@ -8,7 +8,7 @@ use sf_core::{
 };
 use sf_db::{
     AuditActor, GoalError, GoalRecord, GoalRole, NewGoalTask, TaskStatus, UpdateGoalTask,
-    WakeupKind, truncate_wakeup_result,
+    WakeupKind,
 };
 
 use super::start::{GoalRunIdentity, GoalStartError, GoalStartRequest, start_goal_agent};
@@ -40,6 +40,8 @@ pub(crate) struct ToolCaller {
     pub task_number: Option<i32>,
     /// Task the calling agent works on.
     pub task_id: Option<GoalTaskId>,
+    /// Model of the calling session.
+    pub model: String,
     /// Computer the calling session runs on.
     pub computer_id: Option<ComputerId>,
 }
@@ -447,6 +449,7 @@ async fn agent_start(
             prompt: Some(prompt),
             title: optional_string(args, "title")?,
             model: optional_string(args, "model")?,
+            fallback_model: Some(caller.model.clone()),
             placement,
             instructions: optional_string(args, "instructions")?,
         },
@@ -545,7 +548,8 @@ async fn agent_stop(
         )));
     }
     if session.status.is_terminal() {
-        return Ok(format!("agent {agent_id} has already ended"));
+        let suffix = agent_task_status(state, caller, &extras).await?;
+        return Ok(format!("agent {agent_id} has already ended{suffix}"));
     }
     state
         .orchestrator
@@ -556,7 +560,29 @@ async fn agent_stop(
         )
         .await
         .map_err(|error| ToolError::Failed(error.to_string()))?;
-    Ok(format!("stopped agent {agent_id}"))
+    let suffix = agent_task_status(state, caller, &extras).await?;
+    Ok(format!("stopped agent {agent_id}{suffix}"))
+}
+
+async fn agent_task_status(
+    state: &AppState,
+    caller: &ToolCaller,
+    extras: &sf_db::SessionExtras,
+) -> Result<String, ToolError> {
+    let Some(task_id) = extras.goal_task_id else {
+        return Ok(String::new());
+    };
+    let task = state
+        .goal_store()
+        .list_tasks(caller.org, caller.goal.id)
+        .await
+        .map_err(map_goal_error)?
+        .into_iter()
+        .find(|task| task.id == task_id);
+    Ok(match task {
+        Some(task) => format!(" Task status: {}", task.status.as_str()),
+        None => String::new(),
+    })
 }
 
 async fn task_report(
@@ -599,13 +625,11 @@ async fn task_report(
         .await
         .map_err(map_goal_error)?;
     let text = format!(
-        "agent {} (T-{} \"{}\") reported {}. Task status: {}. Result: {}",
+        "agent {} (T-{} \"{}\") reported {}.",
         caller.session_id,
         task.number,
         task.title,
-        status.as_str(),
-        task.status.as_str(),
-        truncate_wakeup_result(&task.result)
+        status.as_str()
     );
     state
         .goal_store()

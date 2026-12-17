@@ -22,7 +22,10 @@ use time::OffsetDateTime;
 use sf_db::{AuditAction, AuditActor, MinionComputer, MinionRecord, SessionExtras};
 
 use super::{AppState, auth::Auth, error::ApiError, minions, sse};
-use crate::control::{NewSessionRequest, OrchestratorError};
+use crate::{
+    control::{NewSessionRequest, OrchestratorError},
+    goals::models,
+};
 
 const LIST_LIMIT: u32 = 100;
 const DEFAULT_EVENT_LIMIT: u32 = 200;
@@ -470,16 +473,22 @@ pub(super) async fn prepare_session(
         Some(record) => Some(minions::can_edit_minion(state, auth, org, record).await?),
         None => None,
     };
-    let model = match request.model {
+    let raw_model = match request.model {
         Some(model) if !model.trim().is_empty() => {
+            let normalized = models::normalize_model(&model);
             if let (Some(record), Some(can_edit)) = (minion, can_edit_minion)
-                && record.default_model.as_deref() != Some(model.as_str())
+                && record
+                    .default_model
+                    .as_deref()
+                    .map(models::normalize_model)
+                    .as_deref()
+                    != Some(normalized.as_str())
                 && !can_edit
             {
                 minions::deny(state, auth, denial_action, denial_target, "model_override").await?;
                 return Err(ApiError::Forbidden);
             }
-            model
+            normalized
         }
         Some(_) => {
             return Err(ApiError::BadRequest("model must not be empty".to_owned()));
@@ -494,6 +503,10 @@ pub(super) async fn prepare_session(
             }
         },
     };
+    let available = models::available_models(state, org)
+        .await
+        .map_err(ApiError::from)?;
+    let model = models::validate_model(&raw_model, &available).map_err(ApiError::BadRequest)?;
     let minion_computer = minion.map(|record| &record.computer);
     let resources = resolve_resources(request.resources, minion_computer)?;
     let boot = match request.boot {
@@ -875,7 +888,9 @@ mod tests {
         ids::{ApprovalId, ComputerId, ProjectId, ServiceAccountId, SessionId},
         session::{EventBody, NewSessionEvent, SessionStatus},
     };
-    use sf_db::{ApiKeys, Computers, insert_test_node, insert_test_pool};
+    use sf_db::{
+        ApiKeys, Computers, ModelPriceRow, ProviderKind, insert_test_node, insert_test_pool,
+    };
     use time::OffsetDateTime;
 
     use crate::{
@@ -1157,10 +1172,51 @@ mod tests {
             .expect("creates pool");
     }
 
+    async fn seed_test_models(env: &RouteEnv) {
+        if env
+            .state
+            .providers
+            .list(env.org)
+            .await
+            .expect("lists providers")
+            .iter()
+            .any(|provider| provider.name == "test")
+        {
+            return;
+        }
+        let id = env
+            .state
+            .providers
+            .create(
+                Some(env.org),
+                "test",
+                ProviderKind::OpenAiCompatible,
+                Some("http://example.test/v1"),
+                "secret",
+            )
+            .await
+            .expect("creates test provider");
+        let price = ModelPriceRow {
+            input_micros_per_mtok: 1_000_000,
+            cached_input_micros_per_mtok: 0,
+            output_micros_per_mtok: 2_000_000,
+        };
+        env.state
+            .providers
+            .replace_provider_prices(
+                id,
+                ProviderKind::OpenAiCompatible,
+                &[("model".to_owned(), price), ("other".to_owned(), price)],
+            )
+            .await
+            .expect("stores test prices");
+    }
+
     #[tokio::test]
     async fn create_session_applies_defaults_and_policy() {
         let Some(env) = test_env().await else { return };
         create_pool(&env).await;
+        seed_test_models(&env).await;
 
         let (status, created) = send_json(
             &env.state,
@@ -1318,6 +1374,7 @@ mod tests {
     #[tokio::test]
     async fn create_session_on_existing_computer_returns_refusal_codes() {
         let Some(env) = test_env().await else { return };
+        seed_test_models(&env).await;
         let unknown = ComputerId::new();
         let (status, _) = send_json(
             &env.state,
@@ -1461,6 +1518,7 @@ mod tests {
     async fn create_session_passes_end_when_idle_through() {
         let Some(env) = test_env().await else { return };
         create_pool(&env).await;
+        seed_test_models(&env).await;
 
         let (status, created) = send_json(
             &env.state,
@@ -1511,6 +1569,7 @@ mod tests {
     async fn session_routes_enforce_permissions_and_org_scope() {
         let Some(env) = test_env().await else { return };
         create_pool(&env).await;
+        seed_test_models(&env).await;
 
         let (status, _) = send_json(
             &env.state,

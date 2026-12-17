@@ -262,6 +262,8 @@ const server = http.createServer((req, res) => {
       (prompt.includes('edit-file') || prompt.includes('make-edit'))
     const wantsSlow = !titleRequest && prompt.includes('slow-response')
     const wantsGoalPlan = !titleRequest && prompt.includes('plan-goal')
+    const wantsGoalAgent =
+      !titleRequest && prompt.includes('goal-agent')
     const agentModel =
       process.env.FAKE_PROVIDER_AGENT_MODEL ?? 'fake/fake-model'
     const stream = body.stream !== false
@@ -331,7 +333,7 @@ const server = http.createServer((req, res) => {
         name: pickNamedTool(body, ['agent_start', 'goal_agent_start'], 'agent_start'),
         args: {
           task: 1,
-          prompt: 'Add retry to uploader with backoff',
+          prompt: 'goal-agent: Add retry to uploader with backoff',
           placement: 'shared',
           model: agentModel,
         },
@@ -339,6 +341,24 @@ const server = http.createServer((req, res) => {
       }
     } else if (wantsGoalPlan) {
       replyText = 'I created T-1 "Add retry to uploader" and started an agent on it.'
+    } else if (
+      wantsGoalAgent &&
+      !hasToolResultFor(messages, 'call_goal_task_report')
+    ) {
+      toolCall = {
+        name: pickNamedTool(
+          body,
+          ['task_report', 'goal_task_report'],
+          'task_report',
+        ),
+        args: {
+          status: 'in_review',
+          result: 'Added retry with backoff to the uploader.',
+        },
+        id: 'call_goal_task_report',
+      }
+    } else if (wantsGoalAgent) {
+      replyText = 'Reported the task as in review.'
     }
 
     if (!stream) {

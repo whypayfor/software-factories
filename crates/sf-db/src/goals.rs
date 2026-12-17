@@ -28,6 +28,7 @@ const MAX_TASK_TITLE_CHARS: usize = 500;
 const FRESH_TTL_SECS: u64 = 3600;
 const SHARED_IDLE_SUSPEND_SECS: u64 = 1800;
 const MAX_WAKEUP_RESULT_CHARS: usize = 2000;
+const MAX_WAKEUP_LAST_MESSAGE_CHARS: usize = 1000;
 const MAX_GOAL_MESSAGE_BYTES: usize = 32 * 1024;
 
 trait StoreExt<T> {
@@ -2308,6 +2309,18 @@ impl GoalStore {
     ///
     /// Returns `false` when the session is not an idle goal agent.
     pub async fn queue_agent_idle_wakeup(&self, session_id: SessionId) -> Result<bool, GoalError> {
+        self.queue_agent_idle_wakeup_after_turn(session_id, None)
+            .await
+    }
+
+    /// Queues a wake-up for an idle goal agent, recording a turn failure reason.
+    ///
+    /// Returns `false` when the session is not an idle goal agent.
+    pub async fn queue_agent_idle_wakeup_after_turn(
+        &self,
+        session_id: SessionId,
+        failure: Option<&str>,
+    ) -> Result<bool, GoalError> {
         let mut tx = self.db.pool().begin().await.store()?;
         let row = sqlx::query(
             "SELECT goal_id, goal_task_id
@@ -2338,8 +2351,32 @@ impl GoalStore {
         };
         let mut text = format!("agent {session_id}");
         append_task_part(&mut text, task.as_ref());
-        text.push_str(" finished a turn and is idle.");
-        append_task_result(&mut text, task.as_ref());
+        if let Some(reason) = failure {
+            text.push_str(&format!(" turn failed: {reason}."));
+        } else {
+            text.push_str(" finished a turn and is idle.");
+            let last_message: Option<String> = sqlx::query_scalar(
+                "SELECT body->'payload'->>'text'
+                 FROM session_events
+                 WHERE session_id = $1
+                   AND body->>'type' = 'message.completed'
+                   AND body->'payload'->>'role' = 'assistant'
+                   AND body->'payload'->>'channel' = 'text'
+                 ORDER BY seq DESC
+                 LIMIT 1",
+            )
+            .bind(session_id.as_uuid())
+            .fetch_optional(&mut *tx)
+            .await
+            .store()?
+            .flatten();
+            if let Some(message) = last_message {
+                text.push_str(&format!(
+                    " Last message: {}",
+                    truncate_last_message(&message)
+                ));
+            }
+        }
         insert_wakeup_tx(
             &mut tx,
             goal_id,
@@ -2430,7 +2467,7 @@ impl GoalStore {
         }
         let only_messages = goal_status == GoalStatus::Paused;
         let wakeups = sqlx::query(
-            "SELECT w.id, w.kind, w.text, w.author_user_id,
+            "SELECT w.id, w.kind, w.text, w.author_user_id, w.task_id,
                     COALESCE(NULLIF(u.display_name, ''), NULLIF(u.email, ''),
                              u.id::text, 'Someone') AS author_name
              FROM goal_wakeups w
@@ -2455,7 +2492,11 @@ impl GoalStore {
         let mut ids = Vec::with_capacity(wakeups.len());
         for row in &wakeups {
             let kind: String = row.try_get("kind").store()?;
-            let text: String = row.try_get("text").store()?;
+            let mut text: String = row.try_get("text").store()?;
+            let task_id = row
+                .try_get::<Option<Uuid>, _>("task_id")
+                .store()?
+                .map(GoalTaskId::from_uuid);
             ids.push(row.try_get::<i64, _>("id").store()?);
             if kind == WakeupKind::Message.as_str() {
                 let author_name: String = row.try_get("author_name").store()?;
@@ -2465,6 +2506,12 @@ impl GoalStore {
                     text,
                 });
             } else {
+                if matches!(kind.as_str(), "agent_idle" | "agent_ended" | "task_report")
+                    && let Some(task_id) = task_id
+                    && let Some(task) = load_wakeup_task(&mut tx, task_id).await?
+                {
+                    append_delivered_task_state(&mut text, &task);
+                }
                 board_lines.push(format!("- {text}"));
             }
         }
@@ -2556,14 +2603,24 @@ fn append_task_part(text: &mut String, task: Option<&WakeupTask>) {
     }
 }
 
-fn append_task_result(text: &mut String, task: Option<&WakeupTask>) {
-    if let Some(task) = task {
-        text.push_str(&format!(
-            " Task status: {}. Result: {}",
-            task.status,
-            truncate_wakeup_result(&task.result)
-        ));
+fn append_delivered_task_state(text: &mut String, task: &WakeupTask) {
+    text.push_str(&format!(
+        " Task status: {}. Result: {}",
+        task.status,
+        truncate_wakeup_result(&task.result)
+    ));
+}
+
+fn truncate_last_message(message: &str) -> String {
+    if message.chars().count() <= MAX_WAKEUP_LAST_MESSAGE_CHARS {
+        return message.to_owned();
     }
+    let mut truncated: String = message
+        .chars()
+        .take(MAX_WAKEUP_LAST_MESSAGE_CHARS - 1)
+        .collect();
+    truncated.push('…');
+    truncated
 }
 
 pub(crate) async fn insert_wakeup_tx(
@@ -2597,6 +2654,9 @@ pub(crate) async fn queue_agent_ended_wakeup(
     status: SessionStatus,
     reason: Option<&str>,
 ) -> StoreResult<()> {
+    if status == SessionStatus::Cancelled {
+        return Ok(());
+    }
     let task = match task_id {
         Some(task_id) => load_wakeup_task(tx, task_id).await?,
         None => None,
@@ -2609,7 +2669,6 @@ pub(crate) async fn queue_agent_ended_wakeup(
         text.push_str(&format!(" ({reason})"));
     }
     text.push('.');
-    append_task_result(&mut text, task.as_ref());
     insert_wakeup_tx(
         tx,
         goal_id,

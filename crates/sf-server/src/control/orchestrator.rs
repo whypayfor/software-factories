@@ -406,6 +406,9 @@ impl SessionOrchestrator {
             );
         let should_end = extras.goal_role == Some(GoalRole::Agent)
             || (end_goal_session && extras.goal_role == Some(GoalRole::Orchestrator));
+        if should_end {
+            self.end_session_cancelled(session).await?;
+        }
         let node_id = self.node_for_session(&stored).await?;
         if let Some(node_id) = node_id
             && self.hub.is_connected(node_id)
@@ -434,9 +437,6 @@ impl SessionOrchestrator {
             }
         } else if !goal_session {
             return Err(OrchestratorError::NotRunning);
-        }
-        if should_end {
-            self.end_session_cancelled(session).await?;
         }
         let mut audit_context = context.clone();
         audit_context.session_id = Some(session);

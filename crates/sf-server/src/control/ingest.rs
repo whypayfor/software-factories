@@ -551,7 +551,11 @@ impl ControlEvents {
                 "failed to mark session idle after failed run"
             );
         }
-        if let Err(error) = self.goals.queue_agent_idle_wakeup(session).await {
+        if let Err(error) = self
+            .goals
+            .queue_agent_idle_wakeup_after_turn(session, Some(message))
+            .await
+        {
             warn!(
                 session_id = %session,
                 error = %error,
@@ -881,23 +885,28 @@ impl NodeEvents for ControlEvents {
                     }
                     let mut idle_end = None;
                     let mut turn_finished = false;
+                    let mut turn_failure: Option<String> = None;
                     for event in &stored {
                         match &event.body {
                             EventBody::SessionEnded { .. } => {
                                 self.forget_session(session);
                                 idle_end = None;
                                 turn_finished = false;
+                                turn_failure = None;
                             }
                             EventBody::RunStarted => {
                                 turn_finished = false;
+                                turn_failure = None;
                             }
                             EventBody::RunCompleted { .. } => {
                                 idle_end = Some((SessionStatus::Completed, None));
                                 turn_finished = true;
+                                turn_failure = None;
                             }
                             EventBody::RunFailed { error } => {
                                 idle_end = Some((SessionStatus::Failed, Some(error.clone())));
                                 turn_finished = true;
+                                turn_failure = Some(error.clone());
                             }
                             EventBody::ApprovalRequested {
                                 approval_id,
@@ -945,7 +954,10 @@ impl NodeEvents for ControlEvents {
                         self.maybe_end_idle_session(session, status, reason).await;
                     }
                     if turn_finished
-                        && let Err(error) = self.goals.queue_agent_idle_wakeup(session).await
+                        && let Err(error) = self
+                            .goals
+                            .queue_agent_idle_wakeup_after_turn(session, turn_failure.as_deref())
+                            .await
                     {
                         warn!(
                             node_id = %node,

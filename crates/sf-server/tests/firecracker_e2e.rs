@@ -35,8 +35,8 @@ use sf_core::{
     session::NewSessionEvent,
 };
 use sf_db::{
-    AuditActor, AuditContext, Computers, Db, GoalStore, GoalVisibility, NewComputer, NewGoal,
-    NewSession, Placement, Sessions, Tenancy, test_db,
+    AuditActor, AuditContext, Computers, Db, GoalStore, GoalVisibility, ModelPriceRow, NewComputer,
+    NewGoal, NewSession, Placement, ProviderKind, Providers, SecretKey, Sessions, Tenancy, test_db,
 };
 use sf_firecracker::{FirecrackerBackend, FirecrackerConfig, ImageTools};
 use sf_node::{
@@ -93,13 +93,7 @@ struct TempState {
 
 impl TempState {
     fn new() -> Self {
-        static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
-        let counter = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |duration| duration.as_nanos());
-        let seed = u64::from(std::process::id()) ^ (nanos as u64).rotate_left(32) ^ counter;
-        let path = PathBuf::from(format!("/tmp/sf-t-{:08x}", seed as u32));
+        let path = PathBuf::from(format!("/tmp/sf-t-{}", uuid::Uuid::now_v7().simple()));
         let _ = std::fs::remove_dir_all(&path);
         std::fs::create_dir_all(&path).expect("create temp state dir");
         Self { path }
@@ -970,12 +964,12 @@ async fn start_control() -> Option<ControlEnv> {
         .await
         .expect("bind control listener");
     let addr = listener.local_addr().expect("control listener address");
+    let secret_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     let config = ServerConfig {
         database_url: database_url.clone(),
         listen: addr,
         public_url: format!("http://{addr}"),
-        secret_key_hex: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-            .to_owned(),
+        secret_key_hex: secret_hex.to_owned(),
         blob_dir: temp.path.join("blobs"),
         blob_store: None,
         s3_region: None,
@@ -1021,6 +1015,33 @@ async fn start_control() -> Option<ControlEnv> {
         .fetch_one(db.pool())
         .await
         .expect("default pool");
+    let providers = Providers::new(
+        db.clone(),
+        SecretKey::from_hex(secret_hex).expect("valid test secret key"),
+    );
+    let provider_id = providers
+        .create(
+            Some(org.id),
+            "test",
+            ProviderKind::OpenAiCompatible,
+            Some("http://127.0.0.1:1/v1"),
+            "secret",
+        )
+        .await
+        .expect("creates test provider");
+    let price = ModelPriceRow {
+        input_micros_per_mtok: 1_000_000,
+        cached_input_micros_per_mtok: 0,
+        output_micros_per_mtok: 2_000_000,
+    };
+    providers
+        .replace_provider_prices(
+            provider_id,
+            ProviderKind::OpenAiCompatible,
+            &[("model".to_owned(), price)],
+        )
+        .await
+        .expect("stores test prices");
     Some(ControlEnv {
         db,
         api_key: boot.api_key,

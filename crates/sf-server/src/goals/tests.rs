@@ -16,8 +16,8 @@ use sf_core::{
     },
 };
 use sf_db::{
-    ApiKeys, Computers, GoalPromptPart, GoalStore, MinionId, Sessions, WakeupKind,
-    insert_test_node, insert_test_pool,
+    ApiKeys, Computers, GoalPromptPart, GoalStore, MinionId, ModelPriceRow, ProviderKind, Sessions,
+    WakeupKind, insert_test_node, insert_test_pool,
 };
 use sf_gateway::token::TokenSigner;
 use sf_proto::node::{Command, CommandOutcome, ControlMessage};
@@ -26,7 +26,9 @@ use time::{Duration, OffsetDateTime};
 use tower::ServiceExt;
 use uuid::Uuid;
 
-use super::{GoalMcpState, WakeupDeliverer, orchestrator::ORCHESTRATOR_BRIEF, router};
+use super::{
+    GoalMcpState, WakeupDeliverer, orchestrator::ORCHESTRATOR_BRIEF, router, start::AGENT_BRIEF,
+};
 use crate::{
     control::{
         Reaper,
@@ -75,7 +77,48 @@ async fn create_pool(env: &RouteEnv) -> PoolId {
         .expect("creates pool")
 }
 
+async fn seed_test_models(env: &RouteEnv) {
+    if env
+        .state
+        .providers
+        .list(env.org)
+        .await
+        .expect("lists providers")
+        .iter()
+        .any(|provider| provider.name == "test")
+    {
+        return;
+    }
+    let id = env
+        .state
+        .providers
+        .create(
+            Some(env.org),
+            "test",
+            ProviderKind::OpenAiCompatible,
+            Some("http://example.test/v1"),
+            "secret",
+        )
+        .await
+        .expect("creates test provider");
+    let price = ModelPriceRow {
+        input_micros_per_mtok: 1_000_000,
+        cached_input_micros_per_mtok: 0,
+        output_micros_per_mtok: 2_000_000,
+    };
+    env.state
+        .providers
+        .replace_provider_prices(
+            id,
+            ProviderKind::OpenAiCompatible,
+            &[("model".to_owned(), price), ("other".to_owned(), price)],
+        )
+        .await
+        .expect("stores test prices");
+}
+
 async fn create_goal(env: &RouteEnv, body: Value) -> GoalId {
+    seed_test_models(env).await;
     let (status, goal) = send_json(
         &env.state,
         "POST",
@@ -455,8 +498,7 @@ async fn board_tools_change_state_and_record_agent_actors() {
 
     let reported = wakeup_texts(&env, goal, "task_report").await;
     assert_eq!(reported.len(), 1);
-    assert!(reported[0].contains("board_read"));
-    assert!(!reported[0].contains(&"x".repeat(2001)));
+    assert!(reported[0].contains("reported blocked"));
 
     let no_task_agent = insert_goal_session(&env, goal, "agent", SessionStatus::Idle, None).await;
     let (is_error, text) = tool_call(
@@ -577,6 +619,10 @@ async fn agent_start_message_and_stop_follow_limits_and_lifetime() {
     )
     .await;
     assert!(!is_error, "error was {text}");
+    assert!(
+        text.contains("Task status: in_progress"),
+        "stop result was {text}"
+    );
     let (status, task_status): (String, String) = sqlx::query_as(
         "SELECT s.status, t.status
          FROM sessions s
@@ -588,7 +634,18 @@ async fn agent_start_message_and_stop_follow_limits_and_lifetime() {
     .await
     .expect("reads stopped agent");
     assert_eq!(status, "cancelled");
-    assert_eq!(task_status, "blocked");
+    assert_eq!(task_status, "in_progress");
+    let stop_wakeups: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM goal_wakeups
+         WHERE goal_id = $1 AND agent_id = $2
+           AND kind IN ('agent_idle', 'agent_ended')",
+    )
+    .bind(goal.as_uuid())
+    .bind(first_agent.as_uuid())
+    .fetch_one(env.db.pool())
+    .await
+    .expect("counts stop wakeups");
+    assert_eq!(stop_wakeups, 0);
     let (actor_kind, actor_session) =
         audit_actor(&env, "session.cancelled", &first_agent.to_string()).await;
     assert_eq!(actor_kind, "agent");
@@ -783,7 +840,6 @@ async fn idle_and_end_triggers_queue_wakeups_and_http_changes_queue_them_too() {
     let reported = wakeup_texts(&env, goal, "task_report").await;
     assert_eq!(reported.len(), 1);
     assert!(reported[0].contains("reported in_review"));
-    assert!(reported[0].contains("Result: saved"));
 
     let third_task = task_id(&env, goal, 3).await;
     sqlx::query(
@@ -840,21 +896,32 @@ async fn idle_and_end_triggers_queue_wakeups_and_http_changes_queue_them_too() {
             node,
             idle_agent,
             1,
-            vec![NewSessionEvent {
-                run_id: None,
-                ts: OffsetDateTime::now_utc(),
-                body: EventBody::RunCompleted {
-                    stop_reason: StopReason::EndTurn,
+            vec![
+                NewSessionEvent {
+                    run_id: None,
+                    ts: OffsetDateTime::now_utc(),
+                    body: EventBody::MessageCompleted {
+                        role: Role::Assistant,
+                        channel: Channel::Text,
+                        text: "all done".to_owned(),
+                    },
                 },
-            }],
+                NewSessionEvent {
+                    run_id: None,
+                    ts: OffsetDateTime::now_utc(),
+                    body: EventBody::RunCompleted {
+                        stop_reason: StopReason::EndTurn,
+                    },
+                },
+            ],
         )
         .await;
-    assert_eq!(ack, Some(1));
+    assert_eq!(ack, Some(2));
     let idle = wakeup_texts(&env, goal, "agent_idle").await;
     assert_eq!(idle.len(), 1);
     assert!(idle[0].contains("finished a turn and is idle"));
-    assert!(idle[0].contains("Task status: in_progress"));
-    assert!(idle[0].contains("Result: did it"));
+    assert!(idle[0].contains("Last message: all done"));
+    assert!(!idle[0].contains("Task status:"));
 
     env.state
         .sessions
@@ -864,7 +931,7 @@ async fn idle_and_end_triggers_queue_wakeups_and_http_changes_queue_them_too() {
     let ended = wakeup_texts(&env, goal, "agent_ended").await;
     assert_eq!(ended.len(), 1);
     assert!(ended[0].contains("ended: failed (boom)"));
-    assert!(ended[0].contains("Task status: in_review"));
+    assert!(!ended[0].contains("Task status:"));
 }
 
 #[tokio::test]
@@ -1398,11 +1465,12 @@ async fn first_message_starts_orchestrator_with_brief_identity_and_goal_tools() 
         row.try_get::<String, _>("model").expect("model"),
         "test/model"
     );
+    let orchestrator_instructions: String = row.try_get("instructions").expect("instructions");
     assert_eq!(
-        row.try_get::<String, _>("instructions")
-            .expect("instructions"),
+        orchestrator_instructions,
         format!("{ORCHESTRATOR_BRIEF}\n\nMINION-INSTR")
     );
+    assert!(!orchestrator_instructions.contains(AGENT_BRIEF));
     assert_eq!(
         row.try_get::<String, _>("status").expect("status"),
         "starting"
@@ -2144,6 +2212,11 @@ async fn messages_refuse_when_no_model_resolves_and_limit_text_size() {
         json!({"name": "No model thread", "visibility": "private"}),
     )
     .await;
+    sqlx::query("DELETE FROM providers WHERE org_id = $1")
+        .bind(env.org.as_uuid())
+        .execute(env.db.pool())
+        .await
+        .expect("removes providers");
     let (status, refused) = post_message(&env, &env.owner_key, no_model_goal, "hello").await;
     assert_eq!(status, StatusCode::CONFLICT, "response was {refused}");
     let reason = refused["error"]["message"].as_str().expect("message");
@@ -2173,4 +2246,447 @@ async fn messages_refuse_when_no_model_resolves_and_limit_text_size() {
     assert_eq!(status, StatusCode::BAD_REQUEST, "response was {refused}");
     let (status, _) = post_message(&env, &env.owner_key, goal, &"a".repeat(32 * 1024)).await;
     assert_eq!(status, StatusCode::CREATED);
+}
+
+#[tokio::test]
+async fn default_models_follow_minion_then_orchestrator_then_plain_chat_default() {
+    let Some(env) = test_env().await else { return };
+    create_pool(&env).await;
+    let state = mcp_state(&env);
+    let (minion, _) = create_minion(
+        &env,
+        json!({"name": "default-model-minion", "default_model": "test/model"}),
+    )
+    .await;
+
+    let shared_goal = create_goal(
+        &env,
+        json!({
+            "name": "Shared default",
+            "visibility": "shared",
+            "minion": minion.to_string(),
+            "orchestrator_model": "test/other",
+        }),
+    )
+    .await;
+    let shared_orchestrator =
+        insert_goal_session(&env, shared_goal, "orchestrator", SessionStatus::Idle, None).await;
+    sqlx::query("UPDATE sessions SET model = 'test/other' WHERE id = $1")
+        .bind(shared_orchestrator.as_uuid())
+        .execute(env.db.pool())
+        .await
+        .expect("sets orchestrator model");
+    let (is_error, text) = tool_call(
+        &state,
+        &valid_token(shared_orchestrator),
+        "agent_start",
+        json!({"prompt": "work"}),
+    )
+    .await;
+    assert!(!is_error, "error was {text}");
+    let shared_agent: SessionId = text.parse().expect("agent id");
+    let model: String = sqlx::query_scalar("SELECT model FROM sessions WHERE id = $1")
+        .bind(shared_agent.as_uuid())
+        .fetch_one(env.db.pool())
+        .await
+        .expect("reads model");
+    assert_eq!(model, "test/model");
+
+    let private_goal = create_goal(
+        &env,
+        json!({
+            "name": "Private default",
+            "visibility": "private",
+            "orchestrator_model": "test/other",
+        }),
+    )
+    .await;
+    let private_orchestrator = insert_goal_session(
+        &env,
+        private_goal,
+        "orchestrator",
+        SessionStatus::Idle,
+        None,
+    )
+    .await;
+    sqlx::query("UPDATE sessions SET model = 'test/other' WHERE id = $1")
+        .bind(private_orchestrator.as_uuid())
+        .execute(env.db.pool())
+        .await
+        .expect("sets orchestrator model");
+    let (is_error, text) = tool_call(
+        &state,
+        &valid_token(private_orchestrator),
+        "agent_start",
+        json!({"prompt": "work"}),
+    )
+    .await;
+    assert!(!is_error, "error was {text}");
+    let private_agent: SessionId = text.parse().expect("agent id");
+    let model: String = sqlx::query_scalar("SELECT model FROM sessions WHERE id = $1")
+        .bind(private_agent.as_uuid())
+        .fetch_one(env.db.pool())
+        .await
+        .expect("reads model");
+    assert_eq!(model, "test/other");
+
+    let (status, agent) = send_json(
+        &env.state,
+        "POST",
+        &format!("/v1/goals/{shared_goal}/agents"),
+        Some(&env.owner_key),
+        Some(&json!({"prompt": "work"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "response was {agent}");
+    assert_eq!(agent["model"], "test/model");
+
+    let (status, agent) = send_json(
+        &env.state,
+        "POST",
+        &format!("/v1/goals/{private_goal}/agents"),
+        Some(&env.owner_key),
+        Some(&json!({"prompt": "work"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "response was {agent}");
+    assert_eq!(agent["model"], "test/other");
+
+    let plain_goal = create_goal(
+        &env,
+        json!({"name": "Plain default", "visibility": "private"}),
+    )
+    .await;
+    let (status, agent) = send_json(
+        &env.state,
+        "POST",
+        &format!("/v1/goals/{plain_goal}/agents"),
+        Some(&env.owner_key),
+        Some(&json!({"prompt": "work"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "response was {agent}");
+    assert_eq!(agent["model"], "test/model");
+}
+
+#[tokio::test]
+async fn model_validation_normalises_and_lists_valid_ids_on_every_path() {
+    let Some(env) = test_env().await else { return };
+    create_pool(&env).await;
+    seed_test_models(&env).await;
+    let state = mcp_state(&env);
+
+    let (status, refused) = send_json(
+        &env.state,
+        "POST",
+        "/v1/projects/web/sessions",
+        Some(&env.owner_key),
+        Some(&json!({"model": "sf/missing/model#low"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "response was {refused}");
+    let message = refused["error"]["message"].as_str().expect("message");
+    assert!(message.contains("unknown model"), "message was {message}");
+    assert!(message.contains("test/model"), "message was {message}");
+
+    let (status, session) = send_json(
+        &env.state,
+        "POST",
+        "/v1/projects/web/sessions",
+        Some(&env.owner_key),
+        Some(&json!({"model": "sf/test/model#low"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "response was {session}");
+    assert_eq!(session["model"], "test/model");
+
+    let (status, refused) = send_json(
+        &env.state,
+        "POST",
+        "/v1/projects/web/goals",
+        Some(&env.owner_key),
+        Some(&json!({"name": "Bad model", "visibility": "private", "orchestrator_model": "missing/model"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "response was {refused}");
+    assert!(
+        refused["error"]["message"]
+            .as_str()
+            .expect("message")
+            .contains("test/model")
+    );
+
+    let (status, goal) = send_json(
+        &env.state,
+        "POST",
+        "/v1/projects/web/goals",
+        Some(&env.owner_key),
+        Some(&json!({
+            "name": "Normalised model",
+            "visibility": "private",
+            "orchestrator_model": "sf/test/model#low",
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "response was {goal}");
+    assert_eq!(goal["orchestrator_model"], "test/model");
+    let goal_id: GoalId = goal["id"].as_str().expect("id").parse().expect("parses");
+
+    let (status, refused) = send_json(
+        &env.state,
+        "PATCH",
+        &format!("/v1/goals/{goal_id}"),
+        Some(&env.owner_key),
+        Some(&json!({"orchestrator_model": "sf/missing/model#low"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "response was {refused}");
+    assert!(
+        refused["error"]["message"]
+            .as_str()
+            .expect("message")
+            .contains("test/model")
+    );
+    let (status, patched) = send_json(
+        &env.state,
+        "PATCH",
+        &format!("/v1/goals/{goal_id}"),
+        Some(&env.owner_key),
+        Some(&json!({"orchestrator_model": "sf/test/other#cmax"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "response was {patched}");
+    assert_eq!(patched["orchestrator_model"], "test/other");
+
+    let (status, refused) = send_json(
+        &env.state,
+        "POST",
+        &format!("/v1/goals/{goal_id}/agents"),
+        Some(&env.owner_key),
+        Some(&json!({"prompt": "work", "model": "missing/model"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "response was {refused}");
+    assert!(
+        refused["error"]["message"]
+            .as_str()
+            .expect("message")
+            .contains("test/model")
+    );
+    let (status, agent) = send_json(
+        &env.state,
+        "POST",
+        &format!("/v1/goals/{goal_id}/agents"),
+        Some(&env.owner_key),
+        Some(&json!({"prompt": "work", "model": "sf/test/model#low"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "response was {agent}");
+    assert_eq!(agent["model"], "test/model");
+
+    let orchestrator =
+        insert_goal_session(&env, goal_id, "orchestrator", SessionStatus::Idle, None).await;
+    let orchestrator_token = valid_token(orchestrator);
+    let (is_error, text) = tool_call(
+        &state,
+        &orchestrator_token,
+        "agent_start",
+        json!({"prompt": "work", "model": "missing/model"}),
+    )
+    .await;
+    assert!(is_error);
+    assert!(text.contains("unknown model"), "text was {text}");
+    assert!(text.contains("test/model"), "text was {text}");
+    let (is_error, text) = tool_call(
+        &state,
+        &orchestrator_token,
+        "agent_start",
+        json!({"prompt": "work", "model": "sf/test/other#low"}),
+    )
+    .await;
+    assert!(!is_error, "error was {text}");
+    let agent_id: SessionId = text.parse().expect("agent id");
+    let model: String = sqlx::query_scalar("SELECT model FROM sessions WHERE id = $1")
+        .bind(agent_id.as_uuid())
+        .fetch_one(env.db.pool())
+        .await
+        .expect("reads model");
+    assert_eq!(model, "test/other");
+}
+
+#[tokio::test]
+async fn failed_turn_emits_error_inbox_failure_and_failed_wakeup() {
+    let Some(env) = test_env().await else { return };
+    let goal = create_goal(&env, json!({"name": "Failures", "visibility": "private"})).await;
+    create_task(&env, goal, json!({"title": "Fail it"})).await;
+    let task = task_id(&env, goal, 1).await;
+    let agent = insert_goal_session(&env, goal, "agent", SessionStatus::Running, Some(task)).await;
+    let pool = insert_test_pool(&env.db, Some(env.org)).await;
+    let node = insert_test_node(&env.db, pool).await;
+    let computer = create_computer(
+        &env.db,
+        pool,
+        env.org,
+        env.project,
+        env.owner_user,
+        test_spec(),
+    )
+    .await;
+    assert!(
+        env.state
+            .computers
+            .assign_node(computer.id, node)
+            .await
+            .expect("assigns node")
+    );
+    assert!(
+        env.state
+            .sessions
+            .attach_computer(agent, computer.id)
+            .await
+            .expect("attaches computer")
+    );
+    let events = ControlEvents::new(
+        Computers::new(env.db.clone()),
+        Sessions::new(env.db.clone()),
+        Arc::clone(&env.state.events),
+        Arc::clone(&env.state.bus),
+        std::time::Duration::from_millis(200),
+    );
+    let ack = events
+        .session_events(
+            node,
+            agent,
+            1,
+            vec![
+                NewSessionEvent {
+                    run_id: None,
+                    ts: OffsetDateTime::now_utc(),
+                    body: EventBody::RunStarted,
+                },
+                NewSessionEvent {
+                    run_id: None,
+                    ts: OffsetDateTime::now_utc(),
+                    body: EventBody::RunFailed {
+                        error: "unknown model test/missing".to_owned(),
+                    },
+                },
+            ],
+        )
+        .await;
+    assert_eq!(ack, Some(2));
+    let stored = env
+        .state
+        .events
+        .read(agent, 0, 10)
+        .await
+        .expect("reads events");
+    assert!(stored.iter().any(|event| matches!(
+        &event.body,
+        EventBody::RunFailed { error } if error == "unknown model test/missing"
+    )));
+    let inbox_kind: Option<String> =
+        sqlx::query_scalar("SELECT inbox_kind FROM sessions WHERE id = $1")
+            .bind(agent.as_uuid())
+            .fetch_one(env.db.pool())
+            .await
+            .expect("reads inbox kind");
+    assert_eq!(inbox_kind.as_deref(), Some("failed"));
+    let idle = wakeup_texts(&env, goal, "agent_idle").await;
+    assert_eq!(idle.len(), 1);
+    assert!(
+        idle[0].contains("turn failed: unknown model test/missing"),
+        "wakeup was {}",
+        idle[0]
+    );
+    assert!(!idle[0].contains("finished a turn"));
+
+    let ack = events
+        .session_events(
+            node,
+            agent,
+            3,
+            vec![
+                NewSessionEvent {
+                    run_id: None,
+                    ts: OffsetDateTime::now_utc(),
+                    body: EventBody::RunStarted,
+                },
+                NewSessionEvent {
+                    run_id: None,
+                    ts: OffsetDateTime::now_utc(),
+                    body: EventBody::RunFailed {
+                        error: "turn produced no assistant output and no tool call".to_owned(),
+                    },
+                },
+            ],
+        )
+        .await;
+    assert_eq!(ack, Some(4));
+    let idle = wakeup_texts(&env, goal, "agent_idle").await;
+    assert_eq!(idle.len(), 2);
+    assert!(idle[1].contains("turn failed: turn produced no assistant output and no tool call"));
+}
+
+#[tokio::test]
+async fn delivered_wakeup_reads_task_status_at_delivery_and_truncates_last_message() {
+    let Some(env) = test_env().await else { return };
+    let goal = create_goal(
+        &env,
+        json!({"name": "Live status", "visibility": "private"}),
+    )
+    .await;
+    create_task(&env, goal, json!({"title": "Finish it"})).await;
+    let task = task_id(&env, goal, 1).await;
+    sqlx::query("UPDATE goal_tasks SET status = 'in_progress', result = 'initial' WHERE id = $1")
+        .bind(task.as_uuid())
+        .execute(env.db.pool())
+        .await
+        .expect("seeds task");
+    let agent = insert_goal_session(&env, goal, "agent", SessionStatus::Idle, Some(task)).await;
+    let orchestrator =
+        insert_goal_session(&env, goal, "orchestrator", SessionStatus::Idle, None).await;
+    let long_message = "a".repeat(1500);
+    env.state
+        .events
+        .append(
+            agent,
+            vec![NewSessionEvent {
+                run_id: None,
+                ts: OffsetDateTime::now_utc(),
+                body: EventBody::MessageCompleted {
+                    role: Role::Assistant,
+                    channel: Channel::Text,
+                    text: long_message,
+                },
+            }],
+        )
+        .await
+        .expect("appends message");
+    let store = GoalStore::new(env.db.clone());
+    assert!(store.queue_agent_idle_wakeup(agent).await.expect("queues"));
+    let stored = wakeup_texts(&env, goal, "agent_idle").await;
+    assert_eq!(stored.len(), 1);
+    let marker = stored[0]
+        .split("Last message: ")
+        .nth(1)
+        .expect("last message marker");
+    assert_eq!(marker.chars().count(), 1000);
+    assert!(marker.starts_with("aaaa"));
+
+    sqlx::query("UPDATE goal_tasks SET status = 'done', result = 'finished' WHERE id = $1")
+        .bind(task.as_uuid())
+        .execute(env.db.pool())
+        .await
+        .expect("changes task status");
+    let deliverer = WakeupDeliverer::new(env.db.clone());
+    assert_eq!(deliverer.run_once().await.expect("delivers"), 1);
+    let jobs = session_prompt_jobs(&env, orchestrator).await;
+    assert_eq!(jobs.len(), 1);
+    let prompt = jobs[0]["text"].as_str().expect("prompt");
+    assert!(
+        prompt.contains("Task status: done. Result: finished"),
+        "prompt was {prompt}"
+    );
+    assert!(!prompt.contains("Task status: in_progress"));
 }
