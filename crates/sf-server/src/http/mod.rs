@@ -7,6 +7,7 @@ mod computers;
 pub mod error;
 mod exec;
 mod files;
+mod github;
 pub(crate) mod goal_files;
 mod goals;
 mod inbox;
@@ -36,7 +37,9 @@ use sf_core::{
     compute::{EgressDefault, IsolationLevel},
     store::{BlobStore, EventBus, EventStore},
 };
-use sf_db::{AuditLog, Computers, Db, LoginTokens, Providers, Secrets, Sessions, Tenancy};
+use sf_db::{
+    AuditLog, Computers, Db, GithubStore, LoginTokens, Providers, Secrets, Sessions, Tenancy,
+};
 
 use self::{auth::Authenticator, login::LoginLimiter};
 use crate::{
@@ -109,6 +112,11 @@ impl AppState {
     /// Creates a goal file store backed by this state's db and blob store.
     pub(crate) fn goal_file_store(&self) -> sf_db::GoalFileStore {
         sf_db::GoalFileStore::new(self.db.clone(), Arc::clone(&self.blob_store))
+    }
+
+    /// Creates a GitHub repository backed by this state's db and secret key.
+    pub(crate) fn github_store(&self) -> GithubStore {
+        GithubStore::from_secrets(self.db.clone(), self.secrets.as_ref().clone())
     }
 }
 

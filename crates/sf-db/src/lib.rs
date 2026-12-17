@@ -12,6 +12,8 @@ pub mod computers;
 pub mod event_bus;
 /// Postgres implementation of the session event log.
 pub mod event_store;
+/// Postgres-backed GitHub App, installation and link state storage.
+pub mod github;
 /// Postgres-backed goal file names, objects, uploads and quotas.
 pub mod goal_files;
 /// Postgres-backed goals, members, tasks and goal agents.
@@ -54,6 +56,10 @@ pub use blob_store::{FsBlobStore, S3BlobStore, S3BlobStoreConfig, S3BlobStoreErr
 pub use computers::{ComputerRow, Computers, NewComputer};
 pub use event_bus::PgEventBus;
 pub use event_store::PgEventStore;
+pub use github::{
+    GithubAccountKind, GithubApp, GithubAppCredentials, GithubInstallation, GithubLinkState,
+    GithubLinkStatePurpose, GithubStateError, GithubStore, NewGithubApp, NewGithubInstallation,
+};
 pub use goal_files::{
     DEFAULT_DIR_MODE, DEFAULT_FILE_MODE, DEFAULT_QUOTA_BYTES, DEFAULT_QUOTA_ENTRIES,
     GoalFileAuthor, GoalFileEntry, GoalFileError, GoalFileGcStats, GoalFileKind, GoalFilePage,

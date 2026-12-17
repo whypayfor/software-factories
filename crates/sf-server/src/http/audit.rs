@@ -3505,6 +3505,119 @@ mod tests {
                     ),
                 )
             }
+            AuditAction::GithubAppCreated => {
+                env.env
+                    .state
+                    .github_store()
+                    .create_app_audited(
+                        sf_db::NewGithubApp {
+                            app_id: 9001,
+                            slug: "audit-app".to_owned(),
+                            client_id: "Iv1.audit".to_owned(),
+                            bot_user_id: 9002,
+                            web_url: "https://github.com".to_owned(),
+                            api_url: "https://api.github.com".to_owned(),
+                            private_key: "-----BEGIN RSA PRIVATE KEY-----\naudit\n-----END RSA PRIVATE KEY-----".to_owned(),
+                            client_secret: "audit-client-secret".to_owned(),
+                            webhook_secret: "audit-webhook-secret".to_owned(),
+                            webhooks_enabled: false,
+                            created_by: owner,
+                        },
+                        AuditActor::User(owner),
+                        &AuditContext::default(),
+                    )
+                    .await
+                    .expect("creates github app");
+                (
+                    db,
+                    expected(
+                        AuditActor::User(owner),
+                        "9001".to_owned(),
+                        vec!["app_id", "slug", "web_url", "api_url"],
+                        None,
+                        None,
+                    ),
+                )
+            }
+            AuditAction::GithubInstallationLinked => {
+                env.env
+                    .state
+                    .github_store()
+                    .link_installation_audited(
+                        sf_db::NewGithubInstallation {
+                            installation_id: 207,
+                            org_id: org,
+                            account_id: 42,
+                            account_login: "acme-org".to_owned(),
+                            account_kind: sf_db::GithubAccountKind::Organization,
+                            suspended_at: None,
+                            linked_by: owner,
+                        },
+                        AuditActor::User(owner),
+                        &AuditContext::default(),
+                    )
+                    .await
+                    .expect("links github installation");
+                (
+                    db,
+                    expected(
+                        AuditActor::User(owner),
+                        "207".to_owned(),
+                        vec!["org_id", "account_id", "account_login", "account_kind"],
+                        None,
+                        Some(org),
+                    ),
+                )
+            }
+            AuditAction::GithubInstallationUnlinked => {
+                env.env
+                    .state
+                    .github_store()
+                    .unlink_installation_audited(
+                        org,
+                        AuditActor::User(owner),
+                        &AuditContext::default(),
+                    )
+                    .await
+                    .expect("unlinks github installation");
+                (
+                    db,
+                    expected(
+                        AuditActor::User(owner),
+                        "207".to_owned(),
+                        vec!["account_id", "account_login", "account_kind"],
+                        None,
+                        Some(org),
+                    ),
+                )
+            }
+            AuditAction::GithubLinkRefused => {
+                crate::audit::record_now(
+                    &env.env.state.audit,
+                    Some(org),
+                    AuditActor::User(owner),
+                    AuditAction::GithubLinkRefused,
+                    &org.to_string(),
+                    json!({
+                        "reason": "not_org_admin",
+                        "org_id": org.to_string(),
+                        "installation_id": 207,
+                    }),
+                    &AuditContext::default(),
+                )
+                .await
+                .expect("records refused link");
+                (
+                    db,
+                    expected(
+                        AuditActor::User(owner),
+                        org.to_string(),
+                        vec!["reason", "org_id", "installation_id"],
+                        None,
+                        Some(org),
+                    ),
+                )
+            }
         }
     }
 

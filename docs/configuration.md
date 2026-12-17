@@ -174,7 +174,7 @@ See [audit.md](audit.md) for the event shape and every recorded action.
 
 `sf server` subcommands run and set up the control plane. They do not need client configuration; the global client flags are accepted but ignored. `RUST_LOG` controls the tracing filter and defaults to `info`.
 
-`--database-url <DATABASE_URL>` (environment `SF_DATABASE_URL`) is required by every subcommand and connects to Postgres, running migrations first. `--secret-key <SECRET_KEY>` (environment `SF_SECRET_KEY`) is required by `run` and `add-provider`; it must be exactly 64 hexadecimal characters and encrypts provider credentials and secrets and signs session tokens.
+`--database-url <DATABASE_URL>` (environment `SF_DATABASE_URL`) is required by every subcommand and connects to Postgres, running migrations first. `--secret-key <SECRET_KEY>` (environment `SF_SECRET_KEY`) is required by `run` and `add-provider`; it must be exactly 64 hexadecimal characters and encrypts provider credentials, secrets and the GitHub App's private key, client secret and webhook secret, and signs session tokens.
 
 ### `sf server run`
 
@@ -183,7 +183,7 @@ Runs the control plane: HTTP API, node link, inference gateway and scheduler.
 | Flag | Environment | Default | Description |
 |---|---|---|---|
 | `--database-url <DATABASE_URL>` | `SF_DATABASE_URL` | — | Postgres connection URL. Required. |
-| `--secret-key <SECRET_KEY>` | `SF_SECRET_KEY` | — | 64 hexadecimal characters; encrypts provider credentials and secrets and signs session tokens. Required. |
+| `--secret-key <SECRET_KEY>` | `SF_SECRET_KEY` | — | 64 hexadecimal characters; encrypts provider credentials, secrets and GitHub App secrets, and signs session tokens. Required. |
 | `--listen <LISTEN>` | `SF_LISTEN` | `127.0.0.1:8080` | Address to listen on. |
 | `--public-url <PUBLIC_URL>` | `SF_PUBLIC_URL` | `http://<listen>` | URL at which nodes reach this server. |
 | `--data-dir <DATA_DIR>` | `SF_DATA_DIR` | `.sf/data` | Directory for artifacts and large tool output; blobs are stored under `<data-dir>/blobs` unless `--blob-store` is set. |
@@ -225,7 +225,7 @@ Stores a model provider credential, encrypted with the instance secret key. The 
 | Flag | Environment | Default | Description |
 |---|---|---|---|
 | `--database-url <DATABASE_URL>` | `SF_DATABASE_URL` | — | Postgres connection URL. Required. |
-| `--secret-key <SECRET_KEY>` | `SF_SECRET_KEY` | — | 64 hexadecimal characters used to encrypt the credential. Also the key used to encrypt stored secrets. Required. |
+| `--secret-key <SECRET_KEY>` | `SF_SECRET_KEY` | — | 64 hexadecimal characters used to encrypt the credential. Also the key used to encrypt stored secrets and GitHub App secrets. Required. |
 | `--name <NAME>` | — | — | Name used in model ids. Required. |
 | `--kind <KIND>` | — | — | Wire protocol: `anthropic` (Anthropic Messages API), `openai` (OpenAI Chat Completions API) or `openai-compatible` (any OpenAI-compatible endpoint). Required. |
 | `--base-url <BASE_URL>` | — | provider default | Base URL override. Required for `openai-compatible`. |

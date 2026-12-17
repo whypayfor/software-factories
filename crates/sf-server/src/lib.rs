@@ -3,6 +3,8 @@
 pub mod app;
 pub(crate) mod audit;
 pub mod control;
+/// GitHub App HTTP client and JWT signing.
+pub mod github;
 pub mod goals;
 pub mod http;
 pub mod nodes;

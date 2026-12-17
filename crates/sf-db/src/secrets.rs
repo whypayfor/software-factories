@@ -774,7 +774,7 @@ impl Secrets {
         Ok(true)
     }
 
-    fn encrypt(&self, id: SecretId, value: &str) -> StoreResult<Vec<u8>> {
+    pub(crate) fn encrypt(&self, id: SecretId, value: &str) -> StoreResult<Vec<u8>> {
         let cipher = XChaCha20Poly1305::new_from_slice(self.key.as_bytes())
             .expect("secret key is always 32 bytes");
         let mut nonce_bytes = [0_u8; NONCE_BYTES];
@@ -797,7 +797,7 @@ impl Secrets {
         Ok(encrypted)
     }
 
-    fn decrypt(&self, id: SecretId, encrypted: &[u8]) -> StoreResult<String> {
+    pub(crate) fn decrypt(&self, id: SecretId, encrypted: &[u8]) -> StoreResult<String> {
         if encrypted.len() < NONCE_BYTES {
             return Err(StoreError::Backend(Box::new(SecretDecryptionFailed)));
         }
