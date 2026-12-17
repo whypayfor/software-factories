@@ -686,8 +686,14 @@ impl SessionOrchestrator {
         };
         let gateway_api = self.gateway_api_for(&session).await?;
         let extras = self.sessions.extras(session.id).await?.unwrap_or_default();
-        let instructions = extras.instructions;
+        let mut instructions = extras.instructions;
         let goal_tools = extras.goal_id.is_some();
+        if goal_tools && !instructions.contains(crate::goals::GOAL_FILES_INSTRUCTIONS) {
+            if !instructions.is_empty() {
+                instructions.push_str("\n\n");
+            }
+            instructions.push_str(crate::goals::GOAL_FILES_INSTRUCTIONS);
+        }
         let token = self.signer.mint(
             session.id,
             OffsetDateTime::now_utc() + self.config.token_ttl,
@@ -1209,6 +1215,7 @@ mod tests {
                                 .send(&GuestResponse::Hello {
                                     protocol_version: PROTOCOL_VERSION,
                                     agent_version: "test".to_owned(),
+                                    goal_files: true,
                                 })
                                 .await
                                 .expect("send hello");

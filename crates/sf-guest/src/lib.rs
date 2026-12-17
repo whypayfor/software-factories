@@ -8,6 +8,7 @@ pub mod config;
 mod exec;
 mod files;
 pub mod gateway_proxy;
+mod goal_files;
 /// PID-1 setup shared by the development image and foreign OCI images.
 pub mod init;
 mod instructions;

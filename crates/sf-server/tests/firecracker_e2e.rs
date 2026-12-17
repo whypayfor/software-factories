@@ -22,19 +22,26 @@ use axum::{
     response::Response,
     routing::{any, get},
 };
-use sf_compute::ComputeBackend;
+use futures::StreamExt;
+use sf_compute::{ComputeBackend, GuestDial};
 use sf_core::{
+    authz::Principal,
     compute::{
-        BootSource, ComputerSpec, ComputerState, EgressPolicy, IsolationLevel, Resources,
-        Retention, StopMode,
+        BootSource, ComputerSpec, ComputerState, EgressDefault, EgressPolicy, IsolationLevel,
+        Resources, Retention, StopMode,
     },
-    ids::{ComputerId, NodeId, PoolId, SessionId},
+    ids::{ComputerId, GoalId, NodeId, PoolId, ProjectId, SessionId, UserId},
     session::NewSessionEvent,
+};
+use sf_db::{
+    AuditActor, AuditContext, Computers, Db, GoalStore, GoalVisibility, NewComputer, NewGoal,
+    Placement, Tenancy,
 };
 use sf_firecracker::{FirecrackerBackend, FirecrackerConfig, ImageTools};
 use sf_node::{
     ca::CertificateAuthority,
-    egress::{EgressTarget, run_egress},
+    egress::{EgressTarget, run_egress_with_goal_files},
+    goal_files::{ChunkCache, DEFAULT_GOAL_CACHE_BYTES, GoalFileRelay, GoalFileRelayConfig},
     link::{LinkConfig, LinkError, run_with_ca},
 };
 use sf_proto::{
@@ -50,9 +57,12 @@ use sf_proto::{
         SecretInjection, SecretRule, TunnelTarget,
     },
 };
-use sf_server::nodes::{
-    HubConfig, MemoryNodeRegistry, NodeEvents, NodeHub, NodeRecord, NodeRegistry, Tunnel,
-    TunnelEvent, TunnelHandle, router,
+use sf_server::{
+    app::{self, ServerConfig},
+    nodes::{
+        HubConfig, MemoryNodeRegistry, NodeEvents, NodeHub, NodeRecord, NodeRegistry, Tunnel,
+        TunnelEvent, TunnelHandle, router,
+    },
 };
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
@@ -277,9 +287,14 @@ struct RunningNode {
     shutdown: CancellationToken,
     task: JoinHandle<Result<(), LinkError>>,
     egress: JoinHandle<()>,
+    goal_cache: ChunkCache,
 }
 
 impl RunningNode {
+    fn goal_cache(&self) -> &ChunkCache {
+        &self.goal_cache
+    }
+
     async fn stop(self) -> Result<(), LinkError> {
         self.shutdown.cancel();
         let link_result = match tokio::time::timeout(Duration::from_secs(10), self.task).await {
@@ -296,10 +311,169 @@ impl RunningNode {
     }
 }
 
+struct RestartableNode {
+    backend: Arc<FirecrackerBackend>,
+    url: String,
+    identity_path: PathBuf,
+    join_token: String,
+    ca: Arc<CertificateAuthority>,
+    ca_pem: String,
+    dial_slot: Arc<Mutex<Option<mpsc::Sender<GuestDial>>>>,
+    link_shutdown: Option<CancellationToken>,
+    link_task: Option<JoinHandle<Result<(), LinkError>>>,
+    egress_shutdown: Option<CancellationToken>,
+    egress_task: Option<JoinHandle<()>>,
+    pump: JoinHandle<()>,
+}
+
+impl RestartableNode {
+    fn start(
+        url: String,
+        identity_path: PathBuf,
+        backend: Arc<FirecrackerBackend>,
+        join_token: &str,
+    ) -> Self {
+        let state_dir = identity_path
+            .parent()
+            .expect("identity path has a parent")
+            .to_path_buf();
+        let ca = Arc::new(
+            CertificateAuthority::load_or_create(&state_dir)
+                .expect("create node certificate authority"),
+        );
+        let ca_pem = ca.cert_pem().to_owned();
+        let dial_slot = Arc::new(Mutex::new(None::<mpsc::Sender<GuestDial>>));
+        let slot = Arc::clone(&dial_slot);
+        let mut dials = backend.guest_dials();
+        let pump = tokio::spawn(async move {
+            while let Some(dial) = dials.next().await {
+                let sender = slot.lock().expect("dial slot").clone();
+                if let Some(sender) = sender {
+                    let _ = sender.send(dial).await;
+                }
+            }
+        });
+        let mut node = Self {
+            backend,
+            url,
+            identity_path,
+            join_token: join_token.to_owned(),
+            ca,
+            ca_pem,
+            dial_slot,
+            link_shutdown: None,
+            link_task: None,
+            egress_shutdown: None,
+            egress_task: None,
+            pump,
+        };
+        node.start_egress();
+        node.start_link();
+        node
+    }
+
+    fn start_egress(&mut self) {
+        let egress_target = EgressTarget::parse(&self.url).expect("parse egress target");
+        let (tx, rx) = mpsc::channel::<GuestDial>(64);
+        *self.dial_slot.lock().expect("dial slot") = Some(tx);
+        let dials = futures::stream::unfold(rx, |mut rx| async move {
+            rx.recv().await.map(|dial| (dial, rx))
+        });
+        let state_dir = self
+            .identity_path
+            .parent()
+            .expect("identity path has a parent");
+        let goal_config = GoalFileRelayConfig::from_control_url(
+            &self.url,
+            self.identity_path.clone(),
+            state_dir.join("goal-cache"),
+            DEFAULT_GOAL_CACHE_BYTES,
+        )
+        .expect("goal relay config");
+        let relay = GoalFileRelay::new(goal_config).expect("goal relay");
+        let shutdown = CancellationToken::new();
+        let task_shutdown = shutdown.clone();
+        let ca = Arc::clone(&self.ca);
+        let task = tokio::spawn(run_egress_with_goal_files(
+            dials.boxed(),
+            egress_target,
+            ca,
+            task_shutdown,
+            Some(relay),
+        ));
+        self.egress_shutdown = Some(shutdown);
+        self.egress_task = Some(task);
+    }
+
+    fn start_link(&mut self) {
+        let config = LinkConfig {
+            url: self.url.clone(),
+            join_token: Some(self.join_token.clone()),
+            identity_path: self.identity_path.clone(),
+            labels: BTreeMap::new(),
+            capacity: test_capacity(),
+        };
+        let shutdown = CancellationToken::new();
+        let task_shutdown = shutdown.clone();
+        let backend: Arc<dyn ComputeBackend> = self.backend.clone();
+        let ca_pem = Some(self.ca_pem.clone());
+        let task = tokio::spawn(async move {
+            run_with_ca(config, backend, task_shutdown, ca_pem)
+                .await
+                .map(|_| ())
+        });
+        self.link_shutdown = Some(shutdown);
+        self.link_task = Some(task);
+    }
+
+    async fn stop_link(&mut self) {
+        if let Some(shutdown) = self.link_shutdown.take() {
+            shutdown.cancel();
+        }
+        if let Some(task) = self.link_task.take() {
+            match tokio::time::timeout(Duration::from_secs(10), task).await {
+                Ok(Ok(Ok(()))) => {}
+                Ok(Ok(Err(error))) => panic!("node link failed while stopping: {error}"),
+                Ok(Err(error)) => panic!("node link task failed: {error}"),
+                Err(_) => panic!("node link did not stop in time"),
+            }
+        }
+    }
+
+    async fn stop_egress(&mut self) {
+        *self.dial_slot.lock().expect("dial slot") = None;
+        if let Some(shutdown) = self.egress_shutdown.take() {
+            shutdown.cancel();
+        }
+        if let Some(task) = self.egress_task.take() {
+            match tokio::time::timeout(Duration::from_secs(10), task).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => panic!("egress task failed: {error}"),
+                Err(_) => panic!("egress task did not stop in time"),
+            }
+        }
+    }
+
+    async fn stop(mut self) {
+        self.stop_link().await;
+        self.stop_egress().await;
+        self.pump.abort();
+    }
+}
+
 fn spawn_node(
     url: String,
     identity_path: PathBuf,
     backend: Arc<FirecrackerBackend>,
+) -> RunningNode {
+    spawn_node_with_token(url, identity_path, backend, JOIN_TOKEN)
+}
+
+fn spawn_node_with_token(
+    url: String,
+    identity_path: PathBuf,
+    backend: Arc<FirecrackerBackend>,
+    join_token: &str,
 ) -> RunningNode {
     let egress_target = EgressTarget::parse(&url).expect("parse egress target");
     let dials = backend.guest_dials();
@@ -312,9 +486,18 @@ fn spawn_node(
             .expect("create node certificate authority"),
     );
     let ca_pem = ca.cert_pem().to_owned();
+    let goal_config = GoalFileRelayConfig::from_control_url(
+        &url,
+        identity_path.clone(),
+        state_dir.join("goal-cache"),
+        DEFAULT_GOAL_CACHE_BYTES,
+    )
+    .expect("goal file relay config");
+    let relay = GoalFileRelay::new(goal_config).expect("goal file relay");
+    let goal_cache = relay.cache();
     let config = LinkConfig {
         url,
-        join_token: Some(JOIN_TOKEN.to_owned()),
+        join_token: Some(join_token.to_owned()),
         identity_path,
         labels: BTreeMap::new(),
         capacity: test_capacity(),
@@ -327,11 +510,18 @@ fn spawn_node(
         tokio::spawn(
             async move { run_with_ca(config, backend, task_shutdown, Some(ca_pem)).await },
         );
-    let egress = tokio::spawn(run_egress(dials, egress_target, ca, egress_shutdown));
+    let egress = tokio::spawn(run_egress_with_goal_files(
+        dials,
+        egress_target,
+        ca,
+        egress_shutdown,
+        Some(relay),
+    ));
     RunningNode {
         shutdown,
         task,
         egress,
+        goal_cache,
     }
 }
 
@@ -719,6 +909,747 @@ async fn raw_exec(
             }
         }
     }
+}
+
+struct ControlEnv {
+    db: Db,
+    api_key: String,
+    join_token: String,
+    org: sf_core::ids::OrgId,
+    project: ProjectId,
+    user: UserId,
+    pool: PoolId,
+    http_url: String,
+    node_url: String,
+    shutdown: CancellationToken,
+    task: JoinHandle<()>,
+    _temp: TempState,
+}
+
+impl Drop for ControlEnv {
+    fn drop(&mut self) {
+        self.shutdown.cancel();
+        self.task.abort();
+    }
+}
+
+async fn start_control() -> Option<ControlEnv> {
+    let base_url = std::env::var("SF_TEST_DATABASE_URL")
+        .ok()
+        .filter(|value| !value.is_empty())?;
+    let temp = TempState::new();
+    let schema = format!("sf_fc_goal_{}", uuid::Uuid::now_v7().simple());
+    let admin = sqlx::PgPool::connect(&base_url)
+        .await
+        .expect("connect admin test db");
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA \"{schema}\"")))
+        .execute(&admin)
+        .await
+        .expect("create test schema");
+    admin.close().await;
+    let separator = if base_url.contains('?') { '&' } else { '?' };
+    let database_url = format!("{base_url}{separator}options=-csearch_path%3D{schema}");
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind control listener");
+    let addr = listener.local_addr().expect("control listener address");
+    let config = ServerConfig {
+        database_url: database_url.clone(),
+        listen: addr,
+        public_url: format!("http://{addr}"),
+        secret_key_hex: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+            .to_owned(),
+        blob_dir: temp.path.join("blobs"),
+        blob_store: None,
+        s3_region: None,
+        s3_endpoint: None,
+        heartbeat_secs: 1,
+        lease_secs: 120,
+        node_loss_grace: Duration::from_secs(30),
+        default_min_isolation: IsolationLevel::MicroVm,
+        default_egress: EgressDefault::Allow,
+        workspace_dir: "/workspace".to_owned(),
+        web_dir: None,
+        allow_private_providers: false,
+    };
+    let server = app::build(config).await.expect("build control server");
+    let shutdown = CancellationToken::new();
+    let serve_shutdown = shutdown.clone();
+    let task = tokio::spawn(async move {
+        let _ = server.serve_on(listener, serve_shutdown).await;
+    });
+    let db = Db::connect(&database_url, 5)
+        .await
+        .expect("connect test schema");
+    let boot = app::bootstrap(&db, "admin@example.com", "acme", "web")
+        .await
+        .expect("bootstrap control plane");
+    let tenancy = Tenancy::new(db.clone());
+    let org = tenancy
+        .get_org_by_slug(&boot.org_slug)
+        .await
+        .expect("org query")
+        .expect("org exists");
+    let project = tenancy
+        .get_project_by_slug(org.id, &boot.project_slug)
+        .await
+        .expect("project query")
+        .expect("project exists");
+    let user = tenancy
+        .get_user_by_email("admin@example.com")
+        .await
+        .expect("user query")
+        .expect("user exists");
+    let pool: uuid::Uuid = sqlx::query_scalar("SELECT id FROM pools ORDER BY created_at LIMIT 1")
+        .fetch_one(db.pool())
+        .await
+        .expect("default pool");
+    Some(ControlEnv {
+        db,
+        api_key: boot.api_key,
+        join_token: boot.join_token,
+        org: org.id,
+        project: project.id,
+        user: user.id,
+        pool: PoolId::from_uuid(pool),
+        http_url: format!("http://{addr}"),
+        node_url: format!("ws://{addr}/v1/node/connect"),
+        shutdown,
+        task,
+        _temp: temp,
+    })
+}
+
+fn goal_computer_spec() -> ComputerSpec {
+    ComputerSpec {
+        boot: BootSource::Oci {
+            reference: "local".to_owned(),
+            digest: "sha256:0".to_owned(),
+        },
+        resources: Resources {
+            vcpus: 1,
+            memory_mib: 512,
+            disk_gib: 4,
+        },
+        retention: Retention::Ephemeral { ttl_secs: 3600 },
+        egress: EgressPolicy::default(),
+        env: BTreeMap::new(),
+        min_isolation: IsolationLevel::MicroVm,
+        arch: None,
+        node_selector: BTreeMap::new(),
+    }
+}
+
+async fn create_goal_computer(env: &ControlEnv, goal: Option<GoalId>) -> ComputerId {
+    let spec = goal_computer_spec();
+    let computer = Computers::new(env.db.clone())
+        .create(NewComputer {
+            org_id: env.org,
+            project_id: env.project,
+            pool_id: env.pool,
+            name: None,
+            spec,
+            created_by: Principal::User(env.user),
+            requested_by: None,
+        })
+        .await
+        .expect("create computer");
+    if let Some(goal) = goal {
+        sqlx::query("UPDATE computers SET goal_id = $2 WHERE id = $1")
+            .bind(computer.id.as_uuid())
+            .bind(goal.as_uuid())
+            .execute(env.db.pool())
+            .await
+            .expect("assign goal to computer");
+    }
+    computer.id
+}
+
+async fn create_goal(env: &ControlEnv, name: &str) -> GoalId {
+    let goal = GoalStore::new(env.db.clone())
+        .create_audited(
+            env.org,
+            AuditActor::System,
+            env.user,
+            NewGoal {
+                project_id: env.project,
+                name: name.to_owned(),
+                visibility: GoalVisibility::Private,
+                minion_id: None,
+                image: None,
+                default_placement: Placement::Fresh,
+                max_agents: 5,
+                max_cost_micros: None,
+            },
+            &AuditContext::default(),
+        )
+        .await
+        .expect("create goal");
+    goal.id
+}
+
+async fn wait_computer_running(env: &ControlEnv, computer: ComputerId) {
+    wait_until(
+        || async {
+            let state: Option<String> =
+                sqlx::query_scalar("SELECT state FROM computers WHERE id = $1")
+                    .bind(computer.as_uuid())
+                    .fetch_optional(env.db.pool())
+                    .await
+                    .expect("query computer state");
+            state.as_deref() == Some("running")
+        },
+        Duration::from_secs(60),
+    )
+    .await;
+}
+
+async fn guest_exec(
+    backend: &FirecrackerBackend,
+    computer: ComputerId,
+    argv: &[&str],
+) -> (Vec<u8>, Vec<u8>, i32) {
+    let stream = backend
+        .connect_guest(computer)
+        .await
+        .expect("connect guest");
+    let mut link = NodeSide::new(stream);
+    link.send(&GuestRequest::Hello {
+        protocol_version: PROTOCOL_VERSION,
+    })
+    .await
+    .expect("send hello");
+    assert!(matches!(
+        link.recv().await.expect("recv hello"),
+        Some(Incoming::Message(GuestResponse::Hello { .. }))
+    ));
+    link.send(&GuestRequest::Exec {
+        stream_id: 2,
+        argv: argv.iter().map(|arg| (*arg).to_owned()).collect(),
+        env: BTreeMap::new(),
+        cwd: None,
+        pty: None,
+    })
+    .await
+    .expect("send exec");
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    loop {
+        match link.recv().await.expect("recv exec") {
+            Some(Incoming::Data { stream_id: 2, data }) if !data.is_empty() => {
+                stdout.extend_from_slice(&data);
+            }
+            Some(Incoming::Data { stream_id: 3, data }) if !data.is_empty() => {
+                stderr.extend_from_slice(&data);
+            }
+            Some(Incoming::Message(GuestResponse::Exited { stream_id: 2, code })) => {
+                return (stdout, stderr, code);
+            }
+            Some(Incoming::Message(GuestResponse::StreamError { stream_id, message })) => {
+                panic!("guest stream {stream_id} failed: {message}");
+            }
+            Some(Incoming::Data { .. }) => {}
+            Some(_) => {}
+            None => panic!("guest connection closed before exec exited"),
+        }
+    }
+}
+
+async fn wait_goal_mounted(backend: &FirecrackerBackend, computer: ComputerId) {
+    wait_until(
+        || async {
+            let (_, _, code) = guest_exec(
+                backend,
+                computer,
+                &["sh", "-c", "grep -q ' /goal ' /proc/mounts"],
+            )
+            .await;
+            code == 0
+        },
+        Duration::from_secs(60),
+    )
+    .await;
+}
+
+async fn guest_script(
+    backend: &FirecrackerBackend,
+    computer: ComputerId,
+    script: &str,
+) -> (String, String, i32) {
+    let (stdout, stderr, code) = guest_exec(backend, computer, &["sh", "-c", script]).await;
+    (
+        String::from_utf8_lossy(&stdout).into_owned(),
+        String::from_utf8_lossy(&stderr).into_owned(),
+        code,
+    )
+}
+
+#[tokio::test]
+async fn goal_files_mount_visibility_consistency_and_errors_in_microvms() {
+    let Some(control) = start_control().await else {
+        return;
+    };
+    let Some(harness) = firecracker_harness() else {
+        return;
+    };
+    let FcHarness { state, config } = harness;
+    tokio::time::timeout(Duration::from_secs(300), async move {
+        let goal = create_goal(&control, "Goal files").await;
+        let first = create_goal_computer(&control, Some(goal)).await;
+        let second = create_goal_computer(&control, Some(goal)).await;
+        let plain = create_goal_computer(&control, None).await;
+
+        let client = reqwest::Client::new();
+        let response = client
+            .post(format!("{}/v1/goals/{goal}/agents", control.http_url))
+            .bearer_auth(&control.api_key)
+            .json(&serde_json::json!({"model": "test/model"}))
+            .send()
+            .await
+            .expect("start goal agent request");
+        assert_eq!(response.status(), 201, "agent start refused");
+        let agent: serde_json::Value = response.json().await.expect("agent json");
+        let agent_session: SessionId = agent["id"]
+            .as_str()
+            .expect("agent id")
+            .parse()
+            .expect("agent session id parses");
+        let instructions: String =
+            sqlx::query_scalar("SELECT instructions FROM sessions WHERE id = $1")
+                .bind(agent_session.as_uuid())
+                .fetch_one(control.db.pool())
+                .await
+                .expect("session instructions");
+        assert!(
+            instructions.contains("git checkout must not live in `/goal`"),
+            "instructions missing goal rule: {instructions}"
+        );
+        let extra_computer: Option<uuid::Uuid> =
+            sqlx::query_scalar("SELECT computer_id FROM sessions WHERE id = $1")
+                .bind(agent_session.as_uuid())
+                .fetch_one(control.db.pool())
+                .await
+                .expect("session computer");
+        if let Some(computer) = extra_computer {
+            sqlx::query(
+                "UPDATE computers SET state = 'destroyed', destroyed_at = now() WHERE id = $1",
+            )
+            .bind(computer)
+            .execute(control.db.pool())
+            .await
+            .expect("retire extra goal agent computer");
+        }
+        sqlx::query("DELETE FROM jobs WHERE payload->>'session_id' = $1")
+            .bind(agent_session.to_string())
+            .execute(control.db.pool())
+            .await
+            .expect("drop extra goal agent job");
+        sqlx::query("UPDATE sessions SET status = 'cancelled' WHERE id = $1")
+            .bind(agent_session.as_uuid())
+            .execute(control.db.pool())
+            .await
+            .expect("cancel extra goal agent");
+
+        let identity_path = state.path.join("identity.json");
+        let backend =
+            Arc::new(FirecrackerBackend::new(config).expect("create firecracker backend"));
+        let node = spawn_node_with_token(
+            control.node_url.clone(),
+            identity_path,
+            Arc::clone(&backend),
+            &control.join_token,
+        );
+        wait_computer_running(&control, first).await;
+        wait_computer_running(&control, second).await;
+        wait_computer_running(&control, plain).await;
+        wait_goal_mounted(&backend, first).await;
+        wait_goal_mounted(&backend, second).await;
+
+        let (output, stderr, code) = guest_script(
+            &backend,
+            plain,
+            "if grep -q ' /goal ' /proc/mounts; then echo mounted; else echo absent; fi",
+        )
+        .await;
+        assert_eq!(code, 0, "plain probe failed: {stderr}");
+        assert_eq!(output.trim(), "absent", "plain computer had /goal mount");
+
+        let (_, stderr, code) =
+            guest_script(&backend, first, "printf 'hello goal' > /goal/hello.txt").await;
+        assert_eq!(code, 0, "write failed: {stderr}");
+        let (output, stderr, code) =
+            guest_script(&backend, second, "cat /goal/hello.txt").await;
+        assert_eq!(code, 0, "read failed: {stderr}");
+        assert_eq!(output, "hello goal");
+
+        let (_, stderr, code) =
+            guest_script(&backend, first, "printf old > /goal/vis.txt").await;
+        assert_eq!(code, 0, "initial vis write failed: {stderr}");
+        let background_backend = Arc::clone(&backend);
+        let background = tokio::spawn(async move {
+            let script = "import os, time\nfd = os.open('/goal/vis.txt', os.O_WRONLY | os.O_APPEND)\nos.write(fd, b'new')\nopen('/tmp/vis-ready', 'w').close()\ntime.sleep(4)\nos.close(fd)";
+            guest_exec(&background_backend, first, &["python3", "-c", script]).await
+        });
+        wait_until(
+            || async {
+                let (_, _, code) =
+                    guest_script(&backend, first, "test -e /tmp/vis-ready").await;
+                code == 0
+            },
+            Duration::from_secs(10),
+        )
+        .await;
+        let (output, _, code) = guest_script(&backend, second, "cat /goal/vis.txt").await;
+        assert_eq!(code, 0);
+        assert_eq!(output, "old", "uncommitted append leaked before close");
+        let (_, stderr, code) = background.await.expect("append task");
+        let stderr = String::from_utf8_lossy(&stderr).into_owned();
+        assert_eq!(code, 0, "append close failed: {stderr}");
+        let (output, _, code) = guest_script(&backend, second, "cat /goal/vis.txt").await;
+        assert_eq!(code, 0);
+        assert_eq!(output, "oldnew");
+        let (_, stderr, code) =
+            guest_script(&backend, first, "printf replaced > /goal/vis.txt").await;
+        assert_eq!(code, 0, "truncate write failed: {stderr}");
+        let (output, _, code) = guest_script(&backend, second, "cat /goal/vis.txt").await;
+        assert_eq!(code, 0);
+        assert_eq!(output, "replaced");
+
+        let claim_script = "import os,sys\ntry:\n    fd = os.open('/goal/claim', os.O_CREAT | os.O_EXCL | os.O_WRONLY)\n    os.close(fd)\n    sys.exit(0)\nexcept FileExistsError:\n    sys.exit(1)";
+        let first_backend = Arc::clone(&backend);
+        let second_backend = Arc::clone(&backend);
+        let (left, right) = tokio::join!(
+            async move {
+                guest_exec(&first_backend, first, &["python3", "-c", claim_script])
+                    .await
+                    .2
+            },
+            async move {
+                guest_exec(&second_backend, second, &["python3", "-c", claim_script])
+                    .await
+                    .2
+            },
+        );
+        assert_eq!(
+            [left, right].iter().filter(|code| **code == 0).count(),
+            1,
+            "O_EXCL create did not let exactly one writer win: {left}, {right}"
+        );
+
+        let (_, stderr, code) = guest_script(
+            &backend,
+            first,
+            "mkdir -p /goal/dir && printf a > /goal/dir/a && printf b > /goal/dir/b",
+        )
+        .await;
+        assert_eq!(code, 0, "mkdir files failed: {stderr}");
+        let (_, stderr, code) =
+            guest_script(&backend, first, "mv /goal/dir /goal/moved").await;
+        assert_eq!(code, 0, "mv failed: {stderr}");
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        let (_, stderr, code) = guest_script(
+            &backend,
+            second,
+            "test ! -e /goal/dir && test \"$(cat /goal/moved/a)$(cat /goal/moved/b)\" = ab",
+        )
+        .await;
+        assert_eq!(code, 0, "renamed directory not seen whole: {stderr}");
+
+        let before_fetch = node.goal_cache().fetch_count();
+        let (_, stderr, code) = guest_script(
+            &backend,
+            first,
+            "dd if=/dev/zero of=/goal/big bs=1048576 count=20 2>/dev/null",
+        )
+        .await;
+        assert_eq!(code, 0, "20 MiB write failed: {stderr}");
+        let expected_hash = hex::encode(Sha256::digest([0_u8; 4096]));
+        let (output, stderr, code) = guest_script(
+            &backend,
+            second,
+            "dd if=/goal/big bs=4096 count=1 2>/dev/null | sha256sum",
+        )
+        .await;
+        assert_eq!(code, 0, "head read failed: {stderr}");
+        assert!(
+            output.starts_with(&expected_hash),
+            "unexpected head hash: {output}"
+        );
+        assert_eq!(
+            node.goal_cache().fetch_count() - before_fetch,
+            1,
+            "reading 4 KiB should fetch exactly one 8 MiB chunk"
+        );
+
+        let (_, stderr, code) =
+            guest_script(&backend, first, "printf tail >> /goal/big").await;
+        assert_eq!(code, 0, "append failed: {stderr}");
+        let (output, stderr, code) = guest_script(
+            &backend,
+            second,
+            "printf '%s|%s' \"$(wc -c < /goal/big)\" \"$(tail -c 4 /goal/big)\"",
+        )
+        .await;
+        assert_eq!(code, 0, "append verify failed: {stderr}");
+        assert_eq!(output, "20971524|tail");
+
+        let (_, stderr, code) = guest_script(
+            &backend,
+            first,
+            "printf XY | dd of=/goal/big bs=1 seek=1048576 conv=notrunc 2>/dev/null",
+        )
+        .await;
+        assert_eq!(code, 0, "in-place overwrite failed: {stderr}");
+        let (output, stderr, code) = guest_script(
+            &backend,
+            second,
+            "dd if=/goal/big bs=1 skip=1048576 count=2 2>/dev/null",
+        )
+        .await;
+        assert_eq!(code, 0, "in-place verify failed: {stderr}");
+        assert_eq!(output, "XY");
+
+        let used_entries: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM goal_files WHERE goal_id = $1 AND path <> '/'",
+        )
+        .bind(goal.as_uuid())
+        .fetch_one(control.db.pool())
+        .await
+        .expect("count entries");
+        sqlx::query("UPDATE goals SET quota_entries = $2 WHERE id = $1")
+            .bind(goal.as_uuid())
+            .bind(used_entries)
+            .execute(control.db.pool())
+            .await
+            .expect("set entry quota");
+        let quota_script = "import errno, os\ntry:\n    fd = os.open('/goal/over', os.O_CREAT | os.O_EXCL | os.O_WRONLY)\n    os.close(fd)\n    print('created')\nexcept OSError as error:\n    if error.errno == errno.EDQUOT:\n        print('edquot')\n    else:\n        print(error.errno)\n        raise SystemExit(1)";
+        let (output, stderr, code) = guest_exec(
+            &backend,
+            first,
+            &["python3", "-c", quota_script],
+        )
+        .await;
+        assert_eq!(
+            code,
+            0,
+            "quota check failed: {}",
+            String::from_utf8_lossy(&stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&output).trim(), "edquot");
+
+        let (_, stderr, code) = guest_script(&backend, first, "ln -s target /goal/link").await;
+        assert_ne!(code, 0, "symlink unexpectedly succeeded");
+        assert!(
+            stderr.to_ascii_lowercase().contains("not supported"),
+            "symlink error was {stderr:?}"
+        );
+        let flock_script = "import errno, fcntl, os\nfd = os.open('/goal/hello.txt', os.O_RDONLY)\ntry:\n    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n    print('locked')\nexcept OSError as error:\n    if error.errno in (errno.ENOTSUP, errno.EOPNOTSUPP):\n        print('enotsup')\n    else:\n        print(error.errno)\n        raise SystemExit(1)\nfinally:\n    os.close(fd)";
+        let (output, stderr, code) = guest_exec(
+            &backend,
+            first,
+            &["python3", "-c", flock_script],
+        )
+        .await;
+        assert_eq!(
+            code,
+            0,
+            "flock check failed: {}",
+            String::from_utf8_lossy(&stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&output).trim(), "enotsup");
+
+        node.stop().await.expect("node stops");
+        drop(state);
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test]
+async fn goal_files_survive_node_restart_during_close_in_microvms() {
+    let Some(control) = start_control().await else {
+        return;
+    };
+    let Some(harness) = firecracker_harness() else {
+        return;
+    };
+    let FcHarness { state, config } = harness;
+    tokio::time::timeout(Duration::from_secs(300), async move {
+        let goal = create_goal(&control, "Goal restart").await;
+        let computer = create_goal_computer(&control, Some(goal)).await;
+        let identity_path = state.path.join("identity.json");
+        let backend =
+            Arc::new(FirecrackerBackend::new(config).expect("create firecracker backend"));
+        let mut node = RestartableNode::start(
+            control.node_url.clone(),
+            identity_path,
+            Arc::clone(&backend),
+            &control.join_token,
+        );
+        wait_computer_running(&control, computer).await;
+        wait_goal_mounted(&backend, computer).await;
+
+        let background_backend = Arc::clone(&backend);
+        let background = tokio::spawn(async move {
+            guest_script(
+                &background_backend,
+                computer,
+                "exec 3>/goal/restart.txt; dd if=/dev/zero bs=1048576 count=1 >&3 2>/dev/null; touch /tmp/restart-ready; sleep 2; exec 3>&-",
+            )
+            .await
+        });
+        wait_until(
+            || async {
+                let (_, _, code) =
+                    guest_script(&backend, computer, "test -e /tmp/restart-ready").await;
+                code == 0
+            },
+            Duration::from_secs(10),
+        )
+        .await;
+
+        node.stop_link().await;
+        node.stop_egress().await;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        node.start_egress();
+        node.start_link();
+
+        let (stdout, stderr, code) = tokio::time::timeout(Duration::from_secs(20), background)
+            .await
+            .expect("close did not finish after node restart")
+            .expect("background command task");
+        assert_eq!(
+            code, 0,
+            "close during node restart failed: stdout={stdout} stderr={stderr}"
+        );
+
+        let response = reqwest::Client::new()
+            .get(format!(
+                "{}/v1/goals/{goal}/files/content?path=%2Frestart.txt",
+                control.http_url
+            ))
+            .bearer_auth(&control.api_key)
+            .send()
+            .await
+            .expect("download goal file");
+        assert_eq!(response.status(), 200, "restarted file missing");
+        let bytes = response.bytes().await.expect("file body");
+        assert_eq!(bytes.len(), 1024 * 1024, "restarted file was partial");
+        assert!(bytes.iter().all(|byte| *byte == 0));
+
+        node.stop().await;
+        drop(state);
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test]
+async fn goal_files_throughput_in_microvms() {
+    if std::env::var("SF_TEST_FC_THROUGHPUT").as_deref() != Ok("1") {
+        return;
+    }
+    let Some(control) = start_control().await else {
+        return;
+    };
+    let Some(harness) = firecracker_harness() else {
+        return;
+    };
+    let FcHarness { state, config } = harness;
+    tokio::time::timeout(Duration::from_secs(300), async move {
+        let goal = create_goal(&control, "Goal throughput").await;
+        let computer = create_goal_computer(&control, Some(goal)).await;
+        let identity_path = state.path.join("identity.json");
+        let backend =
+            Arc::new(FirecrackerBackend::new(config).expect("create firecracker backend"));
+        let node = spawn_node_with_token(
+            control.node_url.clone(),
+            identity_path,
+            Arc::clone(&backend),
+            &control.join_token,
+        );
+        wait_computer_running(&control, computer).await;
+        wait_goal_mounted(&backend, computer).await;
+
+        let write_start = std::time::Instant::now();
+        let (_, stderr, code) = guest_script(
+            &backend,
+            computer,
+            "dd if=/dev/zero of=/goal/sequential.bin bs=1048576 count=256 2>/dev/null",
+        )
+        .await;
+        let write_elapsed = write_start.elapsed();
+        assert_eq!(code, 0, "sequential write failed: {stderr}");
+
+        let read_start = std::time::Instant::now();
+        let (_, stderr, code) = guest_script(
+            &backend,
+            computer,
+            "dd if=/goal/sequential.bin of=/dev/null bs=1048576 2>/dev/null",
+        )
+        .await;
+        let read_elapsed = read_start.elapsed();
+        assert_eq!(code, 0, "sequential read failed: {stderr}");
+
+        let create_script = "import os\nos.makedirs('/goal/many', exist_ok=True)\nfor index in range(500):\n    with open(f'/goal/many/f{index}', 'wb') as handle:\n        handle.write(b'x' * 4096)";
+        let create_start = std::time::Instant::now();
+        let (_, stderr, code) = guest_exec(
+            &backend,
+            computer,
+            &["python3", "-c", create_script],
+        )
+        .await;
+        let create_elapsed = create_start.elapsed();
+        assert_eq!(
+            code,
+            0,
+            "small file create failed: {}",
+            String::from_utf8_lossy(&stderr)
+        );
+
+        let read_files_script = "import os\nfor index in range(500):\n    with open(f'/goal/many/f{index}', 'rb') as handle:\n        assert len(handle.read()) == 4096";
+        let read_files_start = std::time::Instant::now();
+        let (_, stderr, code) = guest_exec(
+            &backend,
+            computer,
+            &["python3", "-c", read_files_script],
+        )
+        .await;
+        let read_files_elapsed = read_files_start.elapsed();
+        assert_eq!(
+            code,
+            0,
+            "small file read failed: {}",
+            String::from_utf8_lossy(&stderr)
+        );
+
+        let mib = 256.0_f64;
+        eprintln!(
+            "THROUGHPUT sequential_write_256_mib {:.3}s {:.1} MiB/s",
+            write_elapsed.as_secs_f64(),
+            mib / write_elapsed.as_secs_f64()
+        );
+        eprintln!(
+            "THROUGHPUT sequential_read_256_mib {:.3}s {:.1} MiB/s",
+            read_elapsed.as_secs_f64(),
+            mib / read_elapsed.as_secs_f64()
+        );
+        eprintln!(
+            "THROUGHPUT create_500_4k {:.3}s {:.1} files/s",
+            create_elapsed.as_secs_f64(),
+            500.0 / create_elapsed.as_secs_f64()
+        );
+        eprintln!(
+            "THROUGHPUT read_500_4k {:.3}s {:.1} files/s",
+            read_files_elapsed.as_secs_f64(),
+            500.0 / read_files_elapsed.as_secs_f64()
+        );
+
+        node.stop().await.expect("node stops");
+        drop(state);
+    })
+    .await
+    .expect("test timed out");
 }
 
 #[tokio::test]

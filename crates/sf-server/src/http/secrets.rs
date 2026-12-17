@@ -1426,6 +1426,7 @@ mod tests {
             capacity: capacity(),
             labels: BTreeMap::new(),
             computers: Vec::new(),
+            goal_files: true,
         }
     }
 

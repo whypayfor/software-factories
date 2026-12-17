@@ -12,7 +12,7 @@ use sf_core::{
     session::{EventBody, NewSessionEvent, SessionEvent, SessionStatus},
     store::{BusMessage, EventBus, EventStore, StoreError},
 };
-use sf_db::{AuditAction, AuditActor, AuditContext, Computers, GoalStore, Sessions};
+use sf_db::{AuditAction, AuditActor, AuditContext, ComputerRow, Computers, GoalStore, Sessions};
 use sf_proto::node::{Command, CommandOutcome, ComputerReport, SecretUse};
 use time::OffsetDateTime;
 use tracing::warn;
@@ -24,6 +24,7 @@ use crate::{
 
 const LOST_ON_RECONNECT_REASON: &str = "lost: not present on node after reconnect";
 const DESTROY_TIMEOUT: Duration = Duration::from_secs(30);
+const MOUNT_GOAL_FILES_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Handles node reports and node loss for the control plane.
 #[derive(Clone)]
@@ -155,16 +156,61 @@ impl ControlEvents {
         lock(&self.session_cache).remove(&session);
     }
 
-    /// Whether `node` is the node the computer is assigned to.
-    async fn computer_on_node(&self, node: NodeId, computer: ComputerId) -> bool {
+    /// Returns the computer when `node` is the node it is assigned to.
+    async fn computer_on_node(&self, node: NodeId, computer: ComputerId) -> Option<ComputerRow> {
         match self.computers.get(computer).await {
-            Ok(Some(row)) => row.node_id == Some(node),
-            Ok(None) => false,
+            Ok(Some(row)) if row.node_id == Some(node) => Some(row),
+            Ok(_) => None,
             Err(error) => {
                 warn!(computer_id = %computer, error = %error, "failed to load computer");
-                false
+                None
             }
         }
+    }
+
+    fn mount_goal_files(&self, node: NodeId, computer_id: ComputerId) {
+        let hub = { lock(&self.hub).clone() };
+        let Some(hub) = hub else {
+            return;
+        };
+        tokio::spawn(async move {
+            if !hub.supports_goal_files(node) {
+                tracing::debug!(
+                    node_id = %node,
+                    computer_id = %computer_id,
+                    "node does not support goal file mounts"
+                );
+                return;
+            }
+            match hub
+                .send_command(
+                    node,
+                    Command::MountGoalFiles { computer_id },
+                    MOUNT_GOAL_FILES_TIMEOUT,
+                )
+                .await
+            {
+                Ok(CommandOutcome::Ok) => {}
+                Ok(CommandOutcome::Error { code, message }) => warn!(
+                    node_id = %node,
+                    computer_id = %computer_id,
+                    code = ?code,
+                    message = %message,
+                    "failed to mount goal files in computer"
+                ),
+                Ok(CommandOutcome::Snapshot(_)) => warn!(
+                    node_id = %node,
+                    computer_id = %computer_id,
+                    "unexpected snapshot outcome while mounting goal files"
+                ),
+                Err(error) => warn!(
+                    node_id = %node,
+                    computer_id = %computer_id,
+                    error = %error,
+                    "failed to send goal file mount command"
+                ),
+            }
+        });
     }
 
     /// Attaches the node hub used to check whether a node reconnected.
@@ -387,14 +433,14 @@ impl ControlEvents {
 
     async fn apply_computer_state(&self, node: NodeId, report: ComputerReport) {
         let computer_id = report.computer_id;
-        if !self.computer_on_node(node, computer_id).await {
+        let Some(computer) = self.computer_on_node(node, computer_id).await else {
             warn!(
                 node_id = %node,
                 computer_id = %computer_id,
                 "ignoring state report for a computer not assigned to this node"
             );
             return;
-        }
+        };
         if let Err(error) = self.computers.set_state(computer_id, &report.state).await {
             warn!(
                 node_id = %node,
@@ -406,6 +452,9 @@ impl ControlEvents {
         }
         if let Some(reason) = end_reason(&report.state) {
             self.end_sessions_on_computer(computer_id, &reason).await;
+        }
+        if report.state == sf_core::compute::ComputerState::Running && computer.goal_id.is_some() {
+            self.mount_goal_files(node, computer_id);
         }
     }
 

@@ -85,6 +85,9 @@ pub enum GuestError {
     /// The guest link is closed or broken.
     #[error("guest link closed: {0}")]
     Closed(String),
+    /// The guest agent does not support the operation.
+    #[error("guest does not support {0}")]
+    Unsupported(String),
 }
 
 /// One item delivered for a registered guest stream.
@@ -211,6 +214,7 @@ struct LinkInner {
     state: Mutex<LinkStreams>,
     updates: mpsc::Sender<GuestUpdate>,
     env_written: AtomicBool,
+    goal_files: bool,
 }
 
 impl LinkInner {
@@ -438,6 +442,22 @@ impl GuestConnections {
         Ok(GuestStream { handle, events })
     }
 
+    /// Asks the guest to mount the goal file store at `path`.
+    pub async fn mount_goal_files(
+        &self,
+        computer_id: ComputerId,
+        path: &str,
+    ) -> Result<(), GuestError> {
+        let link = self.link(computer_id).await?;
+        if !link.inner.goal_files {
+            return Err(GuestError::Unsupported("goal files".to_owned()));
+        }
+        link.send_request(GuestRequest::MountGoalFiles {
+            path: path.to_owned(),
+        })
+        .await
+    }
+
     /// Writes a session-level request to `computer_id`'s guest link.
     pub async fn send_request(
         &self,
@@ -519,7 +539,7 @@ impl GuestConnections {
         })
         .await
         .map_err(|error| GuestError::Protocol(format!("failed to send hello: {error}")))?;
-        match link
+        let goal_files = match link
             .recv()
             .await
             .map_err(|error| GuestError::Protocol(format!("failed to read hello: {error}")))?
@@ -527,6 +547,7 @@ impl GuestConnections {
             Some(Incoming::Message(GuestResponse::Hello {
                 protocol_version,
                 agent_version,
+                goal_files,
             })) => {
                 if protocol_version != PROTOCOL_VERSION {
                     return Err(GuestError::Protocol(format!(
@@ -542,6 +563,7 @@ impl GuestConnections {
                         "guest agent version differs from node"
                     );
                 }
+                goal_files
             }
             Some(Incoming::Message(other)) => {
                 return Err(GuestError::Protocol(format!(
@@ -558,7 +580,7 @@ impl GuestConnections {
                     "guest closed before hello response".to_owned(),
                 ));
             }
-        }
+        };
         let (sink, reader) = link.split();
         let (out_tx, out_rx) = mpsc::channel::<LinkOut>(LINK_CHANNEL_CAPACITY);
         let inner = Arc::new(LinkInner {
@@ -570,6 +592,7 @@ impl GuestConnections {
             }),
             updates: self.updates.clone(),
             env_written: AtomicBool::new(false),
+            goal_files,
         });
         let writer_inner = Arc::clone(&inner);
         let writer = tokio::spawn(async move {
@@ -955,6 +978,7 @@ mod tests {
                                     .send(&GuestResponse::Hello {
                                         protocol_version: PROTOCOL_VERSION,
                                         agent_version: "test".to_owned(),
+                                        goal_files: true,
                                     })
                                     .await
                                     .expect("send hello");
@@ -1075,6 +1099,7 @@ mod tests {
                                     .send(&GuestResponse::Hello {
                                         protocol_version: PROTOCOL_VERSION,
                                         agent_version: "test".to_owned(),
+                                        goal_files: true,
                                     })
                                     .await
                                     .expect("send hello");
@@ -1148,6 +1173,7 @@ mod tests {
                                     .send(&GuestResponse::Hello {
                                         protocol_version: PROTOCOL_VERSION,
                                         agent_version: "test".to_owned(),
+                                        goal_files: true,
                                     })
                                     .await
                                     .expect("send hello");

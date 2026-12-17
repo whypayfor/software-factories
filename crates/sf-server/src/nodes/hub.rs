@@ -1,7 +1,7 @@
 //! Live node connections and command round trips.
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicU64, Ordering},
@@ -327,6 +327,7 @@ pub struct NodeHub {
     /// Tunnel ids are unique across connections and never reused while open.
     next_tunnel_id: Arc<AtomicU64>,
     client_send_timeout: Duration,
+    goal_files_nodes: Arc<Mutex<HashSet<NodeId>>>,
 }
 
 struct Connection {
@@ -370,7 +371,23 @@ impl NodeHub {
             next_command_id: Arc::new(AtomicU64::new(initial_command_id())),
             next_tunnel_id: Arc::new(AtomicU64::new(1)),
             client_send_timeout: DEFAULT_CLIENT_SEND_TIMEOUT,
+            goal_files_nodes: Arc::new(Mutex::new(HashSet::new())),
         }
+    }
+
+    /// Records whether a connected node can serve the goal file mount.
+    pub(crate) fn set_goal_files(&self, node: NodeId, supported: bool) {
+        let mut nodes = lock(&self.goal_files_nodes);
+        if supported {
+            nodes.insert(node);
+        } else {
+            nodes.remove(&node);
+        }
+    }
+
+    /// Returns whether a connected node can serve the goal file mount.
+    pub(crate) fn supports_goal_files(&self, node: NodeId) -> bool {
+        lock(&self.goal_files_nodes).contains(&node)
     }
 
     /// Sets how long a tunnel may make no progress sending to an API client.
@@ -538,6 +555,7 @@ impl NodeHub {
             (is_current, tunnels)
         };
         if is_current {
+            self.set_goal_files(node, false);
             fail_tunnels(tunnels, "node disconnected");
         }
         is_current

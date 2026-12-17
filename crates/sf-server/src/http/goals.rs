@@ -1734,7 +1734,8 @@ mod tests {
         assert_eq!(row.1, Some(service_account.as_uuid()));
         assert_eq!(row.2, Some(env.owner_user.as_uuid()));
         assert_eq!(row.3, "test/model");
-        assert_eq!(row.4, "MINION-INSTR\n\nEXTRA-INSTR");
+        assert!(row.4.starts_with("MINION-INSTR\n\nEXTRA-INSTR\n\n"));
+        assert!(row.4.contains("git checkout must not live in `/goal`"));
         assert_eq!(row.5, "agent");
         let (status, session) = send_json(
             &env.state,

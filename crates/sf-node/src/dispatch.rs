@@ -493,6 +493,12 @@ impl Dispatcher {
                 Ok(info) => CommandOutcome::Snapshot(info),
                 Err(error) => error_outcome(error),
             },
+            Command::MountGoalFiles { computer_id } => {
+                match self.guests.mount_goal_files(computer_id, "/goal").await {
+                    Ok(()) => CommandOutcome::Ok,
+                    Err(error) => guest_error_outcome(error),
+                }
+            }
             Command::StartSession {
                 computer_id,
                 session_id,
@@ -586,6 +592,7 @@ fn command_computer_id(command: &Command) -> Option<ComputerId> {
         | Command::StopComputer { computer_id, .. }
         | Command::DestroyComputer { computer_id }
         | Command::SnapshotComputer { computer_id, .. }
+        | Command::MountGoalFiles { computer_id }
         | Command::StartSession { computer_id, .. } => Some(*computer_id),
         Command::Prompt { .. } | Command::CancelRun { .. } | Command::RespondApproval { .. } => {
             None
@@ -619,6 +626,10 @@ fn error_outcome(error: BackendError) -> CommandOutcome {
 fn guest_error_outcome(error: GuestError) -> CommandOutcome {
     match error {
         GuestError::Backend(error) => error_outcome(error),
+        GuestError::Unsupported(message) => CommandOutcome::Error {
+            code: ErrorCode::Unsupported,
+            message,
+        },
         other => CommandOutcome::Error {
             code: ErrorCode::Internal,
             message: other.to_string(),
@@ -1284,6 +1295,7 @@ mod tests {
                                         .send(&GuestResponse::Hello {
                                             protocol_version: PROTOCOL_VERSION,
                                             agent_version: "test".to_owned(),
+                                            goal_files: true,
                                         })
                                         .await
                                         .expect("send hello");
@@ -1419,6 +1431,7 @@ mod tests {
                                         .send(&GuestResponse::Hello {
                                             protocol_version: PROTOCOL_VERSION,
                                             agent_version: "test".to_owned(),
+                                            goal_files: true,
                                         })
                                         .await
                                         .expect("send hello");

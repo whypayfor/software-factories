@@ -12,7 +12,8 @@ use sf_compute::{ComputeBackend, fake::FakeBackend};
 use sf_firecracker::{FirecrackerBackend, FirecrackerConfig, ImageTools};
 use sf_node::{
     ca::CertificateAuthority,
-    egress::{EgressTarget, run_egress},
+    egress::{EgressTarget, run_egress_with_goal_files},
+    goal_files::{DEFAULT_GOAL_CACHE_BYTES, GoalFileRelay, GoalFileRelayConfig},
     link::{LinkConfig, run_with_ca},
 };
 use sf_proto::node::Capacity;
@@ -81,6 +82,13 @@ struct Args {
     /// Total disk in GiB advertised to the scheduler.
     #[arg(long, env = "SF_NODE_DISK_GIB", default_value_t = 50)]
     disk_gib: u64,
+    /// Maximum bytes kept in the goal file chunk cache.
+    #[arg(
+        long,
+        env = "SF_NODE_GOAL_CACHE_BYTES",
+        default_value_t = DEFAULT_GOAL_CACHE_BYTES
+    )]
+    goal_cache_bytes: u64,
 }
 
 #[tokio::main]
@@ -209,11 +217,23 @@ async fn main() -> anyhow::Result<()> {
     let ca_pem = ca.cert_pem().to_owned();
     let egress_target = EgressTarget::parse(&config.url)
         .context("failed to derive egress target from the control plane url")?;
-    let egress_task = tokio::spawn(run_egress(
+    let goal_files_config = GoalFileRelayConfig::from_control_url(
+        &config.url,
+        config.identity_path.clone(),
+        args.state_dir.join("goal-cache"),
+        args.goal_cache_bytes,
+    )
+    .map_err(anyhow::Error::msg)
+    .context("failed to configure goal file relay")?;
+    let goal_files = GoalFileRelay::new(goal_files_config)
+        .map_err(anyhow::Error::msg)
+        .context("failed to create goal file relay")?;
+    let egress_task = tokio::spawn(run_egress_with_goal_files(
         backend.guest_dials(),
         egress_target,
         ca,
         shutdown.clone(),
+        Some(goal_files),
     ));
     let link_shutdown = shutdown.clone();
     let link_result = run_with_ca(config, backend, link_shutdown, Some(ca_pem)).await;

@@ -3,6 +3,7 @@
 pub mod ca;
 pub mod dispatch;
 pub mod egress;
+pub mod goal_files;
 pub mod guest;
 pub mod identity;
 pub mod link;

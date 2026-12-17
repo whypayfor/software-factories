@@ -254,6 +254,7 @@ async fn prepare_goal_session(
         .unwrap_or_else(|| default_title(request.prompt.as_deref()));
     let base_instructions = minion.map_or("", |record| record.instructions.as_str());
     let instructions = append_instructions(base_instructions, request.instructions.as_deref());
+    let instructions = append_instructions(&instructions, Some(super::GOAL_FILES_INSTRUCTIONS));
     let policy = Policy {
         min_isolation: Some(state.default_min_isolation),
         max_session_cost_micros: None,

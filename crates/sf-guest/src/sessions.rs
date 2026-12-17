@@ -82,6 +82,7 @@ pub struct SessionHost {
     agent_image: AgentImage,
     sessions_root: PathBuf,
     ca_bundle_ca: Mutex<Option<Vec<u8>>>,
+    goal_mount: crate::goal_files::GoalMount,
 }
 
 struct HostInner {
@@ -189,6 +190,7 @@ impl SessionHost {
             agent_image: options.agent_image,
             sessions_root: PathBuf::from(SESSIONS_ROOT),
             ca_bundle_ca: Mutex::new(None),
+            goal_mount: crate::goal_files::GoalMount::new(),
         }
     }
 
@@ -268,6 +270,11 @@ impl SessionHost {
             env.entry(name.to_string())
                 .or_insert_with(|| NO_PROXY_VALUE.to_string());
         }
+    }
+
+    /// Mounts the goal file store at `path`.
+    pub(crate) async fn mount_goal_files(&self, path: &str) -> Result<(), String> {
+        self.goal_mount.mount(path).await
     }
 
     /// Starts a session's agent, or reattaches to it if it is already running.
@@ -404,8 +411,13 @@ impl SessionHost {
             request.cwd.clone()
         };
         ensure_working_dir(&cwd, self.defaults.user)?;
-        let connection = AcpConnection::spawn(&command, &cwd, self.defaults.user)
-            .map_err(|error| error.to_string())?;
+        let connection = AcpConnection::spawn_with_session(
+            &command,
+            &cwd,
+            self.defaults.user,
+            Some(request.session_id),
+        )
+        .map_err(|error| error.to_string())?;
         let client = connection.client();
         let initialized = client
             .request("initialize", initialize_params())

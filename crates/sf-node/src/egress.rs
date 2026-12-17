@@ -18,7 +18,7 @@ use sf_core::{
     ids::ComputerId,
 };
 use sf_proto::{
-    EGRESS_VSOCK_PORT, GATEWAY_VSOCK_PORT,
+    EGRESS_VSOCK_PORT, GATEWAY_VSOCK_PORT, GOAL_FILES_VSOCK_PORT,
     node::{SecretInjection, SecretRule},
 };
 use tokio::{
@@ -32,6 +32,7 @@ use url::Url;
 
 use crate::{
     ca::CertificateAuthority,
+    goal_files::GoalFileRelay,
     secrets::{SecretStore, default_secret_store},
 };
 
@@ -201,6 +202,7 @@ struct EgressProxy {
     ca: Arc<CertificateAuthority>,
     upstream_connector: TlsConnector,
     timeouts: TunnelTimeouts,
+    goal_files: Option<GoalFileRelay>,
 }
 
 /// Relays guest dials to the control plane and egress proxy until `shutdown` is cancelled.
@@ -209,6 +211,17 @@ pub async fn run_egress(
     target: EgressTarget,
     ca: Arc<CertificateAuthority>,
     shutdown: CancellationToken,
+) {
+    run_egress_with_goal_files(dials, target, ca, shutdown, None).await;
+}
+
+/// Relays guest dials to the control plane, egress proxy and goal file store.
+pub async fn run_egress_with_goal_files(
+    dials: BoxStream<'static, GuestDial>,
+    target: EgressTarget,
+    ca: Arc<CertificateAuthority>,
+    shutdown: CancellationToken,
+    goal_files: Option<GoalFileRelay>,
 ) {
     let upstream_connector =
         tls_connector().expect("default tls provider supports default protocol versions");
@@ -219,6 +232,7 @@ pub async fn run_egress(
         ca,
         upstream_connector,
         timeouts: TunnelTimeouts::default(),
+        goal_files,
     };
     run_egress_with(dials, target, proxy, shutdown).await;
 }
@@ -240,6 +254,7 @@ async fn run_egress_with(
                 };
                 match dial.port {
                     GATEWAY_VSOCK_PORT | EGRESS_VSOCK_PORT => {}
+                    GOAL_FILES_VSOCK_PORT if proxy.goal_files.is_some() => {}
                     port => {
                         tracing::warn!(
                             computer_id = %dial.computer,
@@ -289,6 +304,18 @@ async fn run_egress_with(
                         }
                         EGRESS_VSOCK_PORT => {
                             handle_proxy(dial, &proxy).await;
+                        }
+                        GOAL_FILES_VSOCK_PORT => {
+                            let Some(relay) = proxy.goal_files.clone() else {
+                                return;
+                            };
+                            if let Err(error) = relay.handle(computer, dial.stream).await {
+                                tracing::warn!(
+                                    computer_id = %computer,
+                                    error = %error,
+                                    "goal file relay failed"
+                                );
+                            }
                         }
                         _ => {}
                     }
@@ -2188,6 +2215,7 @@ mod tests {
             ca: test_ca("proxy"),
             upstream_connector: tls_connector().expect("build connector"),
             timeouts: TunnelTimeouts::default(),
+            goal_files: None,
         }
     }
 
@@ -2580,6 +2608,7 @@ mod tests {
             ca,
             upstream_connector,
             timeouts,
+            goal_files: None,
         }
     }
 
@@ -3089,6 +3118,7 @@ mod tests {
                 ca: Arc::clone(&ca),
                 upstream_connector: pki.connector(),
                 timeouts: TunnelTimeouts::default(),
+                goal_files: None,
             };
             let mut guest = backend.inject_dial(computer, EGRESS_VSOCK_PORT);
             let shutdown = CancellationToken::new();
@@ -4734,6 +4764,7 @@ mod tests {
                 ca: test_ca("wild"),
                 upstream_connector: tls_connector().expect("connector"),
                 timeouts: TunnelTimeouts::default(),
+                goal_files: None,
             };
             let mut guest = backend.inject_dial(computer, EGRESS_VSOCK_PORT);
             let shutdown = CancellationToken::new();
@@ -4891,6 +4922,7 @@ mod tests {
                 ca: Arc::clone(&ca),
                 upstream_connector: pki.connector(),
                 timeouts: TunnelTimeouts::default(),
+                goal_files: None,
             };
             let mut guest = backend.inject_dial(computer, EGRESS_VSOCK_PORT);
             let shutdown = CancellationToken::new();

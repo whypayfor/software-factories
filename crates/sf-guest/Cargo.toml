@@ -21,11 +21,13 @@ sf-proto.workspace = true
 anyhow.workspace = true
 bytes.workspace = true
 clap.workspace = true
+fuser.workspace = true
 futures.workspace = true
 nix = { workspace = true, features = ["fs", "hostname", "mount", "socket"] }
 pty-process.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
 time.workspace = true
 tokio.workspace = true
