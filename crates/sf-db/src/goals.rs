@@ -1851,6 +1851,19 @@ impl GoalStore {
         }
         let orchestrator_id =
             SessionId::from_uuid(orchestrator_row.try_get::<Uuid, _>("id").store()?);
+        let prompt_pending: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                 SELECT 1 FROM jobs
+                 WHERE queue = 'session_prompt' AND payload->>'session_id' = $1
+             )",
+        )
+        .bind(orchestrator_id.to_string())
+        .fetch_one(&mut *tx)
+        .await
+        .store()?;
+        if prompt_pending {
+            return Ok(false);
+        }
         let wakeups = sqlx::query(
             "SELECT id, text
              FROM goal_wakeups
