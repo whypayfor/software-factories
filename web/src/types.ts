@@ -42,6 +42,8 @@ export type SessionStatus =
   | 'cancelled'
   | 'failed'
 
+export type GoalRole = 'orchestrator' | 'agent'
+
 export interface SessionResponse {
   id: string
   org_id: string
@@ -53,6 +55,10 @@ export interface SessionResponse {
   status: SessionStatus
   title: string
   requested_by_user_id?: string | null
+  instructions?: string
+  goal_id?: string | null
+  goal_role?: GoalRole | null
+  goal_task_number?: number | null
   created_at: string
 }
 
@@ -674,4 +680,151 @@ export interface JoinTokenRecord {
   id: string
   created_at: string
   expires_at: string
+}
+
+export type GoalVisibility = 'private' | 'shared'
+
+export type GoalStatus = 'active' | 'paused' | 'done' | 'archived'
+
+export type Placement = 'fresh' | 'shared'
+
+export type GoalTaskStatus =
+  | 'todo'
+  | 'in_progress'
+  | 'blocked'
+  | 'in_review'
+  | 'done'
+  | 'cancelled'
+
+export interface GoalTaskCounts {
+  todo: number
+  in_progress: number
+  blocked: number
+  in_review: number
+  done: number
+  cancelled: number
+}
+
+export interface GoalCounts {
+  tasks: GoalTaskCounts
+  agents_running: number
+  cost_micros: number
+}
+
+export interface GoalMember {
+  user: string
+  display_name: string
+  email: string
+  added_by: string | null
+  added_at: string
+}
+
+export interface Goal {
+  id: string
+  org_id: string
+  project_id: string
+  name: string
+  visibility: GoalVisibility
+  minion_id: string | null
+  status: GoalStatus
+  image: string | null
+  default_placement: Placement
+  max_agents: number
+  max_cost_micros: number | null
+  shared_computer_id: string | null
+  next_task_number: number
+  created_by: string
+  created_at: string
+  updated_at: string
+  closed_at: string | null
+  members: GoalMember[]
+  counts: GoalCounts
+}
+
+export interface CreateGoalRequest {
+  name: string
+  visibility: GoalVisibility
+  minion?: string
+  image?: string | null
+  default_placement?: Placement
+  max_agents?: number
+  max_cost_micros?: number | null
+}
+
+export interface UpdateGoalRequest {
+  name?: string
+  status?: GoalStatus
+  default_placement?: Placement
+  max_agents?: number
+  max_cost_micros?: number | null
+  image?: string | null
+}
+
+export interface AddGoalMemberRequest {
+  user?: string
+  user_id?: string
+  email?: string
+}
+
+export interface GoalTaskAgent {
+  session_id: string
+  status: SessionStatus
+}
+
+export interface GoalTask {
+  id: string
+  goal_id: string
+  number: number
+  title: string
+  description: string
+  status: GoalTaskStatus
+  position: number
+  result: string
+  session_id: string | null
+  created_by_user_id: string | null
+  created_by_session_id: string | null
+  created_at: string
+  updated_at: string
+  depends_on: number[]
+  agent: GoalTaskAgent | null
+}
+
+export interface CreateGoalTaskRequest {
+  title: string
+  description?: string
+  depends_on?: number[]
+  after?: number
+}
+
+export interface UpdateGoalTaskRequest {
+  title?: string
+  description?: string
+  status?: GoalTaskStatus
+  result?: string
+  depends_on?: number[]
+  after?: number
+}
+
+export interface GoalAgent {
+  id: string
+  goal_id: string
+  role: GoalRole
+  title: string
+  status: SessionStatus
+  model: string
+  task_number: number | null
+  computer_id: string | null
+  placement: Placement
+  cost_micros: number
+  created_at: string
+  ended_at: string | null
+}
+
+export interface StartGoalAgentRequest {
+  task?: number
+  prompt?: string
+  title?: string
+  model?: string
+  placement?: Placement
+  instructions?: string
 }

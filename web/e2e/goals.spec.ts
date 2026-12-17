@@ -1,0 +1,571 @@
+import { mkdir } from 'node:fs/promises'
+import { test, expect, type APIRequestContext, type Page } from '@playwright/test'
+import { readStackConfig, skipReason, type StackConfig } from './stack-env'
+
+const skip = skipReason()
+const config: StackConfig | null = skip === null ? readStackConfig() : null
+
+function stack(): StackConfig {
+  if (!config) throw new Error('e2e stack is skipped')
+  return config
+}
+
+test.describe('goals web UI', () => {
+  test.skip(skip !== null, skip ?? 'end-to-end stack is unavailable')
+
+  function authHeaders(): Record<string, string> {
+    return { Authorization: `Bearer ${stack().apiKey}` }
+  }
+
+  async function signInWithApiKey(page: Page): Promise<void> {
+    const cfg = stack()
+    await page.goto(cfg.baseURL)
+    await page.getByRole('button', { name: 'Use an API key instead' }).click()
+    await page.getByLabel('API key').fill(cfg.apiKey)
+    await page.getByRole('button', { name: 'Sign in' }).click()
+    await expect(page).toHaveURL(/\/p\/default$/)
+    await expect(
+      page.getByRole('heading', { name: 'What should we work on?' }),
+    ).toBeVisible()
+  }
+
+  async function waitForSetupNode(request: APIRequestContext): Promise<void> {
+    const cfg = stack()
+    const deadline = Date.now() + 60_000
+    while (Date.now() < deadline) {
+      const response = await request.get(`${cfg.baseURL}/v1/setup`, {
+        headers: authHeaders(),
+      })
+      if (response.ok()) {
+        const body = (await response.json()) as { node_online: boolean }
+        if (body.node_online) return
+      }
+      await new Promise((resolve) => setTimeout(resolve, 500))
+    }
+    throw new Error('the e2e node did not become online')
+  }
+
+  async function ensureProvider(request: APIRequestContext): Promise<void> {
+    const cfg = stack()
+    const listed = await request.get(`${cfg.baseURL}/v1/providers`, {
+      headers: authHeaders(),
+    })
+    expect(listed.status(), await listed.text()).toBe(200)
+    const body = (await listed.json()) as {
+      providers: Array<{ id: string; enabled: boolean }>
+    }
+    if (body.providers.some((provider) => provider.enabled)) return
+    const disabled = body.providers[0]
+    if (disabled) {
+      const patched = await request.patch(
+        `${cfg.baseURL}/v1/providers/${disabled.id}`,
+        { headers: authHeaders(), data: { enabled: true } },
+      )
+      expect(patched.status(), await patched.text()).toBe(200)
+      return
+    }
+    const created = await request.post(`${cfg.baseURL}/v1/providers`, {
+      headers: authHeaders(),
+      data: {
+        name: 'fake',
+        kind: 'openai-compatible',
+        base_url: `${cfg.fakeURL}/v1`,
+        api_key: 'fake-key-not-real',
+        models: [
+          {
+            model: 'fake-model',
+            input: 1000,
+            cached_input: 0,
+            output: 1000,
+          },
+        ],
+      },
+    })
+    expect(created.status(), await created.text()).toBe(201)
+  }
+
+  async function saveGoalShots(page: Page, name: string): Promise<void> {
+    await mkdir('/tmp/sf-shots/goals', { recursive: true })
+    const originalViewport = page.viewportSize() ?? {
+      width: 1280,
+      height: 900,
+    }
+    for (const scheme of ['dark', 'light'] as const) {
+      await page.emulateMedia({ colorScheme: scheme })
+      for (const width of [1280, 380]) {
+        await page.setViewportSize({
+          width,
+          height: width === 380 ? 800 : 900,
+        })
+        await page.waitForTimeout(120)
+        await page.screenshot({
+          path: `/tmp/sf-shots/goals/${name}-${scheme}-${width}.png`,
+          fullPage: true,
+        })
+      }
+    }
+    await page.emulateMedia({ colorScheme: null })
+    await page.setViewportSize(originalViewport)
+  }
+
+  async function expectNoHorizontalScroll(page: Page): Promise<void> {
+    const overflow = await page.evaluate(() => ({
+      document: document.documentElement.scrollWidth,
+      body: document.body.scrollWidth,
+      viewport: window.innerWidth,
+    }))
+    expect(overflow.document).toBeLessThanOrEqual(overflow.viewport)
+    expect(overflow.body).toBeLessThanOrEqual(overflow.viewport)
+  }
+
+  async function taskOrder(page: Page): Promise<string[]> {
+    return page
+      .locator('main li[data-task-number]')
+      .evaluateAll((elements) =>
+        elements.map((element) => element.getAttribute('data-task-number') ?? ''),
+      )
+  }
+
+  interface MinionApiRecord {
+    id: string
+    name: string
+    is_default: boolean
+  }
+
+  async function defaultMinion(
+    request: APIRequestContext,
+  ): Promise<MinionApiRecord> {
+    const cfg = stack()
+    const listed = await request.get(`${cfg.baseURL}/v1/minions`, {
+      headers: authHeaders(),
+    })
+    expect(listed.status(), await listed.text()).toBe(200)
+    const body = (await listed.json()) as { minions: MinionApiRecord[] }
+    const minion = body.minions.find((entry) => entry.is_default)
+    expect(minion).toBeTruthy()
+    if (!minion) throw new Error('default minion missing')
+    return minion
+  }
+
+  async function cleanupGoalAgents(
+    request: APIRequestContext,
+    goalId: string,
+  ): Promise<void> {
+    const cfg = stack()
+    const listed = await request.get(
+      `${cfg.baseURL}/v1/goals/${goalId}/agents`,
+      { headers: authHeaders() },
+    )
+    if (!listed.ok()) return
+    const body = (await listed.json()) as {
+      agents: Array<{ id: string }>
+    }
+    for (const agent of body.agents) {
+      await request
+        .post(`${cfg.baseURL}/v1/sessions/${agent.id}/cancel`, {
+          headers: authHeaders(),
+        })
+        .catch(() => undefined)
+      const sessionResponse = await request.get(
+        `${cfg.baseURL}/v1/sessions/${agent.id}`,
+        { headers: authHeaders() },
+      )
+      if (!sessionResponse.ok()) continue
+      const session = (await sessionResponse.json()) as {
+        computer_id: string | null
+      }
+      if (session.computer_id) {
+        await request
+          .delete(`${cfg.baseURL}/v1/computers/${session.computer_id}`, {
+            headers: authHeaders(),
+          })
+          .catch(() => undefined)
+      }
+    }
+  }
+
+  test('private goal: setup, tasks, agent start, refusal and limits', async ({
+    page,
+    request,
+  }) => {
+    const cfg = stack()
+    await waitForSetupNode(request)
+    await ensureProvider(request)
+    await signInWithApiKey(page)
+
+    const sidebar = page.getByRole('complementary', { name: 'Sidebar' })
+    await sidebar.getByRole('link', { name: 'Goals', exact: true }).click()
+    await expect(page).toHaveURL(/\/p\/default\/goals$/)
+    await expect(
+      page.getByRole('heading', { name: 'Goals', exact: true }),
+    ).toBeVisible()
+    await expect(page.getByRole('main').getByRole('link', { name: 'New goal' })).toHaveCount(
+      1,
+    )
+
+    await page
+      .getByRole('main')
+      .getByRole('link', { name: 'New goal' })
+      .click()
+    await expect(page).toHaveURL(/\/p\/default\/goals\/new$/)
+
+    await expect(
+      page.getByRole('heading', { name: 'What is this goal?' }),
+    ).toBeVisible()
+    await page.getByLabel('Goal name').fill('Private billing work')
+    await saveGoalShots(page, 'setup-1-name')
+    await page.getByRole('button', { name: 'Continue' }).click()
+
+    await expect(
+      page.getByRole('heading', { name: 'Who is this goal for?' }),
+    ).toBeVisible()
+    await expect(page.getByRole('radio', { name: /Private/ })).toHaveAttribute(
+      'aria-checked',
+      'true',
+    )
+    await saveGoalShots(page, 'setup-2-who')
+    await page.getByRole('button', { name: 'Continue' }).click()
+
+    await expect(
+      page.getByRole('heading', { name: 'Where should agents run?' }),
+    ).toBeVisible()
+    await expect(
+      page.getByRole('radio', { name: /Fresh computer/ }),
+    ).toHaveAttribute('aria-checked', 'true')
+    await saveGoalShots(page, 'setup-3-where')
+    await page.getByRole('button', { name: 'Create goal' }).click()
+    await expect(page).toHaveURL(/\/p\/default\/goals\/goal_/)
+
+    const goalId = page.url().split('/').pop() ?? ''
+    expect(goalId).toBeTruthy()
+    const strip = page.locator('header[aria-label="Goal status"]')
+
+    try {
+      await expect(
+        page.getByRole('heading', {
+          name: 'Private billing work',
+          exact: true,
+        }),
+      ).toBeVisible()
+      await expect(strip).toContainText('Private')
+      await expect(strip).toContainText(/Agents\s+0\s*\/\s*5/)
+      await expect(page.getByRole('tab', { name: 'Tasks' })).toHaveAttribute(
+        'aria-selected',
+        'true',
+      )
+      await expect(
+        page.getByRole('tab', { name: /Pull requests/ }),
+      ).toBeDisabled()
+      await expect(page.getByRole('tab', { name: /Files/ })).toBeDisabled()
+      await expect(
+        page.getByRole('heading', { name: 'No agent selected' }),
+      ).toBeVisible()
+
+      const addInput = page.getByLabel('Add a task')
+      await addInput.fill('First task')
+      await page.getByRole('button', { name: 'Add task' }).click()
+      await expect(page.locator('li[data-task-number="1"]')).toBeVisible()
+      await addInput.fill('Second task')
+      await page.getByRole('button', { name: 'Add task' }).click()
+      await expect(page.locator('li[data-task-number="2"]')).toBeVisible()
+
+      let row1 = page.locator('li[data-task-number="1"]')
+      const row2 = page.locator('li[data-task-number="2"]')
+      await row1.getByRole('button', { name: 'Edit', exact: true }).click()
+      await row1
+        .getByLabel('Description')
+        .fill('slow-response keep working on billing')
+      await row1.getByRole('button', { name: 'Save task' }).click()
+      await expect(
+        row1.getByRole('button', { name: 'Edit', exact: true }),
+      ).toBeVisible()
+
+      await row2.getByRole('button', { name: 'Edit', exact: true }).click()
+      await row2.getByLabel('T-1').check()
+      await row2.getByRole('button', { name: 'Save task' }).click()
+      await expect(row2).toContainText('depends on T-1')
+
+      await page.getByRole('button', { name: 'Move T-2 up' }).click()
+      await expect.poll(() => taskOrder(page)).toEqual(['2', '1'])
+      await page.getByRole('button', { name: 'Move T-1 up' }).click()
+      await expect.poll(() => taskOrder(page)).toEqual(['1', '2'])
+      await saveGoalShots(page, 'goal-tasks')
+
+      row1 = page.locator('li[data-task-number="1"]')
+      await row1.getByRole('button', { name: 'Start agent' }).click()
+      const dialog = page.getByRole('dialog', { name: 'Start agent' })
+      await expect(dialog).toBeVisible()
+      await expect(dialog.getByLabel('Prompt')).toHaveValue(/First task/)
+      await expect(dialog.getByLabel('Prompt')).toHaveValue(
+        /slow-response keep working on billing/,
+      )
+      await expect(
+        dialog.getByRole('radio', { name: /Fresh computer/ }),
+      ).toHaveAttribute('aria-checked', 'true')
+      await expect(dialog.getByRole('button', { name: 'Model' })).toContainText(
+        cfg.model,
+      )
+      await dialog.getByLabel('Extra instructions').fill('Keep it tidy')
+      await saveGoalShots(page, 'start-agent-form')
+      await dialog.getByRole('button', { name: 'Start agent' }).click()
+      await expect(dialog).toHaveCount(0)
+
+      await expect(row1.getByText('in progress', { exact: true })).toBeVisible()
+      await expect(
+        row1.getByRole('button', { name: /slow-response keep working/ }),
+      ).toBeVisible()
+      const chatSection = page.getByRole('region', { name: 'Agent chat' })
+      await expect(chatSection).toBeVisible()
+
+      await row1.getByRole('button', { name: 'Edit', exact: true }).click()
+      await row1.getByLabel('Status').selectOption('todo')
+      await row1.getByRole('button', { name: 'Save task' }).click()
+      await expect(row1.getByText('todo', { exact: true })).toBeVisible()
+      await row1.getByRole('button', { name: 'Start agent' }).click()
+      const refusedDialog = page.getByRole('dialog', { name: 'Start agent' })
+      await expect(
+        refusedDialog.getByRole('button', { name: 'Model' }),
+      ).toContainText(cfg.model)
+      await refusedDialog.getByRole('button', { name: 'Start agent' }).click()
+      await expect(refusedDialog.getByRole('alert')).toContainText(
+        'task already has a live agent',
+      )
+      await saveGoalShots(page, 'start-agent-refusal')
+      await refusedDialog.getByRole('button', { name: 'Cancel' }).click()
+      await expect(refusedDialog).toHaveCount(0)
+
+      await row1.getByRole('button', { name: 'Edit', exact: true }).click()
+      await row1.getByLabel('Status').selectOption('in_progress')
+      await row1.getByRole('button', { name: 'Save task' }).click()
+      await expect(row1.getByText('in progress', { exact: true })).toBeVisible()
+
+      await page.getByRole('tab', { name: 'Agents' }).click()
+      await expect(page.getByText('T-1', { exact: true }).first()).toBeVisible()
+      await expect(
+        page.getByRole('main').getByText(cfg.model, { exact: true }).first(),
+      ).toBeVisible()
+      await page.getByRole('tab', { name: 'Tasks' }).click()
+      await expect(
+        page
+          .getByRole('region', { name: 'Agent chat' })
+          .getByText(/Slow response from the fake provider/)
+          .first(),
+      ).toBeVisible({ timeout: 60_000 })
+      await saveGoalShots(page, 'goal-agent-selected')
+
+      await page.setViewportSize({ width: 380, height: 800 })
+      await expectNoHorizontalScroll(page)
+      const chatSheet = page.getByRole('region', { name: 'Agent chat' })
+      await expect(chatSheet.getByRole('button', { name: 'Close' })).toBeVisible()
+      await chatSheet.getByRole('button', { name: 'Close' }).click()
+      await expect(
+        page.getByRole('heading', { name: 'No agent selected' }),
+      ).toBeVisible()
+      await expectNoHorizontalScroll(page)
+      await page.setViewportSize({ width: 1280, height: 900 })
+
+      await page.getByRole('tab', { name: 'Settings' }).click()
+      await expect(
+        page.getByRole('heading', { name: 'Limits', exact: true }),
+      ).toBeVisible()
+      await page.getByLabel('Agents at once').fill('2')
+      await page.getByLabel('Spend cap in dollars (optional)').fill('5')
+      await page.getByRole('button', { name: 'Save limits' }).click()
+      await expect(
+        page.getByRole('status').filter({ hasText: 'Saved.' }).first(),
+      ).toBeVisible()
+      await expect
+        .poll(async () => {
+          const response = await request.get(
+            `${cfg.baseURL}/v1/goals/${goalId}`,
+            { headers: authHeaders() },
+          )
+          const body = (await response.json()) as {
+            max_agents: number
+            max_cost_micros: number | null
+          }
+          return {
+            max_agents: body.max_agents,
+            max_cost_micros: body.max_cost_micros,
+          }
+        })
+        .toEqual({ max_agents: 2, max_cost_micros: 5_000_000 })
+      await expect(strip).toContainText(/Agents\s+\d+\s*\/\s*2/)
+      await expect(strip).toContainText('$5.00')
+      await saveGoalShots(page, 'goal-settings')
+
+      await page.getByRole('radio', { name: /Shared computer/ }).click()
+      await page.getByRole('button', { name: 'Save placement' }).click()
+      await expect
+        .poll(async () => {
+          const response = await request.get(
+            `${cfg.baseURL}/v1/goals/${goalId}`,
+            { headers: authHeaders() },
+          )
+          const body = (await response.json()) as { default_placement: string }
+          return body.default_placement
+        })
+        .toBe('shared')
+
+      await page.getByRole('tab', { name: 'Activity' }).click()
+      await expect(page.getByText('goal.created').first()).toBeVisible()
+
+      const agentsResponse = await request.get(
+        `${cfg.baseURL}/v1/goals/${goalId}/agents`,
+        { headers: authHeaders() },
+      )
+      const agentsBody = (await agentsResponse.json()) as {
+        agents: Array<{ id: string }>
+      }
+      const agentId = agentsBody.agents[0]?.id
+      if (agentId) {
+        await page.goto(`${cfg.baseURL}/p/default/sessions/${agentId}`)
+        const goalLink = page
+          .getByRole('main')
+          .getByRole('link', { name: /Goal.*T-1/ })
+        await expect(goalLink).toBeVisible()
+      }
+
+      const blocked = await request.patch(
+        `${cfg.baseURL}/v1/goals/${goalId}/tasks/2`,
+        { headers: authHeaders(), data: { status: 'blocked' } },
+      )
+      expect(blocked.status(), await blocked.text()).toBe(200)
+      await page.goto(`${cfg.baseURL}/p/default/goals`)
+      const privateRow = page
+        .getByRole('main')
+        .getByRole('link', { name: /Private billing work/ })
+      await expect(privateRow).toBeVisible()
+      await expect(privateRow.locator('[aria-label="Needs you"]')).toBeVisible()
+      await expect(privateRow).toContainText('0 / 2 tasks')
+    } finally {
+      await cleanupGoalAgents(request, goalId)
+    }
+  })
+
+  test('shared goal: default minion, members and goals list', async ({
+    page,
+    request,
+  }) => {
+    const cfg = stack()
+    await signInWithApiKey(page)
+    const minion = await defaultMinion(request)
+    const email = `e2e-goal-member-${Date.now()}@example.com`
+    const invited = await request.post(`${cfg.baseURL}/v1/invites`, {
+      headers: authHeaders(),
+      data: { email, role: 'member' },
+    })
+    expect(invited.status(), await invited.text()).toBe(201)
+    const invite = (await invited.json()) as { token: string }
+    const accepted = await request.post(`${cfg.baseURL}/v1/invites/accept`, {
+      data: {
+        token: invite.token,
+        display_name: 'Goal Member',
+        password: 'e2e-goal-member-password',
+      },
+    })
+    expect(accepted.status(), await accepted.text()).toBe(200)
+    const acceptedBody = (await accepted.json()) as {
+      user: { id: string }
+    }
+    const memberUserId = acceptedBody.user.id
+
+    try {
+      const sidebar = page.getByRole('complementary', { name: 'Sidebar' })
+      await page.goto(`${cfg.baseURL}/p/default/goals`)
+      await sidebar.getByRole('link', { name: 'New goal' }).click()
+      await expect(page).toHaveURL(/\/p\/default\/goals\/new$/)
+
+      await page.getByLabel('Goal name').fill('Shared release goal')
+      await page.getByRole('button', { name: 'Continue' }).click()
+      await page.getByRole('radio', { name: /Shared/ }).click()
+      await expect(page.getByRole('radio', { name: /Shared/ })).toHaveAttribute(
+        'aria-checked',
+        'true',
+      )
+      await page.getByRole('button', { name: 'Continue' }).click()
+      await expect(
+        page.getByRole('heading', { name: 'Where should agents run?' }),
+      ).toBeVisible()
+      await expect(page.getByLabel('Minion')).toHaveValue(minion.id)
+      await saveGoalShots(page, 'setup-3-where-shared')
+      await page.getByRole('button', { name: 'Create goal' }).click()
+      await expect(page).toHaveURL(/\/p\/default\/goals\/goal_/)
+
+      const goalId = page.url().split('/').pop() ?? ''
+      expect(goalId).toBeTruthy()
+      const strip = page.locator('header[aria-label="Goal status"]')
+      await expect(
+        page.getByRole('heading', {
+          name: 'Shared release goal',
+          exact: true,
+        }),
+      ).toBeVisible()
+      await expect(strip).toContainText(`Shared as ${minion.name}`)
+
+      await page.getByRole('tab', { name: 'Settings' }).click()
+      await expect(
+        page.getByRole('heading', { name: 'Members', exact: true }),
+      ).toBeVisible()
+      const creatorRow = page
+        .locator('main ul li')
+        .filter({ hasText: cfg.email })
+        .first()
+      await expect(creatorRow).toContainText('Creator')
+      await expect(creatorRow.getByRole('button', { name: /Remove/ })).toHaveCount(
+        0,
+      )
+
+      const addSelect = page.getByLabel('Add member')
+      await expect(
+        addSelect.locator('option').filter({ hasText: email }),
+      ).toHaveCount(1)
+      await addSelect.selectOption({ label: `Goal Member · ${email}` })
+      await page.getByRole('button', { name: 'Add member' }).click()
+      await expect(page.getByText(email, { exact: true })).toBeVisible()
+      const removeButton = page.getByRole('button', {
+        name: 'Remove Goal Member',
+      })
+      await expect(removeButton).toBeVisible()
+      await page.evaluate(() => {
+        document
+          .querySelectorAll('main .overflow-y-auto')
+          .forEach((element) => {
+            element.scrollTop = 0
+          })
+      })
+      await saveGoalShots(page, 'goal-settings-shared')
+      await removeButton.click()
+      await expect(page.getByText(email, { exact: true })).toHaveCount(0)
+
+      await page.goto(`${cfg.baseURL}/p/default/goals`)
+      await expect(
+        page.getByRole('heading', { name: 'Goals', exact: true }),
+      ).toBeVisible()
+      const sharedRow = page
+        .getByRole('main')
+        .getByRole('link', { name: /Shared release goal/ })
+      await expect(sharedRow).toBeVisible()
+      await expect(sharedRow).toContainText(`Shared as ${minion.name}`)
+      await expect(sharedRow).toContainText('0 / 0 tasks')
+      await expect(sharedRow).toContainText('$0.00')
+      await saveGoalShots(page, 'goals-list')
+    } finally {
+      const membersResponse = await request.get(`${cfg.baseURL}/v1/members`, {
+        headers: authHeaders(),
+      })
+      if (membersResponse.ok()) {
+        const body = (await membersResponse.json()) as {
+          members: Array<{ user: string; email: string }>
+        }
+        const member = body.members.find((entry) => entry.email === email)
+        if (member) {
+          await request.delete(
+            `${cfg.baseURL}/v1/members/${member.user || memberUserId}`,
+            { headers: authHeaders() },
+          )
+        }
+      }
+    }
+  })
+})

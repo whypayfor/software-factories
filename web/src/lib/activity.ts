@@ -5,6 +5,7 @@ export type ActivityTarget =
   | { kind: 'user'; id: string }
   | { kind: 'minion'; id: string; canEdit: boolean }
   | { kind: 'computer'; id: string }
+  | { kind: 'goal'; id: string; isMember: boolean }
   | {
       kind: 'session'
       id: string
@@ -32,6 +33,10 @@ export function canReadActivity(
       return target.canEdit
     case 'computer':
       return whoami.permissions.includes('computers.manage')
+    case 'goal':
+      return (
+        whoami.permissions.includes('goals.manage_all') || target.isMember
+      )
     case 'session': {
       if (whoami.permissions.includes('sessions.view_all')) return true
       if (!whoami.permissions.includes('sessions.view_own')) return false

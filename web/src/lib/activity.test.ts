@@ -52,6 +52,9 @@ describe('activity entity identifiers', () => {
       'computer:cmp_1',
     )
     expect(
+      activityEntity({ kind: 'goal', id: 'gol_1', isMember: false }),
+    ).toBe('goal:gol_1')
+    expect(
       activityEntity({
         kind: 'session',
         id: 'ses_1',
@@ -96,6 +99,22 @@ describe('activity visibility gating', () => {
     expect(canReadActivity(member, target)).toBe(true)
     expect(canReadActivity(admin, target)).toBe(true)
     expect(canReadActivity(viewer, target)).toBe(false)
+  })
+
+  it('shows goal activity to goal managers and goal members', () => {
+    const managed = whoami('usr_admin', ['goals.manage_all'])
+    expect(
+      canReadActivity(managed, { kind: 'goal', id: 'gol_1', isMember: false }),
+    ).toBe(true)
+    expect(
+      canReadActivity(member, { kind: 'goal', id: 'gol_1', isMember: true }),
+    ).toBe(true)
+    expect(
+      canReadActivity(viewer, { kind: 'goal', id: 'gol_1', isMember: false }),
+    ).toBe(false)
+    expect(
+      canReadActivity(null, { kind: 'goal', id: 'gol_1', isMember: true }),
+    ).toBe(false)
   })
 
   it('shows chat activity to viewers of all chats and owners of the chat', () => {

@@ -1,0 +1,376 @@
+import type {
+  Goal,
+  GoalAgent,
+  GoalCounts,
+  GoalStatus,
+  GoalTask,
+  GoalTaskCounts,
+  GoalTaskStatus,
+  GoalVisibility,
+  MinionRecord,
+  Placement,
+  SessionStatus,
+  Team,
+  Whoami,
+} from '../types'
+import type { BadgeVariant } from './format'
+import { mayUseMinion } from './minions'
+import { SETTINGS_PERMISSIONS, hasPermission } from './settings'
+
+export const GOAL_SETUP_STORAGE_KEY = 'sf.goal.setup'
+
+export interface GoalSetupPreferences {
+  visibility: GoalVisibility
+  minionId: string
+  placement: Placement
+}
+
+export interface GoalSetupStorage {
+  getItem(key: string): string | null
+  setItem(key: string, value: string): void
+}
+
+export const DEFAULT_GOAL_SETUP_PREFERENCES: GoalSetupPreferences = {
+  visibility: 'private',
+  minionId: '',
+  placement: 'fresh',
+}
+
+export function readGoalSetupPreferences(
+  storage: GoalSetupStorage | null,
+): GoalSetupPreferences {
+  if (!storage) return { ...DEFAULT_GOAL_SETUP_PREFERENCES }
+  try {
+    const raw = storage.getItem(GOAL_SETUP_STORAGE_KEY)
+    if (!raw) return { ...DEFAULT_GOAL_SETUP_PREFERENCES }
+    const parsed = JSON.parse(raw) as Partial<Record<string, unknown>>
+    const visibility: GoalVisibility =
+      parsed.visibility === 'shared' ? 'shared' : 'private'
+    const placement: Placement =
+      parsed.placement === 'shared' ? 'shared' : 'fresh'
+    const minionId =
+      typeof parsed.minionId === 'string' ? parsed.minionId : ''
+    return { visibility, minionId, placement }
+  } catch {
+    return { ...DEFAULT_GOAL_SETUP_PREFERENCES }
+  }
+}
+
+export function writeGoalSetupPreferences(
+  storage: GoalSetupStorage | null,
+  preferences: GoalSetupPreferences,
+): void {
+  if (!storage) return
+  try {
+    storage.setItem(GOAL_SETUP_STORAGE_KEY, JSON.stringify(preferences))
+  } catch {
+    return
+  }
+}
+
+export type GoalSetupStep = 0 | 1 | 2
+
+export interface GoalSetupState {
+  step: GoalSetupStep
+  name: string
+  visibility: GoalVisibility
+  minionId: string
+  placement: Placement
+}
+
+export type GoalSetupAction =
+  | { type: 'set-name'; name: string }
+  | { type: 'set-visibility'; visibility: GoalVisibility }
+  | { type: 'set-minion'; minionId: string }
+  | { type: 'set-placement'; placement: Placement }
+  | { type: 'next' }
+  | { type: 'back' }
+
+export function initialGoalSetupState(
+  preferences: GoalSetupPreferences,
+): GoalSetupState {
+  return {
+    step: 0,
+    name: '',
+    visibility: preferences.visibility,
+    minionId: preferences.minionId,
+    placement: preferences.placement,
+  }
+}
+
+export function goalSetupReducer(
+  state: GoalSetupState,
+  action: GoalSetupAction,
+): GoalSetupState {
+  switch (action.type) {
+    case 'set-name':
+      return { ...state, name: action.name }
+    case 'set-visibility':
+      return { ...state, visibility: action.visibility }
+    case 'set-minion':
+      return { ...state, minionId: action.minionId }
+    case 'set-placement':
+      return { ...state, placement: action.placement }
+    case 'next':
+      if (state.step === 0 && state.name.trim() === '') return state
+      if (state.step === 0) return { ...state, step: 1 }
+      if (state.step === 1) return { ...state, step: 2 }
+      return state
+    case 'back':
+      if (state.step === 0) return state
+      return { ...state, step: (state.step - 1) as GoalSetupStep }
+  }
+}
+
+export function canContinueGoalSetup(
+  state: GoalSetupState,
+  usableMinionIds: readonly string[],
+): boolean {
+  if (state.step === 0) return state.name.trim() !== ''
+  if (state.step === 1) return true
+  if (state.visibility === 'shared') {
+    return state.minionId !== '' && usableMinionIds.includes(state.minionId)
+  }
+  return true
+}
+
+export function resolveMinionSelection(
+  minions: readonly Pick<MinionRecord, 'id' | 'is_default'>[],
+  preferredId: string,
+): string {
+  if (preferredId && minions.some((minion) => minion.id === preferredId)) {
+    return preferredId
+  }
+  return (
+    minions.find((minion) => minion.is_default)?.id ??
+    minions[0]?.id ??
+    ''
+  )
+}
+
+export function usableGoalMinions(
+  minions: readonly MinionRecord[],
+  whoami: Whoami | null | undefined,
+  teams: readonly Team[] = [],
+): MinionRecord[] {
+  if (!whoami) return []
+  if (!hasPermission(whoami, SETTINGS_PERMISSIONS.serviceAccountsManage)) {
+    return [...minions]
+  }
+  return minions.filter((minion) => mayUseMinion(minion, whoami, teams))
+}
+
+export function buildCreateGoalRequest(state: GoalSetupState): {
+  name: string
+  visibility: GoalVisibility
+  minion?: string
+  default_placement: Placement
+} {
+  const request: {
+    name: string
+    visibility: GoalVisibility
+    minion?: string
+    default_placement: Placement
+  } = {
+    name: state.name.trim(),
+    visibility: state.visibility,
+    default_placement: state.placement,
+  }
+  if (state.visibility === 'shared') request.minion = state.minionId
+  return request
+}
+
+export interface PlacementChoice {
+  value: Placement
+  title: string
+  description: string
+}
+
+export const PLACEMENT_CHOICES: readonly PlacementChoice[] = [
+  {
+    value: 'fresh',
+    title: 'Fresh computer',
+    description: 'A new computer for each agent, destroyed when it ends.',
+  },
+  {
+    value: 'shared',
+    title: 'Shared computer',
+    description: 'One shared computer for the goal, kept while it is active.',
+  },
+]
+
+export function placementLabel(placement: Placement): string {
+  return placement === 'shared' ? 'Shared computer' : 'Fresh computer'
+}
+
+export function goalVisibilityDescription(
+  goal: Pick<Goal, 'visibility' | 'minion_id'>,
+  minions: readonly Pick<MinionRecord, 'id' | 'name'>[],
+): string {
+  if (goal.visibility === 'private') return 'Private'
+  const minion = minions.find((entry) => entry.id === goal.minion_id)
+  return minion ? `Shared as ${minion.name}` : 'Shared'
+}
+
+export function taskPrompt(
+  task: Pick<GoalTask, 'title' | 'description'> | null,
+): string {
+  if (!task) return ''
+  const title = task.title.trim()
+  const description = task.description.trim()
+  if (!description) return title
+  return `${title}\n\n${description}`
+}
+
+export interface TaskMoveRequest {
+  number: number
+  after: number
+}
+
+export function moveTaskRequest(
+  tasks: readonly Pick<GoalTask, 'number'>[],
+  index: number,
+  direction: 'up' | 'down',
+): TaskMoveRequest | null {
+  if (index < 0 || index >= tasks.length) return null
+  const current = tasks[index]
+  if (!current) return null
+  if (direction === 'up') {
+    if (index === 0) return null
+    if (index === 1) {
+      const previous = tasks[0]
+      if (!previous) return null
+      return { number: previous.number, after: current.number }
+    }
+    const beforePrevious = tasks[index - 2]
+    if (!beforePrevious) return null
+    return { number: current.number, after: beforePrevious.number }
+  }
+  if (index === tasks.length - 1) return null
+  const next = tasks[index + 1]
+  if (!next) return null
+  return { number: current.number, after: next.number }
+}
+
+export function applyTaskMove(
+  tasks: readonly Pick<GoalTask, 'number'>[],
+  move: TaskMoveRequest,
+): number[] {
+  const numbers = tasks.map((task) => task.number)
+  const sourceIndex = numbers.indexOf(move.number)
+  if (sourceIndex === -1) return numbers
+  numbers.splice(sourceIndex, 1)
+  const afterIndex = numbers.indexOf(move.after)
+  if (afterIndex === -1) return tasks.map((task) => task.number)
+  numbers.splice(afterIndex + 1, 0, move.number)
+  return numbers
+}
+
+export function goalTaskProgress(counts: GoalTaskCounts): {
+  done: number
+  total: number
+} {
+  const total =
+    counts.todo +
+    counts.in_progress +
+    counts.blocked +
+    counts.in_review +
+    counts.done +
+    counts.cancelled
+  return { done: counts.done, total }
+}
+
+export function goalWaitingCount(counts: GoalCounts): number {
+  return counts.tasks.in_review + counts.tasks.blocked
+}
+
+export function goalStatusLabel(status: GoalStatus): string {
+  return status
+}
+
+export function goalStatusVariant(status: GoalStatus): BadgeVariant {
+  switch (status) {
+    case 'active':
+      return 'default'
+    case 'paused':
+      return 'warning'
+    case 'done':
+      return 'success'
+    case 'archived':
+      return 'outline'
+  }
+}
+
+export function goalTaskStatusLabel(status: GoalTaskStatus): string {
+  return status.replace(/_/g, ' ')
+}
+
+export function goalTaskStatusVariant(status: GoalTaskStatus): BadgeVariant {
+  switch (status) {
+    case 'todo':
+      return 'outline'
+    case 'in_progress':
+      return 'default'
+    case 'blocked':
+    case 'in_review':
+      return 'warning'
+    case 'done':
+      return 'success'
+    case 'cancelled':
+      return 'secondary'
+  }
+}
+
+const LIVE_AGENT_STATUSES: readonly SessionStatus[] = [
+  'starting',
+  'running',
+  'idle',
+  'awaiting_approval',
+]
+
+export function isLiveGoalAgent(
+  agent: Pick<GoalAgent, 'status'>,
+): boolean {
+  return LIVE_AGENT_STATUSES.includes(agent.status)
+}
+
+export function hasLiveGoalAgents(
+  agents: readonly Pick<GoalAgent, 'status'>[],
+): boolean {
+  return agents.some(isLiveGoalAgent)
+}
+
+export function goalPollInterval(
+  agents: readonly Pick<GoalAgent, 'status'>[],
+  pageVisible: boolean,
+  intervalMs = 4000,
+): number | false {
+  if (!pageVisible) return false
+  return hasLiveGoalAgents(agents) ? intervalMs : false
+}
+
+export function startAgentErrorMessage(
+  error: unknown,
+  fallback = 'Could not start the agent.',
+): string {
+  if (error instanceof Error && error.message.trim() !== '') {
+    return error.message
+  }
+  if (
+    typeof error === 'object' &&
+    error !== null &&
+    'message' in error &&
+    typeof error.message === 'string' &&
+    error.message.trim() !== ''
+  ) {
+    return error.message
+  }
+  return fallback
+}
+
+export function updateGoalErrorMessage(
+  error: unknown,
+  fallback = 'Could not save the goal.',
+): string {
+  return startAgentErrorMessage(error, fallback)
+}

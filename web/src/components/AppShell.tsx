@@ -6,6 +6,7 @@ import { useAuth } from '../auth'
 import { useInboxQuery } from '../hooks/useInboxQuery'
 import { blockingSessionIds } from '../lib/inbox'
 import { SETTINGS_RETURN_KEY } from '../lib/settings'
+import { cn } from '../lib/utils'
 import { Brand } from './Logo'
 
 interface AppShellProps {
@@ -20,6 +21,9 @@ export function AppShell({ slug, children }: AppShellProps) {
     select: (state) => state.location.pathname,
   })
   const isChatPage = /^\/p\/[^/]+\/sessions\/[^/]+$/.test(pathname)
+  const isGoalPage =
+    /^\/p\/[^/]+\/goals\/[^/]+$/.test(pathname) &&
+    !pathname.endsWith('/goals/new')
   const [accountOpen, setAccountOpen] = useState(false)
 
   const projectsQuery = useQuery({
@@ -141,13 +145,24 @@ export function AppShell({ slug, children }: AppShellProps) {
               </span>
             ) : null}
           </Link>
-          <Link
-            to="/p/$slug/goals"
-            params={{ slug }}
-            className={rowClass}
-          >
-            <span className="min-w-0 flex-1 truncate">Goals</span>
-          </Link>
+          <div className="flex items-center gap-1">
+            <Link
+              to="/p/$slug/goals"
+              params={{ slug }}
+              className={cn(rowClass, 'min-w-0 flex-1')}
+            >
+              <span className="min-w-0 flex-1 truncate">Goals</span>
+            </Link>
+            <Link
+              to="/p/$slug/goals/new"
+              params={{ slug }}
+              aria-label="New goal"
+              title="New goal"
+              className="flex size-6 shrink-0 items-center justify-center rounded-[4px] font-mono text-[12px] text-mut transition-colors outline-none hover:bg-panel2 hover:text-fg focus-visible:ring-1 focus-visible:ring-acc"
+            >
+              +
+            </Link>
+          </div>
 
           <Link
             to="/p/$slug/chats"
@@ -230,7 +245,7 @@ export function AppShell({ slug, children }: AppShellProps) {
       </aside>
 
       <main className="min-w-0 flex-1 pb-16 md:pb-0">
-        {isChatPage ? (
+        {isChatPage || isGoalPage ? (
           children
         ) : (
           <div className="mx-auto w-full max-w-5xl px-3 py-4 sm:px-4 sm:py-6">

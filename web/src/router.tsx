@@ -13,8 +13,10 @@ import { AcceptInvitePage } from './pages/AcceptInvitePage'
 import { ApiKeysPage } from './pages/ApiKeysPage'
 import { AuditLogPage } from './pages/AuditLogPage'
 import { ChatsPage } from './pages/ChatsPage'
-import { ComingSoonPage } from './pages/ComingSoonPage'
 import { ComputersPage } from './pages/ComputersPage'
+import { GoalPage } from './pages/GoalPage'
+import { GoalsPage } from './pages/GoalsPage'
+import { GoalSetupPage } from './pages/GoalSetupPage'
 import { HomePage } from './pages/HomePage'
 import { HomeRedirect } from './pages/HomeRedirect'
 import { InboxPage } from './pages/InboxPage'
@@ -104,12 +106,19 @@ const inboxRoute = createRoute({
 const goalsRoute = createRoute({
   getParentRoute: () => projectRoute,
   path: '/goals',
-  component: () => (
-    <ComingSoonPage
-      title="Goals"
-      description="Shared, outcome-level work with one orchestrator and the agents it starts."
-    />
-  ),
+  component: GoalsPage,
+})
+
+const goalSetupRoute = createRoute({
+  getParentRoute: () => projectRoute,
+  path: '/goals/new',
+  component: GoalSetupPage,
+})
+
+const goalRoute = createRoute({
+  getParentRoute: () => projectRoute,
+  path: '/goals/$goalId',
+  component: GoalPage,
 })
 
 const minionsRoute = createRoute({
@@ -205,6 +214,8 @@ const routeTree = rootRoute.addChildren([
     sessionRoute,
     inboxRoute,
     goalsRoute,
+    goalSetupRoute,
+    goalRoute,
     minionsRoute,
     settingsRoute,
     settingsAppearanceRoute,
