@@ -14,6 +14,14 @@ import { ApiKeysPage } from './pages/ApiKeysPage'
 import { AuditLogPage } from './pages/AuditLogPage'
 import { ChatsPage } from './pages/ChatsPage'
 import { ComputersPage } from './pages/ComputersPage'
+import {
+  GithubAppCallbackPage,
+  GithubOAuthCallbackPage,
+} from './pages/GithubCallbackPages'
+import {
+  GithubSettingsPage,
+  GithubSettingsRootPage,
+} from './pages/GithubSettingsPage'
 import { GoalPage } from './pages/GoalPage'
 import { GoalsPage } from './pages/GoalsPage'
 import { GoalSetupPage } from './pages/GoalSetupPage'
@@ -71,6 +79,24 @@ const acceptInviteRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: '/accept-invite',
   component: AcceptInvitePage,
+})
+
+const githubSettingsRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: '/settings/github',
+  component: GithubSettingsRootPage,
+})
+
+const githubAppCallbackRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: '/settings/github/app-callback',
+  component: GithubAppCallbackPage,
+})
+
+const githubOAuthCallbackRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: '/settings/github/callback',
+  component: GithubOAuthCallbackPage,
 })
 
 const projectRoute = createRoute({
@@ -193,6 +219,12 @@ const nodesRoute = createRoute({
   component: NodesPage,
 })
 
+const githubProjectRoute = createRoute({
+  getParentRoute: () => projectRoute,
+  path: '/settings/github',
+  component: GithubSettingsPage,
+})
+
 const moreRoute = createRoute({
   getParentRoute: () => projectRoute,
   path: '/more',
@@ -214,6 +246,9 @@ const terminalRoute = createRoute({
 const routeTree = rootRoute.addChildren([
   indexRoute,
   acceptInviteRoute,
+  githubSettingsRoute,
+  githubAppCallbackRoute,
+  githubOAuthCallbackRoute,
   projectRoute.addChildren([
     projectIndexRoute,
     chatsRoute,
@@ -233,6 +268,7 @@ const routeTree = rootRoute.addChildren([
     minionSettingsRoute,
     secretsRoute,
     nodesRoute,
+    githubProjectRoute,
     moreRoute,
     computersRoute,
     terminalRoute,

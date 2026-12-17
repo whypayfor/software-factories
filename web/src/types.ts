@@ -27,6 +27,52 @@ export interface LoginResponse {
   org: OrgSummary
 }
 
+export interface GithubAppSummary {
+  slug: string
+  web_url: string
+}
+
+export interface GithubInstallationSummary {
+  installation_id: number
+  account_login: string
+  account_kind: 'organization' | 'user'
+  suspended: boolean
+}
+
+export interface GithubStatus {
+  app: GithubAppSummary | null
+  installation: GithubInstallationSummary | null
+}
+
+export interface CreateGithubAppManifestRequest {
+  name: string
+  github_org?: string
+  web_url?: string
+  public?: boolean
+  origin: string
+}
+
+export interface GithubManifestResponse {
+  post_url: string
+  manifest: unknown
+  state: string
+}
+
+export interface GithubUrlResponse {
+  url: string
+}
+
+export interface GithubAppCallbackRequest {
+  code: string
+  state: string
+}
+
+export interface GithubOAuthCallbackRequest {
+  code?: string
+  state?: string
+  installation_id?: number
+}
+
 export interface Project {
   id: string
   slug: string

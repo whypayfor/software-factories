@@ -9,6 +9,7 @@ import type {
   ComputerResponse,
   CreateApiKeyRequest,
   CreateComputerRequest,
+  CreateGithubAppManifestRequest,
   CreateGoalRequest,
   CreateGoalTaskRequest,
   CreateInviteRequest,
@@ -19,6 +20,11 @@ import type {
   CreateSessionRequest,
   CreatedInvite,
   CreatedJoinToken,
+  GithubAppCallbackRequest,
+  GithubManifestResponse,
+  GithubOAuthCallbackRequest,
+  GithubStatus,
+  GithubUrlResponse,
   Goal,
   GoalAgent,
   GoalMember,
@@ -1157,4 +1163,56 @@ export function listAuditEvents(
   }
   const query = params.size > 0 ? `?${params.toString()}` : ''
   return request<AuditResponse>(apiKey, `/v1/audit${query}`)
+}
+
+export function getGithubStatus(apiKey: string): Promise<GithubStatus> {
+  return request<GithubStatus>(apiKey, '/v1/github')
+}
+
+export function createGithubAppManifest(
+  apiKey: string,
+  body: CreateGithubAppManifestRequest,
+): Promise<GithubManifestResponse> {
+  return request<GithubManifestResponse>(apiKey, '/v1/github/app/manifest', {
+    method: 'POST',
+    body: JSON.stringify(body),
+  })
+}
+
+export function completeGithubAppCallback(
+  apiKey: string,
+  body: GithubAppCallbackRequest,
+): Promise<GithubStatus> {
+  return request<GithubStatus>(apiKey, '/v1/github/app/callback', {
+    method: 'POST',
+    body: JSON.stringify(body),
+  })
+}
+
+export function startGithubInstall(apiKey: string): Promise<GithubUrlResponse> {
+  return request<GithubUrlResponse>(apiKey, '/v1/github/install', {
+    method: 'POST',
+  })
+}
+
+export function startGithubLink(apiKey: string): Promise<GithubUrlResponse> {
+  return request<GithubUrlResponse>(apiKey, '/v1/github/link', {
+    method: 'POST',
+  })
+}
+
+export function completeGithubOAuthCallback(
+  apiKey: string,
+  body: GithubOAuthCallbackRequest,
+): Promise<GithubStatus> {
+  return request<GithubStatus>(apiKey, '/v1/github/oauth/callback', {
+    method: 'POST',
+    body: JSON.stringify(body),
+  })
+}
+
+export function disconnectGithubInstallation(apiKey: string): Promise<void> {
+  return request<void>(apiKey, '/v1/github/installation', {
+    method: 'DELETE',
+  })
 }

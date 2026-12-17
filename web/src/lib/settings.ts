@@ -9,6 +9,7 @@ export type SettingsPageId =
   | 'minions'
   | 'secrets'
   | 'nodes'
+  | 'github'
 
 export type SettingsGroupId = 'you' | 'organisation' | 'identity' | 'instance'
 
@@ -62,6 +63,7 @@ export function canSeeSettingsPage(
       return hasPermission(whoami, SETTINGS_PERMISSIONS.auditView)
     case 'minions':
     case 'secrets':
+    case 'github':
       return true
     case 'nodes':
       return (
@@ -111,17 +113,21 @@ export function settingsGroups(
   if (identity.length > 0) {
     groups.push({ id: 'identity', label: 'Identity', items: identity })
   }
+  const instance: SettingsNavItem[] = []
   if (canSeeSettingsPage(whoami, 'nodes')) {
-    groups.push({
-      id: 'instance',
-      label: 'Instance',
-      items: [{ id: 'nodes', label: 'Nodes' }],
-    })
+    instance.push({ id: 'nodes', label: 'Nodes' })
+  }
+  if (canSeeSettingsPage(whoami, 'github')) {
+    instance.push({ id: 'github', label: 'GitHub' })
+  }
+  if (instance.length > 0) {
+    groups.push({ id: 'instance', label: 'Instance', items: instance })
   }
   return groups
 }
 
 export function settingsPath(slug: string, pageId: SettingsPageId): string {
+  if (pageId === 'github') return '/settings/github'
   return `/p/${slug}/settings/${pageId}`
 }
 
@@ -131,6 +137,7 @@ export function settingsPageForPath(
 ): SettingsPageId | null {
   const base = `/p/${slug}/settings`
   const normalized = pathname.replace(/\/+$/, '')
+  if (normalized === '/settings/github') return 'github'
   if (normalized === base || normalized === `${base}/appearance`) {
     return 'appearance'
   }
@@ -146,6 +153,7 @@ export function settingsPageForPath(
     case 'minions':
     case 'secrets':
     case 'nodes':
+    case 'github':
       return rest
     default:
       return null
