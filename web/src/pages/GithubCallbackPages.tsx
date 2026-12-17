@@ -31,7 +31,6 @@ type CallbackState =
   | { kind: 'success'; status: GithubStatus }
   | { kind: 'error'; message: string }
 
-/** Replaces the callback URL without routing away from the result. */
 function replaceWithSettingsUrl(): void {
   History.prototype.replaceState.call(
     window.history,
