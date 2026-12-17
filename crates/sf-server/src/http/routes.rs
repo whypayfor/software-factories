@@ -8,9 +8,9 @@ use serde::Serialize;
 use sf_core::{authz::Principal, ids::OrgId};
 
 use super::{
-    AppState, api_keys, audit, auth::Auth, computers, error::ApiError, exec, files, inbox, invites,
-    login, members, minions, models, nodes, projects, providers, secrets, service_accounts,
-    sessions, setup, teams,
+    AppState, api_keys, audit, auth::Auth, computers, error::ApiError, exec, files, goals, inbox,
+    invites, login, members, minions, models, nodes, projects, providers, secrets,
+    service_accounts, sessions, setup, teams,
 };
 
 /// Builds the API router.
@@ -128,6 +128,31 @@ pub(super) fn router(state: AppState) -> Router {
             get(files::content).put(files::upload),
         )
         .route("/v1/projects/{project}/inbox", get(inbox::list))
+        .route(
+            "/v1/projects/{project}/goals",
+            get(goals::list).post(goals::create),
+        )
+        .route("/v1/goals/{id}", get(goals::get).patch(goals::update))
+        .route(
+            "/v1/goals/{id}/members",
+            get(goals::list_members).post(goals::add_member),
+        )
+        .route(
+            "/v1/goals/{id}/members/{user}",
+            axum::routing::delete(goals::remove_member),
+        )
+        .route(
+            "/v1/goals/{id}/tasks",
+            get(goals::list_tasks).post(goals::create_task),
+        )
+        .route(
+            "/v1/goals/{id}/tasks/{number}",
+            axum::routing::patch(goals::update_task),
+        )
+        .route(
+            "/v1/goals/{id}/agents",
+            get(goals::list_agents).post(goals::start_agent),
+        )
         .route(
             "/v1/projects/{project}/sessions",
             get(sessions::list).post(sessions::create),

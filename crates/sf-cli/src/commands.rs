@@ -12,7 +12,7 @@ use serde::Serialize;
 use sf_core::{
     authz::{BuiltinRole, Principal},
     compute::{EgressDefault, StopMode},
-    ids::{ApprovalId, ComputerId, PoolId, SecretId, SessionId, TeamId, UserId},
+    ids::{ApprovalId, ComputerId, GoalId, PoolId, SecretId, SessionId, TeamId, UserId},
     session::{EventBody, SessionStatus, StopReason},
 };
 use sf_db::MinionId;
@@ -21,8 +21,10 @@ use tokio::io::AsyncRead;
 use crate::{
     client::{
         AuditFilters, Client, ClientError, ComputerResponse, CreateComputerRequest,
-        CreateMinionRequest, CreateSecretRequest, CreateSessionRequest, MinionResponse,
-        SecretInjection, SessionResponse, StreamItem, UpdateMinionRequest,
+        CreateGoalRequest, CreateGoalTaskRequest, CreateMinionRequest, CreateSecretRequest,
+        CreateSessionRequest, GoalAgentResponse, GoalResponse, GoalTaskResponse, MinionResponse,
+        SecretInjection, SessionResponse, StartGoalAgentRequest, StreamItem, UpdateGoalTaskRequest,
+        UpdateMinionRequest,
     },
     config::{Config, ConfigError, write_config},
     exec::{self, ExecError, TunnelEnd},
@@ -1082,6 +1084,246 @@ pub async fn minions_revoke(
     subject: &str,
 ) -> Result<(), CommandError> {
     client.revoke_minion_access(id, kind, subject).await?;
+    Ok(())
+}
+
+/// Lists goals visible to the caller in a project.
+pub async fn goals_list(
+    client: &Client,
+    project: &str,
+    json: bool,
+    out: &mut impl Write,
+) -> Result<(), CommandError> {
+    let goals = client.list_goals(project).await?;
+    if json {
+        return write_json(out, &goals);
+    }
+    writeln!(
+        out,
+        "ID\tNAME\tVISIBILITY\tSTATUS\tTASKS\tAGENTS\tCOST_MICROS"
+    )?;
+    for goal in goals {
+        let tasks = goal.counts.tasks;
+        let total = tasks.todo
+            + tasks.in_progress
+            + tasks.blocked
+            + tasks.in_review
+            + tasks.done
+            + tasks.cancelled;
+        writeln!(
+            out,
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            goal.id,
+            goal.name,
+            goal.visibility,
+            goal.status,
+            total,
+            goal.counts.agents_running,
+            goal.counts.cost_micros
+        )?;
+    }
+    Ok(())
+}
+
+/// Creates a goal in a project.
+pub async fn goals_create(
+    client: &Client,
+    project: &str,
+    request: &CreateGoalRequest,
+    json: bool,
+    out: &mut impl Write,
+) -> Result<(), CommandError> {
+    let goal = client.create_goal(project, request).await?;
+    if json {
+        return write_json(out, &goal);
+    }
+    writeln!(out, "{}\t{}\t{}", goal.id, goal.name, goal.visibility)?;
+    Ok(())
+}
+
+/// Shows one goal.
+pub async fn goals_show(
+    client: &Client,
+    id: GoalId,
+    json: bool,
+    out: &mut impl Write,
+) -> Result<(), CommandError> {
+    let goal = client.get_goal(id).await?;
+    if json {
+        return write_json(out, &goal);
+    }
+    print_goal(&goal, out)?;
+    Ok(())
+}
+
+/// Adds a task to a goal.
+pub async fn goals_tasks_add(
+    client: &Client,
+    goal: GoalId,
+    request: &CreateGoalTaskRequest,
+    json: bool,
+    out: &mut impl Write,
+) -> Result<(), CommandError> {
+    let task = client.create_goal_task(goal, request).await?;
+    if json {
+        return write_json(out, &task);
+    }
+    print_goal_task(&task, out)?;
+    Ok(())
+}
+
+/// Lists tasks on a goal board.
+pub async fn goals_tasks_list(
+    client: &Client,
+    goal: GoalId,
+    json: bool,
+    out: &mut impl Write,
+) -> Result<(), CommandError> {
+    let tasks = client.list_goal_tasks(goal).await?;
+    if json {
+        return write_json(out, &tasks);
+    }
+    writeln!(out, "NUMBER\tSTATUS\tTITLE\tDEPENDS_ON\tAGENT")?;
+    for task in tasks {
+        let depends = if task.depends_on.is_empty() {
+            "-".to_owned()
+        } else {
+            task.depends_on
+                .iter()
+                .map(i32::to_string)
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        let agent = task
+            .agent
+            .as_ref()
+            .map_or_else(|| "-".to_owned(), |agent| agent.session_id.to_string());
+        writeln!(
+            out,
+            "T-{}\t{}\t{}\t{}\t{}",
+            task.number, task.status, task.title, depends, agent
+        )?;
+    }
+    Ok(())
+}
+
+/// Updates one task on a goal board.
+pub async fn goals_tasks_set(
+    client: &Client,
+    goal: GoalId,
+    number: i32,
+    request: &UpdateGoalTaskRequest,
+    json: bool,
+    out: &mut impl Write,
+) -> Result<(), CommandError> {
+    if request.is_empty() {
+        return Err(CommandError::InvalidArgument(
+            "pass at least one field to update".to_owned(),
+        ));
+    }
+    let task = client.update_goal_task(goal, number, request).await?;
+    if json {
+        return write_json(out, &task);
+    }
+    print_goal_task(&task, out)?;
+    Ok(())
+}
+
+/// Starts an agent on a goal.
+pub async fn goals_agents_start(
+    client: &Client,
+    goal: GoalId,
+    request: &StartGoalAgentRequest,
+    json: bool,
+    out: &mut impl Write,
+) -> Result<(), CommandError> {
+    let agent = client.start_goal_agent(goal, request).await?;
+    if json {
+        return write_json(out, &agent);
+    }
+    print_goal_agent(&agent, out)?;
+    Ok(())
+}
+
+fn print_goal(goal: &GoalResponse, out: &mut impl Write) -> Result<(), CommandError> {
+    writeln!(out, "id: {}", goal.id)?;
+    writeln!(out, "name: {}", goal.name)?;
+    writeln!(out, "visibility: {}", goal.visibility)?;
+    writeln!(out, "status: {}", goal.status)?;
+    writeln!(out, "project: {}", goal.project_id)?;
+    writeln!(out, "minion: {}", goal.minion_id.as_deref().unwrap_or("-"))?;
+    writeln!(out, "image: {}", goal.image.as_deref().unwrap_or("-"))?;
+    writeln!(out, "default_placement: {}", goal.default_placement)?;
+    writeln!(out, "max_agents: {}", goal.max_agents)?;
+    writeln!(
+        out,
+        "max_cost_micros: {}",
+        goal.max_cost_micros
+            .map_or_else(|| "-".to_owned(), |value| value.to_string())
+    )?;
+    writeln!(
+        out,
+        "shared_computer: {}",
+        goal.shared_computer_id
+            .map_or_else(|| "-".to_owned(), |id| id.to_string())
+    )?;
+    writeln!(
+        out,
+        "tasks: todo={} in_progress={} blocked={} in_review={} done={} cancelled={}",
+        goal.counts.tasks.todo,
+        goal.counts.tasks.in_progress,
+        goal.counts.tasks.blocked,
+        goal.counts.tasks.in_review,
+        goal.counts.tasks.done,
+        goal.counts.tasks.cancelled
+    )?;
+    writeln!(out, "agents_running: {}", goal.counts.agents_running)?;
+    writeln!(out, "cost_micros: {}", goal.counts.cost_micros)?;
+    for member in &goal.members {
+        writeln!(out, "member: {} ({})", member.user, member.display_name)?;
+    }
+    Ok(())
+}
+
+fn print_goal_task(task: &GoalTaskResponse, out: &mut impl Write) -> Result<(), CommandError> {
+    writeln!(out, "id: {}", task.id)?;
+    writeln!(out, "number: T-{}", task.number)?;
+    writeln!(out, "title: {}", task.title)?;
+    writeln!(out, "status: {}", task.status)?;
+    writeln!(out, "result: {}", task.result)?;
+    writeln!(
+        out,
+        "session: {}",
+        task.session_id
+            .map_or_else(|| "-".to_owned(), |id| id.to_string())
+    )?;
+    writeln!(out, "depends_on: {:?}", task.depends_on)?;
+    Ok(())
+}
+
+fn print_goal_agent(agent: &GoalAgentResponse, out: &mut impl Write) -> Result<(), CommandError> {
+    writeln!(out, "id: {}", agent.id)?;
+    writeln!(out, "goal: {}", agent.goal_id)?;
+    writeln!(out, "role: {}", agent.role)?;
+    writeln!(out, "title: {}", agent.title)?;
+    writeln!(out, "status: {}", session_status(agent.status))?;
+    writeln!(out, "model: {}", agent.model)?;
+    writeln!(
+        out,
+        "task: {}",
+        agent
+            .task_number
+            .map_or_else(|| "-".to_owned(), |number| format!("T-{number}"))
+    )?;
+    writeln!(
+        out,
+        "computer: {}",
+        agent
+            .computer_id
+            .map_or_else(|| "-".to_owned(), |id| id.to_string())
+    )?;
+    writeln!(out, "placement: {}", agent.placement)?;
+    writeln!(out, "cost_micros: {}", agent.cost_micros)?;
     Ok(())
 }
 

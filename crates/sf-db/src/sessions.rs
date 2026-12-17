@@ -15,6 +15,7 @@ use uuid::Uuid;
 
 use crate::{
     audit::{AuditAction, AuditActor, AuditContext, AuditLog},
+    goals::{GoalId, GoalRole, GoalTaskId},
     inbox::InboxListing,
     pool::{Db, store_error},
 };
@@ -71,6 +72,14 @@ pub struct SessionExtras {
     pub requested_by: Option<UserId>,
     /// Standing instructions stored for the session.
     pub instructions: String,
+    /// Goal the session belongs to, when it is a goal session.
+    pub goal_id: Option<GoalId>,
+    /// Role the session holds on its goal.
+    pub goal_role: Option<GoalRole>,
+    /// Task the session is working on, when it is tied to one.
+    pub goal_task_id: Option<GoalTaskId>,
+    /// Number of the task the session is working on.
+    pub goal_task_number: Option<i32>,
 }
 
 /// A Postgres-backed repository for sessions, approvals and artifacts.
@@ -315,9 +324,11 @@ impl Sessions {
     /// Returns the extra fields stored for session `id`.
     pub async fn extras(&self, id: SessionId) -> StoreResult<Option<SessionExtras>> {
         let row = sqlx::query(
-            "SELECT requested_by_user_id, instructions
-             FROM sessions
-             WHERE id = $1",
+            "SELECT s.requested_by_user_id, s.instructions, s.goal_id, s.goal_role,
+                    s.goal_task_id, t.number AS goal_task_number
+             FROM sessions s
+             LEFT JOIN goal_tasks t ON t.id = s.goal_task_id
+             WHERE s.id = $1",
         )
         .bind(id.as_uuid())
         .fetch_optional(self.db.pool())
@@ -326,12 +337,29 @@ impl Sessions {
         let Some(row) = row else {
             return Ok(None);
         };
+        let goal_role = row
+            .try_get::<Option<String>, _>("goal_role")
+            .store()?
+            .map(|name| {
+                GoalRole::from_db(&name).map_err(|error| StoreError::Backend(Box::new(error)))
+            })
+            .transpose()?;
         Ok(Some(SessionExtras {
             requested_by: row
                 .try_get::<Option<Uuid>, _>("requested_by_user_id")
                 .store()?
                 .map(UserId::from_uuid),
             instructions: row.try_get("instructions").store()?,
+            goal_id: row
+                .try_get::<Option<Uuid>, _>("goal_id")
+                .store()?
+                .map(GoalId::from_uuid),
+            goal_role,
+            goal_task_id: row
+                .try_get::<Option<Uuid>, _>("goal_task_id")
+                .store()?
+                .map(GoalTaskId::from_uuid),
+            goal_task_number: row.try_get("goal_task_number").store()?,
         }))
     }
 
@@ -405,7 +433,7 @@ impl Sessions {
                  END
              WHERE id = $1
                AND status NOT IN ('completed', 'cancelled', 'failed')
-             RETURNING org_id, computer_id",
+             RETURNING org_id, computer_id, goal_id, goal_task_id",
         )
         .bind(id.as_uuid())
         .bind(session_status_as_str(status))
@@ -422,6 +450,59 @@ impl Sessions {
                 .try_get::<Option<Uuid>, _>("computer_id")
                 .store()?
                 .map(ComputerId::from_uuid);
+            let goal_id = row
+                .try_get::<Option<Uuid>, _>("goal_id")
+                .store()?
+                .map(GoalId::from_uuid);
+            let goal_task_id = row
+                .try_get::<Option<Uuid>, _>("goal_task_id")
+                .store()?
+                .map(GoalTaskId::from_uuid);
+            if let (Some(goal_id), Some(goal_task_id)) = (goal_id, goal_task_id) {
+                let task_status = match status {
+                    SessionStatus::Completed => Some("in_review"),
+                    SessionStatus::Cancelled | SessionStatus::Failed => Some("blocked"),
+                    _ => None,
+                };
+                if let Some(task_status) = task_status {
+                    let updated = sqlx::query(
+                        "UPDATE goal_tasks
+                         SET status = $2, updated_at = now()
+                         WHERE id = $1
+                           AND status = 'in_progress'
+                           AND session_id = $3
+                         RETURNING number",
+                    )
+                    .bind(goal_task_id.as_uuid())
+                    .bind(task_status)
+                    .bind(id.as_uuid())
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .store()?;
+                    if let Some(task_row) = updated {
+                        let number: i32 = task_row.try_get("number").store()?;
+                        AuditLog::new(self.db.clone())
+                            .record(
+                                &mut tx,
+                                Some(org),
+                                AuditActor::System,
+                                AuditAction::GoalTaskUpdated,
+                                &goal_id.to_string(),
+                                serde_json::json!({
+                                    "task_id": goal_task_id.to_string(),
+                                    "number": number,
+                                    "changed": ["status"],
+                                }),
+                                &AuditContext {
+                                    session_id: Some(id),
+                                    computer_id,
+                                    ..AuditContext::default()
+                                },
+                            )
+                            .await?;
+                    }
+                }
+            }
             let context = AuditContext {
                 session_id: Some(id),
                 computer_id,

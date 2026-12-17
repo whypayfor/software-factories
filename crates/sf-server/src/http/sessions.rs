@@ -13,13 +13,13 @@ use serde::{Deserialize, Serialize};
 use sf_core::{
     authz::{Permission, Principal},
     compute::{BootSource, EgressPolicy, Resources},
-    ids::{ApprovalId, ComputerId, ProjectId, RunId, SessionId, UserId},
+    ids::{ApprovalId, ComputerId, GoalId, OrgId, ProjectId, RunId, SessionId, UserId},
     policy::Policy,
     session::{Session, SessionStatus},
 };
 use time::OffsetDateTime;
 
-use sf_db::{AuditAction, AuditActor, MinionComputer, SessionExtras};
+use sf_db::{AuditAction, AuditActor, MinionComputer, MinionRecord, SessionExtras};
 
 use super::{AppState, auth::Auth, error::ApiError, minions, sse};
 use crate::control::{NewSessionRequest, OrchestratorError};
@@ -41,6 +41,9 @@ pub(super) struct SessionResponse {
     title: String,
     requested_by_user_id: Option<UserId>,
     instructions: String,
+    goal_id: Option<GoalId>,
+    goal_role: Option<&'static str>,
+    goal_task_number: Option<i32>,
     #[serde(with = "time::serde::rfc3339")]
     created_at: OffsetDateTime,
 }
@@ -59,6 +62,9 @@ impl SessionResponse {
             title: session.title,
             requested_by_user_id: extras.requested_by,
             instructions: extras.instructions,
+            goal_id: extras.goal_id,
+            goal_role: extras.goal_role.map(|role| role.as_str()),
+            goal_task_number: extras.goal_task_number,
             created_at: session.created_at,
         }
     }
@@ -73,6 +79,11 @@ pub(super) struct EventsQuery {
 #[derive(Deserialize, Default)]
 pub(super) struct StreamQuery {
     after_seq: Option<u64>,
+}
+
+#[derive(Deserialize, Default)]
+pub(super) struct SessionListQuery {
+    include_goals: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -96,7 +107,7 @@ pub(super) struct CreateSessionRequest {
     cwd: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 pub(super) struct SessionResourcesRequest {
     vcpus: Option<i64>,
     memory_mib: Option<i64>,
@@ -178,8 +189,12 @@ pub(super) async fn list(
     State(state): State<AppState>,
     auth: Auth,
     Path(project_slug): Path<String>,
+    query: Result<Query<SessionListQuery>, QueryRejection>,
 ) -> Result<Json<Vec<SessionResponse>>, ApiError> {
     let project = resolve_project(&state, &auth, &project_slug).await?;
+    let Query(query) =
+        query.map_err(|_| ApiError::BadRequest("invalid query parameters".to_owned()))?;
+    let include_goals = query.include_goals.unwrap_or(false);
     let view_all = auth.0.can(Permission::SessionsViewAll, Some(project.id));
     if !view_all {
         auth.require(Permission::SessionsViewOwn, Some(project.id))?;
@@ -191,6 +206,9 @@ pub(super) async fn list(
     let mut responses = Vec::new();
     for session in sessions {
         let extras = state.sessions.extras(session.id).await?.unwrap_or_default();
+        if !include_goals && extras.goal_id.is_some() {
+            continue;
+        }
         if !view_all && !session_owned_by(&session, &extras, &auth) {
             continue;
         }
@@ -338,6 +356,166 @@ fn default_title(prompt: Option<&str>) -> String {
         .unwrap_or_else(|| "Untitled session".to_owned())
 }
 
+/// Resolved session fields shared by normal and goal session creation.
+#[derive(Debug, Clone)]
+pub(super) struct PreparedSession {
+    /// Owning org.
+    pub org_id: OrgId,
+    /// Owning project.
+    pub project_id: ProjectId,
+    /// Who creates the session.
+    pub created_by: Principal,
+    /// Person who requested it when acting as a minion.
+    pub requested_by: Option<UserId>,
+    /// Standing instructions stored on the session.
+    pub instructions: String,
+    /// Boot source override for a new computer.
+    pub boot: Option<BootSource>,
+    /// Egress override for a new computer.
+    pub egress: Option<EgressPolicy>,
+    /// ACP agent to launch.
+    pub agent: String,
+    /// Model as `provider/model`.
+    pub model: String,
+    /// Human-readable title.
+    pub title: String,
+    /// Policy before any remaining goal spend cap.
+    pub policy: Policy,
+    /// Resources for the session's computer.
+    pub resources: Resources,
+}
+
+/// Inputs for resolving session fields.
+#[derive(Debug, Default)]
+pub(super) struct PrepareSessionRequest {
+    /// Requested model.
+    pub model: Option<String>,
+    /// Optional first prompt, used for the default title.
+    pub prompt: Option<String>,
+    /// Requested title.
+    pub title: Option<String>,
+    /// Requested ACP agent.
+    pub agent: Option<String>,
+    /// Requested computer resources.
+    pub resources: Option<SessionResourcesRequest>,
+    /// Extra instructions appended after the minion's.
+    pub extra_instructions: Option<String>,
+    /// Per-session spend cap.
+    pub max_cost_micros: Option<u64>,
+    /// Explicit boot source override.
+    pub boot: Option<BootSource>,
+}
+
+fn append_instructions(base: &str, extra: Option<&str>) -> String {
+    match extra.filter(|value| !value.is_empty()) {
+        None => base.to_owned(),
+        Some(extra) if base.is_empty() => extra.to_owned(),
+        Some(extra) => format!("{base}\n\n{extra}"),
+    }
+}
+
+/// Resolves the shared fields of a new session.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn prepare_session(
+    state: &AppState,
+    auth: &Auth,
+    org: OrgId,
+    project_id: ProjectId,
+    minion: Option<&MinionRecord>,
+    request: PrepareSessionRequest,
+    denial_action: AuditAction,
+    denial_target: &str,
+) -> Result<PreparedSession, ApiError> {
+    let can_edit_minion = match minion {
+        Some(record) => Some(minions::can_edit_minion(state, auth, org, record).await?),
+        None => None,
+    };
+    let model = match request.model {
+        Some(model) if !model.trim().is_empty() => {
+            if let (Some(record), Some(can_edit)) = (minion, can_edit_minion)
+                && record.default_model.as_deref() != Some(model.as_str())
+                && !can_edit
+            {
+                minions::deny(state, auth, denial_action, denial_target, "model_override").await?;
+                return Err(ApiError::Forbidden);
+            }
+            model
+        }
+        Some(_) => {
+            return Err(ApiError::BadRequest("model must not be empty".to_owned()));
+        }
+        None => match minion.and_then(|record| record.default_model.clone()) {
+            Some(model) => model,
+            None if minion.is_some() => {
+                return Err(ApiError::BadRequest("model is required".to_owned()));
+            }
+            None => {
+                return Err(ApiError::BadRequest("model must not be empty".to_owned()));
+            }
+        },
+    };
+    let minion_computer = minion.map(|record| &record.computer);
+    let resources = resolve_resources(request.resources, minion_computer)?;
+    let boot = match request.boot {
+        Some(boot) => Some(boot),
+        None => minion_computer
+            .and_then(|computer| computer.image.clone())
+            .map(|image| super::computers::validate_image(Some(image)))
+            .transpose()?
+            .map(|(reference, digest)| BootSource::Oci { reference, digest }),
+    };
+    let egress: Option<EgressPolicy> = minion_computer.and_then(|computer| computer.egress.clone());
+    let agent = request.agent.unwrap_or_else(|| "opencode".to_owned());
+    let title = request
+        .title
+        .unwrap_or_else(|| default_title(request.prompt.as_deref()));
+    let base_instructions = minion.map_or("", |record| record.instructions.as_str());
+    let instructions =
+        append_instructions(base_instructions, request.extra_instructions.as_deref());
+    let policy = Policy {
+        min_isolation: Some(state.default_min_isolation),
+        max_session_cost_micros: request.max_cost_micros,
+        ..Policy::default()
+    };
+    if !policy.allows_model(&model) {
+        crate::audit::record_denied(
+            &state.audit,
+            Some(org),
+            AuditActor::from_principal(auth.0.principal),
+            denial_action,
+            denial_target,
+            &auth.audit_context(None, None),
+            "model_not_allowed",
+        )
+        .await?;
+        return Err(ApiError::Forbidden);
+    }
+    let (created_by, requested_by) = match minion {
+        Some(record) => (
+            Principal::ServiceAccount(record.service_account_id),
+            match auth.0.principal {
+                Principal::User(id) => Some(id),
+                Principal::ServiceAccount(_) => None,
+            },
+        ),
+        None => (auth.0.principal, None),
+    };
+    Ok(PreparedSession {
+        org_id: org,
+        project_id,
+        created_by,
+        requested_by,
+        instructions,
+        boot,
+        egress,
+        agent,
+        model,
+        title,
+        policy,
+        resources,
+    })
+}
+
 async fn load_managed_session(
     state: &AppState,
     auth: &Auth,
@@ -418,8 +596,20 @@ pub(super) async fn create(
     }
     let Json(request) =
         payload.map_err(|_| ApiError::BadRequest("invalid request body".to_owned()))?;
+    let CreateSessionRequest {
+        model,
+        minion,
+        prompt,
+        title,
+        agent,
+        resources,
+        end_when_idle,
+        max_cost_micros,
+        computer_id,
+        cwd,
+    } = request;
     let org = auth.0.org.ok_or(ApiError::NotFound)?;
-    let minion_id = match request.minion.as_deref() {
+    let minion_id = match minion.as_deref() {
         Some(raw) => Some(minions::parse_minion_id(raw)?),
         None => None,
     };
@@ -437,57 +627,27 @@ pub(super) async fn create(
         ),
         None => None,
     };
-    let can_edit_minion = match &minion {
-        Some(record) => Some(minions::can_edit_minion(&state, &auth, org, record).await?),
-        None => None,
-    };
-    let model = match request.model {
-        Some(model) if !model.trim().is_empty() => {
-            if let (Some(record), Some(can_edit)) = (&minion, can_edit_minion)
-                && record.default_model.as_deref() != Some(model.as_str())
-                && !can_edit
-            {
-                minions::deny(
-                    &state,
-                    &auth,
-                    AuditAction::SessionCreated,
-                    &project.id.to_string(),
-                    "model_override",
-                )
-                .await?;
-                return Err(ApiError::Forbidden);
-            }
-            model
-        }
-        Some(_) => {
-            return Err(ApiError::BadRequest("model must not be empty".to_owned()));
-        }
-        None => match minion
-            .as_ref()
-            .and_then(|record| record.default_model.clone())
-        {
-            Some(model) => model,
-            None if minion.is_some() => {
-                return Err(ApiError::BadRequest("model is required".to_owned()));
-            }
-            None => {
-                return Err(ApiError::BadRequest("model must not be empty".to_owned()));
-            }
+    let prepared = prepare_session(
+        &state,
+        &auth,
+        org,
+        project.id,
+        minion.as_ref(),
+        PrepareSessionRequest {
+            model,
+            prompt: prompt.clone(),
+            title,
+            agent,
+            resources,
+            extra_instructions: None,
+            max_cost_micros,
+            boot: None,
         },
-    };
-    let minion_computer = minion.as_ref().map(|record| &record.computer);
-    let resources = resolve_resources(request.resources, minion_computer)?;
-    let boot = minion_computer
-        .and_then(|computer| computer.image.clone())
-        .map(|image| super::computers::validate_image(Some(image)))
-        .transpose()?
-        .map(|(reference, digest)| BootSource::Oci { reference, digest });
-    let egress: Option<EgressPolicy> = minion_computer.and_then(|computer| computer.egress.clone());
-    let agent = request.agent.unwrap_or_else(|| "opencode".to_owned());
-    let title = request
-        .title
-        .unwrap_or_else(|| default_title(request.prompt.as_deref()));
-    if let Some(computer_id) = request.computer_id {
+        AuditAction::SessionCreated,
+        &project.id.to_string(),
+    )
+    .await?;
+    if let Some(computer_id) = computer_id {
         let computer = state
             .computers
             .get(computer_id)
@@ -510,66 +670,31 @@ pub(super) async fn create(
             return Err(ApiError::Forbidden);
         }
     }
-    let policy = Policy {
-        min_isolation: Some(state.default_min_isolation),
-        max_session_cost_micros: request.max_cost_micros,
-        ..Policy::default()
-    };
-    let created_by = minion.as_ref().map_or(auth.0.principal, |record| {
-        Principal::ServiceAccount(record.service_account_id)
-    });
-    let requested_by = if minion.is_some() {
-        match auth.0.principal {
-            Principal::User(id) => Some(id),
-            Principal::ServiceAccount(_) => None,
-        }
-    } else {
-        None
-    };
-    let instructions = minion
-        .as_ref()
-        .map_or_else(String::new, |record| record.instructions.clone());
-    let session = match state
+    let session = state
         .orchestrator
         .create_audited(
             NewSessionRequest {
-                org_id: org,
-                project_id: project.id,
-                created_by,
-                requested_by,
-                instructions,
-                boot,
-                egress,
-                agent,
-                model,
-                title,
-                policy,
-                resources,
-                prompt: request.prompt,
-                end_when_idle: request.end_when_idle,
-                computer_id: request.computer_id,
-                cwd: request.cwd,
+                org_id: prepared.org_id,
+                project_id: prepared.project_id,
+                created_by: prepared.created_by,
+                requested_by: prepared.requested_by,
+                instructions: prepared.instructions,
+                boot: prepared.boot,
+                egress: prepared.egress,
+                agent: prepared.agent,
+                model: prepared.model,
+                title: prepared.title,
+                policy: prepared.policy,
+                resources: prepared.resources,
+                prompt,
+                end_when_idle,
+                computer_id,
+                cwd,
             },
             &auth.audit_context(None, None),
         )
         .await
-    {
-        Ok(session) => session,
-        Err(OrchestratorError::ModelNotAllowed) => {
-            crate::audit::record_denied(
-                &state.audit,
-                Some(org),
-                AuditActor::from_principal(auth.0.principal),
-                AuditAction::SessionCreated,
-                &project.id.to_string(),
-                &auth.audit_context(None, None),
-                "model_not_allowed",
-            )
-            .await?;
-            return Err(ApiError::Forbidden);
-        }
-        Err(error) => return Err(map_orchestrator_error(error)),
-    };
+        .map_err(map_orchestrator_error)?;
     let extras = state.sessions.extras(session.id).await?.unwrap_or_default();
     Ok((
         StatusCode::CREATED,

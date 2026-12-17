@@ -7,6 +7,7 @@ mod computers;
 pub mod error;
 mod exec;
 mod files;
+mod goals;
 mod inbox;
 mod invites;
 pub(crate) mod login;
@@ -95,6 +96,11 @@ impl AppState {
     /// Creates a minion repository backed by this state's db.
     pub(crate) fn minion_store(&self) -> sf_db::MinionStore {
         sf_db::MinionStore::new(self.db.clone())
+    }
+
+    /// Creates a goal repository backed by this state's db.
+    pub(crate) fn goal_store(&self) -> sf_db::GoalStore {
+        sf_db::GoalStore::new(self.db.clone())
     }
 }
 

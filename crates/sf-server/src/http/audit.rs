@@ -14,7 +14,8 @@ use sf_core::{
     ids::{ComputerId, OrgId, ServiceAccountId, SessionId, UserId},
 };
 use sf_db::{
-    ActivityEntity, AuditAction, AuditActor, AuditCursor, AuditEventRow, AuditFilter, MinionId,
+    ActivityEntity, AuditAction, AuditActor, AuditCursor, AuditEventRow, AuditFilter, GoalId,
+    MinionId,
 };
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
@@ -358,6 +359,7 @@ enum ResolvedActivity {
     },
     Computer(ComputerId),
     Session(SessionId),
+    Goal(GoalId),
 }
 
 impl ResolvedActivity {
@@ -367,6 +369,7 @@ impl ResolvedActivity {
             Self::Minion { id, .. } => format!("minion:{id}"),
             Self::Computer(id) => format!("computer:{id}"),
             Self::Session(id) => format!("session:{id}"),
+            Self::Goal(id) => format!("goal:{id}"),
         }
     }
 
@@ -382,6 +385,7 @@ impl ResolvedActivity {
             },
             Self::Computer(id) => ActivityEntity::Computer(id),
             Self::Session(id) => ActivityEntity::Session(id),
+            Self::Goal(id) => ActivityEntity::Goal(id),
         }
     }
 }
@@ -436,6 +440,25 @@ async fn resolve_activity(
                 return Err(ApiError::NotFound);
             }
             Ok(ResolvedActivity::Computer(id))
+        }
+        "goal" => {
+            let id = raw_id.parse::<GoalId>().map_err(|_| ApiError::NotFound)?;
+            let goal = state
+                .goal_store()
+                .get(org, id)
+                .await?
+                .ok_or(ApiError::NotFound)?;
+            let manage = auth
+                .0
+                .can(Permission::GoalsManageAll, Some(goal.project_id));
+            let member = matches!(
+                auth.0.principal,
+                Principal::User(user) if goal.members.iter().any(|entry| entry.user == user)
+            );
+            if !manage && !member {
+                return Err(ApiError::NotFound);
+            }
+            Ok(ResolvedActivity::Goal(id))
         }
         "session" => {
             let id = raw_id
@@ -3096,6 +3119,267 @@ mod tests {
                         AuditActor::User(owner),
                         minion_id,
                         vec!["user"],
+                        Some("api_key"),
+                        Some(org),
+                    ),
+                )
+            }
+            AuditAction::GoalCreated => {
+                let (status, goal) = send_json(
+                    &env.env.state,
+                    "POST",
+                    "/v1/projects/web/goals",
+                    Some(&env.env.owner_key),
+                    Some(&json!({"name": "Audit goal", "visibility": "private"})),
+                )
+                .await;
+                assert_eq!(status, StatusCode::CREATED, "response was {goal}");
+                let goal_id = goal["id"].as_str().expect("goal id").to_owned();
+                (
+                    db,
+                    expected(
+                        AuditActor::User(owner),
+                        goal_id,
+                        vec![
+                            "name",
+                            "visibility",
+                            "minion_id",
+                            "image",
+                            "default_placement",
+                            "max_agents",
+                            "max_cost_micros",
+                        ],
+                        Some("api_key"),
+                        Some(org),
+                    ),
+                )
+            }
+            AuditAction::GoalUpdated => {
+                let (status, goal) = send_json(
+                    &env.env.state,
+                    "POST",
+                    "/v1/projects/web/goals",
+                    Some(&env.env.owner_key),
+                    Some(&json!({"name": "Audit goal update", "visibility": "private"})),
+                )
+                .await;
+                assert_eq!(status, StatusCode::CREATED, "response was {goal}");
+                let goal_id = goal["id"].as_str().expect("goal id").to_owned();
+                let (status, updated) = send_json(
+                    &env.env.state,
+                    "PATCH",
+                    &format!("/v1/goals/{goal_id}"),
+                    Some(&env.env.owner_key),
+                    Some(&json!({"name": "Audit goal updated"})),
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK, "response was {updated}");
+                (
+                    db,
+                    expected(
+                        AuditActor::User(owner),
+                        goal_id,
+                        vec!["changed", "before", "after"],
+                        Some("api_key"),
+                        Some(org),
+                    ),
+                )
+            }
+            AuditAction::GoalMemberAdded => {
+                let minion: String = sqlx::query_scalar(
+                    "SELECT 'mnn_' || replace(id::text, '-', '')
+                     FROM minions
+                     WHERE org_id = $1 AND is_default",
+                )
+                .bind(org.as_uuid())
+                .fetch_one(env.env.db.pool())
+                .await
+                .expect("reads default minion");
+                let (status, goal) = send_json(
+                    &env.env.state,
+                    "POST",
+                    "/v1/projects/web/goals",
+                    Some(&env.env.owner_key),
+                    Some(&json!({
+                        "name": "Audit goal member add",
+                        "visibility": "shared",
+                        "minion": minion,
+                    })),
+                )
+                .await;
+                assert_eq!(status, StatusCode::CREATED, "response was {goal}");
+                let goal_id = goal["id"].as_str().expect("goal id").to_owned();
+                let (status, added) = send_json(
+                    &env.env.state,
+                    "POST",
+                    &format!("/v1/goals/{goal_id}/members"),
+                    Some(&env.env.owner_key),
+                    Some(&json!({"user": env.env.member_user.to_string()})),
+                )
+                .await;
+                assert_eq!(status, StatusCode::CREATED, "response was {added}");
+                (
+                    db,
+                    expected(
+                        AuditActor::User(owner),
+                        goal_id,
+                        vec!["user"],
+                        Some("api_key"),
+                        Some(org),
+                    ),
+                )
+            }
+            AuditAction::GoalMemberRemoved => {
+                let minion: String = sqlx::query_scalar(
+                    "SELECT 'mnn_' || replace(id::text, '-', '')
+                     FROM minions
+                     WHERE org_id = $1 AND is_default",
+                )
+                .bind(org.as_uuid())
+                .fetch_one(env.env.db.pool())
+                .await
+                .expect("reads default minion");
+                let (status, goal) = send_json(
+                    &env.env.state,
+                    "POST",
+                    "/v1/projects/web/goals",
+                    Some(&env.env.owner_key),
+                    Some(&json!({
+                        "name": "Audit goal member remove",
+                        "visibility": "shared",
+                        "minion": minion,
+                    })),
+                )
+                .await;
+                assert_eq!(status, StatusCode::CREATED, "response was {goal}");
+                let goal_id = goal["id"].as_str().expect("goal id").to_owned();
+                let (status, added) = send_json(
+                    &env.env.state,
+                    "POST",
+                    &format!("/v1/goals/{goal_id}/members"),
+                    Some(&env.env.owner_key),
+                    Some(&json!({"user": env.env.member_user.to_string()})),
+                )
+                .await;
+                assert_eq!(status, StatusCode::CREATED, "response was {added}");
+                let response = request(
+                    &env.env.state,
+                    "DELETE",
+                    &format!("/v1/goals/{goal_id}/members/{}", env.env.member_user),
+                    Some(&env.env.owner_key),
+                    None,
+                    &[],
+                )
+                .await;
+                assert_eq!(response.status(), StatusCode::NO_CONTENT);
+                (
+                    db,
+                    expected(
+                        AuditActor::User(owner),
+                        goal_id,
+                        vec!["user"],
+                        Some("api_key"),
+                        Some(org),
+                    ),
+                )
+            }
+            AuditAction::GoalTaskCreated => {
+                let (status, goal) = send_json(
+                    &env.env.state,
+                    "POST",
+                    "/v1/projects/web/goals",
+                    Some(&env.env.owner_key),
+                    Some(&json!({"name": "Audit goal task create", "visibility": "private"})),
+                )
+                .await;
+                assert_eq!(status, StatusCode::CREATED, "response was {goal}");
+                let goal_id = goal["id"].as_str().expect("goal id").to_owned();
+                let (status, task) = send_json(
+                    &env.env.state,
+                    "POST",
+                    &format!("/v1/goals/{goal_id}/tasks"),
+                    Some(&env.env.owner_key),
+                    Some(&json!({"title": "Audit task"})),
+                )
+                .await;
+                assert_eq!(status, StatusCode::CREATED, "response was {task}");
+                (
+                    db,
+                    expected(
+                        AuditActor::User(owner),
+                        goal_id,
+                        vec!["task_id", "number", "title"],
+                        Some("api_key"),
+                        Some(org),
+                    ),
+                )
+            }
+            AuditAction::GoalTaskUpdated => {
+                let (status, goal) = send_json(
+                    &env.env.state,
+                    "POST",
+                    "/v1/projects/web/goals",
+                    Some(&env.env.owner_key),
+                    Some(&json!({"name": "Audit goal task update", "visibility": "private"})),
+                )
+                .await;
+                assert_eq!(status, StatusCode::CREATED, "response was {goal}");
+                let goal_id = goal["id"].as_str().expect("goal id").to_owned();
+                let (status, task) = send_json(
+                    &env.env.state,
+                    "POST",
+                    &format!("/v1/goals/{goal_id}/tasks"),
+                    Some(&env.env.owner_key),
+                    Some(&json!({"title": "Audit task update"})),
+                )
+                .await;
+                assert_eq!(status, StatusCode::CREATED, "response was {task}");
+                let (status, updated) = send_json(
+                    &env.env.state,
+                    "PATCH",
+                    &format!("/v1/goals/{goal_id}/tasks/1"),
+                    Some(&env.env.owner_key),
+                    Some(&json!({"result": "done"})),
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK, "response was {updated}");
+                (
+                    db,
+                    expected(
+                        AuditActor::User(owner),
+                        goal_id,
+                        vec!["task_id", "number", "changed"],
+                        Some("api_key"),
+                        Some(org),
+                    ),
+                )
+            }
+            AuditAction::GoalAgentStarted => {
+                let (status, goal) = send_json(
+                    &env.env.state,
+                    "POST",
+                    "/v1/projects/web/goals",
+                    Some(&env.env.owner_key),
+                    Some(&json!({"name": "Audit goal agent", "visibility": "private"})),
+                )
+                .await;
+                assert_eq!(status, StatusCode::CREATED, "response was {goal}");
+                let goal_id = goal["id"].as_str().expect("goal id").to_owned();
+                let (status, agent) = send_json(
+                    &env.env.state,
+                    "POST",
+                    &format!("/v1/goals/{goal_id}/agents"),
+                    Some(&env.env.owner_key),
+                    Some(&json!({"model": "test/model"})),
+                )
+                .await;
+                assert_eq!(status, StatusCode::CREATED, "response was {agent}");
+                (
+                    db,
+                    expected(
+                        AuditActor::User(owner),
+                        goal_id,
+                        vec!["session_id", "model", "placement", "task_number"],
                         Some("api_key"),
                         Some(org),
                     ),

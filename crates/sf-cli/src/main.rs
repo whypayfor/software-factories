@@ -11,8 +11,9 @@ mod server;
 use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
 use sf_cli::{
     client::{
-        AuditFilters, Client, CreateComputerRequest, CreateComputerResources, CreateMinionRequest,
-        CreateSecretRequest, CreateSessionRequest, SecretInjection, UpdateMinionRequest,
+        AuditFilters, Client, CreateComputerRequest, CreateComputerResources, CreateGoalRequest,
+        CreateGoalTaskRequest, CreateMinionRequest, CreateSecretRequest, CreateSessionRequest,
+        SecretInjection, StartGoalAgentRequest, UpdateGoalTaskRequest, UpdateMinionRequest,
     },
     commands::{self, CommandError, RunOptions},
     config::{self, ConfigValues},
@@ -21,7 +22,7 @@ use sf_cli::{
 use sf_core::{
     authz::BuiltinRole,
     compute::{EgressDefault, EgressPolicy, StopMode},
-    ids::{ApprovalId, ComputerId, PoolId, SecretId, SessionId, TeamId, UserId},
+    ids::{ApprovalId, ComputerId, GoalId, PoolId, SecretId, SessionId, TeamId, UserId},
 };
 use sf_db::MinionId;
 use tokio::io::AsyncReadExt;
@@ -101,6 +102,11 @@ enum Command {
         #[command(subcommand)]
         command: MinionsCommand,
     },
+    /// Manage goals, their tasks and agents
+    Goals {
+        #[command(subcommand)]
+        command: GoalsCommand,
+    },
     /// Inspect pools and nodes and issue join tokens
     Nodes {
         #[command(subcommand)]
@@ -153,7 +159,7 @@ struct AuditFilterArgs {
     /// Computer id
     #[arg(long)]
     computer: Option<String>,
-    /// Entity to read activity for, as kind:id (user, minion, computer, session)
+    /// Entity to read activity for, as kind:id (user, minion, computer, session, goal)
     #[arg(long)]
     entity: Option<String>,
     /// Earliest timestamp, RFC 3339
@@ -376,6 +382,207 @@ impl MinionSubjectKindArg {
         match self {
             Self::User => "user",
             Self::Team => "team",
+        }
+    }
+}
+
+#[derive(Subcommand)]
+enum GoalsCommand {
+    /// List goals in the project
+    List {
+        /// Print raw JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Create a goal
+    Create {
+        /// Goal name
+        name: String,
+        /// Visibility: private or shared
+        #[arg(long, value_enum, default_value_t = GoalVisibilityArg::Private)]
+        visibility: GoalVisibilityArg,
+        /// Minion id or name for a shared goal
+        #[arg(long)]
+        minion: Option<String>,
+        /// Prebuilt image reference
+        #[arg(long)]
+        image: Option<String>,
+        /// Default placement: fresh or shared
+        #[arg(long, value_enum)]
+        default_placement: Option<PlacementArg>,
+        /// Maximum number of live agents (1 to 50)
+        #[arg(long)]
+        max_agents: Option<i32>,
+        /// Total spend cap in US dollars
+        #[arg(long, value_name = "USD", value_parser = parse_usd_micros)]
+        max_cost: Option<u64>,
+        /// Print raw JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show one goal
+    Show {
+        /// Goal id
+        id: GoalId,
+        /// Print raw JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Manage goal tasks
+    Tasks {
+        #[command(subcommand)]
+        command: GoalTasksCommand,
+    },
+    /// Start goal agents
+    Agents {
+        #[command(subcommand)]
+        command: GoalAgentsCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum GoalTasksCommand {
+    /// Add a task to a goal
+    Add {
+        /// Goal id
+        goal: GoalId,
+        /// Task title
+        title: String,
+        /// Description
+        #[arg(long)]
+        description: Option<String>,
+        /// Task number this task depends on; repeatable
+        #[arg(long = "depends-on")]
+        depends_on: Vec<i32>,
+        /// Place this task after this task number
+        #[arg(long)]
+        after: Option<i32>,
+        /// Print raw JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// List tasks on a goal
+    List {
+        /// Goal id
+        goal: GoalId,
+        /// Print raw JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Change or reorder one task
+    Set {
+        /// Goal id
+        goal: GoalId,
+        /// Task number
+        number: i32,
+        /// New title
+        #[arg(long)]
+        title: Option<String>,
+        /// New description
+        #[arg(long)]
+        description: Option<String>,
+        /// New status
+        #[arg(long, value_enum)]
+        status: Option<TaskStatusArg>,
+        /// New result
+        #[arg(long)]
+        result: Option<String>,
+        /// Dependency task number; repeatable
+        #[arg(long = "depends-on")]
+        depends_on: Vec<i32>,
+        /// Replace dependencies with an empty list
+        #[arg(long = "clear-depends-on")]
+        clear_depends_on: bool,
+        /// Place this task after this task number
+        #[arg(long)]
+        after: Option<i32>,
+        /// Print raw JSON
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum GoalAgentsCommand {
+    /// Start an agent on a goal
+    Start {
+        /// Goal id
+        goal: GoalId,
+        /// Task number to work on
+        #[arg(long)]
+        task: Option<i32>,
+        /// Initial prompt
+        #[arg(long)]
+        prompt: Option<String>,
+        /// Session title
+        #[arg(long)]
+        title: Option<String>,
+        /// Model as provider/model
+        #[arg(long)]
+        model: Option<String>,
+        /// Placement: fresh or shared
+        #[arg(long, value_enum)]
+        placement: Option<PlacementArg>,
+        /// Extra instructions
+        #[arg(long)]
+        instructions: Option<String>,
+        /// Print raw JSON
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum GoalVisibilityArg {
+    Private,
+    Shared,
+}
+
+impl GoalVisibilityArg {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Private => "private",
+            Self::Shared => "shared",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum PlacementArg {
+    Fresh,
+    Shared,
+}
+
+impl PlacementArg {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Fresh => "fresh",
+            Self::Shared => "shared",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum TaskStatusArg {
+    Todo,
+    #[value(name = "in_progress", alias = "in-progress")]
+    InProgress,
+    Blocked,
+    #[value(name = "in_review", alias = "in-review")]
+    InReview,
+    Done,
+    Cancelled,
+}
+
+impl TaskStatusArg {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Todo => "todo",
+            Self::InProgress => "in_progress",
+            Self::Blocked => "blocked",
+            Self::InReview => "in_review",
+            Self::Done => "done",
+            Self::Cancelled => "cancelled",
         }
     }
 }
@@ -1131,6 +1338,124 @@ async fn run() -> Result<i32, CommandError> {
                 Ok(0)
             }
         },
+        Command::Goals { command } => match command {
+            GoalsCommand::List { json } => {
+                let project = config::require_project(&config, &config_path)?;
+                commands::goals_list(&client, project, json, &mut stdout).await?;
+                Ok(0)
+            }
+            GoalsCommand::Create {
+                name,
+                visibility,
+                minion,
+                image,
+                default_placement,
+                max_agents,
+                max_cost,
+                json,
+            } => {
+                let project = config::require_project(&config, &config_path)?;
+                let max_cost_micros = max_cost
+                    .map(|value| {
+                        i64::try_from(value).map_err(|_| {
+                            CommandError::InvalidArgument("max cost is too large".to_owned())
+                        })
+                    })
+                    .transpose()?;
+                let request = CreateGoalRequest {
+                    name,
+                    visibility: visibility.as_str().to_owned(),
+                    minion,
+                    image,
+                    default_placement: default_placement.map(|value| value.as_str().to_owned()),
+                    max_agents,
+                    max_cost_micros,
+                };
+                commands::goals_create(&client, project, &request, json, &mut stdout).await?;
+                Ok(0)
+            }
+            GoalsCommand::Show { id, json } => {
+                commands::goals_show(&client, id, json, &mut stdout).await?;
+                Ok(0)
+            }
+            GoalsCommand::Tasks { command } => match command {
+                GoalTasksCommand::Add {
+                    goal,
+                    title,
+                    description,
+                    depends_on,
+                    after,
+                    json,
+                } => {
+                    let request = CreateGoalTaskRequest {
+                        title,
+                        description,
+                        depends_on: (!depends_on.is_empty()).then_some(depends_on),
+                        after,
+                    };
+                    commands::goals_tasks_add(&client, goal, &request, json, &mut stdout).await?;
+                    Ok(0)
+                }
+                GoalTasksCommand::List { goal, json } => {
+                    commands::goals_tasks_list(&client, goal, json, &mut stdout).await?;
+                    Ok(0)
+                }
+                GoalTasksCommand::Set {
+                    goal,
+                    number,
+                    title,
+                    description,
+                    status,
+                    result,
+                    depends_on,
+                    clear_depends_on,
+                    after,
+                    json,
+                } => {
+                    let request = UpdateGoalTaskRequest {
+                        title,
+                        description,
+                        status: status.map(|value| value.as_str().to_owned()),
+                        result,
+                        depends_on: if clear_depends_on {
+                            Some(Vec::new())
+                        } else if depends_on.is_empty() {
+                            None
+                        } else {
+                            Some(depends_on)
+                        },
+                        after,
+                    };
+                    commands::goals_tasks_set(&client, goal, number, &request, json, &mut stdout)
+                        .await?;
+                    Ok(0)
+                }
+            },
+            GoalsCommand::Agents { command } => match command {
+                GoalAgentsCommand::Start {
+                    goal,
+                    task,
+                    prompt,
+                    title,
+                    model,
+                    placement,
+                    instructions,
+                    json,
+                } => {
+                    let request = StartGoalAgentRequest {
+                        task,
+                        prompt,
+                        title,
+                        model,
+                        placement: placement.map(|value| value.as_str().to_owned()),
+                        instructions,
+                    };
+                    commands::goals_agents_start(&client, goal, &request, json, &mut stdout)
+                        .await?;
+                    Ok(0)
+                }
+            },
+        },
         Command::Nodes { command } => match command {
             NodesCommand::List { json } => {
                 commands::nodes_list(&client, json, &mut stdout).await?;
@@ -1544,6 +1869,132 @@ mod cli_tests {
                 command: NodesCommand::List { json },
             } => assert!(json),
             _ => panic!("expected nodes list"),
+        }
+    }
+
+    #[test]
+    fn goals_commands_parse() {
+        let goal = GoalId::new();
+        let cli = Cli::try_parse_from([
+            "sf",
+            "goals",
+            "create",
+            "Billing",
+            "--visibility",
+            "shared",
+            "--minion",
+            "default",
+            "--max-agents",
+            "3",
+            "--max-cost",
+            "2.5",
+        ])
+        .expect("parses");
+        match cli.command {
+            Command::Goals {
+                command:
+                    GoalsCommand::Create {
+                        name,
+                        visibility,
+                        minion,
+                        max_agents,
+                        max_cost,
+                        ..
+                    },
+            } => {
+                assert_eq!(name, "Billing");
+                assert_eq!(visibility.as_str(), "shared");
+                assert_eq!(minion.as_deref(), Some("default"));
+                assert_eq!(max_agents, Some(3));
+                assert_eq!(max_cost, Some(2_500_000));
+            }
+            _ => panic!("expected goals create"),
+        }
+        let cli = Cli::try_parse_from([
+            "sf",
+            "goals",
+            "tasks",
+            "add",
+            &goal.to_string(),
+            "Write docs",
+            "--depends-on",
+            "1",
+            "--depends-on",
+            "2",
+        ])
+        .expect("parses");
+        let Command::Goals {
+            command:
+                GoalsCommand::Tasks {
+                    command:
+                        GoalTasksCommand::Add {
+                            title, depends_on, ..
+                        },
+                },
+        } = cli.command
+        else {
+            panic!("expected goals tasks add");
+        };
+        assert_eq!(title, "Write docs");
+        assert_eq!(depends_on, vec![1, 2]);
+        let cli = Cli::try_parse_from([
+            "sf",
+            "goals",
+            "tasks",
+            "set",
+            &goal.to_string(),
+            "1",
+            "--status",
+            "in_progress",
+            "--clear-depends-on",
+            "--after",
+            "2",
+        ])
+        .expect("parses");
+        let Command::Goals {
+            command:
+                GoalsCommand::Tasks {
+                    command:
+                        GoalTasksCommand::Set {
+                            number,
+                            status,
+                            clear_depends_on,
+                            after,
+                            ..
+                        },
+                },
+        } = cli.command
+        else {
+            panic!("expected goals tasks set");
+        };
+        assert_eq!(number, 1);
+        assert_eq!(status.expect("status").as_str(), "in_progress");
+        assert!(clear_depends_on);
+        assert_eq!(after, Some(2));
+        let cli = Cli::try_parse_from([
+            "sf",
+            "goals",
+            "agents",
+            "start",
+            &goal.to_string(),
+            "--task",
+            "1",
+            "--placement",
+            "shared",
+        ])
+        .expect("parses");
+        match cli.command {
+            Command::Goals {
+                command: GoalsCommand::Agents { command },
+            } => match command {
+                GoalAgentsCommand::Start {
+                    task, placement, ..
+                } => {
+                    assert_eq!(task, Some(1));
+                    assert_eq!(placement.expect("placement").as_str(), "shared");
+                }
+            },
+            _ => panic!("expected goals agents start"),
         }
     }
 
