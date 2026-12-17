@@ -2,12 +2,15 @@ import type {
   AcceptInviteRequest,
   AcceptedInvite,
   ActivityFilters,
+  AddGoalMemberRequest,
   ApiKeyRecord,
   AuditFilters,
   AuditResponse,
   ComputerResponse,
   CreateApiKeyRequest,
   CreateComputerRequest,
+  CreateGoalRequest,
+  CreateGoalTaskRequest,
   CreateInviteRequest,
   CreateMinionRequest,
   CreateOwnApiKeyRequest,
@@ -16,6 +19,10 @@ import type {
   CreateSessionRequest,
   CreatedInvite,
   CreatedJoinToken,
+  Goal,
+  GoalAgent,
+  GoalMember,
+  GoalTask,
   JoinTokenRecord,
   NodesResponse,
   EffectiveAccess,
@@ -42,9 +49,12 @@ import type {
   SessionEventsResponse,
   SessionResponse,
   SetupStatus,
+  StartGoalAgentRequest,
   StopMode,
   Team,
   TestProviderResponse,
+  UpdateGoalRequest,
+  UpdateGoalTaskRequest,
   UpdateMinionRequest,
   UpdateProviderRequest,
   UpdateSecretRequest,
@@ -959,6 +969,131 @@ export function removeMinionEditor(
     apiKey,
     `/v1/minions/${encodeURIComponent(minionId)}/editors/${encodeURIComponent(userId)}`,
     { method: 'DELETE' },
+  )
+}
+
+export async function listGoals(
+  apiKey: string,
+  slug: string,
+): Promise<Goal[]> {
+  const body = await request<{ goals: Goal[] }>(
+    apiKey,
+    `/v1/projects/${encodeURIComponent(slug)}/goals`,
+  )
+  return body.goals
+}
+
+export function createGoal(
+  apiKey: string,
+  slug: string,
+  body: CreateGoalRequest,
+): Promise<Goal> {
+  return request<Goal>(
+    apiKey,
+    `/v1/projects/${encodeURIComponent(slug)}/goals`,
+    { method: 'POST', body: JSON.stringify(body) },
+  )
+}
+
+export function getGoal(apiKey: string, goalId: string): Promise<Goal> {
+  return request<Goal>(
+    apiKey,
+    `/v1/goals/${encodeURIComponent(goalId)}`,
+  )
+}
+
+export function updateGoal(
+  apiKey: string,
+  goalId: string,
+  body: UpdateGoalRequest,
+): Promise<Goal> {
+  return request<Goal>(
+    apiKey,
+    `/v1/goals/${encodeURIComponent(goalId)}`,
+    { method: 'PATCH', body: JSON.stringify(body) },
+  )
+}
+
+export function addGoalMember(
+  apiKey: string,
+  goalId: string,
+  body: AddGoalMemberRequest,
+): Promise<GoalMember> {
+  return request<GoalMember>(
+    apiKey,
+    `/v1/goals/${encodeURIComponent(goalId)}/members`,
+    { method: 'POST', body: JSON.stringify(body) },
+  )
+}
+
+export function removeGoalMember(
+  apiKey: string,
+  goalId: string,
+  userId: string,
+): Promise<void> {
+  return request<void>(
+    apiKey,
+    `/v1/goals/${encodeURIComponent(goalId)}/members/${encodeURIComponent(userId)}`,
+    { method: 'DELETE' },
+  )
+}
+
+export async function listGoalTasks(
+  apiKey: string,
+  goalId: string,
+): Promise<GoalTask[]> {
+  const body = await request<{ tasks: GoalTask[] }>(
+    apiKey,
+    `/v1/goals/${encodeURIComponent(goalId)}/tasks`,
+  )
+  return body.tasks
+}
+
+export function createGoalTask(
+  apiKey: string,
+  goalId: string,
+  body: CreateGoalTaskRequest,
+): Promise<GoalTask> {
+  return request<GoalTask>(
+    apiKey,
+    `/v1/goals/${encodeURIComponent(goalId)}/tasks`,
+    { method: 'POST', body: JSON.stringify(body) },
+  )
+}
+
+export function updateGoalTask(
+  apiKey: string,
+  goalId: string,
+  taskNumber: number,
+  body: UpdateGoalTaskRequest,
+): Promise<GoalTask> {
+  return request<GoalTask>(
+    apiKey,
+    `/v1/goals/${encodeURIComponent(goalId)}/tasks/${taskNumber}`,
+    { method: 'PATCH', body: JSON.stringify(body) },
+  )
+}
+
+export async function listGoalAgents(
+  apiKey: string,
+  goalId: string,
+): Promise<GoalAgent[]> {
+  const body = await request<{ agents: GoalAgent[] }>(
+    apiKey,
+    `/v1/goals/${encodeURIComponent(goalId)}/agents`,
+  )
+  return body.agents
+}
+
+export function startGoalAgent(
+  apiKey: string,
+  goalId: string,
+  body: StartGoalAgentRequest,
+): Promise<GoalAgent> {
+  return request<GoalAgent>(
+    apiKey,
+    `/v1/goals/${encodeURIComponent(goalId)}/agents`,
+    { method: 'POST', body: JSON.stringify(body) },
   )
 }
 

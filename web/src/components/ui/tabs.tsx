@@ -6,6 +6,8 @@ export interface TabItem<T extends string> {
   label: ReactNode
   count?: number
   quietCount?: boolean
+  disabled?: boolean
+  title?: string
 }
 
 interface TabsProps<T extends string> {
@@ -37,9 +39,14 @@ export function Tabs<T extends string>({
             type="button"
             role="tab"
             aria-selected={selected}
-            onClick={() => onChange(item.value)}
+            aria-disabled={item.disabled || undefined}
+            disabled={item.disabled}
+            title={item.title}
+            onClick={() => {
+              if (!item.disabled) onChange(item.value)
+            }}
             className={cn(
-              '-mb-px inline-flex items-center gap-1.5 border-b-2 border-transparent pb-2 text-[12px] transition-colors outline-none focus-visible:ring-1 focus-visible:ring-acc',
+              '-mb-px inline-flex shrink-0 items-center gap-1.5 border-b-2 border-transparent pb-2 text-[12px] whitespace-nowrap transition-colors outline-none focus-visible:ring-1 focus-visible:ring-acc disabled:cursor-not-allowed disabled:opacity-45',
               selected ? 'border-acc text-fg' : 'text-mut hover:text-fg',
             )}
           >
