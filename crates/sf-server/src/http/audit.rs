@@ -661,6 +661,7 @@ mod tests {
                                 .send(&GuestResponse::Hello {
                                     protocol_version: PROTOCOL_VERSION,
                                     agent_version: "test".to_owned(),
+                                    goal_files: true,
                                 })
                                 .await;
                         }

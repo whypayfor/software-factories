@@ -164,6 +164,7 @@ pub async fn run_with_ca(
             capacity: dispatcher.capacity(),
             labels: config.labels.clone(),
             computers: dispatcher.computer_reports().await,
+            goal_files: true,
         };
 
         let connect = tokio::select! {
@@ -1612,6 +1613,7 @@ mod tests {
                                 .send(&GuestResponse::Hello {
                                     protocol_version: PROTOCOL_VERSION,
                                     agent_version: "test".to_owned(),
+                                    goal_files: true,
                                 })
                                 .await
                                 .expect("send hello");
@@ -2234,6 +2236,7 @@ mod tests {
                                     .send(&GuestResponse::Hello {
                                         protocol_version: PROTOCOL_VERSION,
                                         agent_version: "test".to_owned(),
+                                        goal_files: true,
                                     })
                                     .await
                                     .expect("send hello");

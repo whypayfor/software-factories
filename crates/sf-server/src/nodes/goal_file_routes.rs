@@ -14,12 +14,15 @@ use axum::{
     routing::{get, post, put},
 };
 use futures::StreamExt;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use sf_core::ids::{ComputerId, GoalFileObjectId, GoalId, GoalUploadId, NodeId, SessionId};
 use sf_db::{
     AuditActor, AuditContext, ComputerRow, GoalFileAuthor, NewGoalUpload, PRESIGN_TTL,
     goal_file_object_key,
+};
+use sf_proto::goal_files::{
+    BeginUploadRequest, BeginUploadResponse, CommitRequest, OpsRequest, PutUploadResponse,
 };
 
 use crate::{
@@ -39,81 +42,6 @@ struct NodeListQuery {
     #[serde(alias = "dir")]
     path: Option<String>,
     cursor: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct BeginUploadRequest {
-    path: String,
-    size: u64,
-    #[serde(default)]
-    sha256: Option<String>,
-    #[serde(default)]
-    mode: Option<u32>,
-    #[serde(default)]
-    base_version: Option<u64>,
-    #[serde(default)]
-    session_id: Option<SessionId>,
-}
-
-#[derive(Serialize)]
-struct BeginUploadResponse {
-    upload_id: GoalUploadId,
-    object_id: GoalFileObjectId,
-    size: u64,
-    put_url: Option<String>,
-    direct: bool,
-}
-
-#[derive(Serialize)]
-struct PutUploadResponse {
-    upload_id: GoalUploadId,
-    object_id: GoalFileObjectId,
-    path: String,
-    size: u64,
-    sha256: String,
-}
-
-#[derive(Deserialize)]
-struct CommitRequest {
-    upload_id: GoalUploadId,
-    #[serde(default)]
-    base_version: Option<u64>,
-    #[serde(default)]
-    session_id: Option<SessionId>,
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "op", rename_all = "snake_case")]
-enum OpsRequest {
-    Create {
-        path: String,
-        #[serde(default)]
-        mode: Option<u32>,
-        #[serde(default)]
-        exclusive: bool,
-        #[serde(default)]
-        session_id: Option<SessionId>,
-    },
-    Mkdir {
-        path: String,
-        #[serde(default)]
-        mode: Option<u32>,
-        #[serde(default)]
-        session_id: Option<SessionId>,
-    },
-    Remove {
-        path: String,
-        #[serde(default)]
-        session_id: Option<SessionId>,
-    },
-    Rename {
-        from: String,
-        to: String,
-        #[serde(default)]
-        replace: bool,
-        #[serde(default)]
-        session_id: Option<SessionId>,
-    },
 }
 
 struct ResolvedWrite {

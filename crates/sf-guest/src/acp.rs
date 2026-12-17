@@ -17,6 +17,8 @@ use tokio::{
     task::JoinHandle,
 };
 
+use sf_core::ids::SessionId;
+
 use crate::children::TrackedChild;
 use crate::config::RunUser;
 use crate::launch::AgentCommand;
@@ -92,14 +94,26 @@ pub(crate) struct AcpConnection {
     events: mpsc::Receiver<AgentIncoming>,
     tasks: Vec<JoinHandle<()>>,
     pid: Option<u32>,
+    attributed_pid: Option<u32>,
 }
 
 impl AcpConnection {
     /// Spawns an agent process in `cwd` with piped standard streams.
+    #[cfg(test)]
     pub(crate) fn spawn(
         command: &AgentCommand,
         cwd: &str,
         user: Option<RunUser>,
+    ) -> Result<Self, AcpError> {
+        Self::spawn_with_session(command, cwd, user, None)
+    }
+
+    /// Spawns an agent process attributed to `session_id`.
+    pub(crate) fn spawn_with_session(
+        command: &AgentCommand,
+        cwd: &str,
+        user: Option<RunUser>,
+        session_id: Option<SessionId>,
     ) -> Result<Self, AcpError> {
         let mut cmd = Command::new(&command.program);
         cmd.args(&command.args)
@@ -117,6 +131,13 @@ impl AcpConnection {
             source,
         })?;
         let pid = child.id();
+        let attributed_pid = match (pid, session_id) {
+            (Some(pid), Some(session_id)) => {
+                crate::goal_files::register_agent(pid, session_id);
+                Some(pid)
+            }
+            _ => None,
+        };
         let tracked = pid.map(TrackedChild::new);
         let stdin = child.stdin.take().ok_or(AcpError::MissingStdio)?;
         let stdout = child.stdout.take().ok_or(AcpError::MissingStdio)?;
@@ -238,6 +259,7 @@ impl AcpConnection {
             events: events_rx,
             tasks: vec![writer, stderr_task, reader],
             pid,
+            attributed_pid,
         })
     }
 
@@ -259,6 +281,9 @@ impl AcpConnection {
 
 impl Drop for AcpConnection {
     fn drop(&mut self) {
+        if let Some(pid) = self.attributed_pid.take() {
+            crate::goal_files::unregister_agent(pid);
+        }
         for task in &self.tasks {
             task.abort();
         }

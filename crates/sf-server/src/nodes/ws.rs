@@ -65,30 +65,40 @@ async fn handle_socket(socket: WebSocket, hub: NodeHub) {
         }
     };
 
-    let (protocol_version, agent_version, auth, capabilities, capacity, labels, computers) =
-        match first_message {
-            NodeMessage::Hello {
-                protocol_version,
-                agent_version,
-                auth,
-                capabilities,
-                capacity,
-                labels,
-                computers,
-            } => (
-                protocol_version,
-                agent_version,
-                auth,
-                capabilities,
-                capacity,
-                labels,
-                computers,
-            ),
-            _ => {
-                reject(&mut sender, "expected hello").await;
-                return;
-            }
-        };
+    let (
+        protocol_version,
+        agent_version,
+        auth,
+        capabilities,
+        capacity,
+        labels,
+        computers,
+        goal_files,
+    ) = match first_message {
+        NodeMessage::Hello {
+            protocol_version,
+            agent_version,
+            auth,
+            capabilities,
+            capacity,
+            labels,
+            computers,
+            goal_files,
+        } => (
+            protocol_version,
+            agent_version,
+            auth,
+            capabilities,
+            capacity,
+            labels,
+            computers,
+            goal_files,
+        ),
+        _ => {
+            reject(&mut sender, "expected hello").await;
+            return;
+        }
+    };
     if protocol_version != PROTOCOL_VERSION {
         reject(&mut sender, "unsupported protocol version").await;
         return;
@@ -148,6 +158,7 @@ async fn handle_socket(socket: WebSocket, hub: NodeHub) {
     let config = hub.config();
     let expected = events.computers_expected_on(node_id).await;
     let (connection_id, control_rx, cancel) = hub.connect(node_id);
+    hub.set_goal_files(node_id, goal_files);
     let welcome = ControlMessage::Welcome {
         node_id,
         secret,
@@ -546,6 +557,7 @@ mod tests {
             capacity: capacity(8),
             labels: BTreeMap::from([("region".to_owned(), "home".to_owned())]),
             computers: Vec::new(),
+            goal_files: true,
         }
     }
 

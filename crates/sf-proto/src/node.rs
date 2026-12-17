@@ -78,6 +78,9 @@ pub enum NodeMessage {
         /// can reconcile after a restart on either side.
         #[serde(default)]
         computers: Vec<ComputerReport>,
+        /// Whether this node can serve the goal file mount.
+        #[serde(default)]
+        goal_files: bool,
     },
     /// Sent every `heartbeat_secs`.
     Heartbeat {
@@ -403,6 +406,11 @@ pub enum Command {
         /// Whether to include memory.
         include_memory: bool,
     },
+    /// Mount the goal file store in a goal computer.
+    MountGoalFiles {
+        /// The goal computer.
+        computer_id: ComputerId,
+    },
     /// Launch (or reattach to) a session's agent in a computer.
     StartSession {
         /// The computer.
@@ -459,6 +467,41 @@ mod tests {
     use sf_core::compute::ComputerState;
 
     use super::*;
+
+    #[test]
+    fn legacy_hello_without_goal_files_defaults_false() {
+        let json = serde_json::json!({
+            "type": "hello",
+            "protocol_version": 1,
+            "agent_version": "0.1.0",
+            "auth": {"kind": "credential", "node_id": NodeId::new(), "secret": "s"},
+            "capabilities": {
+                "backend": "fake",
+                "isolation": "micro_vm",
+                "arch": "x86_64",
+                "disk_snapshot": false,
+                "memory_snapshot": false,
+                "pause": false,
+                "fork": false,
+                "docker_in_guest": false,
+            },
+            "capacity": {
+                "vcpus_total": 1,
+                "vcpus_free": 1,
+                "memory_mib_total": 512,
+                "memory_mib_free": 512,
+                "disk_gib_total": 10,
+                "disk_gib_free": 10,
+            },
+            "labels": {},
+            "computers": [],
+        });
+        let hello: NodeMessage = serde_json::from_value(json).expect("deserializes");
+        let NodeMessage::Hello { goal_files, .. } = hello else {
+            panic!("expected hello");
+        };
+        assert!(!goal_files);
+    }
 
     #[test]
     fn computer_report_flattens_state() {

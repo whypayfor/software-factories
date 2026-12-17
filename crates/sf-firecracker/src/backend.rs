@@ -28,7 +28,8 @@ use sf_core::{
     ids::{ComputerId, SnapshotId},
 };
 use sf_proto::{
-    EGRESS_VSOCK_PORT, GATEWAY_VSOCK_PORT, GUEST_VSOCK_PORT, PROTOCOL_VERSION,
+    EGRESS_VSOCK_PORT, GATEWAY_VSOCK_PORT, GOAL_FILES_VSOCK_PORT, GUEST_VSOCK_PORT,
+    PROTOCOL_VERSION,
     codec::{Incoming, NodeSide},
     guest::{GuestRequest, GuestResponse},
 };
@@ -325,8 +326,8 @@ impl FirecrackerBackend {
                     )));
                 }
             };
-        let mut listeners = Vec::with_capacity(2);
-        for port in [GATEWAY_VSOCK_PORT, EGRESS_VSOCK_PORT] {
+        let mut listeners = Vec::with_capacity(3);
+        for port in [GATEWAY_VSOCK_PORT, EGRESS_VSOCK_PORT, GOAL_FILES_VSOCK_PORT] {
             let socket_path = dir.join(format!("v.sock_{port}"));
             match VsockListener::start(id, &socket_path, port, self.inner.dial_tx.clone()) {
                 Ok(listener) => listeners.push(listener),

@@ -243,6 +243,7 @@ mod tests {
         let response = GuestResponse::Hello {
             protocol_version: 1,
             agent_version: "0.1.0".into(),
+            goal_files: true,
         };
         guest.send(&response).await.expect("send response");
         match node.recv().await.expect("recv response") {
@@ -358,6 +359,7 @@ mod tests {
                 .send(&GuestResponse::Hello {
                     protocol_version: 1,
                     agent_version: "test".into(),
+                    goal_files: true,
                 })
                 .await?;
             Ok::<(), CodecError>(())
@@ -370,6 +372,7 @@ mod tests {
             Some(Incoming::Message(GuestResponse::Hello {
                 protocol_version,
                 agent_version,
+                ..
             })) => {
                 assert_eq!(protocol_version, 1);
                 assert_eq!(agent_version, "test");

@@ -13,6 +13,9 @@ use axum::{Router, routing::post};
 use sf_gateway::token::TokenSigner;
 
 pub(crate) use start::{GoalRunIdentity, GoalStartRequest, start_goal_agent};
+
+/// Standing instructions paragraph describing how agents use the goal file mount.
+pub(crate) const GOAL_FILES_INSTRUCTIONS: &str = "A git checkout must not live in `/goal`: Git writes thousands of small files, rewrites `index` constantly, assumes single-machine lock files, and two computers on one tree would corrupt it. Code moves as pushed branches; `/goal` holds reports, data, artifacts, patches and tarballs.";
 pub use wakeups::WakeupDeliverer;
 pub(crate) use wakeups::actor_display_name;
 

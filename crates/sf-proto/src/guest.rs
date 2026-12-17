@@ -121,6 +121,11 @@ pub enum GuestRequest {
         #[serde(default)]
         goal_tools: bool,
     },
+    /// Mounts the computer's goal file store at `path`.
+    MountGoalFiles {
+        /// Absolute mount point inside the guest.
+        path: String,
+    },
     /// Sends a prompt to a session's agent.
     SessionPrompt {
         /// The session.
@@ -173,6 +178,9 @@ pub enum GuestResponse {
         protocol_version: u32,
         /// Guest agent build version.
         agent_version: String,
+        /// Whether this guest can mount the goal file store.
+        #[serde(default)]
+        goal_files: bool,
     },
     /// A process started by [`GuestRequest::Exec`] exited.
     Exited {
@@ -219,6 +227,24 @@ pub enum GuestResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_hello_without_goal_files_defaults_false() {
+        let json = serde_json::json!({
+            "op": "hello",
+            "protocol_version": 1,
+            "agent_version": "0.1.0",
+        });
+        let hello: GuestResponse = serde_json::from_value(json).expect("deserializes");
+        assert_eq!(
+            hello,
+            GuestResponse::Hello {
+                protocol_version: 1,
+                agent_version: "0.1.0".to_owned(),
+                goal_files: false,
+            }
+        );
+    }
 
     #[test]
     fn request_uses_op_tag() {

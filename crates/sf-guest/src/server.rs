@@ -249,6 +249,7 @@ async fn handle_request(
             let reply = GuestResponse::Hello {
                 protocol_version: PROTOCOL_VERSION,
                 agent_version: crate::VERSION.to_string(),
+                goal_files: true,
             };
             if outbox.send_message(reply).await.is_err() {
                 return RequestOutcome::SendFailed;
@@ -452,6 +453,12 @@ async fn handle_request(
                 Ok(()) => RequestOutcome::Continue,
                 Err(message) => send_session_error(outbox, session_id, message).await,
             }
+        }
+        GuestRequest::MountGoalFiles { path } => {
+            if let Err(error) = host.mount_goal_files(&path).await {
+                tracing::warn!(path = %path, error = %error, "failed to mount goal files");
+            }
+            RequestOutcome::Continue
         }
         GuestRequest::SessionPrompt {
             session_id,
@@ -759,6 +766,7 @@ mod tests {
                 GuestResponse::Hello {
                     protocol_version,
                     agent_version,
+                    ..
                 } => {
                     assert_eq!(protocol_version, PROTOCOL_VERSION);
                     assert_eq!(agent_version, crate::VERSION);
