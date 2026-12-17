@@ -279,16 +279,12 @@ impl GithubStore {
 
     /// Returns the instance's GitHub App without its secrets, if configured.
     pub async fn app(&self) -> StoreResult<Option<GithubApp>> {
-        let row = sqlx::query(
-            "SELECT app_id, slug, client_id, bot_user_id, web_url, api_url,
-                    webhooks_enabled, created_by, created_at
-             FROM github_app
-             WHERE id = 1",
-        )
-        .fetch_optional(self.db.pool())
-        .await
-        .store()?;
-        row.as_ref().map(app_from_row).transpose()
+        read_app(&self.db).await
+    }
+
+    /// Returns the instance's GitHub App without its secrets using only `db`.
+    pub async fn read_app(db: Db) -> StoreResult<Option<GithubApp>> {
+        read_app(&db).await
     }
 
     /// Returns the instance's GitHub App with decrypted secrets, if configured.
@@ -491,6 +487,37 @@ impl GithubStore {
         row.as_ref().map(installation_from_row).transpose()
     }
 
+    /// Lists every linked GitHub App installation.
+    pub async fn list_installations(&self) -> StoreResult<Vec<GithubInstallation>> {
+        let rows = sqlx::query(
+            "SELECT installation_id, org_id, account_id, account_login, account_kind,
+                    suspended_at, linked_by, linked_at
+             FROM github_installations
+             ORDER BY installation_id ASC",
+        )
+        .fetch_all(self.db.pool())
+        .await
+        .store()?;
+        rows.iter().map(installation_from_row).collect()
+    }
+
+    /// Returns whether `user` is a member of any goal in `org`.
+    pub async fn user_is_goal_member_in_org(&self, org: OrgId, user: UserId) -> StoreResult<bool> {
+        sqlx::query_scalar(
+            "SELECT EXISTS (
+                 SELECT 1
+                 FROM goal_members m
+                 JOIN goals g ON g.id = m.goal_id
+                 WHERE g.org_id = $1 AND m.user_id = $2
+             )",
+        )
+        .bind(org.as_uuid())
+        .bind(user.as_uuid())
+        .fetch_one(self.db.pool())
+        .await
+        .store()
+    }
+
     /// Returns the installation with `installation_id`, if linked anywhere.
     pub async fn installation_by_id(
         &self,
@@ -601,6 +628,19 @@ impl GithubStore {
         tx.commit().await.store()?;
         Ok(installation)
     }
+}
+
+async fn read_app(db: &Db) -> StoreResult<Option<GithubApp>> {
+    let row = sqlx::query(
+        "SELECT app_id, slug, client_id, bot_user_id, web_url, api_url,
+                webhooks_enabled, created_by, created_at
+         FROM github_app
+         WHERE id = 1",
+    )
+    .fetch_optional(db.pool())
+    .await
+    .store()?;
+    row.as_ref().map(app_from_row).transpose()
 }
 
 fn app_from_row(row: &PgRow) -> StoreResult<GithubApp> {

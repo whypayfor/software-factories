@@ -97,7 +97,7 @@ pub(crate) fn spawn_exec(spec: ExecSpec) -> Result<ExecHandle, String> {
     let ExecSpec {
         stream_id,
         argv,
-        env,
+        mut env,
         cwd,
         user,
         pty,
@@ -105,6 +105,7 @@ pub(crate) fn spawn_exec(spec: ExecSpec) -> Result<ExecHandle, String> {
         outbox,
         done_tx,
     } = spec;
+    env.insert("GIT_TERMINAL_PROMPT".to_owned(), "0".to_owned());
     let Some(program) = argv.first().cloned() else {
         return Err("argv must not be empty".to_string());
     };

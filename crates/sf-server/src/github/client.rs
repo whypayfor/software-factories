@@ -5,6 +5,7 @@ use std::time::Duration;
 use reqwest::{Method, Url, header};
 use serde::{Deserialize, de::DeserializeOwned};
 use sf_db::GithubAccountKind;
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 const USER_AGENT: &str = "software-factories";
 const ACCEPT: &str = "application/vnd.github+json";
@@ -71,6 +72,55 @@ pub struct InstallationInfo {
     pub suspended_at: Option<String>,
 }
 
+/// The permissions requested for an installation token used by goal computers.
+pub fn goal_token_permissions() -> serde_json::Value {
+    serde_json::json!({
+        "contents": "write",
+        "metadata": "read",
+        "pull_requests": "read",
+        "checks": "read",
+        "statuses": "read",
+    })
+}
+
+/// An installation access token with its expiry. Its debug form hides the token.
+#[derive(Clone, PartialEq, Eq)]
+pub struct InstallationAccessToken {
+    /// The token value.
+    pub token: String,
+    /// When GitHub expires the token.
+    pub expires_at: OffsetDateTime,
+}
+
+impl std::fmt::Debug for InstallationAccessToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InstallationAccessToken")
+            .field("token", &"<redacted>")
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
+/// One repository covered by an installation.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct InstallationRepository {
+    /// Owner and repository name, such as `octo/repo`.
+    pub full_name: String,
+    /// The repository's default branch.
+    pub default_branch: String,
+    /// Whether the repository is private.
+    pub private: bool,
+}
+
+/// A page of repositories covered by an installation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstallationRepositories {
+    /// Total number of repositories covered by the installation.
+    pub total_count: i64,
+    /// Repositories on this page.
+    pub repositories: Vec<InstallationRepository>,
+}
+
 /// A user's organisation membership.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct OrgMembership {
@@ -133,6 +183,14 @@ struct RawInstallations {
 #[derive(Debug, Deserialize)]
 struct RawAccessToken {
     token: String,
+    #[serde(default)]
+    expires_at: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawRepositories {
+    total_count: i64,
+    repositories: Vec<InstallationRepository>,
 }
 
 /// A small client for the GitHub web and API endpoints used by the control plane.
@@ -303,6 +361,58 @@ impl GithubClient {
             .map_err(GithubError::Http)?;
         let response = send_json::<RawAccessToken>(self.http.execute(request)).await?;
         Ok(response.token)
+    }
+
+    /// Mints an installation access token with the permissions goal computers need.
+    pub async fn create_goal_installation_token(
+        &self,
+        app_jwt: &str,
+        installation_id: i64,
+    ) -> Result<InstallationAccessToken, GithubError> {
+        let id = installation_id.to_string();
+        let url = join_url(
+            &self.api_url,
+            &["app", "installations", &id, "access_tokens"],
+        )?;
+        let request = self
+            .request(Method::POST, url)
+            .bearer_auth(app_jwt)
+            .json(&serde_json::json!({"permissions": goal_token_permissions()}))
+            .build()
+            .map_err(GithubError::Http)?;
+        let response = send_json::<RawAccessToken>(self.http.execute(request)).await?;
+        let expires_at = response
+            .expires_at
+            .ok_or(GithubError::InvalidResponse("expires_at missing"))?;
+        let expires_at = OffsetDateTime::parse(&expires_at, &Rfc3339)
+            .map_err(|_| GithubError::InvalidResponse("invalid expires_at"))?;
+        Ok(InstallationAccessToken {
+            token: response.token,
+            expires_at,
+        })
+    }
+
+    /// Lists one page of repositories covered by an installation.
+    pub async fn list_installation_repositories(
+        &self,
+        installation_token: &str,
+        page: u32,
+        per_page: u32,
+    ) -> Result<InstallationRepositories, GithubError> {
+        let mut url = join_url(&self.api_url, &["installation", "repositories"])?;
+        url.query_pairs_mut()
+            .append_pair("page", &page.to_string())
+            .append_pair("per_page", &per_page.to_string());
+        let request = self
+            .request(Method::GET, url)
+            .bearer_auth(installation_token)
+            .build()
+            .map_err(GithubError::Http)?;
+        let response = send_json::<RawRepositories>(self.http.execute(request)).await?;
+        Ok(InstallationRepositories {
+            total_count: response.total_count,
+            repositories: response.repositories,
+        })
     }
 
     fn request(&self, method: Method, url: Url) -> reqwest::RequestBuilder {

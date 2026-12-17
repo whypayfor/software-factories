@@ -3274,6 +3274,202 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn injects_github_rules_as_bearer_and_x_access_token_basic_auth() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let pki = TestPki::new();
+            let api_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind api");
+            let api_port = api_listener.local_addr().expect("api addr").port();
+            let api_acceptor = TlsAcceptor::from(pki.server_config("api.github.test"));
+            let (api_tx, api_rx) = tokio::sync::oneshot::channel();
+            let api_server = tokio::spawn(async move {
+                let (socket, _) = api_listener.accept().await.expect("accept api");
+                let tls = api_acceptor.accept(socket).await.expect("api tls");
+                let mut conn = HttpConn::new(tls);
+                let head = conn.read_head().await.expect("api request head");
+                let _ = api_tx.send(String::from_utf8_lossy(&head).into_owned());
+                conn.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                )
+                .await
+                .expect("write api response");
+                let _ = conn.flush().await;
+                let _ = conn.shutdown().await;
+            });
+            let git_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind git");
+            let git_port = git_listener.local_addr().expect("git addr").port();
+            let git_acceptor = TlsAcceptor::from(pki.server_config("github.test"));
+            let (git_tx, git_rx) = tokio::sync::oneshot::channel();
+            let git_server = tokio::spawn(async move {
+                let (socket, _) = git_listener.accept().await.expect("accept git");
+                let tls = git_acceptor.accept(socket).await.expect("git tls");
+                let mut conn = HttpConn::new(tls);
+                let head = conn.read_head().await.expect("git request head");
+                let _ = git_tx.send(String::from_utf8_lossy(&head).into_owned());
+                conn.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                )
+                .await
+                .expect("write git response");
+                let _ = conn.flush().await;
+                let _ = conn.shutdown().await;
+            });
+            let backend = backend();
+            let computer = ComputerId::new();
+            let marker = "ghs-installation-token-789";
+            let secrets = Arc::new(SecretStore::new());
+            secrets.set_rules(
+                computer,
+                vec![
+                    secret_rule(
+                        "github-api",
+                        "api.github.test",
+                        SecretInjection::Header {
+                            header: "authorization".to_owned(),
+                            prefix: "Bearer ".to_owned(),
+                        },
+                        marker,
+                    ),
+                    secret_rule(
+                        "github-git",
+                        "github.test",
+                        SecretInjection::BasicAuth {
+                            username: "x-access-token".to_owned(),
+                        },
+                        marker,
+                    ),
+                ],
+            );
+            let policies = Arc::new(EgressPolicies::new());
+            policies.insert(
+                computer,
+                EgressPolicy {
+                    default: EgressDefault::Deny,
+                    allow_hosts: vec!["api.github.test".to_owned(), "github.test".to_owned()],
+                    deny_hosts: Vec::new(),
+                },
+            );
+            let resolver = Arc::new(TestResolver {
+                addresses: HashMap::from([
+                    (
+                        "api.github.test".to_owned(),
+                        vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), api_port)],
+                    ),
+                    (
+                        "github.test".to_owned(),
+                        vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), git_port)],
+                    ),
+                ]),
+            });
+            let ca = test_ca("github");
+            let proxy = EgressProxy {
+                policies,
+                secrets: Arc::clone(&secrets),
+                resolver,
+                ca: Arc::clone(&ca),
+                upstream_connector: pki.connector(),
+                timeouts: TunnelTimeouts::default(),
+                goal_files: None,
+            };
+            let mut api_guest = backend.inject_dial(computer, EGRESS_VSOCK_PORT);
+            let mut git_guest = backend.inject_dial(computer, EGRESS_VSOCK_PORT);
+            let shutdown = CancellationToken::new();
+            let task = tokio::spawn(run_egress_with(
+                backend.guest_dials(),
+                EgressTarget::Tcp {
+                    host: "127.0.0.1".to_owned(),
+                    port: 1,
+                },
+                proxy,
+                shutdown.clone(),
+            ));
+            let head = connect_tunnel(&mut api_guest, "api.github.test", 443).await;
+            assert_eq!(head, b"HTTP/1.1 200 Connection Established\r\n\r\n");
+            let connector = connector_trusting_ca(&ca);
+            let mut api_client = connector
+                .connect(
+                    ServerName::try_from("api.github.test".to_owned()).expect("api server name"),
+                    &mut api_guest,
+                )
+                .await
+                .expect("api client tls");
+            api_client
+                .write_all(
+                    b"GET /user HTTP/1.1\r\nHost: api.github.test\r\nAuthorization: Bearer old\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .expect("write api request");
+            let mut response = Vec::new();
+            api_client
+                .read_to_end(&mut response)
+                .await
+                .expect("read api response");
+            let response = String::from_utf8_lossy(&response);
+            assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "response was {response:?}");
+            let api_forwarded = tokio::time::timeout(Duration::from_secs(5), api_rx)
+                .await
+                .expect("api request timeout")
+                .expect("api request channel");
+            assert!(
+                api_forwarded.contains(&format!("authorization: Bearer {marker}\r\n")),
+                "api forwarded head was {api_forwarded:?}"
+            );
+            assert!(
+                !api_forwarded.contains("Bearer old"),
+                "api forwarded head was {api_forwarded:?}"
+            );
+
+            let head = connect_tunnel(&mut git_guest, "github.test", 443).await;
+            assert_eq!(head, b"HTTP/1.1 200 Connection Established\r\n\r\n");
+            let mut git_client = connector
+                .connect(
+                    ServerName::try_from("github.test".to_owned()).expect("git server name"),
+                    &mut git_guest,
+                )
+                .await
+                .expect("git client tls");
+            git_client
+                .write_all(
+                    b"GET /o/r.git/info/refs?service=git-upload-pack HTTP/1.1\r\nHost: github.test\r\nAuthorization: Basic old\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .expect("write git request");
+            let mut response = Vec::new();
+            git_client
+                .read_to_end(&mut response)
+                .await
+                .expect("read git response");
+            let response = String::from_utf8_lossy(&response);
+            assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "response was {response:?}");
+            let git_forwarded = tokio::time::timeout(Duration::from_secs(5), git_rx)
+                .await
+                .expect("git request timeout")
+                .expect("git request channel");
+            let expected = format!(
+                "authorization: Basic {}",
+                base64::engine::general_purpose::STANDARD
+                    .encode(format!("x-access-token:{marker}"))
+            );
+            assert!(
+                git_forwarded.contains(&format!("{expected}\r\n")),
+                "git forwarded head was {git_forwarded:?}"
+            );
+            assert!(
+                !git_forwarded.contains("Basic old"),
+                "git forwarded head was {git_forwarded:?}"
+            );
+            let uses = secrets.remove(computer);
+            assert_eq!(uses.len(), 2);
+            assert!(uses.iter().all(|secret_use| secret_use.count == 1));
+            shutdown.cancel();
+            task.await.expect("egress task");
+            api_server.await.expect("api server task");
+            git_server.await.expect("git server task");
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[tokio::test]
     async fn plain_http_and_non_443_connect_to_secret_host_are_refused() {
         tokio::time::timeout(Duration::from_secs(10), async {
             let backend = backend();

@@ -130,6 +130,7 @@ pub struct Server {
     reaper: Reaper,
     wakeup_deliverer: WakeupDeliverer,
     goal_file_gc: GoalFileGc,
+    secret_delivery: Arc<SecretDeliverer>,
     _blob_store: Arc<dyn BlobStore>,
 }
 
@@ -176,6 +177,13 @@ impl Server {
         let gc_task = tokio::spawn(async move {
             goal_file_gc.run(gc_shutdown).await;
         });
+        let refresh_shutdown = shutdown.clone();
+        let secret_delivery = Arc::clone(&self.secret_delivery);
+        let refresh_task = tokio::spawn(async move {
+            secret_delivery
+                .run_github_token_refresh(refresh_shutdown)
+                .await;
+        });
         let serve_shutdown = shutdown.clone();
         let serve = axum::serve(
             listener,
@@ -190,6 +198,7 @@ impl Server {
         let _ = reaper_task.await;
         let _ = wakeups_task.await;
         let _ = gc_task.await;
+        let _ = refresh_task.await;
         serve.map_err(AppError::Io)
     }
 }
@@ -400,7 +409,7 @@ pub async fn build(config: ServerConfig) -> Result<Server, AppError> {
         tenancy: Arc::new(tenancy),
         providers: Arc::new(providers),
         secrets,
-        secret_delivery,
+        secret_delivery: Arc::clone(&secret_delivery),
         allow_private_providers: config.allow_private_providers,
         computers,
         sessions,
@@ -437,6 +446,7 @@ pub async fn build(config: ServerConfig) -> Result<Server, AppError> {
         reaper,
         wakeup_deliverer,
         goal_file_gc,
+        secret_delivery,
         _blob_store: blob_store,
     })
 }

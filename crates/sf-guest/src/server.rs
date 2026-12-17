@@ -2547,4 +2547,31 @@ mod tests {
         let _ = std::fs::remove_dir_all(&host_root);
         let _ = std::fs::remove_dir_all(&dump_dir);
     }
+    #[tokio::test]
+    async fn exec_always_disables_git_terminal_prompt() {
+        tokio::time::timeout(TEST_TIMEOUT, async {
+            let (mut node, server) = start_guest();
+            let mut env = BTreeMap::new();
+            env.insert("GIT_TERMINAL_PROMPT".to_string(), "1".to_string());
+            node.send(&GuestRequest::Exec {
+                stream_id: 2,
+                argv: vec![
+                    "sh".into(),
+                    "-c".into(),
+                    "printf %s \"$GIT_TERMINAL_PROMPT\"".into(),
+                ],
+                env,
+                cwd: None,
+                pty: None,
+            })
+            .await
+            .expect("send exec");
+            let result = wait_for_exit(&mut node, 2).await;
+            assert_eq!(result.code, 0);
+            assert_eq!(result.stdout, b"0");
+            finish_guest(node, server).await;
+        })
+        .await
+        .expect("test timed out");
+    }
 }

@@ -14,19 +14,26 @@ use sf_core::{
     },
     store::{BusMessage, EventBus, EventStore, StoreError},
 };
-use sf_db::{AuditAction, AuditActor, AuditContext, ComputerRow, Computers, GoalStore, Sessions};
-use sf_proto::node::{Command, CommandOutcome, ComputerReport, SecretUse};
+use sf_db::{
+    AuditAction, AuditActor, AuditContext, ComputerRow, Computers, GithubStore, GoalStore, Sessions,
+};
+use sf_proto::{
+    files::{FileSessionRequest, FileSessionResponse, decode_file_frame, encode_file_frame},
+    node::{Command, CommandOutcome, ComputerReport, SecretUse, TunnelTarget},
+};
 use time::OffsetDateTime;
 use tracing::warn;
 
 use crate::{
     control::SecretDeliverer,
-    nodes::{NodeEvents, NodeHub},
+    github::rules::gitconfig_content,
+    nodes::{NodeEvents, NodeHub, TunnelEvent},
 };
 
 const LOST_ON_RECONNECT_REASON: &str = "lost: not present on node after reconnect";
 const DESTROY_TIMEOUT: Duration = Duration::from_secs(30);
 const MOUNT_GOAL_FILES_TIMEOUT: Duration = Duration::from_secs(30);
+const GITCONFIG_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Handles node reports and node loss for the control plane.
 #[derive(Clone)]
@@ -80,6 +87,78 @@ fn end_reason(state: &sf_core::compute::ComputerState) -> Option<String> {
         sf_core::compute::ComputerState::Destroyed => Some("computer destroyed".to_owned()),
         sf_core::compute::ComputerState::Stopped => Some("computer stopped".to_owned()),
         _ => None,
+    }
+}
+
+async fn write_gitconfig_file(
+    hub: NodeHub,
+    node: NodeId,
+    computer_id: ComputerId,
+    content: String,
+) -> Result<(), String> {
+    let write = async {
+        let mut tunnel = hub
+            .open_tunnel(node, computer_id, TunnelTarget::Files)
+            .await
+            .map_err(|error| error.to_string())?;
+        let handle = tunnel.handle();
+        let request = FileSessionRequest::Write {
+            path: "/etc/gitconfig".to_owned(),
+            mode: 0o644,
+        };
+        handle
+            .send(encode_file_frame(&request).map_err(|error| error.to_string())?)
+            .await
+            .map_err(|error| error.to_string())?;
+        if !content.is_empty() {
+            handle
+                .send(content.as_bytes().to_vec())
+                .await
+                .map_err(|error| error.to_string())?;
+        }
+        handle
+            .send(Vec::new())
+            .await
+            .map_err(|error| error.to_string())?;
+        let mut buffer = Vec::new();
+        let mut delivered = 0_u64;
+        let response = loop {
+            if let Some((response, _)) = decode_file_frame::<FileSessionResponse>(&buffer)
+                .map_err(|error| error.to_string())?
+            {
+                break response;
+            }
+            match tunnel.recv().await {
+                Some(TunnelEvent::Data(data)) => {
+                    buffer.extend_from_slice(&data);
+                    delivered = delivered.saturating_add(data.len() as u64);
+                    let _ = handle.ack(delivered).await;
+                }
+                Some(TunnelEvent::Closed { error }) => {
+                    return Err(error.unwrap_or_else(|| "file session closed".to_owned()));
+                }
+                Some(TunnelEvent::Exited { code }) => {
+                    return Err(format!("file session exited with code {code}"));
+                }
+                None => return Err("file session closed".to_owned()),
+            }
+        };
+        handle.close().await;
+        let expected = u64::try_from(content.len()).unwrap_or(u64::MAX);
+        match response {
+            FileSessionResponse::Write { size } if size == expected => Ok(()),
+            FileSessionResponse::Write { size } => {
+                Err(format!("gitconfig write size mismatch: wrote {size}"))
+            }
+            FileSessionResponse::Error { error } => {
+                Err(format!("gitconfig write failed: {}", error.message))
+            }
+            _ => Err("unexpected file response".to_owned()),
+        }
+    };
+    match tokio::time::timeout(GITCONFIG_TIMEOUT, write).await {
+        Ok(result) => result,
+        Err(_) => Err("gitconfig write timed out".to_owned()),
     }
 }
 
@@ -211,6 +290,38 @@ impl ControlEvents {
                     error = %error,
                     "failed to send goal file mount command"
                 ),
+            }
+        });
+    }
+
+    fn write_gitconfig(&self, node: NodeId, computer_id: ComputerId) {
+        let hub = { lock(&self.hub).clone() };
+        let Some(hub) = hub else {
+            return;
+        };
+        let db = self.computers.audit_log().db();
+        tokio::spawn(async move {
+            let app = match GithubStore::read_app(db).await {
+                Ok(Some(app)) => app,
+                Ok(None) => return,
+                Err(error) => {
+                    warn!(
+                        node_id = %node,
+                        computer_id = %computer_id,
+                        error = %error,
+                        "failed to load github app for gitconfig"
+                    );
+                    return;
+                }
+            };
+            let content = gitconfig_content(&app);
+            if let Err(error) = write_gitconfig_file(hub, node, computer_id, content).await {
+                warn!(
+                    node_id = %node,
+                    computer_id = %computer_id,
+                    error = %error,
+                    "failed to write gitconfig in goal computer"
+                );
             }
         });
     }
@@ -457,6 +568,7 @@ impl ControlEvents {
         }
         if report.state == sf_core::compute::ComputerState::Running && computer.goal_id.is_some() {
             self.mount_goal_files(node, computer_id);
+            self.write_gitconfig(node, computer_id);
         }
     }
 
@@ -2331,5 +2443,150 @@ mod tests {
         .await;
 
         node.stop().await.expect("node stops");
+    }
+    #[tokio::test]
+    async fn running_goal_computer_receives_gitconfig_with_bot_identity() {
+        use sf_db::{
+            AuditActor, AuditContext, GithubStore, GoalStore, GoalVisibility, NewGithubApp,
+            NewGoal, Placement, SecretKey, insert_test_node, insert_test_pool,
+        };
+        use sf_proto::files::{
+            FileSessionRequest, FileSessionResponse, decode_file_frame, encode_file_frame,
+        };
+        use sf_proto::node::{ControlMessage, TunnelTarget};
+
+        use crate::github::TEST_PRIVATE_KEY_PEM;
+        use crate::nodes::hub::LinkOutgoing;
+
+        let Some(db) = test_db().await else { return };
+        let env = setup(db.clone(), Duration::from_millis(200)).await;
+        let (org, project, user) = fixtures(&db).await;
+        let pool = insert_test_pool(&db, Some(org)).await;
+        let node = insert_test_node(&db, pool).await;
+        let (connection_id, mut control_rx, _cancel) = env.hub.connect(node);
+        let key =
+            SecretKey::from_hex("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+                .expect("valid key");
+        GithubStore::new(db.clone(), key)
+            .create_app_audited(
+                NewGithubApp {
+                    app_id: 4242,
+                    slug: "software-factory".to_owned(),
+                    client_id: "Iv1.fake-client".to_owned(),
+                    bot_user_id: 777,
+                    web_url: "https://github.com".to_owned(),
+                    api_url: "https://api.github.com".to_owned(),
+                    private_key: TEST_PRIVATE_KEY_PEM.to_owned(),
+                    client_secret: "client-secret".to_owned(),
+                    webhook_secret: "webhook-secret".to_owned(),
+                    webhooks_enabled: false,
+                    created_by: user,
+                },
+                AuditActor::System,
+                &AuditContext::default(),
+            )
+            .await
+            .expect("creates app");
+        let goal = GoalStore::new(db.clone())
+            .create_audited(
+                org,
+                AuditActor::System,
+                user,
+                NewGoal {
+                    project_id: project,
+                    name: "Gitconfig goal".to_owned(),
+                    visibility: GoalVisibility::Private,
+                    minion_id: None,
+                    image: None,
+                    default_placement: Placement::Fresh,
+                    max_agents: 5,
+                    max_cost_micros: None,
+                    orchestrator_model: None,
+                },
+                &AuditContext::default(),
+            )
+            .await
+            .expect("creates goal");
+        let computer = create_computer(&db, pool, org, project, user, test_spec()).await;
+        assert!(
+            env.computers
+                .assign_node(computer.id, node)
+                .await
+                .expect("assigns node")
+        );
+        sqlx::query("UPDATE computers SET goal_id = $2 WHERE id = $1")
+            .bind(computer.id.as_uuid())
+            .bind(goal.id.as_uuid())
+            .execute(db.pool())
+            .await
+            .expect("assigns goal");
+        let hub = env.hub.clone();
+        let computer_id = computer.id;
+        let expected_content = "[user]\n\tname = software-factory[bot]\n\temail = 777+software-factory[bot]@users.noreply.github.com\n[credential]\n\thelper =\n";
+        let fake_node = tokio::spawn(async move {
+            loop {
+                match control_rx.recv().await.expect("control channel open") {
+                    LinkOutgoing::Message(ControlMessage::OpenTunnel {
+                        tunnel_id,
+                        computer_id: target_computer,
+                        target: TunnelTarget::Files,
+                    }) => {
+                        assert_eq!(target_computer, computer_id);
+                        let mut input = Vec::new();
+                        loop {
+                            match control_rx.recv().await.expect("tunnel input") {
+                                LinkOutgoing::Binary(frame) => {
+                                    let payload = frame[8..].to_vec();
+                                    if payload.is_empty() {
+                                        break;
+                                    }
+                                    input.extend_from_slice(&payload);
+                                }
+                                LinkOutgoing::Message(ControlMessage::TunnelAck { .. }) => {}
+                                _ => panic!("unexpected tunnel message"),
+                            }
+                        }
+                        let (request, consumed) = decode_file_frame::<FileSessionRequest>(&input)
+                            .expect("decodes request")
+                            .expect("complete request");
+                        assert_eq!(
+                            request,
+                            FileSessionRequest::Write {
+                                path: "/etc/gitconfig".to_owned(),
+                                mode: 0o644,
+                            }
+                        );
+                        let content = input[consumed..].to_vec();
+                        assert_eq!(String::from_utf8_lossy(&content), expected_content);
+                        let response = FileSessionResponse::Write {
+                            size: u64::try_from(content.len()).expect("size"),
+                        };
+                        let encoded = encode_file_frame(&response).expect("encodes response");
+                        let mut frame = tunnel_id.to_be_bytes().to_vec();
+                        frame.extend_from_slice(&encoded);
+                        hub.tunnel_binary(node, connection_id, &frame).await;
+                        hub.tunnel_closed(node, connection_id, tunnel_id, None);
+                        return content;
+                    }
+                    LinkOutgoing::Message(ControlMessage::TunnelAck { .. })
+                    | LinkOutgoing::Message(ControlMessage::CloseTunnel { .. }) => {}
+                    _ => {}
+                }
+            }
+        });
+        env.events
+            .computer_state(
+                node,
+                ComputerReport {
+                    computer_id: computer.id,
+                    state: ComputerState::Running,
+                },
+            )
+            .await;
+        let content = tokio::time::timeout(WAIT_TIMEOUT, fake_node)
+            .await
+            .expect("gitconfig write timeout")
+            .expect("fake node task");
+        assert_eq!(String::from_utf8_lossy(&content), expected_content);
     }
 }

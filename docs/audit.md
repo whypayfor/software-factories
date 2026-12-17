@@ -94,7 +94,7 @@ sf audit export [same filters]
 | `secret.created` | secret id | `name`, `owner_kind`, `owner_id`, `hosts`, `injection`. Never the value. |
 | `secret.updated` | secret id | `changed`: the changed fields among `value`, `hosts` and `injection`. Never the value. |
 | `secret.deleted` | secret id | `name`, `owner_kind`, `owner_id`. |
-| `secret.delivered` | computer id | `computer_id`, `secrets` (secret names), `node_id`. Never values. |
+| `secret.delivered` | computer id | `computer_id`, `secrets` (delivered rule names), `node_id`, and `dropped` (secret names dropped because a GitHub App token replaces them on a goal computer, when any). Never values. |
 | `secret.used` | secret id | `computer_id`, `session_id` (string or null), `name`, `host`, `count`. Never values. |
 | `credit.granted` | org id | `delta_micros`, `before_micros`, `after_micros`. |
 | `session.created` | session id | `model`, `computer_id`, `spend_cap_micros`, `existing_computer`, and `requested_by` when it runs as a minion. Never the instructions text. |
@@ -165,6 +165,7 @@ sf audit export [same filters]
 | `github.link_refused` | org id, or `github` when no org is known | `reason`, `org_id`, `installation_id`. Never user tokens or installation tokens. |
 | `goal.message_posted` | goal id | `author`, `length`. Never the message text. |
 | `goal.orchestrator_started` | goal id | `session_id`, `model`. |
+| `github.token_issued` | installation id | `installation_id`, `permissions`, `expires_at`. Never the token. |
 
 Agent audit events use actor kind `agent`, actor id set to the session id, `on_behalf_of` set to the principal the session runs as, and target set to the computer. `agent.tool_call` is written once per tool call id when its status first becomes terminal (`completed` or `failed`), in the same transaction as the event append. `agent.model_call` is not recorded per call because usage is already in the usage ledger and summarised on `agent.run_ended`. Earlier transcript events are not backfilled.
 

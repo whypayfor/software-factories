@@ -139,6 +139,7 @@ pub fn agent_command_with_goal_tools(
         "OPENCODE_CONFIG_CONTENT".to_string(),
         serde_json::to_string(&config)?,
     );
+    env.insert("GIT_TERMINAL_PROMPT".to_string(), "0".to_string());
 
     let mut program = "opencode".to_string();
     let mut args = vec!["acp".to_string()];
@@ -355,5 +356,21 @@ mod tests {
         )
         .expect_err("unknown agent must fail");
         assert!(matches!(error, LaunchError::UnknownAgent(name) if name == "not-an-agent"));
+    }
+    #[test]
+    fn agent_command_disables_git_terminal_prompt() {
+        let command = agent_command(
+            "opencode",
+            "test/model",
+            "http://127.0.0.1:8080/gateway",
+            "secret-token",
+            GatewayApi::OpenAiChat,
+            None,
+        )
+        .expect("opencode command builds");
+        assert_eq!(
+            command.env.get("GIT_TERMINAL_PROMPT").map(String::as_str),
+            Some("0")
+        );
     }
 }

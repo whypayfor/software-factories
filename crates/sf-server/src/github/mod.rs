@@ -4,6 +4,13 @@
 pub mod client;
 /// GitHub App JWT signing.
 pub mod jwt;
+/// GitHub host rules, secret delivery and commit identity.
+pub(crate) mod rules;
+/// In-memory installation token cache.
+pub(crate) mod tokens;
+
+#[cfg(test)]
+pub(crate) mod fake;
 
 #[cfg(test)]
 pub(crate) const TEST_PRIVATE_KEY_PEM: &str = r#"-----BEGIN RSA PRIVATE KEY-----
