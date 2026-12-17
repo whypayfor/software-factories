@@ -15,7 +15,7 @@ CREATE TABLE goals (
     max_cost_micros    bigint,
     shared_computer_id uuid REFERENCES computers ON DELETE SET NULL,
     next_task_number   integer NOT NULL DEFAULT 1,
-    created_by         uuid NOT NULL REFERENCES users ON DELETE CASCADE,
+    created_by         uuid NOT NULL REFERENCES users,
     created_at         timestamptz NOT NULL DEFAULT now(),
     updated_at         timestamptz NOT NULL DEFAULT now(),
     closed_at          timestamptz,
@@ -64,7 +64,7 @@ ALTER TABLE sessions
     ADD COLUMN goal_role text CHECK (goal_role IN ('orchestrator', 'agent')),
     ADD COLUMN goal_task_id uuid REFERENCES goal_tasks ON DELETE SET NULL,
     ADD CONSTRAINT sessions_goal_role_presence_check
-        CHECK ((goal_role IS NULL) = (goal_id IS NULL));
+        CHECK (goal_id IS NULL OR goal_role IS NOT NULL);
 CREATE INDEX sessions_goal ON sessions (goal_id, created_at ASC, id ASC)
     WHERE goal_id IS NOT NULL;
 
