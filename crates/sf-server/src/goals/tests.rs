@@ -1497,7 +1497,10 @@ async fn first_message_starts_orchestrator_with_brief_identity_and_goal_tools() 
     assert_eq!(cwd, "/workspace/orchestrator");
     assert_eq!(
         instructions,
-        format!("{ORCHESTRATOR_BRIEF}\n\nMINION-INSTR")
+        format!(
+            "{ORCHESTRATOR_BRIEF}\n\nMINION-INSTR\n\n{}",
+            crate::goals::GOAL_FILES_INSTRUCTIONS
+        )
     );
 
     let mut handles = Vec::new();
