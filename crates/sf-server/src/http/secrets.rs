@@ -159,13 +159,14 @@ async fn authorize_service_account_owner(
     {
         return Err(ApiError::NotFound);
     }
-    if auth.0.can(Permission::SecretsManage, None) {
-        return Ok(());
-    }
     let minion = state
         .minion_store()
         .get_by_service_account(org, service_account_id)
         .await?;
+    let locked = minion.as_ref().is_some_and(|minion| minion.locked);
+    if !locked && auth.0.can(Permission::SecretsManage, None) {
+        return Ok(());
+    }
     if let Some(minion) = &minion
         && super::minions::can_edit_minion(state, auth, org, minion).await?
     {
