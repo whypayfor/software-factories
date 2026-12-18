@@ -19,7 +19,7 @@ use sf_core::{
 };
 use sf_firecracker::{FirecrackerBackend, FirecrackerConfig, ImageTools};
 use sf_proto::{
-    PROTOCOL_VERSION,
+    GATEWAY_VSOCK_PORT, PROTOCOL_VERSION,
     codec::{Incoming, NodeSide},
     guest::{GuestRequest, GuestResponse},
 };
@@ -36,18 +36,56 @@ impl TempState {
     fn new() -> Self {
         static NEXT_STATE_DIR: AtomicU64 = AtomicU64::new(0);
         let counter = NEXT_STATE_DIR.fetch_add(1, Ordering::Relaxed);
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |duration| duration.as_nanos());
-        let seed = u64::from(std::process::id()) ^ (nanos as u64).rotate_left(32) ^ counter;
-        let path = PathBuf::from(format!("/tmp/sf-t-{:08x}", seed as u32));
+        let path = PathBuf::from(format!("/tmp/sf-t-{:x}-{counter:x}", std::process::id()));
         let _ = std::fs::remove_dir_all(&path);
         Self { path }
     }
 }
 
+fn firecracker_processes_using(state_dir: &Path) -> Vec<i32> {
+    let needle = state_dir.to_string_lossy().into_owned();
+    let needle = needle.as_bytes();
+    let mut pids = Vec::new();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return pids;
+    };
+    let self_pid = i32::try_from(std::process::id()).ok();
+    for entry in entries.flatten() {
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<i32>() else {
+            continue;
+        };
+        if pid <= 0 || Some(pid) == self_pid {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(comm) = std::fs::read_to_string(path.join("comm")) else {
+            continue;
+        };
+        if comm.trim() != "firecracker" {
+            continue;
+        }
+        let Ok(cmdline) = std::fs::read(path.join("cmdline")) else {
+            continue;
+        };
+        if !needle.is_empty() && cmdline.windows(needle.len()).any(|window| window == needle) {
+            pids.push(pid);
+        }
+    }
+    pids
+}
+
 impl Drop for TempState {
     fn drop(&mut self) {
+        for pid in firecracker_processes_using(&self.path) {
+            let _ = nix::sys::signal::kill(
+                nix::unistd::Pid::from_raw(pid),
+                nix::sys::signal::Signal::SIGKILL,
+            );
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !firecracker_processes_using(&self.path).is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
         let _ = std::fs::remove_dir_all(&self.path);
     }
 }
@@ -595,11 +633,14 @@ async fn new_backend_cleans_up_leftover_vm_and_reports_it() {
         backend.create(id, spec()).await.expect("create");
         backend.start(id).await.expect("start");
         let sock = api_sock(&state_dir, id);
-        assert!(
-            find_firecracker_pid(&sock).is_some(),
-            "firecracker process should be running"
-        );
+        let pid = find_firecracker_pid(&sock).expect("firecracker process should be running");
         std::mem::forget(backend);
+        let status = std::process::Command::new("kill")
+            .arg("-9")
+            .arg(pid.to_string())
+            .status()
+            .expect("run kill");
+        assert!(status.success(), "kill -9 failed with {status}");
 
         let second = FirecrackerBackend::new(config).expect("create second backend");
         assert!(
@@ -612,6 +653,112 @@ async fn new_backend_cleans_up_leftover_vm_and_reports_it() {
         );
         assert_eq!(second.take_recovered(), vec![id]);
         assert!(second.take_recovered().is_empty());
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test]
+async fn new_backend_adopts_live_vm_after_detach() {
+    let Some(harness) = harness() else { return };
+    let config = harness.config.clone();
+    let state_dir = harness.state.path.clone();
+    let _state = harness.state;
+    tokio::time::timeout(TEST_TIMEOUT, async move {
+        let backend = FirecrackerBackend::new(config.clone()).expect("create first backend");
+        let id = ComputerId::new();
+        backend.create(id, spec()).await.expect("create");
+        backend.start(id).await.expect("start");
+
+        let mut link = connect(&backend, id).await;
+        link.send(&GuestRequest::Exec {
+            stream_id: 2,
+            argv: vec![
+                "sh".to_owned(),
+                "-c".to_owned(),
+                "echo $$; exec sleep 3600".to_owned(),
+            ],
+            env: BTreeMap::new(),
+            cwd: None,
+            pty: None,
+        })
+        .await
+        .expect("send exec");
+        let mut output = Vec::new();
+        let sleep_pid = loop {
+            match link.recv().await.expect("recv exec") {
+                Some(Incoming::Data { stream_id: 2, data }) => {
+                    output.extend_from_slice(&data);
+                    if let Some(newline) = output.iter().position(|byte| *byte == b'\n') {
+                        let text = String::from_utf8_lossy(&output[..newline]);
+                        break text.trim().parse::<u32>().expect("sleep pid");
+                    }
+                }
+                Some(other) => panic!("unexpected exec reply: {other:?}"),
+                None => panic!("connection closed before sleep pid arrived"),
+            }
+        };
+
+        backend.detach().await;
+        drop(backend);
+
+        let new_backend = FirecrackerBackend::new(config).expect("create second backend");
+        assert!(new_backend.take_recovered().is_empty());
+        assert_eq!(
+            new_backend.state(id).await.expect("state"),
+            ComputerState::Running
+        );
+        let mut new_link = connect(&new_backend, id).await;
+        let check = format!("kill -0 {sleep_pid}");
+        let (_, stderr, code) = exec(&mut new_link, 4, &["sh", "-c", &check]).await;
+        assert_eq!(
+            code,
+            0,
+            "sleep process {sleep_pid} is not alive: {}",
+            String::from_utf8_lossy(&stderr)
+        );
+
+        let mut dials = new_backend.guest_dials();
+        new_link
+            .send(&GuestRequest::TcpConnect {
+                stream_id: 6,
+                port: 7080,
+            })
+            .await
+            .expect("send tcp connect");
+        let dial = tokio::time::timeout(Duration::from_secs(10), dials.next())
+            .await
+            .expect("guest dial timed out")
+            .expect("guest dial stream ended");
+        assert_eq!(dial.computer, id);
+        assert_eq!(dial.port, GATEWAY_VSOCK_PORT);
+        drop(dial);
+
+        let mut events = new_backend.events();
+        let sock = api_sock(&state_dir, id);
+        let firecracker_pid =
+            find_firecracker_pid(&sock).expect("adopted firecracker process should be running");
+        let status = std::process::Command::new("kill")
+            .arg("-9")
+            .arg(firecracker_pid.to_string())
+            .status()
+            .expect("run kill");
+        assert!(status.success(), "kill -9 failed with {status}");
+        let event = tokio::time::timeout(Duration::from_secs(10), events.next())
+            .await
+            .expect("event timed out")
+            .expect("event stream ended");
+        let expected = ComputerState::Failed {
+            reason: "firecracker exited unexpectedly".to_owned(),
+        };
+        assert_eq!(
+            event,
+            BackendEvent::StateChanged {
+                id,
+                state: expected.clone(),
+            }
+        );
+        assert_eq!(new_backend.state(id).await.expect("state"), expected);
     })
     .await
     .expect("test timed out");

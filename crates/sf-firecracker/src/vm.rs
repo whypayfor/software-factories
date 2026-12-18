@@ -52,7 +52,7 @@ impl VmProcess {
             .stdin(Stdio::null())
             .stdout(Stdio::from(log))
             .stderr(Stdio::from(stderr))
-            .kill_on_drop(true);
+            .process_group(0);
         let child = command.spawn()?;
         let pid = child
             .id()
@@ -69,6 +69,22 @@ impl VmProcess {
             exit_rx,
             stop_requested,
         })
+    }
+
+    /// Wraps an adopted Firecracker process watched through `/proc`.
+    pub(crate) fn adopt(pid: u32, pid_start_ticks: u64) -> Self {
+        let token = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
+        let stop_requested = Arc::new(AtomicBool::new(false));
+        let (control_tx, control_rx) = mpsc::channel(4);
+        let (exit_tx, exit_rx) = watch::channel(false);
+        tokio::spawn(monitor_adopted(pid, pid_start_ticks, control_rx, exit_tx));
+        Self {
+            pid,
+            token,
+            control_tx,
+            exit_rx,
+            stop_requested,
+        }
     }
 
     /// Process id of the Firecracker process.
@@ -150,13 +166,62 @@ async fn monitor(
                     }
                     None => {
                         control_open = false;
-                        let _ = child.start_kill();
                     }
                 }
             }
         }
     }
     let _ = exit_tx.send(true);
+    for ack in kill_acks {
+        let _ = ack.send(());
+    }
+}
+
+/// How often an adopted process is checked for exit.
+const ADOPTED_POLL_INTERVAL: Duration = Duration::from_millis(250);
+
+async fn monitor_adopted(
+    pid: u32,
+    pid_start_ticks: u64,
+    mut control_rx: mpsc::Receiver<Control>,
+    exit_tx: watch::Sender<bool>,
+) {
+    let mut kill_acks: Vec<oneshot::Sender<()>> = Vec::new();
+    let control_open = true;
+    let mut report_exit = true;
+    let mut ticker = tokio::time::interval(ADOPTED_POLL_INTERVAL);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            _ = ticker.tick() => {
+                if crate::record::read_pid_start_ticks(pid) != Some(pid_start_ticks) {
+                    break;
+                }
+            }
+            command = control_rx.recv(), if control_open => {
+                match command {
+                    Some(Control::Kill(ack)) => {
+                        if crate::record::read_pid_start_ticks(pid) == Some(pid_start_ticks)
+                            && let Ok(raw_pid) = i32::try_from(pid)
+                        {
+                            let _ = nix::sys::signal::kill(
+                                nix::unistd::Pid::from_raw(raw_pid),
+                                nix::sys::signal::Signal::SIGKILL,
+                            );
+                        }
+                        kill_acks.push(ack);
+                    }
+                    None => {
+                        report_exit = false;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if report_exit {
+        let _ = exit_tx.send(true);
+    }
     for ack in kill_acks {
         let _ = ack.send(());
     }
