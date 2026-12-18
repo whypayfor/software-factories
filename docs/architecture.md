@@ -117,10 +117,12 @@ Agents push branches through the proxy and ask the server to open pull requests 
 
 ## Inference gateway
 
+Model providers are configured once for the installation by an instance admin, who records which organisations may use each provider and which of its models; every provider is instance-owned, with either `all_orgs` or per-organisation access rows, and an access row can allow all models or a listed subset. Organisations see only the providers and models they may use, through a read-only view, and may not hold their own provider credentials. A provider or model the organisation may not use is refused exactly like an unknown model, so one organisation cannot probe what another has. All provider changes are recorded on the instance audit chain.
+
 Agents call models only through the gateway, using a token scoped to one session. The token stays valid for the session's life, and a token for a session that has ended, failed or been stopped is refused. Provider credentials never enter a computer. For each call the gateway:
 
 1. authenticates the session token and loads the session's frozen policy;
-2. checks the model against the policy and the budget chain (session → principal → project → org);
+2. checks the model against the policy, the organisation's provider access and the budget chain (session → principal → project → org);
 3. forwards to the provider (Anthropic, OpenAI, Bedrock, any OpenAI-compatible endpoint), streaming the response;
 4. records a `UsageRecord` and emits a `model.usage` event.
 

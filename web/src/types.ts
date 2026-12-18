@@ -5,6 +5,7 @@ export type Principal =
 export interface Whoami {
   principal: Principal
   org: string | null
+  org_name: string | null
   instance_admin: boolean
   permissions: string[]
 }
@@ -42,6 +43,16 @@ export interface GithubInstallationSummary {
 export interface GithubStatus {
   app: GithubAppSummary | null
   installation: GithubInstallationSummary | null
+}
+
+export interface GithubRepositorySummary {
+  full_name: string
+  default_branch: string
+  private: boolean
+}
+
+export interface GithubRepositoriesResponse {
+  repositories: GithubRepositorySummary[]
 }
 
 export interface CreateGithubAppManifestRequest {
@@ -401,8 +412,40 @@ export interface Provider {
   kind: ProviderKind
   base_url: string | null
   enabled: boolean
+  all_orgs: boolean
   created_at: string
   models: ModelPrice[]
+}
+
+export interface OrgProvider {
+  id: string
+  name: string
+  kind: ProviderKind
+  created_at: string
+  models: ModelPrice[]
+}
+
+export interface ProviderAccessOrg {
+  org_id: string
+  name: string
+  slug: string
+  models: string[] | null
+}
+
+export interface ProviderAccessOrgInput {
+  org_id: string
+  models: string[] | null
+}
+
+export interface ProviderAccess {
+  all_orgs: boolean
+  orgs: ProviderAccessOrg[]
+  available_orgs: OrgSummary[]
+}
+
+export interface SetProviderAccessRequest {
+  all_orgs: boolean
+  orgs: ProviderAccessOrgInput[]
 }
 
 export interface ModelInfo {
@@ -417,12 +460,14 @@ export interface CreateProviderRequest {
   base_url?: string | null
   api_key: string
   models: ModelPriceInput[]
+  all_orgs?: boolean
 }
 
 export interface UpdateProviderRequest {
   enabled?: boolean
   api_key?: string
   models?: ModelPriceInput[]
+  all_orgs?: boolean
 }
 
 export interface TestProviderResponse {

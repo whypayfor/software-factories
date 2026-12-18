@@ -753,6 +753,8 @@ mod tests {
         _real_node: RunningNode,
         _recording_node: RunningNode,
         client: reqwest::Client,
+        instance_admin_user: UserId,
+        instance_admin_key: String,
         provider_id: Option<ProviderId>,
         api_key_id: Option<sf_core::ids::ApiKeyId>,
         login_token: Option<String>,
@@ -771,6 +773,32 @@ mod tests {
     impl AuditEnv {
         async fn start() -> Option<Self> {
             let env = test_env().await?;
+            let instance_admin_user = env
+                .state
+                .tenancy
+                .create_user("instance-admin@example.com", "Instance Admin", true)
+                .await
+                .expect("creates instance admin");
+            env.state
+                .tenancy
+                .bind_role(
+                    env.org,
+                    None,
+                    Principal::User(instance_admin_user.id),
+                    sf_core::authz::BuiltinRole::Owner,
+                )
+                .await
+                .expect("binds instance admin");
+            let (_, instance_admin_key) = ApiKeys::new(env.db.clone())
+                .create(
+                    env.org,
+                    Principal::User(instance_admin_user.id),
+                    "instance-admin",
+                    None,
+                    None,
+                )
+                .await
+                .expect("creates instance admin key");
             let provider_id = env
                 .state
                 .providers
@@ -935,6 +963,8 @@ mod tests {
                 _real_node: real_node,
                 _recording_node: recording_node,
                 client: reqwest::Client::new(),
+                instance_admin_user: instance_admin_user.id,
+                instance_admin_key,
                 provider_id: None,
                 api_key_id: None,
                 login_token: None,
@@ -1347,8 +1377,8 @@ mod tests {
             let (status, created) = send_json(
                 &self.env.state,
                 "POST",
-                "/v1/providers",
-                Some(&self.env.owner_key),
+                "/v1/instance/providers",
+                Some(&self.instance_admin_key),
                 Some(&body),
             )
             .await;
@@ -1499,6 +1529,7 @@ mod tests {
     async fn perform_action(env: &mut AuditEnv, action: AuditAction) -> (Db, ExpectedAudit) {
         let db = env.env.db.clone();
         let owner = env.env.owner_user;
+        let instance_admin = env.instance_admin_user;
         let org = env.env.org;
         let cli = cli_context();
         let expected = |actor: AuditActor,
@@ -1679,11 +1710,13 @@ mod tests {
                 (
                     db,
                     expected(
-                        AuditActor::User(owner),
+                        AuditActor::User(instance_admin),
                         id.to_string(),
-                        vec!["name", "kind", "base_url", "enabled", "models", "api_key"],
+                        vec![
+                            "name", "kind", "base_url", "enabled", "all_orgs", "models", "api_key",
+                        ],
                         Some("api_key"),
-                        Some(org),
+                        None,
                     ),
                 )
             }
@@ -1692,8 +1725,8 @@ mod tests {
                 let (status, body) = send_json(
                     &env.env.state,
                     "PATCH",
-                    &format!("/v1/providers/{id}"),
-                    Some(&env.env.owner_key),
+                    &format!("/v1/instance/providers/{id}"),
+                    Some(&env.instance_admin_key),
                     Some(&json!({"enabled": false})),
                 )
                 .await;
@@ -1701,11 +1734,11 @@ mod tests {
                 (
                     db,
                     expected(
-                        AuditActor::User(owner),
+                        AuditActor::User(instance_admin),
                         id.to_string(),
                         vec!["enabled"],
                         Some("api_key"),
-                        Some(org),
+                        None,
                     ),
                 )
             }
@@ -1716,8 +1749,8 @@ mod tests {
                 let response = request(
                     &env.env.state,
                     "DELETE",
-                    &format!("/v1/providers/{id}"),
-                    Some(&env.env.owner_key),
+                    &format!("/v1/instance/providers/{id}"),
+                    Some(&env.instance_admin_key),
                     None,
                     &[],
                 )
@@ -1726,11 +1759,11 @@ mod tests {
                 (
                     db,
                     expected(
-                        AuditActor::User(owner),
+                        AuditActor::User(instance_admin),
                         id.to_string(),
                         vec!["name", "kind"],
                         Some("api_key"),
-                        Some(org),
+                        None,
                     ),
                 )
             }
@@ -1746,8 +1779,8 @@ mod tests {
                 let (status, body) = send_json(
                     &env.env.state,
                     "POST",
-                    &format!("/v1/providers/{id}/test"),
-                    Some(&env.env.owner_key),
+                    &format!("/v1/instance/providers/{id}/test"),
+                    Some(&env.instance_admin_key),
                     None,
                 )
                 .await;
@@ -1756,11 +1789,33 @@ mod tests {
                 (
                     db,
                     expected(
-                        AuditActor::User(owner),
+                        AuditActor::User(instance_admin),
                         id.to_string(),
                         vec!["ok", "outcome"],
                         Some("api_key"),
-                        Some(org),
+                        None,
+                    ),
+                )
+            }
+            AuditAction::ProviderAccessUpdated => {
+                let id = env.provider_id.expect("provider from previous case");
+                let (status, body) = send_json(
+                    &env.env.state,
+                    "PUT",
+                    &format!("/v1/instance/providers/{id}/access"),
+                    Some(&env.instance_admin_key),
+                    Some(&json!({"all_orgs": false, "orgs": []})),
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK, "response was {body}");
+                (
+                    db,
+                    expected(
+                        AuditActor::User(instance_admin),
+                        id.to_string(),
+                        vec!["before", "after"],
+                        Some("api_key"),
+                        None,
                     ),
                 )
             }
@@ -4256,6 +4311,13 @@ mod tests {
         };
         env.create_provider_http("verify-provider", "openai", None, "sk-verify")
             .await;
+        env.create_secret_http(
+            "org",
+            "VERIFY_SECRET",
+            "MARKER-verify-secret",
+            &["api.example.com"],
+        )
+        .await;
         let (status, verify) = send_json(
             &env.env.state,
             "GET",
@@ -4455,8 +4517,8 @@ mod tests {
         let (status, _) = send_json(
             &env.env.state,
             "POST",
-            "/v1/providers",
-            Some(&env.env.owner_key),
+            "/v1/instance/providers",
+            Some(&env.instance_admin_key),
             Some(&json!({
                 "name": "duplicate-provider",
                 "kind": "openai",
@@ -4511,7 +4573,24 @@ mod tests {
         let (status, _) = send_json(
             &env.env.state,
             "POST",
-            "/v1/providers",
+            "/v1/minions",
+            Some(&env.env.member_key),
+            Some(&json!({"name": "denied-minion"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let denied = latest_event(&env.env.db, AuditAction::MinionCreated)
+            .await
+            .expect("denied event");
+        assert_eq!(denied.actor_kind, "user");
+        assert_eq!(denied.actor_id, Some(env.env.member_user.to_string()));
+        assert_eq!(denied.target, env.env.org.to_string());
+        assert_eq!(denied.detail["outcome"], "denied");
+        assert_eq!(denied.credential_kind.as_deref(), Some("api_key"));
+        let (status, _) = send_json(
+            &env.env.state,
+            "POST",
+            "/v1/instance/providers",
             Some(&env.env.member_key),
             Some(&json!({
                 "name": "denied-provider",
@@ -4521,15 +4600,14 @@ mod tests {
             })),
         )
         .await;
-        assert_eq!(status, StatusCode::FORBIDDEN);
-        let denied = latest_event(&env.env.db, AuditAction::ProviderCreated)
-            .await
-            .expect("denied event");
-        assert_eq!(denied.actor_kind, "user");
-        assert_eq!(denied.actor_id, Some(env.env.member_user.to_string()));
-        assert_eq!(denied.target, env.env.org.to_string());
-        assert_eq!(denied.detail["outcome"], "denied");
-        assert_eq!(denied.credential_kind.as_deref(), Some("api_key"));
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let denied_before: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM audit_events WHERE action = 'provider.created' AND org_id IS NULL",
+        )
+        .fetch_one(env.env.db.pool())
+        .await
+        .expect("counts instance provider events");
+        assert_eq!(denied_before, 0);
         let (status, _) = send_json(
             &env.env.state,
             "GET",
@@ -4580,8 +4658,8 @@ mod tests {
         let (status, _) = send_json(
             &env.env.state,
             "POST",
-            &format!("/v1/providers/{id}/test"),
-            Some(&env.env.owner_key),
+            &format!("/v1/instance/providers/{id}/test"),
+            Some(&env.instance_admin_key),
             None,
         )
         .await;
@@ -4598,13 +4676,18 @@ mod tests {
         let Some(env) = AuditEnv::start().await else {
             return;
         };
-        let provider = env
-            .create_provider_http("isolation-provider", "openai", None, "sk-iso")
+        let secret = env
+            .create_secret_http(
+                "org",
+                "ISOLATION_SECRET",
+                "MARKER-isolation-secret",
+                &["api.example.com"],
+            )
             .await;
         let (status, body) = send_json(
             &env.env.state,
             "GET",
-            "/v1/audit?action=provider.created&limit=10",
+            "/v1/audit?action=secret.created&limit=10",
             Some(&env.env.owner_key),
             None,
         )
@@ -4613,8 +4696,8 @@ mod tests {
         let events = body["events"].as_array().expect("events array");
         let event = events
             .iter()
-            .find(|item| item["target"] == provider.to_string())
-            .expect("provider event present");
+            .find(|item| item["target"] == secret)
+            .expect("secret event present");
         assert!(event["id"].is_i64());
         assert!(event["ts"].is_string());
         assert_eq!(event["actor"]["kind"], "user");
@@ -4622,8 +4705,8 @@ mod tests {
         assert_eq!(event["actor"]["display"], "Owner");
         assert_eq!(event["credential"]["kind"], "api_key");
         assert!(event["credential"]["id"].as_str().is_some());
-        assert_eq!(event["action"], "provider.created");
-        assert_eq!(event["target"], provider.to_string());
+        assert_eq!(event["action"], "secret.created");
+        assert_eq!(event["target"], secret);
         assert!(event["detail"].is_object());
         assert_eq!(event["ip"], "127.0.0.1");
         assert!(event.get("user_agent").is_some());
@@ -4632,7 +4715,7 @@ mod tests {
         let (status, _) = send_json(
             &env.env.state,
             "GET",
-            "/v1/audit?action=provider.created",
+            "/v1/audit?action=secret.created",
             Some(&env.env.owner_key),
             None,
         )
@@ -4645,7 +4728,7 @@ mod tests {
         let (status, other) = send_json(
             &env.env.state,
             "GET",
-            "/v1/audit?action=provider.created",
+            "/v1/audit?action=secret.created",
             Some(&env.env.other_org_key),
             None,
         )
@@ -4655,7 +4738,7 @@ mod tests {
         assert!(
             other_events
                 .iter()
-                .all(|item| item["action"] != "provider.created")
+                .all(|item| item["action"] != "secret.created")
         );
         let (status, _) = send_json(
             &env.env.state,
@@ -4674,18 +4757,18 @@ mod tests {
             return;
         };
         let first = env
-            .create_provider_http("filter-a", "openai", None, "sk-a")
+            .create_secret_http("org", "FILTER_A", "MARKER-filter-a", &["api.example.com"])
             .await;
         let second = env
-            .create_provider_http("filter-b", "openai", None, "sk-b")
+            .create_secret_http("org", "FILTER_B", "MARKER-filter-b", &["api.example.com"])
             .await;
         let third = env
-            .create_provider_http("filter-c", "openai", None, "sk-c")
+            .create_secret_http("org", "FILTER_C", "MARKER-filter-c", &["api.example.com"])
             .await;
         disable_audit_trigger(&env.env.db).await;
         let base = time::OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(1_700_000_000);
         let ids: Vec<i64> = sqlx::query_scalar(
-            "SELECT id FROM audit_events WHERE action = 'provider.created' ORDER BY id ASC",
+            "SELECT id FROM audit_events WHERE action = 'secret.created' ORDER BY id ASC",
         )
         .fetch_all(env.env.db.pool())
         .await
@@ -4702,7 +4785,7 @@ mod tests {
         let (status, page) = send_json(
             &env.env.state,
             "GET",
-            "/v1/audit?action=provider.created&limit=2",
+            "/v1/audit?action=secret.created&limit=2",
             Some(&env.env.owner_key),
             None,
         )
@@ -4710,8 +4793,8 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         let first_page = page["events"].as_array().expect("events array");
         assert_eq!(first_page.len(), 2);
-        assert_eq!(first_page[0]["target"], third.to_string());
-        assert_eq!(first_page[1]["target"], second.to_string());
+        assert_eq!(first_page[0]["target"], third);
+        assert_eq!(first_page[1]["target"], second);
         let cursor = page["next_cursor"]
             .as_str()
             .expect("next cursor")
@@ -4719,7 +4802,7 @@ mod tests {
         let (status, page_two) = send_json(
             &env.env.state,
             "GET",
-            &format!("/v1/audit?action=provider.created&limit=2&cursor={cursor}"),
+            &format!("/v1/audit?action=secret.created&limit=2&cursor={cursor}"),
             Some(&env.env.owner_key),
             None,
         )
@@ -4727,12 +4810,12 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         let second_page = page_two["events"].as_array().expect("events array");
         assert_eq!(second_page.len(), 1);
-        assert_eq!(second_page[0]["target"], first.to_string());
+        assert_eq!(second_page[0]["target"], first);
         assert!(page_two["next_cursor"].is_null());
         let (status, page_again) = send_json(
             &env.env.state,
             "GET",
-            &format!("/v1/audit?action=provider.created&limit=2&cursor={cursor}"),
+            &format!("/v1/audit?action=secret.created&limit=2&cursor={cursor}"),
             Some(&env.env.owner_key),
             None,
         )
@@ -4742,7 +4825,7 @@ mod tests {
         let (status, area) = send_json(
             &env.env.state,
             "GET",
-            "/v1/audit?action=provider.*",
+            "/v1/audit?action=secret.*",
             Some(&env.env.owner_key),
             None,
         )
@@ -4761,12 +4844,12 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         let target_events = by_target["events"].as_array().expect("events array");
         assert_eq!(target_events.len(), 1);
-        assert_eq!(target_events[0]["action"], "provider.created");
+        assert_eq!(target_events[0]["action"], "secret.created");
         let (status, by_actor) = send_json(
             &env.env.state,
             "GET",
             &format!(
-                "/v1/audit?actor={}&action=provider.created",
+                "/v1/audit?actor={}&action=secret.created",
                 env.env.owner_user
             ),
             Some(&env.env.owner_key),
@@ -4791,7 +4874,7 @@ mod tests {
             &env.env.state,
             "GET",
             &format!(
-                "/v1/audit?action=provider.created&since={}&until={}",
+                "/v1/audit?action=secret.created&since={}&until={}",
                 rfc3339_query(base + time::Duration::seconds(1)),
                 rfc3339_query(base + time::Duration::seconds(2)),
             ),
@@ -4802,8 +4885,8 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         let window_events = window["events"].as_array().expect("events array");
         assert_eq!(window_events.len(), 2);
-        assert_eq!(window_events[0]["target"], third.to_string());
-        assert_eq!(window_events[1]["target"], second.to_string());
+        assert_eq!(window_events[0]["target"], third);
+        assert_eq!(window_events[1]["target"], second);
         let session_created = {
             let (status, body) = send_json(
                 &env.env.state,
@@ -4868,7 +4951,7 @@ mod tests {
         let response = request(
             &env.env.state,
             "GET",
-            "/v1/audit/export?format=jsonl&action=provider.created",
+            "/v1/audit/export?format=jsonl&action=secret.created",
             Some(&env.env.owner_key),
             None,
             &[],
@@ -4886,7 +4969,7 @@ mod tests {
         assert_eq!(lines.len(), 3);
         for line in lines {
             let item: Value = serde_json::from_str(line).expect("jsonl line is json");
-            assert_eq!(item["action"], "provider.created");
+            assert_eq!(item["action"], "secret.created");
         }
         let exported = latest_event(&env.env.db, AuditAction::AuditExported)
             .await
@@ -5419,20 +5502,24 @@ mod tests {
         let (status, body) = send_json(
             &env.env.state,
             "POST",
-            "/v1/providers",
+            "/v1/secrets?owner=org",
             Some(&key),
             Some(&json!({
-                "name": "bot-provider",
-                "kind": "openai",
-                "api_key": "sk-bot",
-                "models": [{"model": "m1", "input": 1.0, "output": 2.0}],
+                "name": "BOT_SECRET",
+                "value": "MARKER-bot-secret",
+                "hosts": ["api.example.com"],
+                "injection": {
+                    "kind": "header",
+                    "header": "authorization",
+                    "prefix": "Bearer ",
+                },
             })),
         )
         .await;
         assert_eq!(status, StatusCode::CREATED, "response was {body}");
-        let event = latest_event(&env.env.db, AuditAction::ProviderCreated)
+        let event = latest_event(&env.env.db, AuditAction::SecretCreated)
             .await
-            .expect("provider event");
+            .expect("secret event");
         assert_eq!(event.actor_kind, "service_account");
         assert_eq!(event.actor_id, Some(service_account.to_string()));
         assert_eq!(event.credential_kind.as_deref(), Some("api_key"));

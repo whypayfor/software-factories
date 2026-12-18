@@ -195,7 +195,7 @@ pub struct AddProviderArgs {
     /// Base URL; required for openai-compatible
     #[arg(long)]
     base_url: Option<String>,
-    /// Org slug that owns the credential; omit for a platform-wide provider
+    /// Org slug to grant access to; omit to allow every organisation
     #[arg(long)]
     org: Option<String>,
     /// Name of the environment variable holding the provider's API key. The

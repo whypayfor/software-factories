@@ -14,14 +14,11 @@ pub(crate) async fn available_models(
     let rows = state.providers.list_enabled(org).await?;
     let mut models = BTreeSet::new();
     for row in rows {
-        let mut names = BTreeSet::new();
-        for (model, _) in state.providers.prices_for_provider(row.id).await? {
-            names.insert(model);
-        }
-        for (model, _) in state.providers.prices_for_kind(row.kind).await? {
-            names.insert(model);
-        }
-        for model in names {
+        for (model, _) in state
+            .providers
+            .allowed_prices_for_org(org, row.id, row.kind)
+            .await?
+        {
             models.insert(format!("{}/{}", row.name, model));
         }
     }

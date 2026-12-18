@@ -298,9 +298,38 @@ test.describe('web UI end to end', () => {
     throw new Error('the e2e node did not become online')
   }
 
+  async function defaultOrgId(request: APIRequestContext): Promise<string> {
+    const cfg = stack()
+    const response = await request.get(`${cfg.baseURL}/v1/whoami`, {
+      headers: authHeaders(),
+    })
+    expect(response.status(), await response.text()).toBe(200)
+    const body = (await response.json()) as { org: string }
+    return body.org
+  }
+
+  async function grantDefaultOrg(
+    request: APIRequestContext,
+    providerId: string,
+  ): Promise<void> {
+    const cfg = stack()
+    const orgId = await defaultOrgId(request)
+    const granted = await request.put(
+      `${cfg.baseURL}/v1/instance/providers/${providerId}/access`,
+      {
+        headers: authHeaders(),
+        data: {
+          all_orgs: false,
+          orgs: [{ org_id: orgId, models: null }],
+        },
+      },
+    )
+    expect(granted.status(), await granted.text()).toBe(200)
+  }
+
   async function ensureProvider(request: APIRequestContext): Promise<void> {
     const cfg = stack()
-    const listed = await request.get(`${cfg.baseURL}/v1/providers`, {
+    const listed = await request.get(`${cfg.baseURL}/v1/instance/providers`, {
       headers: authHeaders(),
     })
     expect(listed.status(), await listed.text()).toBe(200)
@@ -311,13 +340,14 @@ test.describe('web UI end to end', () => {
     const disabled = body.providers[0]
     if (disabled) {
       const patched = await request.patch(
-        `${cfg.baseURL}/v1/providers/${disabled.id}`,
+        `${cfg.baseURL}/v1/instance/providers/${disabled.id}`,
         { headers: authHeaders(), data: { enabled: true } },
       )
       expect(patched.status(), await patched.text()).toBe(200)
+      await grantDefaultOrg(request, disabled.id)
       return
     }
-    const created = await request.post(`${cfg.baseURL}/v1/providers`, {
+    const created = await request.post(`${cfg.baseURL}/v1/instance/providers`, {
       headers: authHeaders(),
       data: {
         name: 'fake',
@@ -335,6 +365,8 @@ test.describe('web UI end to end', () => {
       },
     })
     expect(created.status(), await created.text()).toBe(201)
+    const provider = (await created.json()) as { id: string }
+    await grantDefaultOrg(request, provider.id)
   }
 
   async function createSessionFromComposer(
@@ -559,7 +591,7 @@ test.describe('web UI end to end', () => {
   }) => {
     const cfg = stack()
     await waitForSetupNode(request)
-    const listed = await request.get(`${cfg.baseURL}/v1/providers`, {
+    const listed = await request.get(`${cfg.baseURL}/v1/instance/providers`, {
       headers: authHeaders(),
     })
     expect(listed.status(), await listed.text()).toBe(200)
@@ -568,7 +600,7 @@ test.describe('web UI end to end', () => {
     }
     for (const provider of body.providers) {
       const deleted = await request.delete(
-        `${cfg.baseURL}/v1/providers/${provider.id}`,
+        `${cfg.baseURL}/v1/instance/providers/${provider.id}`,
         { headers: authHeaders() },
       )
       expect(deleted.status()).toBe(204)
@@ -592,6 +624,20 @@ test.describe('web UI end to end', () => {
     await page.getByLabel('Output price').fill('1000')
     await page.getByRole('button', { name: 'Save provider' }).click()
     await expect(page.getByText('fake-model', { exact: true })).toBeVisible()
+    const providerCard = page.getByRole('group', {
+      name: 'Provider fake',
+    })
+    await providerCard.getByRole('checkbox', { name: 'Allow default' }).check()
+    const accessSaved = page.waitForResponse(
+      (response) =>
+        response.url().endsWith('/access') &&
+        response.request().method() === 'PUT',
+    )
+    await providerCard.getByRole('button', { name: 'Save access' }).click()
+    expect((await accessSaved).status()).toBe(200)
+    await expect(
+      providerCard.getByRole('checkbox', { name: 'Allow default' }),
+    ).toBeChecked()
 
     await page.getByRole('button', { name: 'Test connection' }).click()
     await expect(
@@ -613,6 +659,205 @@ test.describe('web UI end to end', () => {
         exact: true,
       }),
     ).toBeVisible()
+  })
+
+  test('an instance admin scopes a provider to one org and its member sees the allowed model', async ({
+    page,
+    browser,
+    request,
+  }) => {
+    const cfg = stack()
+    const stamp = Date.now()
+    const providerName = `scoped-${stamp}`
+    const allowedModel = 'allowed-model'
+    const deniedModel = 'denied-model'
+    const email = `e2e-scoped-member-${stamp}@example.com`
+    let providerId: string | null = null
+    const memberContext = await browser.newContext()
+    const memberPage = await memberContext.newPage()
+    const saveShots = async (target: Page, name: string): Promise<void> => {
+      await mkdir('/tmp/sf-shots/235', { recursive: true })
+      const original = target.viewportSize() ?? { width: 1280, height: 900 }
+      await target.setViewportSize({ width: 1280, height: 900 })
+      for (const scheme of ['dark', 'light'] as const) {
+        await target.emulateMedia({ colorScheme: scheme })
+        await target.waitForTimeout(120)
+        await target.screenshot({
+          path: `/tmp/sf-shots/235/${name}-${scheme}-1280.png`,
+          fullPage: true,
+        })
+      }
+      await target.emulateMedia({ colorScheme: null })
+      await target.setViewportSize(original)
+    }
+    try {
+      const created = await request.post(
+        `${cfg.baseURL}/v1/instance/providers`,
+        {
+          headers: authHeaders(),
+          data: {
+            name: providerName,
+            kind: 'openai-compatible',
+            base_url: `${cfg.fakeURL}/v1`,
+            api_key: 'fake-key-not-real',
+            all_orgs: true,
+            models: [allowedModel, deniedModel].map((model) => ({
+              model,
+              input: 1000,
+              cached_input: 0,
+              output: 1000,
+            })),
+          },
+        },
+      )
+      expect(created.status(), await created.text()).toBe(201)
+      providerId = ((await created.json()) as { id: string }).id
+
+      await signInWithApiKey(page)
+      await page.goto(`${cfg.baseURL}/p/default/settings/providers`)
+      await expect(
+        page.getByRole('heading', { name: 'Model providers' }),
+      ).toBeVisible()
+      const providerCard = page.getByRole('group', {
+        name: `Provider ${providerName}`,
+      })
+      await expect(providerCard).toBeVisible()
+      const everyOrg = providerCard.getByRole('switch', {
+        name: 'Every organisation',
+      })
+      await expect(everyOrg).toBeChecked()
+      await everyOrg.uncheck()
+      const allowDefault = providerCard.getByRole('checkbox', {
+        name: 'Allow default',
+      })
+      await allowDefault.check()
+      const allModels = providerCard.getByRole('checkbox', {
+        name: 'All models for default',
+      })
+      await expect(allModels).toBeChecked()
+      await allModels.uncheck()
+      await providerCard
+        .getByRole('checkbox', { name: `${allowedModel} for default` })
+        .check()
+      await providerCard.getByRole('button', { name: 'Save access' }).click()
+      await expect(
+        providerCard.getByRole('checkbox', {
+          name: `${allowedModel} for default`,
+        }),
+      ).toBeChecked()
+      const access = await request.get(
+        `${cfg.baseURL}/v1/instance/providers/${providerId}/access`,
+        { headers: authHeaders() },
+      )
+      expect(access.status(), await access.text()).toBe(200)
+      await expect
+        .poll(async () => {
+          const response = await request.get(
+            `${cfg.baseURL}/v1/instance/providers/${providerId}/access`,
+            { headers: authHeaders() },
+          )
+          if (!response.ok()) return null
+          const body = (await response.json()) as {
+            all_orgs: boolean
+            orgs: Array<{ models: string[] | null }>
+          }
+          return body.all_orgs || body.orgs.length !== 1
+            ? null
+            : body.orgs[0]?.models
+        })
+        .toEqual([allowedModel])
+      await saveShots(page, 'model-providers')
+
+      const invited = await request.post(`${cfg.baseURL}/v1/invites`, {
+        headers: authHeaders(),
+        data: { email, role: 'admin' },
+      })
+      expect(invited.status(), await invited.text()).toBe(201)
+      const invite = (await invited.json()) as { token: string }
+      await memberPage.goto(
+        `${cfg.baseURL}/accept-invite?token=${invite.token}`,
+      )
+      await expect(
+        memberPage.getByRole('heading', { name: 'Accept invite' }),
+      ).toBeVisible()
+      await memberPage.getByLabel('Name').fill('E2E Scoped Admin')
+      await memberPage
+        .getByLabel('Password')
+        .fill('e2e-scoped-admin-password')
+      await memberPage
+        .getByRole('button', { name: 'Accept invite' })
+        .click()
+      await expect(memberPage).toHaveURL(/\/p\/default$/)
+      await expect(
+        memberPage.getByRole('heading', { name: 'What should we work on?' }),
+      ).toBeVisible()
+      await memberPage.getByRole('button', { name: 'Model' }).click()
+      await expect(
+        memberPage.getByRole('option', {
+          name: `${providerName}/${allowedModel}`,
+        }),
+      ).toBeVisible()
+      await expect(
+        memberPage.getByRole('option', {
+          name: `${providerName}/${deniedModel}`,
+        }),
+      ).toHaveCount(0)
+      await memberPage.keyboard.press('Escape')
+      await memberPage.goto(`${cfg.baseURL}/p/default/settings`)
+      const nav = memberPage.getByRole('complementary', {
+        name: 'Settings navigation',
+      })
+      await expect(
+        nav.getByRole('link', { name: 'Models', exact: true }),
+      ).toBeVisible()
+      await expect(
+        nav.getByRole('link', { name: 'Model providers', exact: true }),
+      ).toHaveCount(0)
+      await nav.getByRole('link', { name: 'Models', exact: true }).click()
+      await expect(memberPage).toHaveURL(/\/p\/default\/settings\/models$/)
+      await expect(
+        memberPage.getByRole('heading', { name: 'Models', exact: true }),
+      ).toBeVisible()
+      await expect(
+        memberPage.getByText(
+          'Model providers are managed by an instance admin.',
+          { exact: true },
+        ),
+      ).toBeVisible()
+      const orgProviderCard = memberPage.getByRole('group', {
+        name: `Provider ${providerName}`,
+      })
+      await expect(orgProviderCard).toBeVisible()
+      await expect(
+        orgProviderCard.getByText(allowedModel, { exact: true }),
+      ).toBeVisible()
+      await expect(
+        orgProviderCard.getByText(deniedModel, { exact: true }),
+      ).toHaveCount(0)
+      await saveShots(memberPage, 'models')
+    } finally {
+      await memberContext.close()
+      if (providerId) {
+        await request.delete(
+          `${cfg.baseURL}/v1/instance/providers/${providerId}`,
+          { headers: authHeaders() },
+        )
+      }
+      const members = await request.get(`${cfg.baseURL}/v1/members`, {
+        headers: authHeaders(),
+      })
+      if (members.ok()) {
+        const body = (await members.json()) as {
+          members: Array<{ user: string; email: string }>
+        }
+        const found = body.members.find((member) => member.email === email)
+        if (found) {
+          await request.delete(`${cfg.baseURL}/v1/members/${found.user}`, {
+            headers: authHeaders(),
+          })
+        }
+      }
+    }
   })
 
   test('an approval appears and is approved from the inbox with the keyboard', async ({
@@ -1577,6 +1822,7 @@ test.describe('web UI end to end', () => {
       'People',
       'Minions',
       'Secrets',
+      'Models',
       'Integrations',
       'Audit log',
       'Model providers',
@@ -1593,7 +1839,7 @@ test.describe('web UI end to end', () => {
     await expect(nav.getByText('Identity', { exact: true })).toHaveCount(0)
     await expect(nav.getByText('Only affects your account')).toBeVisible()
     await expect(
-      nav.getByText('Shared by everyone in your organisation'),
+      nav.getByText('Shared by everyone in default'),
     ).toBeVisible()
     await expect(
       nav.getByText(

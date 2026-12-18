@@ -59,6 +59,7 @@ describe('grantable roles per caller role', () => {
     const whoami: Whoami = {
       principal: { kind: 'user', id: 'usr_1' },
       org: 'org_1',
+      org_name: null,
       instance_admin: false,
       permissions: [],
     }

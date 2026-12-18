@@ -144,6 +144,7 @@ sf audit verify
 | `provider.created` | provider id | `name`, `kind`, `base_url`, `enabled`, `models`, `api_key` (`set`). Never the credential. |
 | `provider.updated` | provider id | Only the changed fields: `enabled`, `api_key` (`changed`), `models`. |
 | `provider.deleted` | provider id | `name`, `kind`. |
+| `provider.access_updated` | provider id | `before` and `after`, each with `all_orgs` and `orgs` (`org_id`, `models`: null for every model). Recorded on the instance chain. |
 | `provider.tested` | provider id | `ok`; on failure also `outcome` (`failed`). |
 | `price.set` | model name | `kind`, `model`, `input_micros_per_mtok`, `cached_input_micros_per_mtok`, `output_micros_per_mtok`. |
 | `secret.created` | secret id | `name`, `owner_kind`, `owner_id`, `hosts`, `injection`. Never the value. |

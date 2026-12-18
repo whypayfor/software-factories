@@ -3,6 +3,7 @@ import { useState } from 'react'
 import {
   disconnectGithubInstallation,
   getGithubStatus,
+  listGithubRepositories,
   listProjects,
   startGithubInstall,
   startGithubLink,
@@ -29,28 +30,6 @@ import {
 } from '../lib/github'
 import { cn } from '../lib/utils'
 import type { GithubStatus } from '../types'
-
-interface GithubRepositorySummary {
-  full_name: string
-  default_branch: string
-  private: boolean
-}
-
-interface GithubRepositoriesResponse {
-  repositories: GithubRepositorySummary[]
-}
-
-async function fetchGithubRepositories(
-  apiKey: string,
-): Promise<GithubRepositoriesResponse> {
-  const response = await fetch('/v1/github/repositories?per_page=100', {
-    headers: { Authorization: `Bearer ${apiKey}` },
-  })
-  if (!response.ok) {
-    throw new Error(`could not load repositories (${response.status})`)
-  }
-  return (await response.json()) as GithubRepositoriesResponse
-}
 
 export function IntegrationsRootPage() {
   const { apiKey } = useAuth()
@@ -92,7 +71,7 @@ export function IntegrationsPage() {
   const installation = githubQuery.data?.installation ?? null
   const repositoriesQuery = useQuery({
     queryKey: ['github-repositories', apiKey, installation?.installation_id],
-    queryFn: () => fetchGithubRepositories(apiKey ?? ''),
+    queryFn: () => listGithubRepositories(apiKey ?? ''),
     enabled:
       apiKey !== null && installation !== null && !installation.suspended,
     retry: false,

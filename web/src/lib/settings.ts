@@ -5,6 +5,7 @@ export type SettingsPageId =
   | 'api-keys'
   | 'people'
   | 'providers'
+  | 'models'
   | 'audit'
   | 'minions'
   | 'secrets'
@@ -60,6 +61,8 @@ export function canSeeSettingsPage(
     case 'people':
       return hasPermission(whoami, SETTINGS_PERMISSIONS.membersView)
     case 'providers':
+      return whoami.instance_admin === true
+    case 'models':
       return hasPermission(whoami, SETTINGS_PERMISSIONS.providersManage)
     case 'audit':
       return hasPermission(whoami, SETTINGS_PERMISSIONS.auditView)
@@ -84,6 +87,7 @@ export function settingsGroups(
   whoami: Whoami | null | undefined,
   orgName?: string | null,
 ): SettingsNavGroup[] {
+  void orgName
   const groups: SettingsNavGroup[] = [
     {
       id: 'you',
@@ -105,6 +109,9 @@ export function settingsGroups(
   if (canSeeSettingsPage(whoami, 'secrets')) {
     organisation.push({ id: 'secrets', label: 'Secrets' })
   }
+  if (canSeeSettingsPage(whoami, 'models')) {
+    organisation.push({ id: 'models', label: 'Models' })
+  }
   if (canSeeSettingsPage(whoami, 'integrations')) {
     organisation.push({ id: 'integrations', label: 'Integrations' })
   }
@@ -112,7 +119,7 @@ export function settingsGroups(
     organisation.push({ id: 'audit', label: 'Audit log' })
   }
   if (organisation.length > 0) {
-    const name = orgName?.trim()
+    const name = whoami?.org_name?.trim()
     groups.push({
       id: 'organisation',
       label: 'Organisation',
@@ -169,6 +176,7 @@ export function settingsPageForPath(
     case 'api-keys':
     case 'people':
     case 'providers':
+    case 'models':
     case 'audit':
     case 'minions':
     case 'secrets':

@@ -1364,6 +1364,7 @@ async fn idle_limit_ends_agent_completed_and_reaps_fresh_computer() {
 }
 
 async fn create_minion(env: &RouteEnv, body: Value) -> (MinionId, ServiceAccountId) {
+    seed_test_models(env).await;
     let (status, minion) = send_json(
         &env.state,
         "POST",
@@ -2277,8 +2278,7 @@ async fn messages_refuse_when_no_model_resolves_and_limit_text_size() {
         json!({"name": "No model thread", "visibility": "private"}),
     )
     .await;
-    sqlx::query("DELETE FROM providers WHERE org_id = $1")
-        .bind(env.org.as_uuid())
+    sqlx::query("DELETE FROM providers WHERE name = 'test'")
         .execute(env.db.pool())
         .await
         .expect("removes providers");

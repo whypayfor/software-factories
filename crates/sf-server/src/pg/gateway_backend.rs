@@ -81,7 +81,7 @@ impl GatewayBackend for PgGatewayBackend {
         };
         let Some(provider) = self
             .providers
-            .resolve(session.org_id, provider_name)
+            .resolve_model(session.org_id, provider_name, model_name)
             .await
             .map_err(GatewayError::new)?
         else {
@@ -148,15 +148,11 @@ impl GatewayBackend for PgGatewayBackend {
             return Ok(false);
         };
         if credit <= 0 {
-            let has_own_enabled: bool = sqlx::query_scalar(
-                "SELECT EXISTS(
-                     SELECT 1 FROM providers WHERE org_id = $1 AND enabled
-                 )",
-            )
-            .bind(session.org_id.as_uuid())
-            .fetch_one(self.db.pool())
-            .await
-            .map_err(GatewayError::new)?;
+            let has_own_enabled = self
+                .providers
+                .has_enabled_scoped_for_org(session.org_id)
+                .await
+                .map_err(GatewayError::new)?;
             if !has_own_enabled {
                 return Ok(false);
             }
@@ -684,7 +680,7 @@ data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usa
             .providers
             .create(
                 Some(other_org),
-                "acme",
+                "other-acme",
                 DbProviderKind::OpenAiCompatible,
                 Some(&base_url),
                 UPSTREAM_KEY,
@@ -742,7 +738,7 @@ data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usa
                 requested_by: None,
                 instructions: String::new(),
                 agent: "opencode".to_owned(),
-                model: "acme/gpt-4o-mini".to_owned(),
+                model: "other-acme/gpt-4o-mini".to_owned(),
                 policy: Policy::default(),
                 title: "Other session".to_owned(),
             })
@@ -759,7 +755,7 @@ data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usa
         };
         for (session_id, model, expected_cost) in [
             (acme_session.id, "acme/gpt-4o-mini", 5670),
-            (other_session.id, "acme/gpt-4o-mini", 1890),
+            (other_session.id, "other-acme/gpt-4o-mini", 1890),
             (fallback_session.id, "fallback/gpt-4o-mini", 3780),
         ] {
             let token = state
@@ -842,6 +838,148 @@ data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usa
                 .check_budget(capped.id)
                 .await
                 .expect("checks above cap")
+        );
+    }
+
+    #[tokio::test]
+    async fn gateway_respects_provider_model_access_per_org() {
+        let Some(db) = test_db().await else { return };
+        let env = env_from(db.clone()).await;
+        let tenancy = Tenancy::new(db.clone());
+        let other_org = tenancy
+            .create_org("other", "Other")
+            .await
+            .expect("creates other org")
+            .id;
+        let other_user = tenancy
+            .create_user("bob@example.com", "Bob", false)
+            .await
+            .expect("creates other user")
+            .id;
+        let other_project = tenancy
+            .create_project(other_org, "web", "Web")
+            .await
+            .expect("creates other project")
+            .id;
+        let price = ModelPriceRow {
+            input_micros_per_mtok: 1_000_000,
+            cached_input_micros_per_mtok: 0,
+            output_micros_per_mtok: 2_000_000,
+        };
+        let id = env
+            .providers
+            .create_instance_audited(
+                "scoped",
+                DbProviderKind::OpenAiCompatible,
+                Some("http://upstream.test/v1"),
+                UPSTREAM_KEY,
+                &[
+                    ("m1".to_owned(), price),
+                    ("m2".to_owned(), price),
+                    ("m3".to_owned(), price),
+                ],
+                false,
+                sf_db::AuditActor::System,
+                &sf_db::AuditContext::default(),
+            )
+            .await
+            .expect("creates provider");
+        env.providers
+            .set_access_audited(
+                id,
+                false,
+                &[(env.org, Some(vec!["m1".to_owned(), "m2".to_owned()]))],
+                sf_db::AuditActor::System,
+                &sf_db::AuditContext::default(),
+            )
+            .await
+            .expect("sets access");
+        let acme_session = create_session_with_model(&env, Policy::default(), "scoped/m1").await;
+        let other_session = env
+            .sessions
+            .create(NewSession {
+                org_id: other_org,
+                project_id: other_project,
+                created_by: Principal::User(other_user),
+                requested_by: None,
+                instructions: String::new(),
+                agent: "opencode".to_owned(),
+                model: "scoped/m1".to_owned(),
+                policy: Policy::default(),
+                title: "Other session".to_owned(),
+            })
+            .await
+            .expect("creates other session");
+        let backend = backend(&env).await;
+        assert!(
+            backend
+                .resolve(acme_session.id, "scoped/m1")
+                .await
+                .expect("resolves")
+                .is_some()
+        );
+        assert!(
+            backend
+                .resolve(acme_session.id, "scoped/m2")
+                .await
+                .expect("resolves")
+                .is_some()
+        );
+        assert!(
+            backend
+                .resolve(acme_session.id, "scoped/m3")
+                .await
+                .expect("resolves")
+                .is_none()
+        );
+        assert!(
+            backend
+                .resolve(other_session.id, "scoped/m1")
+                .await
+                .expect("resolves")
+                .is_none()
+        );
+        assert!(
+            backend
+                .resolve(other_session.id, "scoped/m3")
+                .await
+                .expect("resolves")
+                .is_none()
+        );
+
+        env.providers
+            .set_access_audited(
+                id,
+                true,
+                &[],
+                sf_db::AuditActor::System,
+                &sf_db::AuditContext::default(),
+            )
+            .await
+            .expect("opens access");
+        assert!(
+            backend
+                .resolve(other_session.id, "scoped/m3")
+                .await
+                .expect("resolves")
+                .is_some()
+        );
+        env.providers
+            .set_access_audited(
+                id,
+                false,
+                &[],
+                sf_db::AuditActor::System,
+                &sf_db::AuditContext::default(),
+            )
+            .await
+            .expect("closes access");
+        assert!(
+            backend
+                .resolve(acme_session.id, "scoped/m1")
+                .await
+                .expect("resolves")
+                .is_none()
         );
     }
 

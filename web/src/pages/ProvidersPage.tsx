@@ -1,12 +1,13 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useRef, useState, type FormEvent } from 'react'
 import {
-  createProvider,
-  deleteProvider,
-  getSetup,
-  listProviders,
-  testProvider,
-  updateProvider,
+  createInstanceProvider,
+  deleteInstanceProvider,
+  getProviderAccess,
+  listInstanceProviders,
+  setProviderAccess,
+  testInstanceProvider,
+  updateInstanceProvider,
 } from '../api'
 import { useAuth } from '../auth'
 import { Badge } from '../components/ui/badge'
@@ -20,6 +21,7 @@ import {
 } from '../components/ui/card'
 import { Input } from '../components/ui/input'
 import { Label } from '../components/ui/label'
+import { useWhoami } from '../hooks/useWhoami'
 import {
   validateProviderForm,
   type ProviderFormErrors,
@@ -27,6 +29,9 @@ import {
 } from '../lib/providerForm'
 import type {
   CreatableProviderKind,
+  Provider,
+  ProviderAccess,
+  SetProviderAccessRequest,
   TestProviderResponse,
 } from '../types'
 
@@ -41,6 +46,258 @@ function formatPrice(value: number): string {
 
 function emptyRow(id: number): FormRow {
   return { id, model: '', input: '', cachedInput: '', output: '' }
+}
+
+interface OrgAccessDraft {
+  orgId: string
+  name: string
+  slug: string
+  enabled: boolean
+  allModels: boolean
+  models: string[]
+}
+
+function orgAccessDrafts(
+  data: ProviderAccess,
+  provider: Provider,
+): OrgAccessDraft[] {
+  const existing = new Map(data.orgs.map((row) => [row.org_id, row]))
+  const providerModels = new Set(provider.models.map((model) => model.model))
+  return data.available_orgs.map((org) => {
+    const access = existing.get(org.id)
+    return {
+      orgId: org.id,
+      name: org.name,
+      slug: org.slug,
+      enabled: access !== undefined,
+      allModels: access ? access.models === null : true,
+      models: (access?.models ?? []).filter((model) =>
+        providerModels.has(model),
+      ),
+    }
+  })
+}
+
+function ProviderAccessForm({
+  apiKey,
+  provider,
+  initial,
+}: {
+  apiKey: string
+  provider: Provider
+  initial: ProviderAccess
+}) {
+  const queryClient = useQueryClient()
+  const [allOrgs, setAllOrgs] = useState(initial.all_orgs)
+  const [orgs, setOrgs] = useState<OrgAccessDraft[]>(() =>
+    orgAccessDrafts(initial, provider),
+  )
+  const [error, setError] = useState<string | null>(null)
+
+  const saveMutation = useMutation({
+    mutationFn: (body: SetProviderAccessRequest) =>
+      setProviderAccess(apiKey, provider.id, body),
+    onSuccess: (data) => {
+      setError(null)
+      queryClient.setQueryData(
+        ['provider-access', apiKey, provider.id],
+        data,
+      )
+      void queryClient.invalidateQueries({
+        queryKey: ['provider-access', apiKey, provider.id],
+      })
+    },
+    onError: (cause) => {
+      setError(cause instanceof Error ? cause.message : 'failed to save access')
+    },
+  })
+
+  function updateOrg(orgId: string, patch: Partial<OrgAccessDraft>) {
+    setOrgs((current) =>
+      current.map((org) =>
+        org.orgId === orgId ? { ...org, ...patch } : org,
+      ),
+    )
+  }
+
+  function toggleModel(orgId: string, model: string) {
+    setOrgs((current) =>
+      current.map((org) => {
+        if (org.orgId !== orgId) return org
+        const selected = org.models.includes(model)
+          ? org.models.filter((item) => item !== model)
+          : [...org.models, model]
+        return { ...org, models: selected }
+      }),
+    )
+  }
+
+  function save() {
+    const providerModels = new Set(
+      provider.models.map((model) => model.model),
+    )
+    const body: SetProviderAccessRequest = {
+      all_orgs: allOrgs,
+      orgs: allOrgs
+        ? []
+        : orgs
+            .filter((org) => org.enabled)
+            .map((org) => ({
+              org_id: org.orgId,
+              models: org.allModels
+                ? null
+                : org.models.filter((model) => providerModels.has(model)),
+            })),
+    }
+    saveMutation.mutate(body)
+  }
+
+  return (
+    <div className="space-y-2">
+      <label className="flex items-center gap-2 text-[12px] text-fg">
+        <input
+          type="checkbox"
+          role="switch"
+          aria-label="Every organisation"
+          checked={allOrgs}
+          onChange={(event) => setAllOrgs(event.target.checked)}
+        />
+        <span>Every organisation</span>
+      </label>
+      {allOrgs ? (
+        <p className="text-[11px] text-mut">
+          Usage of a provider shared with every organisation is charged to each
+          organisation's prepaid credit, and an organisation with no credit is
+          refused. Grant credit with sf server grant-credit, or give access to
+          named organisations instead.
+        </p>
+      ) : null}
+      {!allOrgs ? (
+        <div className="space-y-2">
+          {orgs.map((org) => (
+            <div
+              key={org.orgId}
+              className="space-y-1.5 rounded-[4px] border border-line bg-bg p-2"
+            >
+              <label className="flex items-center gap-2 text-[12px] text-fg">
+                <input
+                  type="checkbox"
+                  aria-label={`Allow ${org.name}`}
+                  checked={org.enabled}
+                  onChange={(event) =>
+                    updateOrg(org.orgId, {
+                      enabled: event.target.checked,
+                    })
+                  }
+                />
+                <span className="min-w-0 flex-1 break-all">{org.name}</span>
+                <span className="font-mono text-[10px] text-mut">
+                  {org.slug}
+                </span>
+              </label>
+              {org.enabled ? (
+                <div className="space-y-1.5 pl-5">
+                  <label className="flex items-center gap-2 text-[11px] text-mut">
+                    <input
+                      type="checkbox"
+                      aria-label={`All models for ${org.name}`}
+                      checked={org.allModels}
+                      onChange={(event) =>
+                        updateOrg(org.orgId, {
+                          allModels: event.target.checked,
+                        })
+                      }
+                    />
+                    <span>All models</span>
+                  </label>
+                  {!org.allModels ? (
+                    <div className="flex flex-wrap gap-x-3 gap-y-1">
+                      {provider.models.length === 0 ? (
+                        <span className="text-[11px] text-mut">
+                          No models configured.
+                        </span>
+                      ) : (
+                        provider.models.map((model) => (
+                          <label
+                            key={model.model}
+                            className="flex items-center gap-1.5 font-mono text-[10.5px] text-fg"
+                          >
+                            <input
+                              type="checkbox"
+                              aria-label={`${model.model} for ${org.name}`}
+                              checked={org.models.includes(model.model)}
+                              onChange={() =>
+                                toggleModel(org.orgId, model.model)
+                              }
+                            />
+                            <span>{model.model}</span>
+                          </label>
+                        ))
+                      )}
+                    </div>
+                  ) : null}
+                </div>
+              ) : null}
+            </div>
+          ))}
+        </div>
+      ) : null}
+      <div className="flex flex-wrap items-center gap-2">
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          disabled={saveMutation.isPending}
+          onClick={save}
+        >
+          {saveMutation.isPending ? 'Saving...' : 'Save access'}
+        </Button>
+        {error ? (
+          <p className="text-[11px] text-bad" role="alert">
+            {error}
+          </p>
+        ) : null}
+      </div>
+    </div>
+  )
+}
+
+function ProviderAccessSection({
+  apiKey,
+  provider,
+}: {
+  apiKey: string
+  provider: Provider
+}) {
+  const accessQuery = useQuery({
+    queryKey: ['provider-access', apiKey, provider.id],
+    queryFn: () => getProviderAccess(apiKey, provider.id),
+    enabled: apiKey !== '',
+  })
+
+  return (
+    <div className="space-y-2 border-t border-line pt-3">
+      <div className="label-mono">Access</div>
+      {accessQuery.isPending ? (
+        <p className="text-[11px] text-mut">Loading access...</p>
+      ) : null}
+      {accessQuery.isError ? (
+        <p className="text-[11px] text-bad" role="alert">
+          {accessQuery.error instanceof Error
+            ? accessQuery.error.message
+            : 'failed to load access'}
+        </p>
+      ) : null}
+      {accessQuery.isSuccess ? (
+        <ProviderAccessForm
+          key={accessQuery.dataUpdatedAt}
+          apiKey={apiKey}
+          provider={provider}
+          initial={accessQuery.data}
+        />
+      ) : null}
+    </div>
+  )
 }
 
 export function ProvidersPage() {
@@ -63,22 +320,18 @@ export function ProvidersPage() {
     Record<string, TestProviderResponse>
   >({})
 
-  const setupQuery = useQuery({
-    queryKey: ['setup', apiKey],
-    queryFn: () => getSetup(apiKey ?? ''),
-    enabled: apiKey !== null,
-  })
-
-  const canManage = setupQuery.data?.can_manage === true
+  const whoamiQuery = useWhoami()
+  const canManage = whoamiQuery.data?.instance_admin === true
+  const whoamiLoading = whoamiQuery.isPending
 
   const providersQuery = useQuery({
-    queryKey: ['providers', apiKey],
-    queryFn: () => listProviders(apiKey ?? ''),
+    queryKey: ['instance-providers', apiKey],
+    queryFn: () => listInstanceProviders(apiKey ?? ''),
     enabled: apiKey !== null && canManage,
   })
 
   const createMutation = useMutation({
-    mutationFn: createProvider.bind(null, apiKey ?? ''),
+    mutationFn: createInstanceProvider.bind(null, apiKey ?? ''),
     onSuccess: () => {
       setShowForm(false)
       setName('')
@@ -88,8 +341,9 @@ export function ProvidersPage() {
       setRows([emptyRow(nextRowId.current++)])
       setFieldErrors({})
       setFormError(null)
-      void queryClient.invalidateQueries({ queryKey: ['providers', apiKey] })
-      void queryClient.invalidateQueries({ queryKey: ['setup', apiKey] })
+      void queryClient.invalidateQueries({
+        queryKey: ['instance-providers', apiKey],
+      })
     },
   })
 
@@ -128,8 +382,9 @@ export function ProvidersPage() {
     setActionError(null)
     try {
       await action()
-      await queryClient.invalidateQueries({ queryKey: ['providers', apiKey] })
-      await queryClient.invalidateQueries({ queryKey: ['setup', apiKey] })
+      await queryClient.invalidateQueries({
+        queryKey: ['instance-providers', apiKey],
+      })
     } catch (error) {
       setActionError(error instanceof Error ? error.message : 'action failed')
     } finally {
@@ -141,7 +396,7 @@ export function ProvidersPage() {
     setTestingId(id)
     setActionError(null)
     try {
-      const result = await testProvider(apiKey ?? '', id)
+      const result = await testInstanceProvider(apiKey ?? '', id)
       setTestResults((current) => ({ ...current, [id]: result }))
     } catch (error) {
       setTestResults((current) => ({
@@ -175,20 +430,20 @@ export function ProvidersPage() {
         </h1>
       </div>
 
-      {setupQuery.isPending ? (
+      {whoamiLoading ? (
         <p className="text-[12px] text-mut">Loading...</p>
       ) : null}
-      {setupQuery.isError ? (
+      {whoamiQuery.isError ? (
         <p className="text-[12px] text-bad" role="alert">
-          {setupQuery.error instanceof Error
-            ? setupQuery.error.message
-            : 'failed to load setup'}
+          {whoamiQuery.error instanceof Error
+            ? whoamiQuery.error.message
+            : 'failed to load permissions'}
         </p>
       ) : null}
-      {setupQuery.isSuccess && !canManage ? (
+      {whoamiQuery.isSuccess && !canManage ? (
         <Card>
           <CardContent className="p-4 text-[12px] text-mut">
-            You do not have permission to manage model providers.
+            Model providers are managed by an instance admin.
           </CardContent>
         </Card>
       ) : null}
@@ -484,7 +739,11 @@ export function ProvidersPage() {
               const testing = testingId === provider.id
               const testResult = testResults[provider.id]
               return (
-                <Card key={provider.id}>
+                <Card
+                  key={provider.id}
+                  role="group"
+                  aria-label={`Provider ${provider.name}`}
+                >
                   <CardContent className="space-y-3 p-4">
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="min-w-0 flex-1 break-all text-[13px] font-medium">
@@ -523,6 +782,10 @@ export function ProvidersPage() {
                         ))
                       )}
                     </div>
+                    <ProviderAccessSection
+                      apiKey={apiKey ?? ''}
+                      provider={provider}
+                    />
                     <div className="flex flex-wrap gap-2">
                       <Button
                         type="button"
@@ -542,7 +805,7 @@ export function ProvidersPage() {
                         disabled={busy}
                         onClick={() => {
                           void runAction(provider.id, () =>
-                            updateProvider(apiKey ?? '', provider.id, {
+                            updateInstanceProvider(apiKey ?? '', provider.id, {
                               enabled: !provider.enabled,
                             }),
                           )
@@ -564,7 +827,7 @@ export function ProvidersPage() {
                             return
                           }
                           void runAction(provider.id, () =>
-                            deleteProvider(apiKey ?? '', provider.id),
+                            deleteInstanceProvider(apiKey ?? '', provider.id),
                           )
                         }}
                       >
