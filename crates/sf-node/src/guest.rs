@@ -1191,6 +1191,8 @@ mod tests {
                         cwd: "/workspace".to_owned(),
                         instructions: String::new(),
                         goal_tools: false,
+                        resume: false,
+                        next_local_seq: 0,
                     },
                 )
                 .await;

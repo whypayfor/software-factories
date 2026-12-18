@@ -747,6 +747,8 @@ impl SessionOrchestrator {
             cwd,
             instructions,
             goal_tools,
+            resume: false,
+            next_local_seq: 0,
         };
         match self.hub.send_command(node_id, command, START_TIMEOUT).await {
             Ok(CommandOutcome::Ok) => self.jobs.complete(job.id).await,
@@ -2118,6 +2120,7 @@ mod tests {
             cwd,
             instructions,
             goal_tools,
+            ..
         } = start
         else {
             panic!("expected a session start request");

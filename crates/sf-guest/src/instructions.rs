@@ -19,6 +19,7 @@ use sf_core::ids::SessionId;
 use crate::config::RunUser;
 
 /// Directory under which each session's standing instructions live.
+#[cfg_attr(test, allow(dead_code))]
 pub(crate) const SESSIONS_ROOT: &str = "/.sf/sessions";
 
 const SESSION_DIR_MODE: u32 = 0o700;
@@ -47,6 +48,7 @@ impl Drop for SessionInstructions {
         }
         if let Err(error) = std::fs::remove_dir(&self.dir)
             && error.kind() != std::io::ErrorKind::NotFound
+            && error.kind() != std::io::ErrorKind::DirectoryNotEmpty
         {
             tracing::warn!(error = %error, "failed to remove session instructions directory");
         }

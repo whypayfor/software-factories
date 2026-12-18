@@ -439,6 +439,12 @@ pub enum Command {
         /// Whether the agent may use the goal board tools.
         #[serde(default)]
         goal_tools: bool,
+        /// Whether to resume the session's existing ACP conversation.
+        #[serde(default)]
+        resume: bool,
+        /// Local sequence number for the first event; 0 starts at 1.
+        #[serde(default)]
+        next_local_seq: u64,
     },
     /// Attach to a running session's agent and resend its buffered events.
     AttachSession {
@@ -584,6 +590,8 @@ mod tests {
             cwd: "/workspace".to_owned(),
             instructions: "always run the checks".to_owned(),
             goal_tools: true,
+            resume: true,
+            next_local_seq: 9,
         };
         let msg = ControlMessage::Command {
             command_id: 4,
@@ -613,8 +621,16 @@ mod tests {
             .as_object_mut()
             .expect("command object")
             .remove("goal_tools");
+        legacy_goal_tools["command"]
+            .as_object_mut()
+            .expect("command object")
+            .remove("resume");
+        legacy_goal_tools["command"]
+            .as_object_mut()
+            .expect("command object")
+            .remove("next_local_seq");
         let back: ControlMessage =
-            serde_json::from_value(legacy_goal_tools).expect("deserializes legacy");
+            serde_json::from_value(legacy_goal_tools.clone()).expect("deserializes legacy");
         let ControlMessage::Command {
             command: Command::StartSession { goal_tools, .. },
             ..
@@ -623,5 +639,22 @@ mod tests {
             panic!("expected start session");
         };
         assert!(!goal_tools);
+
+        let back: ControlMessage =
+            serde_json::from_value(legacy_goal_tools).expect("deserializes legacy");
+        let ControlMessage::Command {
+            command:
+                Command::StartSession {
+                    resume,
+                    next_local_seq,
+                    ..
+                },
+            ..
+        } = back
+        else {
+            panic!("expected start session");
+        };
+        assert!(!resume);
+        assert_eq!(next_local_seq, 0);
     }
 }

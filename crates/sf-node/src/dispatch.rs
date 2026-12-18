@@ -611,6 +611,8 @@ impl Dispatcher {
                 cwd,
                 instructions,
                 goal_tools,
+                resume,
+                next_local_seq,
             } => {
                 let request = GuestRequest::SessionStart {
                     session_id,
@@ -622,6 +624,8 @@ impl Dispatcher {
                     cwd,
                     instructions,
                     goal_tools,
+                    resume,
+                    next_local_seq,
                 };
                 self.remember_session(session_id, computer_id);
                 match self.guests.send_request(computer_id, request).await {
@@ -1455,6 +1459,8 @@ mod tests {
                             cwd: "/workspace".to_owned(),
                             instructions: "node-forwards-instructions-188".to_owned(),
                             goal_tools: false,
+                            resume: true,
+                            next_local_seq: 23,
                         },
                     )
                     .await,
@@ -1516,6 +1522,8 @@ mod tests {
                         cwd: "/workspace".to_owned(),
                         instructions: "node-forwards-instructions-188".to_owned(),
                         goal_tools: false,
+                        resume: true,
+                        next_local_seq: 23,
                     },
                     GuestRequest::SessionPrompt {
                         session_id,

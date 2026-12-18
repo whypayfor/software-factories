@@ -437,6 +437,8 @@ async fn handle_request(
             cwd,
             instructions,
             goal_tools,
+            resume,
+            next_local_seq,
         } => {
             let start = SessionStart {
                 session_id,
@@ -448,6 +450,8 @@ async fn handle_request(
                 cwd,
                 instructions,
                 goal_tools,
+                resume,
+                next_local_seq,
             };
             match host.start(start, outbox).await {
                 Ok(()) => RequestOutcome::Continue,
@@ -1269,6 +1273,8 @@ mod tests {
                 cwd: "/tmp".into(),
                 instructions: String::new(),
                 goal_tools: false,
+                resume: false,
+                next_local_seq: 0,
             })
             .await
             .expect("send session start");
@@ -1331,6 +1337,8 @@ mod tests {
                 cwd: target_text.clone(),
                 instructions: String::new(),
                 goal_tools: false,
+                resume: false,
+                next_local_seq: 0,
             })
             .await
             .expect("send session start");
@@ -1550,6 +1558,20 @@ mod tests {
             model: &str,
             instructions: &str,
         ) {
+            self.start_session_with(session_id, model, "/tmp", instructions, false, 0)
+                .await;
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        async fn start_session_with(
+            &mut self,
+            session_id: SessionId,
+            model: &str,
+            cwd: &str,
+            instructions: &str,
+            resume: bool,
+            next_local_seq: u64,
+        ) {
             self.node
                 .send(&GuestRequest::SessionStart {
                     session_id,
@@ -1558,9 +1580,11 @@ mod tests {
                     gateway_url: "http://127.0.0.1:8080".into(),
                     gateway_token: "secret-gateway-token".into(),
                     gateway_api: sf_proto::GatewayApi::default(),
-                    cwd: "/tmp".into(),
+                    cwd: cwd.into(),
                     instructions: instructions.into(),
                     goal_tools: false,
+                    resume,
+                    next_local_seq,
                 })
                 .await
                 .expect("send session start");
@@ -2664,6 +2688,8 @@ mod tests {
                     cwd: "/tmp".into(),
                     instructions: String::new(),
                     goal_tools: false,
+                    resume: false,
+                    next_local_seq: 0,
                 })
                 .await
                 .expect("send reattach");
@@ -2710,6 +2736,8 @@ mod tests {
                     cwd: "/tmp".into(),
                     instructions: String::new(),
                     goal_tools: false,
+                    resume: false,
+                    next_local_seq: 0,
                 })
                 .await
                 .expect("send reattach");
@@ -2739,6 +2767,19 @@ mod tests {
     }
 
     fn fake_host_with_dump(sessions_root: &Path, dump_dir: &Path) -> Option<Arc<SessionHost>> {
+        fake_host_with_env(
+            sessions_root,
+            BTreeMap::from([(
+                "SF_FAKE_AGENT_DUMP_DIR".to_owned(),
+                dump_dir.to_string_lossy().into_owned(),
+            )]),
+        )
+    }
+
+    fn fake_host_with_env(
+        sessions_root: &Path,
+        env: BTreeMap<String, String>,
+    ) -> Option<Arc<SessionHost>> {
         let command = fake_agent_command()?;
         let argv: Vec<String> = serde_json::from_str(&command).expect("fake agent json");
         let host = SessionHost::with_options(SessionHostOptions {
@@ -2746,16 +2787,363 @@ mod tests {
             gateway_override: None,
             egress_proxy: None,
             defaults: crate::config::ImageDefaults {
-                env: BTreeMap::from([(
-                    "SF_FAKE_AGENT_DUMP_DIR".to_owned(),
-                    dump_dir.to_string_lossy().into_owned(),
-                )]),
+                env,
                 ..Default::default()
             },
             agent_image: Default::default(),
         })
         .with_sessions_root(sessions_root.to_path_buf());
         Some(Arc::new(host))
+    }
+
+    fn fake_agent_env(sessions_file: &Path, capabilities: &str) -> BTreeMap<String, String> {
+        BTreeMap::from([
+            (
+                "SF_FAKE_AGENT_SESSIONS_FILE".to_owned(),
+                sessions_file.to_string_lossy().into_owned(),
+            ),
+            (
+                "SF_FAKE_AGENT_CAPABILITIES".to_owned(),
+                capabilities.to_owned(),
+            ),
+        ])
+    }
+
+    fn write_acp_session_file(host_root: &Path, session_id: SessionId, contents: &str) {
+        let dir = host_root.join(session_id.to_string());
+        std::fs::create_dir_all(&dir).expect("create session dir");
+        std::fs::write(dir.join("acp.json"), contents).expect("write acp.json");
+    }
+
+    #[tokio::test]
+    async fn start_without_resume_writes_acp_session_and_keeps_todays_events() {
+        let host_root = temp_dir("start-record-root");
+        let sessions_file = host_root.join("conversations.json");
+        let Some(host) =
+            fake_host_with_env(&host_root, fake_agent_env(&sessions_file, "resume,load"))
+        else {
+            return;
+        };
+        tokio::time::timeout(TEST_TIMEOUT, async {
+            let mut client = SessionClient::new(host);
+            let session_id = SessionId::new();
+            client.start_session(session_id, "test-model").await;
+            let acp_path = host_root.join(session_id.to_string()).join("acp.json");
+            let stored: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&acp_path).expect("reads acp.json"))
+                    .expect("acp.json is json");
+            assert_eq!(stored["acp_session_id"], "ses_fake");
+            assert_eq!(stored["cwd"], "/tmp");
+            assert_eq!(stored["agent"], "opencode");
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&acp_path)
+                    .expect("metadata")
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+
+            client.prompt(session_id, RunId::new(), "hello").await;
+            client
+                .wait_for_last(|body| matches!(body, EventBody::RunCompleted { .. }))
+                .await;
+            assert!(client.collected.errors.is_empty());
+            assert!(client.bodies().iter().any(|body| matches!(
+                body,
+                EventBody::MessageCompleted {
+                    role: Role::Assistant,
+                    channel: Channel::Text,
+                    text,
+                } if text == "hello world"
+            )));
+            client.assert_consecutive_seqs();
+            client.finish().await;
+        })
+        .await
+        .expect("test timed out");
+        let _ = std::fs::remove_dir_all(&host_root);
+    }
+
+    #[tokio::test]
+    async fn resume_with_session_resume_uses_stored_session_and_continues_counting() {
+        let host_root = temp_dir("resume-root");
+        let sessions_file = host_root.join("conversations.json");
+        let env = fake_agent_env(&sessions_file, "resume,load");
+        let Some(first_host) = fake_host_with_env(&host_root, env.clone()) else {
+            return;
+        };
+        let Some(second_host) = fake_host_with_env(&host_root, env) else {
+            return;
+        };
+        tokio::time::timeout(TEST_TIMEOUT, async {
+            let session_id = SessionId::new();
+            let mut first = SessionClient::new(first_host);
+            first.start_session(session_id, "test-model").await;
+            first.prompt(session_id, RunId::new(), "hello").await;
+            first
+                .wait_for_last(|body| matches!(body, EventBody::RunCompleted { .. }))
+                .await;
+            assert!(first.collected.errors.is_empty());
+            first.finish().await;
+
+            let mut second = SessionClient::new(second_host);
+            second
+                .start_session_with(session_id, "test-model", "/", "", true, 42)
+                .await;
+            assert_eq!(
+                second.collected.durable.first().map(|(seq, _)| *seq),
+                Some(42)
+            );
+            assert!(matches!(
+                second.bodies()[0],
+                EventBody::SessionStarted { .. }
+            ));
+            let stored: serde_json::Value = serde_json::from_str(
+                &std::fs::read_to_string(&sessions_file).expect("reads conversations"),
+            )
+            .expect("conversations json");
+            assert_eq!(stored["ses_fake"]["prompts"], 1);
+            assert_eq!(
+                stored["ses_fake"]["last_resume"]["method"],
+                "session/resume"
+            );
+            assert_eq!(stored["ses_fake"]["last_resume"]["sessionId"], "ses_fake");
+            assert_eq!(stored["ses_fake"]["last_resume"]["cwd"], "/tmp");
+
+            second.prompt(session_id, RunId::new(), "count").await;
+            second
+                .wait_for_last(|body| matches!(body, EventBody::RunCompleted { .. }))
+                .await;
+            assert!(second.collected.errors.is_empty());
+            assert!(second.bodies().iter().any(|body| matches!(
+                body,
+                EventBody::MessageCompleted {
+                    role: Role::Assistant,
+                    channel: Channel::Text,
+                    text,
+                } if text == "prompts: 2"
+            )));
+            for (index, (seq, _)) in second.collected.durable.iter().enumerate() {
+                assert_eq!(
+                    *seq,
+                    42 + u64::try_from(index).expect("index fits u64"),
+                    "events must be numbered from next_local_seq"
+                );
+            }
+            second.finish().await;
+        })
+        .await
+        .expect("test timed out");
+        let _ = std::fs::remove_dir_all(&host_root);
+    }
+
+    #[tokio::test]
+    async fn resume_with_only_session_load_discards_replayed_updates() {
+        let host_root = temp_dir("load-root");
+        let sessions_file = host_root.join("conversations.json");
+        let env = fake_agent_env(&sessions_file, "load");
+        let Some(first_host) = fake_host_with_env(&host_root, env.clone()) else {
+            return;
+        };
+        let Some(second_host) = fake_host_with_env(&host_root, env) else {
+            return;
+        };
+        tokio::time::timeout(TEST_TIMEOUT, async {
+            let session_id = SessionId::new();
+            let mut first = SessionClient::new(first_host);
+            first.start_session(session_id, "test-model").await;
+            assert!(first.collected.errors.is_empty());
+            first.finish().await;
+
+            let mut second = SessionClient::new(second_host);
+            second
+                .start_session_with(session_id, "test-model", "/", "", true, 10)
+                .await;
+            assert_eq!(
+                second.collected.durable.first().map(|(seq, _)| *seq),
+                Some(10)
+            );
+            second.prompt(session_id, RunId::new(), "count").await;
+            second
+                .wait_for_last(|body| matches!(body, EventBody::RunCompleted { .. }))
+                .await;
+            assert!(second.collected.errors.is_empty());
+            assert!(
+                !second.bodies().iter().any(|body| matches!(
+                    body,
+                    EventBody::ToolCall { tool_call_id, .. } if tool_call_id == "call_replayed"
+                )),
+                "replayed tool call became a session event"
+            );
+            assert!(
+                !second.collected.live.iter().any(|event| matches!(
+                    &event.body,
+                    EventBody::MessageDelta { text, .. } if text.contains("replayed history")
+                )),
+                "replayed update leaked as a live event"
+            );
+            assert!(second.bodies().iter().any(|body| matches!(
+                body,
+                EventBody::MessageCompleted {
+                    role: Role::Assistant,
+                    channel: Channel::Text,
+                    text,
+                } if text == "prompts: 1"
+            )));
+            let stored: serde_json::Value = serde_json::from_str(
+                &std::fs::read_to_string(&sessions_file).expect("reads conversations"),
+            )
+            .expect("conversations json");
+            assert_eq!(stored["ses_fake"]["last_resume"]["method"], "session/load");
+            second.finish().await;
+        })
+        .await
+        .expect("test timed out");
+        let _ = std::fs::remove_dir_all(&host_root);
+    }
+
+    #[tokio::test]
+    async fn resume_without_acp_file_errors_with_missing_and_never_creates_session() {
+        let host_root = temp_dir("missing-root");
+        let sessions_file = host_root.join("conversations.json");
+        let Some(host) =
+            fake_host_with_env(&host_root, fake_agent_env(&sessions_file, "resume,load"))
+        else {
+            return;
+        };
+        tokio::time::timeout(TEST_TIMEOUT, async {
+            let mut client = SessionClient::new(host);
+            let session_id = SessionId::new();
+            client
+                .node
+                .send(&GuestRequest::SessionStart {
+                    session_id,
+                    agent: "opencode".into(),
+                    model: "test-model".into(),
+                    gateway_url: "http://127.0.0.1:8080".into(),
+                    gateway_token: "secret-gateway-token".into(),
+                    gateway_api: sf_proto::GatewayApi::default(),
+                    cwd: "/tmp".into(),
+                    instructions: String::new(),
+                    goal_tools: false,
+                    resume: true,
+                    next_local_seq: 0,
+                })
+                .await
+                .expect("send session start");
+            client.wait_for_error().await;
+            let (failed_session, message) = &client.collected.errors[0];
+            assert_eq!(*failed_session, session_id);
+            assert!(
+                message.contains("missing") && message.contains("acp.json"),
+                "unexpected error: {message}"
+            );
+            assert!(!sessions_file.exists(), "no session/new should be sent");
+            assert!(client.collected.durable.is_empty());
+            client.finish().await;
+        })
+        .await
+        .expect("test timed out");
+        let _ = std::fs::remove_dir_all(&host_root);
+    }
+
+    #[tokio::test]
+    async fn resume_with_corrupt_acp_file_errors_with_invalid_and_never_creates_session() {
+        let host_root = temp_dir("corrupt-root");
+        let sessions_file = host_root.join("conversations.json");
+        let Some(host) =
+            fake_host_with_env(&host_root, fake_agent_env(&sessions_file, "resume,load"))
+        else {
+            return;
+        };
+        tokio::time::timeout(TEST_TIMEOUT, async {
+            let mut client = SessionClient::new(host);
+            let session_id = SessionId::new();
+            write_acp_session_file(&host_root, session_id, "{not json");
+            client
+                .node
+                .send(&GuestRequest::SessionStart {
+                    session_id,
+                    agent: "opencode".into(),
+                    model: "test-model".into(),
+                    gateway_url: "http://127.0.0.1:8080".into(),
+                    gateway_token: "secret-gateway-token".into(),
+                    gateway_api: sf_proto::GatewayApi::default(),
+                    cwd: "/tmp".into(),
+                    instructions: String::new(),
+                    goal_tools: false,
+                    resume: true,
+                    next_local_seq: 0,
+                })
+                .await
+                .expect("send session start");
+            client.wait_for_error().await;
+            let (failed_session, message) = &client.collected.errors[0];
+            assert_eq!(*failed_session, session_id);
+            assert!(
+                message.contains("invalid") && message.contains("acp.json"),
+                "unexpected error: {message}"
+            );
+            assert!(!sessions_file.exists(), "no session/new should be sent");
+            assert!(client.collected.durable.is_empty());
+            client.finish().await;
+        })
+        .await
+        .expect("test timed out");
+        let _ = std::fs::remove_dir_all(&host_root);
+    }
+
+    #[tokio::test]
+    async fn resume_with_agent_without_resume_or_load_errors_and_never_creates_session() {
+        let host_root = temp_dir("no-methods-root");
+        let sessions_file = host_root.join("conversations.json");
+        let Some(host) = fake_host_with_env(&host_root, fake_agent_env(&sessions_file, "none"))
+        else {
+            return;
+        };
+        tokio::time::timeout(TEST_TIMEOUT, async {
+            let mut client = SessionClient::new(host);
+            let session_id = SessionId::new();
+            write_acp_session_file(
+                &host_root,
+                session_id,
+                r#"{"acp_session_id":"ses_fake","cwd":"/tmp","agent":"opencode"}"#,
+            );
+            client
+                .node
+                .send(&GuestRequest::SessionStart {
+                    session_id,
+                    agent: "opencode".into(),
+                    model: "test-model".into(),
+                    gateway_url: "http://127.0.0.1:8080".into(),
+                    gateway_token: "secret-gateway-token".into(),
+                    gateway_api: sf_proto::GatewayApi::default(),
+                    cwd: "/tmp".into(),
+                    instructions: String::new(),
+                    goal_tools: false,
+                    resume: true,
+                    next_local_seq: 0,
+                })
+                .await
+                .expect("send session start");
+            client.wait_for_error().await;
+            let (failed_session, message) = &client.collected.errors[0];
+            assert_eq!(*failed_session, session_id);
+            assert!(
+                message.contains("session/resume")
+                    && message.contains("session/load")
+                    && message.contains("neither"),
+                "unexpected error: {message}"
+            );
+            assert!(!sessions_file.exists(), "no session/new should be sent");
+            assert!(client.collected.durable.is_empty());
+            client.finish().await;
+        })
+        .await
+        .expect("test timed out");
+        let _ = std::fs::remove_dir_all(&host_root);
     }
 
     fn instruction_file(root: &Path, session_id: SessionId) -> PathBuf {
@@ -2815,7 +3203,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn empty_instructions_create_no_file_and_no_config_entry() {
+    async fn empty_instructions_create_no_instructions_file_and_write_acp_session() {
         let host_root = temp_dir("empty-root");
         let dump_dir = temp_dir("empty-dump");
         let Some(host) = fake_host_with_dump(&host_root, &dump_dir) else {
@@ -2826,10 +3214,8 @@ mod tests {
             let session_id = SessionId::new();
             client.start_session(session_id, "test-model").await;
             assert!(!instruction_file(&host_root, session_id).exists());
-            assert!(
-                !host_root.join(session_id.to_string()).exists(),
-                "empty instructions must not create a session directory"
-            );
+            let acp_path = host_root.join(session_id.to_string()).join("acp.json");
+            assert!(acp_path.exists(), "session start must record acp.json");
             let configs = dumped_configs(&dump_dir);
             assert_eq!(configs.len(), 1);
             assert!(configs[0].get("instructions").is_none());
@@ -2884,7 +3270,13 @@ mod tests {
                 .wait_for_last(|body| matches!(body, EventBody::SessionEnded { .. }))
                 .await;
             assert!(!path.exists(), "instructions file must be removed at end");
-            assert!(!host_root.join(session_id.to_string()).exists());
+            assert!(
+                host_root
+                    .join(session_id.to_string())
+                    .join("acp.json")
+                    .exists(),
+                "acp record remains on disk"
+            );
             client.finish().await;
         })
         .await

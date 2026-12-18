@@ -2,10 +2,14 @@
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    fs::{File, OpenOptions, Permissions},
+    io::Write as _,
+    os::unix::fs::{OpenOptionsExt, PermissionsExt, chown},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sf_core::{
     ids::{ApprovalId, RunId, SessionId},
@@ -18,7 +22,7 @@ use crate::{
     acp::{AcpClient, AcpConnection, AcpError, AgentIncoming},
     config::{AgentImage, COMPUTER_ENV_PATH, ImageDefaults, RunUser, load_computer_env, merge_env},
     exec::ensure_working_dir,
-    instructions::{self, SESSIONS_ROOT, SessionInstructions},
+    instructions::{self, SessionInstructions},
     launch::{agent_command_with_goal_tools, rewrite_gateway_url},
     server::{Outbox, WeakOutbox},
     tool::ToolCallState,
@@ -28,6 +32,9 @@ const COMMAND_CAPACITY: usize = 256;
 const INTERNAL_CAPACITY: usize = 64;
 const MAX_BUFFERED_EVENTS: usize = 10_000;
 const MAX_STARTED_RUNS: usize = 64;
+const ACP_SESSION_FILE_NAME: &str = "acp.json";
+const SESSION_DIR_MODE: u32 = 0o700;
+const ACP_SESSION_FILE_MODE: u32 = 0o600;
 
 /// Fields needed to launch a session's agent.
 pub(crate) struct SessionStart {
@@ -40,6 +47,15 @@ pub(crate) struct SessionStart {
     pub(crate) cwd: String,
     pub(crate) instructions: String,
     pub(crate) goal_tools: bool,
+    pub(crate) resume: bool,
+    pub(crate) next_local_seq: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct StoredAcpSession {
+    acp_session_id: String,
+    cwd: String,
+    agent: String,
 }
 
 const PROXY_ENV_VARS: [&str; 6] = [
@@ -154,6 +170,103 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+fn default_sessions_root() -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    #[cfg(test)]
+    {
+        let index = NEXT.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!("sf-guest-sessions-{}-{index}", std::process::id()))
+    }
+    #[cfg(not(test))]
+    {
+        let root = PathBuf::from(crate::instructions::SESSIONS_ROOT);
+        match std::fs::create_dir_all(&root) {
+            Ok(()) => root,
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                let index = NEXT.fetch_add(1, Ordering::Relaxed);
+                std::env::temp_dir()
+                    .join(format!("sf-guest-sessions-{}-{index}", std::process::id()))
+            }
+            Err(error) => {
+                tracing::warn!(
+                    root = %root.display(),
+                    error = %error,
+                    "failed to create session directory"
+                );
+                root
+            }
+        }
+    }
+}
+
+fn session_dir(root: &Path, session_id: SessionId) -> PathBuf {
+    root.join(session_id.to_string())
+}
+
+fn read_acp_session(root: &Path, session_id: SessionId) -> Result<StoredAcpSession, String> {
+    let path = session_dir(root, session_id).join(ACP_SESSION_FILE_NAME);
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(format!("cannot resume session: missing {}", path.display()));
+        }
+        Err(error) => {
+            return Err(format!(
+                "cannot resume session: failed to read {}: {error}",
+                path.display()
+            ));
+        }
+    };
+    serde_json::from_str(&raw)
+        .map_err(|error| format!("cannot resume session: invalid {}: {error}", path.display()))
+}
+
+fn write_acp_session(
+    root: &Path,
+    session_id: SessionId,
+    stored: &StoredAcpSession,
+    user: Option<RunUser>,
+) -> Result<(), String> {
+    let dir = session_dir(root, session_id);
+    std::fs::create_dir_all(&dir)
+        .map_err(|error| format!("failed to create session directory: {error}"))?;
+    std::fs::set_permissions(&dir, Permissions::from_mode(SESSION_DIR_MODE))
+        .map_err(|error| format!("failed to set session directory mode: {error}"))?;
+    if let Some(user) = user {
+        chown(&dir, Some(user.uid), Some(user.gid))
+            .map_err(|error| format!("failed to set session directory owner: {error}"))?;
+    }
+    let path = dir.join(ACP_SESSION_FILE_NAME);
+    let contents = serde_json::to_vec(stored)
+        .map_err(|error| format!("failed to encode {}: {error}", path.display()))?;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(ACP_SESSION_FILE_MODE)
+        .open(&path)
+        .map_err(|error| format!("failed to create {}: {error}", path.display()))?;
+    if let Some(user) = user {
+        chown(&path, Some(user.uid), Some(user.gid))
+            .map_err(|error| format!("failed to set {} owner: {error}", path.display()))?;
+    }
+    std::fs::set_permissions(&path, Permissions::from_mode(ACP_SESSION_FILE_MODE))
+        .map_err(|error| format!("failed to set {} mode: {error}", path.display()))?;
+    file.write_all(&contents)
+        .map_err(|error| format!("failed to write {}: {error}", path.display()))?;
+    file.sync_all()
+        .map_err(|error| format!("failed to sync {}: {error}", path.display()))?;
+    drop(file);
+    let dir_handle =
+        File::open(&dir).map_err(|error| format!("failed to open session directory: {error}"))?;
+    dir_handle
+        .sync_all()
+        .map_err(|error| format!("failed to sync session directory: {error}"))?;
+    tracing::debug!(session_id = %session_id, "acp session record written");
+    Ok(())
+}
+
 impl SessionHost {
     /// Creates a host with no running sessions.
     #[must_use]
@@ -189,7 +302,7 @@ impl SessionHost {
             egress_proxy: options.egress_proxy,
             defaults: options.defaults,
             agent_image: options.agent_image,
-            sessions_root: PathBuf::from(SESSIONS_ROOT),
+            sessions_root: default_sessions_root(),
             ca_bundle_ca: Mutex::new(None),
             goal_mount: crate::goal_files::GoalMount::new(),
         }
@@ -326,6 +439,11 @@ impl SessionHost {
                 .sessions
                 .insert(request.session_id, SessionSlot::Running(handle));
         }
+        let first_local_seq = if request.next_local_seq == 0 {
+            1
+        } else {
+            request.next_local_seq
+        };
         let actor = SessionActor {
             session_id: request.session_id,
             acp_session_id,
@@ -339,7 +457,7 @@ impl SessionHost {
             client,
             attached: Some(outbox.downgrade()),
             buffer: VecDeque::new(),
-            next_local_seq: 1,
+            next_local_seq: first_local_seq,
             run: None,
             started_runs: VecDeque::new(),
             text: String::new(),
@@ -369,6 +487,14 @@ impl SessionHost {
         ),
         String,
     > {
+        let stored = if request.resume {
+            Some(read_acp_session(&self.sessions_root, request.session_id)?)
+        } else {
+            None
+        };
+        let agent = stored
+            .as_ref()
+            .map_or_else(|| request.agent.clone(), |session| session.agent.clone());
         let gateway_url = match &self.gateway_override {
             Some(address) => rewrite_gateway_url(&request.gateway_url, address)?,
             None => request.gateway_url.clone(),
@@ -384,7 +510,7 @@ impl SessionHost {
             )?)
         };
         let mut command = agent_command_with_goal_tools(
-            &request.agent,
+            &agent,
             &request.model,
             &gateway_url,
             &request.gateway_token,
@@ -393,16 +519,16 @@ impl SessionHost {
             request.goal_tools,
         )
         .map_err(|error| error.to_string())?;
-        if let Some(argv) = self.agent_commands.get(&request.agent) {
+        if let Some(argv) = self.agent_commands.get(&agent) {
             let (program, args) = argv
                 .split_first()
-                .ok_or_else(|| format!("command override for agent {} is empty", request.agent))?;
+                .ok_or_else(|| format!("command override for agent {agent} is empty"))?;
             command.program = program.clone();
             command.args = args.to_vec();
         }
-        let override_name = format!("SF_AGENT_COMMAND_{}", request.agent.to_uppercase());
-        let has_override = self.agent_commands.contains_key(&request.agent)
-            || std::env::var(&override_name).is_ok();
+        let override_name = format!("SF_AGENT_COMMAND_{}", agent.to_uppercase());
+        let has_override =
+            self.agent_commands.contains_key(&agent) || std::env::var(&override_name).is_ok();
         if !has_override && let AgentImage::Available { binary } = &self.agent_image {
             command.program = binary.clone();
         }
@@ -414,7 +540,9 @@ impl SessionHost {
         command
             .env
             .insert("GIT_TERMINAL_PROMPT".to_owned(), "0".to_owned());
-        let cwd = if request.cwd.is_empty() {
+        let cwd = if let Some(session) = &stored {
+            session.cwd.clone()
+        } else if request.cwd.is_empty() {
             self.defaults
                 .working_dir
                 .clone()
@@ -428,7 +556,7 @@ impl SessionHost {
             request.cwd.clone()
         };
         ensure_working_dir(&cwd, self.defaults.user)?;
-        let connection = AcpConnection::spawn_with_session(
+        let mut connection = AcpConnection::spawn_with_session(
             &command,
             &cwd,
             self.defaults.user,
@@ -455,15 +583,63 @@ impl SessionHost {
                     .and_then(Value::as_str)
                     .map(ToString::to_string),
             });
-        let created = client
-            .request("session/new", json!({"cwd": cwd, "mcpServers": []}))
-            .await
-            .map_err(|error| error.to_string())?;
-        let acp_session_id = created
-            .get("sessionId")
-            .and_then(Value::as_str)
-            .ok_or_else(|| "agent did not return a session id".to_string())?
-            .to_string();
+        let (created, acp_session_id) = if let Some(session) = stored {
+            let capabilities = initialized.get("agentCapabilities");
+            let advertises_resume = capabilities
+                .and_then(|caps| caps.get("sessionCapabilities"))
+                .and_then(|caps| caps.get("resume"))
+                .is_some();
+            let advertises_load = capabilities
+                .and_then(|caps| caps.get("loadSession"))
+                .and_then(Value::as_bool)
+                == Some(true);
+            let method = if advertises_resume {
+                "session/resume"
+            } else if advertises_load {
+                "session/load"
+            } else {
+                return Err(
+                    "cannot resume session: agent advertises neither session/resume nor session/load"
+                        .to_string(),
+                );
+            };
+            let params = json!({
+                "sessionId": session.acp_session_id,
+                "cwd": session.cwd,
+                "mcpServers": [],
+            });
+            tracing::info!(
+                session_id = %request.session_id,
+                method = %method,
+                "resuming acp session"
+            );
+            let created = request_discarding_updates(&mut connection, &client, method, params)
+                .await
+                .map_err(|error| error.to_string())?;
+            (created, session.acp_session_id)
+        } else {
+            let created = client
+                .request("session/new", json!({"cwd": cwd, "mcpServers": []}))
+                .await
+                .map_err(|error| error.to_string())?;
+            let acp_session_id = created
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "agent did not return a session id".to_string())?
+                .to_string();
+            let stored = StoredAcpSession {
+                acp_session_id: acp_session_id.clone(),
+                cwd: cwd.clone(),
+                agent,
+            };
+            write_acp_session(
+                &self.sessions_root,
+                request.session_id,
+                &stored,
+                self.defaults.user,
+            )?;
+            (created, acp_session_id)
+        };
         let has_model_option = created
             .get("configOptions")
             .and_then(Value::as_array)
@@ -630,6 +806,48 @@ fn initialize_params() -> Value {
             "version": crate::VERSION,
         },
     })
+}
+
+async fn discard_setup_incoming(client: &AcpClient, event: AgentIncoming) -> Result<(), AcpError> {
+    match event {
+        AgentIncoming::Notification { method, .. } => {
+            tracing::debug!(method = %method, "discarding acp notification during session setup");
+            Ok(())
+        }
+        AgentIncoming::Request { id, method, .. } => {
+            tracing::debug!(method = %method, "discarding acp request during session setup");
+            client.respond_error(id, -32601, "method not found").await
+        }
+        AgentIncoming::Exited { reason } => Err(AcpError::Exited(reason)),
+    }
+}
+
+async fn request_discarding_updates(
+    connection: &mut AcpConnection,
+    client: &AcpClient,
+    method: &str,
+    params: Value,
+) -> Result<Value, AcpError> {
+    let mut response = client.start_request(method, params).await?;
+    loop {
+        tokio::select! {
+            result = &mut response => {
+                while let Some(event) = connection.try_recv() {
+                    discard_setup_incoming(client, event).await?;
+                }
+                return match result {
+                    Ok(result) => result,
+                    Err(_) => Err(AcpError::Exited("agent connection closed".to_string())),
+                };
+            }
+            incoming = connection.recv() => {
+                match incoming {
+                    Some(event) => discard_setup_incoming(client, event).await?,
+                    None => return Err(AcpError::Exited("agent connection closed".to_string())),
+                }
+            }
+        }
+    }
 }
 
 struct SessionActor {
@@ -1397,6 +1615,8 @@ mod tests {
                 cwd: "/tmp".into(),
                 instructions: String::new(),
                 goal_tools: false,
+                resume: false,
+                next_local_seq: 0,
             })
             .await
             .expect("send session start");

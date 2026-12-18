@@ -1219,6 +1219,8 @@ async fn assert_agent_starts_session(
         cwd: cwd.into(),
         instructions: "always verify changes before finishing.".into(),
         goal_tools: false,
+        resume: false,
+        next_local_seq: 0,
     })
     .await
     .expect("send session start");
