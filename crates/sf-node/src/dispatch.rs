@@ -1839,6 +1839,86 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn restart_reports_crashed_computer_and_keeps_egress_policy() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        let inventory = std::env::temp_dir().join(format!(
+            "sf-node-crashed-inventory-{}-{nanos}.json",
+            std::process::id()
+        ));
+        let fake = backend();
+        let computer_id = ComputerId::new();
+        let policy = EgressPolicy {
+            default: EgressDefault::Deny,
+            allow_hosts: vec!["allowed.example".to_owned()],
+            deny_hosts: vec!["denied.example".to_owned()],
+        };
+        let crashed = ComputerState::Crashed {
+            reason: "firecracker exited unexpectedly".to_owned(),
+        };
+        {
+            let (updates_tx, mut updates_rx) = mpsc::channel(16);
+            tokio::spawn(async move { while updates_rx.recv().await.is_some() {} });
+            let guests = Arc::new(GuestConnections::new(fake.clone(), updates_tx));
+            let dispatcher = Dispatcher::with_capacity_and_inventory(
+                fake.clone(),
+                guests,
+                test_capacity(),
+                Some(inventory.clone()),
+            );
+            let mut request = spec();
+            request.egress = policy.clone();
+            assert_eq!(
+                dispatcher
+                    .handle(
+                        1,
+                        Command::CreateComputer {
+                            computer_id,
+                            spec: request,
+                        },
+                    )
+                    .await,
+                CommandOutcome::Ok
+            );
+            fake.crash(computer_id, "firecracker exited unexpectedly");
+        }
+        let (updates_tx, mut updates_rx) = mpsc::channel(16);
+        tokio::spawn(async move { while updates_rx.recv().await.is_some() {} });
+        let guests = Arc::new(GuestConnections::new(fake.clone(), updates_tx));
+        let dispatcher = Dispatcher::with_capacity_and_inventory(
+            fake.clone(),
+            guests,
+            test_capacity(),
+            Some(inventory.clone()),
+        );
+        let reports = dispatcher.computer_reports().await;
+        assert_eq!(
+            reports,
+            vec![ComputerReport {
+                computer_id,
+                state: crashed.clone(),
+            }]
+        );
+        assert_eq!(
+            default_egress_policies().get(computer_id),
+            Some(policy.clone())
+        );
+        assert_eq!(
+            dispatcher
+                .handle(2, Command::StartComputer { computer_id })
+                .await,
+            CommandOutcome::Ok
+        );
+        assert_eq!(
+            fake.state(computer_id).await.expect("state"),
+            ComputerState::Running
+        );
+        assert_eq!(default_egress_policies().get(computer_id), Some(policy));
+        let _ = std::fs::remove_file(inventory);
+    }
+
+    #[tokio::test]
     async fn truncated_temporary_inventory_file_leaves_previous_inventory_readable() {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

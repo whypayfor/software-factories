@@ -605,7 +605,7 @@ async fn external_kill_reports_failed_state_and_event() {
             .await
             .expect("event timed out")
             .expect("event stream ended");
-        let expected = ComputerState::Failed {
+        let expected = ComputerState::Crashed {
             reason: "firecracker exited unexpectedly".to_owned(),
         };
         assert_eq!(
@@ -616,13 +616,17 @@ async fn external_kill_reports_failed_state_and_event() {
             }
         );
         assert_eq!(backend.state(id).await.expect("state"), expected);
+        assert!(
+            state_dir.join(id.to_string()).join("disk.ext4").exists(),
+            "crashed computer should keep its disk"
+        );
     })
     .await
     .expect("test timed out");
 }
 
 #[tokio::test]
-async fn new_backend_cleans_up_leftover_vm_and_reports_it() {
+async fn new_backend_removes_leftover_without_record_and_reports_it() {
     let Some(harness) = harness() else { return };
     let config = harness.config.clone();
     let state_dir = harness.state.path.clone();
@@ -633,14 +637,12 @@ async fn new_backend_cleans_up_leftover_vm_and_reports_it() {
         backend.create(id, spec()).await.expect("create");
         backend.start(id).await.expect("start");
         let sock = api_sock(&state_dir, id);
-        let pid = find_firecracker_pid(&sock).expect("firecracker process should be running");
-        std::mem::forget(backend);
-        let status = std::process::Command::new("kill")
-            .arg("-9")
-            .arg(pid.to_string())
-            .status()
-            .expect("run kill");
-        assert!(status.success(), "kill -9 failed with {status}");
+        find_firecracker_pid(&sock).expect("firecracker process should be running");
+        backend.detach().await;
+        drop(backend);
+        std::fs::remove_file(state_dir.join(id.to_string()).join("computer.json"))
+            .expect("remove computer record");
+        assert!(find_firecracker_pid(&sock).is_some());
 
         let second = FirecrackerBackend::new(config).expect("create second backend");
         assert!(
@@ -748,7 +750,7 @@ async fn new_backend_adopts_live_vm_after_detach() {
             .await
             .expect("event timed out")
             .expect("event stream ended");
-        let expected = ComputerState::Failed {
+        let expected = ComputerState::Crashed {
             reason: "firecracker exited unexpectedly".to_owned(),
         };
         assert_eq!(
@@ -759,6 +761,10 @@ async fn new_backend_adopts_live_vm_after_detach() {
             }
         );
         assert_eq!(new_backend.state(id).await.expect("state"), expected);
+        assert!(
+            state_dir.join(id.to_string()).join("disk.ext4").exists(),
+            "crashed adopted computer should keep its disk"
+        );
     })
     .await
     .expect("test timed out");
@@ -1350,6 +1356,231 @@ async fn oci_pull_failure_marks_computer_failed() {
             }
             other => panic!("expected failed state, got {other:?}"),
         }
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test]
+async fn crashed_vm_keeps_disk_and_boots_again() {
+    let Some(harness) = harness() else { return };
+    let config = harness.config.clone();
+    let state_dir = harness.state.path.clone();
+    let _state = harness.state;
+    tokio::time::timeout(TEST_TIMEOUT, async move {
+        let backend = FirecrackerBackend::new(config).expect("create backend");
+        let id = ComputerId::new();
+        backend.create(id, spec()).await.expect("create");
+        backend.start(id).await.expect("start");
+        let contents = b"survived a crash\n";
+        let mut link = connect(&backend, id).await;
+        let (_, stderr, code) = exec(
+            &mut link,
+            2,
+            &[
+                "sh",
+                "-c",
+                "printf 'survived a crash\\n' > /workspace/crash.txt",
+            ],
+        )
+        .await;
+        assert_eq!(
+            code,
+            0,
+            "writing failed: {}",
+            String::from_utf8_lossy(&stderr)
+        );
+        let (_, stderr, code) = exec(&mut link, 4, &["sync"]).await;
+        assert_eq!(code, 0, "sync failed: {}", String::from_utf8_lossy(&stderr));
+        drop(link);
+
+        let mut events = backend.events();
+        let sock = api_sock(&state_dir, id);
+        let pid = find_firecracker_pid(&sock).expect("firecracker process should be running");
+        let status = std::process::Command::new("kill")
+            .arg("-9")
+            .arg(pid.to_string())
+            .status()
+            .expect("run kill");
+        assert!(status.success(), "kill -9 failed with {status}");
+
+        let event = tokio::time::timeout(Duration::from_secs(10), events.next())
+            .await
+            .expect("event timed out")
+            .expect("event stream ended");
+        let expected = ComputerState::Crashed {
+            reason: "firecracker exited unexpectedly".to_owned(),
+        };
+        assert_eq!(
+            event,
+            BackendEvent::StateChanged {
+                id,
+                state: expected.clone(),
+            }
+        );
+        assert_eq!(backend.state(id).await.expect("state"), expected);
+
+        let computer_dir = state_dir.join(id.to_string());
+        assert!(computer_dir.join("disk.ext4").exists(), "disk was removed");
+        let record: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(computer_dir.join("computer.json")).expect("read computer record"),
+        )
+        .expect("record is json");
+        assert_eq!(record["state"], "crashed");
+
+        backend.start(id).await.expect("start crashed computer");
+        assert_eq!(
+            backend.state(id).await.expect("state"),
+            ComputerState::Running
+        );
+        let read = read_file(&backend, id, "/workspace/crash.txt")
+            .await
+            .expect("read file after restart");
+        assert_eq!(read, contents);
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test]
+async fn crashed_vm_after_backend_restart_reports_crashed_and_boots_again() {
+    let Some(harness) = harness() else { return };
+    let config = harness.config.clone();
+    let state_dir = harness.state.path.clone();
+    let _state = harness.state;
+    tokio::time::timeout(TEST_TIMEOUT, async move {
+        let backend = FirecrackerBackend::new(config.clone()).expect("create backend");
+        let id = ComputerId::new();
+        backend.create(id, spec()).await.expect("create");
+        backend.start(id).await.expect("start");
+        let contents = b"survived a backend restart\n";
+        let mut link = connect(&backend, id).await;
+        let (_, stderr, code) = exec(
+            &mut link,
+            2,
+            &[
+                "sh",
+                "-c",
+                "printf 'survived a backend restart\\n' > /workspace/restart.txt",
+            ],
+        )
+        .await;
+        assert_eq!(
+            code,
+            0,
+            "writing failed: {}",
+            String::from_utf8_lossy(&stderr)
+        );
+        let (_, stderr, code) = exec(&mut link, 4, &["sync"]).await;
+        assert_eq!(code, 0, "sync failed: {}", String::from_utf8_lossy(&stderr));
+        drop(link);
+
+        backend.detach().await;
+        drop(backend);
+        let sock = api_sock(&state_dir, id);
+        let pid = find_firecracker_pid(&sock).expect("firecracker process should be running");
+        let status = std::process::Command::new("kill")
+            .arg("-9")
+            .arg(pid.to_string())
+            .status()
+            .expect("run kill");
+        assert!(status.success(), "kill -9 failed with {status}");
+
+        let second = FirecrackerBackend::new(config).expect("create second backend");
+        assert!(second.take_recovered().is_empty());
+        match second.state(id).await.expect("state") {
+            ComputerState::Crashed { reason } => {
+                assert_eq!(reason, "firecracker process is not running");
+            }
+            other => panic!("expected crashed state, got {other:?}"),
+        }
+        let computer_dir = state_dir.join(id.to_string());
+        assert!(computer_dir.join("disk.ext4").exists(), "disk was removed");
+
+        second.start(id).await.expect("start crashed computer");
+        assert_eq!(
+            second.state(id).await.expect("state"),
+            ComputerState::Running
+        );
+        let read = read_file(&second, id, "/workspace/restart.txt")
+            .await
+            .expect("read file after restart");
+        assert_eq!(read, contents);
+
+        let mut events = second.events();
+        let pid = find_firecracker_pid(&sock).expect("firecracker process should be running");
+        let status = std::process::Command::new("kill")
+            .arg("-9")
+            .arg(pid.to_string())
+            .status()
+            .expect("run kill");
+        assert!(status.success(), "kill -9 failed with {status}");
+        let event = tokio::time::timeout(Duration::from_secs(10), events.next())
+            .await
+            .expect("event timed out")
+            .expect("event stream ended");
+        let expected = ComputerState::Crashed {
+            reason: "firecracker exited unexpectedly".to_owned(),
+        };
+        assert_eq!(
+            event,
+            BackendEvent::StateChanged {
+                id,
+                state: expected,
+            }
+        );
+        second.destroy(id).await.expect("destroy crashed computer");
+        assert!(
+            !computer_dir.exists(),
+            "destroy should remove the directory"
+        );
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test]
+async fn stopped_computer_stays_stopped_after_backend_restart_and_starts_again() {
+    let Some(harness) = harness() else { return };
+    let config = harness.config.clone();
+    let _state = harness.state;
+    tokio::time::timeout(TEST_TIMEOUT, async move {
+        let backend = FirecrackerBackend::new(config.clone()).expect("create backend");
+        let stopped = ComputerId::new();
+        backend.create(stopped, spec()).await.expect("create");
+        backend.start(stopped).await.expect("start");
+        backend
+            .stop(stopped, StopMode::Shutdown)
+            .await
+            .expect("stop");
+        let never_started = ComputerId::new();
+        backend
+            .create(never_started, spec())
+            .await
+            .expect("create second");
+        backend.detach().await;
+        drop(backend);
+
+        let new_backend = FirecrackerBackend::new(config).expect("create second backend");
+        assert!(new_backend.take_recovered().is_empty());
+        assert_eq!(
+            new_backend.state(stopped).await.expect("state"),
+            ComputerState::Stopped
+        );
+        assert_eq!(
+            new_backend.state(never_started).await.expect("state"),
+            ComputerState::Stopped
+        );
+        new_backend.start(stopped).await.expect("start again");
+        assert_eq!(
+            new_backend.state(stopped).await.expect("state"),
+            ComputerState::Running
+        );
+        new_backend.destroy(stopped).await.expect("destroy");
+        new_backend
+            .destroy(never_started)
+            .await
+            .expect("destroy second");
     })
     .await
     .expect("test timed out");
