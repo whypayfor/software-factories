@@ -126,7 +126,14 @@ pub enum GuestRequest {
         /// Absolute mount point inside the guest.
         path: String,
     },
-    /// Sends a prompt to a session's agent.
+    /// Attaches to a session's running agent and resends its buffered events.
+    /// Never launches an agent.
+    SessionAttach {
+        /// The session.
+        session_id: SessionId,
+    },
+    /// Sends a prompt to a session's agent. A run id the session has already
+    /// started is acknowledged without acting.
     SessionPrompt {
         /// The session.
         session_id: SessionId,
@@ -277,6 +284,19 @@ mod tests {
             panic!("expected session events");
         };
         assert_eq!(acp_agent, None);
+    }
+
+    #[test]
+    fn session_attach_round_trips() {
+        let session_id = SessionId::new();
+        let req = GuestRequest::SessionAttach { session_id };
+        let json = serde_json::to_value(&req).expect("serializes");
+        assert_eq!(
+            json,
+            serde_json::json!({"op": "session_attach", "session_id": session_id.to_string()})
+        );
+        let back: GuestRequest = serde_json::from_value(json).expect("deserializes");
+        assert_eq!(back, req);
     }
 
     #[test]

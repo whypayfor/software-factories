@@ -1,7 +1,7 @@
 //! Session host: launches ACP agents, drives them and turns their output into session events.
 
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
@@ -27,6 +27,7 @@ use crate::{
 const COMMAND_CAPACITY: usize = 256;
 const INTERNAL_CAPACITY: usize = 64;
 const MAX_BUFFERED_EVENTS: usize = 10_000;
+const MAX_STARTED_RUNS: usize = 64;
 
 /// Fields needed to launch a session's agent.
 pub(crate) struct SessionStart {
@@ -340,10 +341,12 @@ impl SessionHost {
             buffer: VecDeque::new(),
             next_local_seq: 1,
             run: None,
+            started_runs: VecDeque::new(),
             text: String::new(),
             thought: String::new(),
             tool_calls: HashMap::new(),
             approvals: HashMap::new(),
+            answered_approvals: HashSet::new(),
             saw_output: false,
             internal_tx,
         };
@@ -486,6 +489,29 @@ impl SessionHost {
         Ok((connection, acp_session_id, cwd, instructions, acp_agent))
     }
 
+    /// Attaches to a running session and resends its buffered events.
+    ///
+    /// Never launches an agent. Answers that the session is already starting
+    /// or not running when no running agent exists.
+    pub(crate) async fn attach(
+        &self,
+        session_id: SessionId,
+        outbox: &Outbox,
+    ) -> Result<(), String> {
+        let existing = {
+            let inner = lock(&self.inner);
+            match inner.sessions.get(&session_id) {
+                Some(SessionSlot::Running(handle)) => Ok(Arc::clone(handle)),
+                Some(SessionSlot::Starting) => Err("session is already starting".to_string()),
+                None => Err("session is not running".to_string()),
+            }
+        };
+        match existing {
+            Ok(handle) => attach(&handle, outbox).await,
+            Err(message) => Err(message),
+        }
+    }
+
     /// Sends a prompt to a session's agent.
     pub(crate) async fn prompt(
         &self,
@@ -621,10 +647,12 @@ struct SessionActor {
     buffer: VecDeque<BufferedEvent>,
     next_local_seq: u64,
     run: Option<RunState>,
+    started_runs: VecDeque<RunId>,
     text: String,
     thought: String,
     tool_calls: HashMap<String, ToolCallState>,
     approvals: HashMap<ApprovalId, PendingApproval>,
+    answered_approvals: HashSet<ApprovalId>,
     saw_output: bool,
     internal_tx: mpsc::Sender<Internal>,
 }
@@ -797,9 +825,16 @@ impl SessionActor {
     }
 
     async fn start_prompt(&mut self, run_id: RunId, text: &str) -> Result<(), String> {
+        if self.started_runs.contains(&run_id) {
+            return Ok(());
+        }
         if self.run.is_some() {
             return Err("a run is already in progress".to_string());
         }
+        if self.started_runs.len() == MAX_STARTED_RUNS {
+            self.started_runs.pop_front();
+        }
+        self.started_runs.push_back(run_id);
         self.run = Some(RunState { run_id });
         self.saw_output = false;
         self.emit_durable(Some(run_id), EventBody::RunStarted).await;
@@ -924,6 +959,9 @@ impl SessionActor {
         allowed: bool,
     ) -> Result<(), String> {
         let Some(approval) = self.approvals.remove(&approval_id) else {
+            if self.answered_approvals.contains(&approval_id) {
+                return Ok(());
+            }
             return Err("unknown approval id".to_string());
         };
         let exact = if allowed { "allow_once" } else { "reject_once" };
@@ -950,7 +988,9 @@ impl SessionActor {
         self.client
             .respond_result(approval.request_id, result)
             .await
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string())?;
+        self.answered_approvals.insert(approval_id);
+        Ok(())
     }
 
     async fn handle_session_update(&mut self, params: Value) {
