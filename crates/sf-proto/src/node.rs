@@ -440,6 +440,13 @@ pub enum Command {
         #[serde(default)]
         goal_tools: bool,
     },
+    /// Attach to a running session's agent and resend its buffered events.
+    AttachSession {
+        /// The computer hosting the session.
+        computer_id: ComputerId,
+        /// The session.
+        session_id: SessionId,
+    },
     /// Send a prompt to a session.
     Prompt {
         /// The session.
@@ -529,6 +536,23 @@ mod tests {
         };
         let json = serde_json::to_string(&msg).expect("serializes");
         let back: ControlMessage = serde_json::from_str(&json).expect("deserializes");
+        assert_eq!(back, msg);
+    }
+
+    #[test]
+    fn attach_session_command_round_trips() {
+        let computer_id = ComputerId::new();
+        let session_id = SessionId::new();
+        let msg = ControlMessage::Command {
+            command_id: 9,
+            command: Command::AttachSession {
+                computer_id,
+                session_id,
+            },
+        };
+        let json = serde_json::to_value(&msg).expect("serializes");
+        assert_eq!(json["command"]["op"], "attach_session");
+        let back: ControlMessage = serde_json::from_value(json).expect("deserializes");
         assert_eq!(back, msg);
     }
 

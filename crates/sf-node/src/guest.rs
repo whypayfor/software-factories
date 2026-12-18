@@ -218,6 +218,12 @@ struct LinkInner {
     updates: mpsc::Sender<GuestUpdate>,
     env_written: AtomicBool,
     goal_files: bool,
+    pending_attach: Mutex<Option<PendingGuestReply>>,
+}
+
+struct PendingGuestReply {
+    session_id: Option<SessionId>,
+    reply: Option<oneshot::Sender<Result<(), String>>>,
 }
 
 impl LinkInner {
@@ -229,6 +235,59 @@ impl LinkInner {
         for tx in senders {
             let _ = tx.try_send(StreamEvent::Error(message.to_owned()));
         }
+        let pending = self
+            .pending_attach
+            .lock()
+            .expect("pending attach mutex poisoned")
+            .take();
+        if let Some(mut pending) = pending
+            && let Some(reply) = pending.reply.take()
+        {
+            let _ = reply.send(Err(message.to_owned()));
+        }
+    }
+
+    fn take_pending_attach_for(&self, session_id: SessionId) -> Option<PendingGuestReply> {
+        let mut pending = self
+            .pending_attach
+            .lock()
+            .expect("pending attach mutex poisoned");
+        if pending
+            .as_ref()
+            .is_some_and(|pending| pending.session_id == Some(session_id))
+        {
+            pending.take()
+        } else {
+            None
+        }
+    }
+
+    fn take_pending_attach(&self) -> Option<PendingGuestReply> {
+        self.pending_attach
+            .lock()
+            .expect("pending attach mutex poisoned")
+            .take()
+    }
+
+    fn set_pending_attach(
+        &self,
+        session_id: Option<SessionId>,
+        reply: oneshot::Sender<Result<(), String>>,
+    ) -> Result<(), GuestError> {
+        let mut pending = self
+            .pending_attach
+            .lock()
+            .expect("pending attach mutex poisoned");
+        if pending.is_some() {
+            return Err(GuestError::Protocol(
+                "another session attach is already in progress".to_owned(),
+            ));
+        }
+        *pending = Some(PendingGuestReply {
+            session_id,
+            reply: Some(reply),
+        });
+        Ok(())
     }
 }
 
@@ -294,6 +353,66 @@ impl Link {
 
     async fn send_request(&self, request: GuestRequest) -> Result<(), GuestError> {
         send_request(&self.inner, &self.out_tx, request).await
+    }
+
+    async fn wait_hello_barrier(
+        &self,
+        session_id: Option<SessionId>,
+    ) -> Result<Result<(), String>, GuestError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.inner.set_pending_attach(session_id, reply_tx)?;
+        if let Err(error) = self
+            .send_request(GuestRequest::Hello {
+                protocol_version: PROTOCOL_VERSION,
+            })
+            .await
+        {
+            let _ = self.inner.take_pending_attach();
+            return Err(error);
+        }
+        match reply_rx.await {
+            Ok(result) => Ok(result),
+            Err(_) => Err(GuestError::Closed(
+                "guest link closed while waiting for guest".to_owned(),
+            )),
+        }
+    }
+
+    async fn attach_session(
+        &self,
+        session_id: SessionId,
+    ) -> Result<Result<(), String>, GuestError> {
+        let _ = self.wait_hello_barrier(None).await?;
+        let (reply_tx, mut reply_rx) = oneshot::channel();
+        self.inner.set_pending_attach(Some(session_id), reply_tx)?;
+        if let Err(error) = self
+            .send_request(GuestRequest::SessionAttach { session_id })
+            .await
+        {
+            let _ = self.inner.take_pending_attach_for(session_id);
+            if let Ok(result) = reply_rx.try_recv() {
+                return Ok(result);
+            }
+            return Err(error);
+        }
+        if let Err(error) = self
+            .send_request(GuestRequest::Hello {
+                protocol_version: PROTOCOL_VERSION,
+            })
+            .await
+        {
+            let _ = self.inner.take_pending_attach_for(session_id);
+            if let Ok(result) = reply_rx.try_recv() {
+                return Ok(result);
+            }
+            return Err(error);
+        }
+        match reply_rx.await {
+            Ok(result) => Ok(result),
+            Err(_) => Err(GuestError::Closed(
+                "guest link closed while attaching session".to_owned(),
+            )),
+        }
     }
 
     fn allocate_stream(
@@ -471,6 +590,16 @@ impl GuestConnections {
         .await
     }
 
+    /// Attaches to a session's running agent and returns the guest's refusal message, if any.
+    pub(crate) async fn attach_session(
+        &self,
+        computer_id: ComputerId,
+        session_id: SessionId,
+    ) -> Result<Result<(), String>, GuestError> {
+        let link = self.link(computer_id).await?;
+        link.attach_session(session_id).await
+    }
+
     /// Writes a session-level request to `computer_id`'s guest link.
     pub async fn send_request(
         &self,
@@ -610,6 +739,7 @@ impl GuestConnections {
             updates: self.updates.clone(),
             env_written: AtomicBool::new(false),
             goal_files,
+            pending_attach: Mutex::new(None),
         });
         let writer_inner = Arc::clone(&inner);
         let writer = tokio::spawn(async move {
@@ -760,7 +890,14 @@ async fn reader_task(inner: Arc<LinkInner>, mut stream: NodeStream) {
                 }
             }
             Ok(Some(Incoming::Message(message))) => match message {
-                GuestResponse::Hello { .. } => {}
+                GuestResponse::Hello { .. } => {
+                    let pending = inner.take_pending_attach();
+                    if let Some(mut pending) = pending
+                        && let Some(reply) = pending.reply.take()
+                    {
+                        let _ = reply.send(Ok(()));
+                    }
+                }
                 GuestResponse::Exited { stream_id, code } => {
                     let tx = take_stream_pair(&inner, stream_id);
                     if let Some(tx) = tx {
@@ -809,6 +946,13 @@ async fn reader_task(inner: Arc<LinkInner>, mut stream: NodeStream) {
                     session_id,
                     message,
                 } => {
+                    let attach_reply = inner
+                        .take_pending_attach_for(session_id)
+                        .and_then(|mut pending| pending.reply.take());
+                    if let Some(reply) = attach_reply {
+                        let _ = reply.send(Err(message));
+                        continue;
+                    }
                     let update = GuestUpdate::SessionError {
                         session_id,
                         message,

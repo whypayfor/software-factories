@@ -632,6 +632,24 @@ impl Dispatcher {
                     }
                 }
             }
+            Command::AttachSession {
+                computer_id,
+                session_id,
+            } => {
+                self.remember_session(session_id, computer_id);
+                match self.guests.attach_session(computer_id, session_id).await {
+                    Ok(Ok(())) => CommandOutcome::Ok,
+                    Ok(Err(message)) => {
+                        let code = match message.as_str() {
+                            "session is not running" => ErrorCode::NotFound,
+                            "session is already starting" => ErrorCode::InvalidState,
+                            _ => ErrorCode::Internal,
+                        };
+                        CommandOutcome::Error { code, message }
+                    }
+                    Err(error) => guest_error_outcome(error),
+                }
+            }
             Command::Prompt {
                 session_id,
                 run_id,
@@ -695,7 +713,8 @@ fn command_computer_id(command: &Command) -> Option<ComputerId> {
         | Command::DestroyComputer { computer_id }
         | Command::SnapshotComputer { computer_id, .. }
         | Command::MountGoalFiles { computer_id }
-        | Command::StartSession { computer_id, .. } => Some(*computer_id),
+        | Command::StartSession { computer_id, .. }
+        | Command::AttachSession { computer_id, .. } => Some(*computer_id),
         Command::Prompt { .. } | Command::CancelRun { .. } | Command::RespondApproval { .. } => {
             None
         }
@@ -1511,6 +1530,89 @@ mod tests {
                     },
                 ]
             );
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    fn attach_guest_backend(message: Option<String>) -> (Arc<FakeBackend>, Arc<GuestConnections>) {
+        let fake = Arc::new(FakeBackend::new(
+            FakeBackend::default_capabilities(),
+            Arc::new(move |_id, stream| {
+                let message = message.clone();
+                tokio::spawn(async move {
+                    let mut guest = GuestSide::new(stream);
+                    loop {
+                        match guest.recv().await {
+                            Ok(Some(Incoming::Message(GuestRequest::Hello { .. }))) => {
+                                guest
+                                    .send(&GuestResponse::Hello {
+                                        protocol_version: PROTOCOL_VERSION,
+                                        agent_version: "test".to_owned(),
+                                        goal_files: true,
+                                    })
+                                    .await
+                                    .expect("send hello");
+                            }
+                            Ok(Some(Incoming::Message(GuestRequest::SessionAttach {
+                                session_id,
+                            }))) => {
+                                if let Some(message) = &message {
+                                    guest
+                                        .send(&GuestResponse::SessionError {
+                                            session_id,
+                                            message: message.clone(),
+                                        })
+                                        .await
+                                        .expect("send session error");
+                                }
+                            }
+                            Ok(Some(_)) => {}
+                            Ok(None) | Err(_) => break,
+                        }
+                    }
+                });
+            }),
+        ));
+        let (updates_tx, mut updates_rx) = mpsc::channel(16);
+        tokio::spawn(async move { while updates_rx.recv().await.is_some() {} });
+        let guests = Arc::new(GuestConnections::new(fake.clone(), updates_tx));
+        (fake, guests)
+    }
+
+    #[tokio::test]
+    async fn attach_session_records_mapping_and_relays_guest_errors() {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let computer_id = ComputerId::new();
+            for (message, expected) in [
+                ("session is not running", Some(ErrorCode::NotFound)),
+                ("session is already starting", Some(ErrorCode::InvalidState)),
+                ("unexpected failure", Some(ErrorCode::Internal)),
+                ("", None),
+            ] {
+                let (fake, guests) =
+                    attach_guest_backend((!message.is_empty()).then(|| message.to_owned()));
+                let dispatcher = Dispatcher::new(fake.clone(), guests);
+                fake.create(computer_id, spec()).await.expect("create");
+                fake.start(computer_id).await.expect("start");
+                let session_id = SessionId::new();
+                let outcome = dispatcher
+                    .handle(
+                        1,
+                        Command::AttachSession {
+                            computer_id,
+                            session_id,
+                        },
+                    )
+                    .await;
+                match expected {
+                    Some(code) => {
+                        let _ = assert_error_code(outcome, code);
+                    }
+                    None => assert_eq!(outcome, CommandOutcome::Ok),
+                }
+                assert_eq!(dispatcher.session_computer(session_id), Some(computer_id));
+            }
         })
         .await
         .expect("test timed out");

@@ -32,7 +32,7 @@ use crate::{
     pg::PgNodeRegistry,
 };
 
-const SESSION_START_QUEUE: &str = "session_start";
+pub(crate) const SESSION_START_QUEUE: &str = "session_start";
 const SESSION_PROMPT_QUEUE: &str = "session_prompt";
 const JOB_LEASE_SECS: u32 = 60;
 const START_TIMEOUT: Duration = Duration::from_secs(60);
@@ -808,7 +808,7 @@ impl SessionOrchestrator {
         }
         let Some(node_id) = self.node_for_session(&session).await? else {
             return self
-                .retry_or_fail_prompt(&job, &payload, "session has no node")
+                .retry_or_fail_prompt(&job, &payload, "session has no node", None, false)
                 .await;
         };
         if !payload.parts.is_empty() {
@@ -845,23 +845,46 @@ impl SessionOrchestrator {
                 self.sessions
                     .set_status(session.id, SessionStatus::Idle)
                     .await?;
-                self.retry_or_fail_prompt(&job, &payload, &message).await
+                self.retry_or_fail_prompt(&job, &payload, &message, Some(node_id), false)
+                    .await
             }
             Ok(CommandOutcome::Snapshot(_)) => {
                 self.sessions
                     .set_status(session.id, SessionStatus::Idle)
                     .await?;
-                self.retry_or_fail_prompt(&job, &payload, "unexpected snapshot outcome from prompt")
-                    .await
+                self.retry_or_fail_prompt(
+                    &job,
+                    &payload,
+                    "unexpected snapshot outcome from prompt",
+                    Some(node_id),
+                    false,
+                )
+                .await
             }
             Err(error) => {
+                let not_connected = matches!(error, HubError::NotConnected);
                 self.sessions
                     .set_status(session.id, SessionStatus::Idle)
                     .await?;
-                self.retry_or_fail_prompt(&job, &payload, &error.to_string())
-                    .await
+                self.retry_or_fail_prompt(
+                    &job,
+                    &payload,
+                    &error.to_string(),
+                    Some(node_id),
+                    not_connected,
+                )
+                .await
             }
         }
+    }
+
+    async fn decrement_job_attempts(&self, job_id: sf_core::ids::JobId) -> StoreResult<()> {
+        sqlx::query("UPDATE jobs SET attempts = GREATEST(attempts - 1, 0) WHERE id = $1")
+            .bind(job_id.as_uuid())
+            .execute(self.sessions.audit_log().db().pool())
+            .await
+            .map_err(|error| StoreError::Backend(Box::new(error)))?;
+        Ok(())
     }
 
     async fn retry_or_fail_prompt(
@@ -869,7 +892,27 @@ impl SessionOrchestrator {
         job: &Job,
         payload: &SessionPromptPayload,
         message: &str,
+        node_id: Option<NodeId>,
+        not_connected: bool,
     ) -> StoreResult<()> {
+        let within_grace =
+            not_connected && node_id.is_some_and(crate::control::node_within_loss_grace);
+        if within_grace {
+            if let Err(error) = self.decrement_job_attempts(job.id).await {
+                warn!(
+                    job_id = %job.id,
+                    error = %error,
+                    "failed to reset prompt attempt count during node disconnect"
+                );
+            }
+            warn!(
+                session_id = %payload.session_id,
+                run_id = %payload.run_id,
+                error = %message,
+                "node disconnected within grace; retrying prompt without counting attempt"
+            );
+            return self.jobs.fail(job.id, message, 2).await;
+        }
         if job.attempts >= MAX_ATTEMPTS {
             warn!(
                 session_id = %payload.session_id,
@@ -1023,6 +1066,10 @@ mod tests {
 
     impl TestEnv {
         async fn start(db: Db, pool_org: Option<OrgId>) -> Self {
+            Self::start_with_grace(db, pool_org, Duration::from_millis(200)).await
+        }
+
+        async fn start_with_grace(db: Db, pool_org: Option<OrgId>, grace: Duration) -> Self {
             let pg_registry = Arc::new(PgNodeRegistry::new(db.clone()));
             let join_token = if let Some(org) = pool_org {
                 let pool = pg_registry
@@ -1051,7 +1098,7 @@ mod tests {
                 Sessions::new(db.clone()),
                 event_store.clone(),
                 event_bus.clone(),
-                Duration::from_millis(200),
+                grace,
             ));
             let hub = NodeHub::new(
                 registry.clone(),
@@ -2546,5 +2593,54 @@ mod tests {
             .expect("gets computer")
             .expect("computer exists");
         assert_eq!(row.state, ComputerState::Running);
+    }
+
+    #[tokio::test]
+    async fn prompt_retries_do_not_count_attempts_within_node_loss_grace() {
+        let Some(db) = test_db().await else { return };
+        let Some(host) = session_host() else { return };
+        let (org, project, user) = fixtures(&db).await;
+        let env = TestEnv::start_with_grace(db, Some(org), Duration::from_secs(10)).await;
+        let backend = real_guest_backend(host);
+        let node = env.spawn_node(Arc::clone(&backend));
+        let node_id = env.wait_node_online().await;
+        let session = ready_session(&env, org, project, user).await;
+
+        node.stop().await.expect("node stops");
+        wait_until(|| async { !env.hub.is_connected(node_id) }, WAIT_TIMEOUT).await;
+        env.orchestrator
+            .prompt(session, "hello")
+            .await
+            .expect("enqueues prompt");
+        for _ in 0..6 {
+            sqlx::query("UPDATE jobs SET run_at = now() WHERE queue = 'session_prompt'")
+                .execute(env.db.pool())
+                .await
+                .expect("makes prompt job due");
+            env.orchestrator.run_once().await.expect("runs once");
+            let attempts: i32 =
+                sqlx::query_scalar("SELECT attempts FROM jobs WHERE queue = 'session_prompt'")
+                    .fetch_optional(env.db.pool())
+                    .await
+                    .expect("reads attempts")
+                    .expect("prompt job still pending");
+            assert_eq!(attempts, 0);
+        }
+
+        let _second = env.spawn_node(Arc::clone(&backend));
+        wait_until(|| async { env.hub.is_connected(node_id) }, WAIT_TIMEOUT).await;
+        sqlx::query("UPDATE jobs SET run_at = now() WHERE queue = 'session_prompt'")
+            .execute(env.db.pool())
+            .await
+            .expect("makes prompt job due");
+        env.drive_until(|| async {
+            env.status(session).await == SessionStatus::Idle
+                && env
+                    .events(session)
+                    .await
+                    .iter()
+                    .any(|event| matches!(event.body, EventBody::RunCompleted { .. }))
+        })
+        .await;
     }
 }

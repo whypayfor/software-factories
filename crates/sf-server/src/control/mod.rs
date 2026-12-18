@@ -9,6 +9,46 @@ pub mod scheduler;
 pub mod sealer;
 pub mod secrets;
 
+use std::{
+    collections::HashMap,
+    sync::{Mutex, OnceLock},
+    time::Duration,
+};
+
+use sf_core::ids::NodeId;
+use tokio::time::Instant;
+
+static NODE_LOSS_DEADLINES: OnceLock<Mutex<HashMap<NodeId, Instant>>> = OnceLock::new();
+
+fn node_loss_deadlines() -> &'static Mutex<HashMap<NodeId, Instant>> {
+    NODE_LOSS_DEADLINES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Records when a disconnected node's loss grace period ends.
+pub(crate) fn note_node_offline(node: NodeId, grace: Duration) {
+    node_loss_deadlines()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(node, Instant::now() + grace);
+}
+
+/// Forgets a node's loss grace deadline after it reconnects.
+pub(crate) fn note_node_connected(node: NodeId) {
+    node_loss_deadlines()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&node);
+}
+
+/// Returns whether `node` is still inside its disconnect grace period.
+pub(crate) fn node_within_loss_grace(node: NodeId) -> bool {
+    node_loss_deadlines()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&node)
+        .is_some_and(|deadline| *deadline > Instant::now())
+}
+
 pub use goal_file_gc::GoalFileGc;
 pub use orchestrator::{
     NewSessionRequest, OrchestratorConfig, OrchestratorError, SessionOrchestrator,

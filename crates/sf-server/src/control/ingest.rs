@@ -9,9 +9,11 @@ use std::{
 use async_trait::async_trait;
 use serde_json::Value;
 use sf_core::{
+    compute::ComputerState,
     ids::{ComputerId, NodeId, RunId, SessionId},
     session::{
-        Channel, EventBody, NewSessionEvent, Role, SessionEvent, SessionStatus, UserMessagePart,
+        Channel, EventBody, NewSessionEvent, Role, Session, SessionEvent, SessionStatus,
+        UserMessagePart,
     },
     store::{BusMessage, EventBus, EventStore, StoreError},
 };
@@ -20,21 +22,25 @@ use sf_db::{
 };
 use sf_proto::{
     files::{FileSessionRequest, FileSessionResponse, decode_file_frame, encode_file_frame},
-    node::{Command, CommandOutcome, ComputerReport, SecretUse, TunnelTarget},
+    node::{Command, CommandOutcome, ComputerReport, ErrorCode, SecretUse, TunnelTarget},
 };
 use time::OffsetDateTime;
 use tracing::warn;
 
 use crate::{
-    control::SecretDeliverer,
+    control::{SecretDeliverer, orchestrator::SESSION_START_QUEUE},
     github::rules::gitconfig_content,
     nodes::{NodeEvents, NodeHub, TunnelEvent},
 };
 
 const LOST_ON_RECONNECT_REASON: &str = "lost: not present on node after reconnect";
+const AGENT_NOT_RUNNING_REASON: &str = "agent not running after node restart";
 const DESTROY_TIMEOUT: Duration = Duration::from_secs(30);
 const MOUNT_GOAL_FILES_TIMEOUT: Duration = Duration::from_secs(30);
 const GITCONFIG_TIMEOUT: Duration = Duration::from_secs(30);
+const ATTACH_TIMEOUT: Duration = Duration::from_secs(10);
+const ATTACH_RETRY_DELAY: Duration = Duration::from_millis(200);
+const MAX_ATTACH_ATTEMPTS: u32 = 5;
 
 /// Handles node reports and node loss for the control plane.
 #[derive(Clone)]
@@ -592,6 +598,167 @@ impl ControlEvents {
         }
     }
 
+    async fn attach_session_on_computer(
+        &self,
+        node: NodeId,
+        computer_id: ComputerId,
+        session: Session,
+    ) {
+        let hub = { lock(&self.hub).clone() };
+        for attempt in 1..=MAX_ATTACH_ATTEMPTS {
+            let Some(hub) = hub.as_ref() else {
+                warn!(
+                    node_id = %node,
+                    computer_id = %computer_id,
+                    session_id = %session.id,
+                    "cannot attach session without a node hub"
+                );
+                return;
+            };
+            let outcome = hub
+                .send_command(
+                    node,
+                    Command::AttachSession {
+                        computer_id,
+                        session_id: session.id,
+                    },
+                    ATTACH_TIMEOUT,
+                )
+                .await;
+            match outcome {
+                Ok(CommandOutcome::Ok) => return,
+                Ok(CommandOutcome::Error {
+                    code: ErrorCode::InvalidState,
+                    message,
+                }) => {
+                    if attempt < MAX_ATTACH_ATTEMPTS {
+                        tokio::time::sleep(ATTACH_RETRY_DELAY).await;
+                        continue;
+                    }
+                    warn!(
+                        node_id = %node,
+                        computer_id = %computer_id,
+                        session_id = %session.id,
+                        error = %message,
+                        "session attach still invalid after retries"
+                    );
+                    return;
+                }
+                Ok(CommandOutcome::Error {
+                    code: ErrorCode::NotFound,
+                    message,
+                }) => {
+                    self.handle_attach_not_found(node, session.id, &message)
+                        .await;
+                    return;
+                }
+                Ok(CommandOutcome::Error { code, message }) => {
+                    warn!(
+                        node_id = %node,
+                        computer_id = %computer_id,
+                        session_id = %session.id,
+                        code = ?code,
+                        error = %message,
+                        "failed to attach session on node"
+                    );
+                    return;
+                }
+                Ok(CommandOutcome::Snapshot(_)) => {
+                    warn!(
+                        node_id = %node,
+                        computer_id = %computer_id,
+                        session_id = %session.id,
+                        "unexpected snapshot outcome while attaching session"
+                    );
+                    return;
+                }
+                Err(error) => {
+                    warn!(
+                        node_id = %node,
+                        computer_id = %computer_id,
+                        session_id = %session.id,
+                        error = %error,
+                        "failed to send session attach command"
+                    );
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Whether the session's start job is still queued or being worked on.
+    ///
+    /// While it is, the start has not reached the guest yet and will be
+    /// delivered by the job itself, with the working directory it carries.
+    async fn session_start_is_queued(&self, session_id: SessionId) -> Result<bool, sqlx::Error> {
+        sqlx::query_scalar(
+            "SELECT EXISTS (
+                 SELECT 1 FROM jobs
+                 WHERE queue = $1 AND payload->>'session_id' = $2
+             )",
+        )
+        .bind(SESSION_START_QUEUE)
+        .bind(session_id.to_string())
+        .fetch_one(self.sessions.audit_log().db().pool())
+        .await
+    }
+
+    async fn handle_attach_not_found(&self, node: NodeId, session_id: SessionId, message: &str) {
+        let session = match self.sessions.get(session_id).await {
+            Ok(Some(session)) => session,
+            Ok(None) => return,
+            Err(error) => {
+                warn!(session_id = %session_id, error = %error, "failed to load session after attach");
+                return;
+            }
+        };
+        if session.status.is_terminal() {
+            return;
+        }
+        if session.status == SessionStatus::Starting {
+            match self.session_start_is_queued(session_id).await {
+                Ok(true) => return,
+                Ok(false) => {}
+                Err(error) => {
+                    warn!(
+                        node_id = %node,
+                        session_id = %session_id,
+                        error = %error,
+                        "failed to look up the session start job after attach"
+                    );
+                    return;
+                }
+            }
+        }
+        warn!(
+            node_id = %node,
+            session_id = %session_id,
+            message = %message,
+            "session agent not running after node reconnect"
+        );
+        self.end_session_failed(session_id, AGENT_NOT_RUNNING_REASON)
+            .await;
+    }
+
+    async fn attach_sessions_on_computer(&self, node: NodeId, computer_id: ComputerId) {
+        let sessions = match self.sessions.list_active_on_computer(computer_id).await {
+            Ok(sessions) => sessions,
+            Err(error) => {
+                warn!(
+                    node_id = %node,
+                    computer_id = %computer_id,
+                    error = %error,
+                    "failed to list active sessions for attach"
+                );
+                return;
+            }
+        };
+        for session in sessions {
+            self.attach_session_on_computer(node, computer_id, session)
+                .await;
+        }
+    }
+
     async fn destroy_on_node(&self, node: NodeId, computer_id: ComputerId, hub: &Option<NodeHub>) {
         let Some(hub) = hub else {
             warn!(
@@ -679,6 +846,7 @@ impl ControlEvents {
         }
 
         let hub = { lock(&self.hub).clone() };
+        let mut attachable = Vec::new();
         for (computer_id, state) in inventory {
             let row = match self.computers.get(computer_id).await {
                 Ok(row) => row,
@@ -697,6 +865,7 @@ impl ControlEvents {
                 Some(row) => {
                     row.node_id != Some(node)
                         || row.state == sf_core::compute::ComputerState::Destroyed
+                        || matches!(row.state, sf_core::compute::ComputerState::Failed { .. })
                 }
             };
             if stale {
@@ -705,6 +874,9 @@ impl ControlEvents {
                 continue;
             }
             updated += 1;
+            if matches!(state, ComputerState::Running | ComputerState::Paused) {
+                attachable.push(computer_id);
+            }
             self.apply_computer_state(node, ComputerReport { computer_id, state })
                 .await;
         }
@@ -732,6 +904,9 @@ impl ControlEvents {
         .await
         {
             warn!(node_id = %node, error = %error, "failed to record audit event");
+        }
+        for computer_id in attachable {
+            self.attach_sessions_on_computer(node, computer_id).await;
         }
     }
 
@@ -1095,6 +1270,7 @@ impl NodeEvents for ControlEvents {
     }
 
     async fn node_offline(&self, node: NodeId) {
+        crate::control::note_node_offline(node, self.node_loss_grace);
         let this = self.clone();
         tokio::spawn(async move {
             tokio::time::sleep(this.node_loss_grace).await;
@@ -1123,6 +1299,7 @@ impl NodeEvents for ControlEvents {
     }
 
     async fn node_connected(&self, node: NodeId) {
+        crate::control::note_node_connected(node);
         let org = self.computers.org_for_node(node).await.unwrap_or(None);
         if let Err(error) = crate::audit::record_now(
             &self.computers.audit_log(),
@@ -1150,6 +1327,7 @@ impl NodeEvents for ControlEvents {
     }
 
     async fn node_disconnected(&self, node: NodeId) {
+        crate::control::note_node_offline(node, self.node_loss_grace);
         let org = self.computers.org_for_node(node).await.unwrap_or(None);
         if let Err(error) = crate::audit::record_now(
             &self.computers.audit_log(),
@@ -2732,5 +2910,253 @@ mod tests {
             .expect("gitconfig write timeout")
             .expect("fake node task");
         assert_eq!(String::from_utf8_lossy(&content), expected_content);
+    }
+
+    #[tokio::test]
+    async fn reconcile_attaches_active_sessions_and_handles_not_found() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use sf_proto::{
+            PROTOCOL_VERSION,
+            codec::{GuestSide, Incoming},
+            guest::{GuestRequest, GuestResponse},
+        };
+
+        let Some(db) = test_db().await else { return };
+        let env = ReconcileEnv::start(db).await;
+        let (org, project, user) = fixtures(&env.db).await;
+        let attach_count = Arc::new(AtomicUsize::new(0));
+        let guest_count = Arc::clone(&attach_count);
+        let guest: sf_compute::fake::GuestHandler = Arc::new(move |_id, stream| {
+            let guest_count = Arc::clone(&guest_count);
+            tokio::spawn(async move {
+                let mut guest = GuestSide::new(stream);
+                loop {
+                    match guest.recv().await {
+                        Ok(Some(Incoming::Message(GuestRequest::Hello { .. }))) => {
+                            guest
+                                .send(&GuestResponse::Hello {
+                                    protocol_version: PROTOCOL_VERSION,
+                                    agent_version: "test".to_owned(),
+                                    goal_files: true,
+                                })
+                                .await
+                                .expect("sends hello");
+                        }
+                        Ok(Some(Incoming::Message(GuestRequest::SessionAttach { session_id }))) => {
+                            guest_count.fetch_add(1, Ordering::SeqCst);
+                            guest
+                                .send(&GuestResponse::SessionError {
+                                    session_id,
+                                    message: "session is not running".to_owned(),
+                                })
+                                .await
+                                .expect("sends session error");
+                        }
+                        Ok(Some(_)) => {}
+                        Ok(None) | Err(_) => break,
+                    }
+                }
+            });
+        });
+        let backend = Arc::new(FakeBackend::new(FakeBackend::default_capabilities(), guest));
+        let node = env.spawn_node(backend);
+        let node_id = env.wait_node_online().await;
+
+        let computer = create_computer(&env.db, env.pool, org, project, user, test_spec()).await;
+        assert!(
+            env.computers
+                .assign_node(computer.id, node_id)
+                .await
+                .expect("assigns node")
+        );
+        let outcome = env
+            .hub
+            .send_command(
+                node_id,
+                Command::CreateComputer {
+                    computer_id: computer.id,
+                    spec: test_spec(),
+                },
+                WAIT_TIMEOUT,
+            )
+            .await
+            .expect("creates computer on node");
+        assert_eq!(outcome, CommandOutcome::Ok);
+        wait_until(
+            || async {
+                env.computers
+                    .get(computer.id)
+                    .await
+                    .expect("gets computer")
+                    .is_some_and(|row| row.state == ComputerState::Running)
+            },
+            WAIT_TIMEOUT,
+        )
+        .await;
+
+        let running_session = create_session(&env.db, org, project, user).await;
+        let starting_session = create_session(&env.db, org, project, user).await;
+        let completed_session = create_session(&env.db, org, project, user).await;
+        for session in [&running_session, &starting_session, &completed_session] {
+            assert!(
+                env.sessions
+                    .attach_computer(session.id, computer.id)
+                    .await
+                    .expect("attaches session")
+            );
+        }
+        env.sessions
+            .set_status(running_session.id, SessionStatus::Running)
+            .await
+            .expect("sets running");
+        env.sessions
+            .set_status(completed_session.id, SessionStatus::Completed)
+            .await
+            .expect("completes session");
+
+        sqlx::query(
+            "INSERT INTO jobs (id, queue, payload, run_at)
+             VALUES ($1, 'session_start', $2, now() + interval '1 hour')",
+        )
+        .bind(uuid::Uuid::now_v7())
+        .bind(serde_json::json!({
+            "session_id": starting_session.id,
+            "cwd": "/workspace/orchestrator",
+        }))
+        .execute(env.db.pool())
+        .await
+        .expect("queues the start job");
+
+        env.reconnect(node_id).await;
+
+        wait_until(
+            || async {
+                attach_count.load(Ordering::SeqCst) >= 2
+                    && env
+                        .sessions
+                        .get(running_session.id)
+                        .await
+                        .expect("gets session")
+                        .is_some_and(|row| row.status == SessionStatus::Failed)
+            },
+            WAIT_TIMEOUT,
+        )
+        .await;
+        assert_eq!(attach_count.load(Ordering::SeqCst), 2);
+
+        let stored = env
+            .store
+            .read(running_session.id, 0, 10)
+            .await
+            .expect("reads events");
+        assert_eq!(stored.len(), 1);
+        match &stored[0].body {
+            EventBody::SessionEnded { status, reason } => {
+                assert_eq!(*status, SessionStatus::Failed);
+                assert_eq!(
+                    reason.as_deref(),
+                    Some("agent not running after node restart")
+                );
+            }
+            other => panic!("expected session ended, got {other:?}"),
+        }
+        assert_eq!(
+            env.sessions
+                .get(starting_session.id)
+                .await
+                .expect("gets session")
+                .expect("session exists")
+                .status,
+            SessionStatus::Starting
+        );
+        let session_id = starting_session.id.to_string();
+        let payloads: Vec<Value> =
+            sqlx::query_scalar("SELECT payload FROM jobs WHERE queue = 'session_start'")
+                .fetch_all(env.db.pool())
+                .await
+                .expect("reads jobs");
+        let starts: Vec<&Value> = payloads
+            .iter()
+            .filter(|payload| payload["session_id"].as_str() == Some(session_id.as_str()))
+            .collect();
+        assert_eq!(starts.len(), 1, "start jobs were {payloads:?}");
+        assert_eq!(starts[0]["cwd"], "/workspace/orchestrator");
+        let completed = env
+            .sessions
+            .get(completed_session.id)
+            .await
+            .expect("gets completed session")
+            .expect("session exists");
+        assert_eq!(completed.status, SessionStatus::Completed);
+
+        node.stop().await.expect("node stops");
+    }
+
+    #[tokio::test]
+    async fn reconcile_destroys_failed_computer_reported_live() {
+        let Some(db) = test_db().await else { return };
+        let env = ReconcileEnv::start(db).await;
+        let (org, project, user) = fixtures(&env.db).await;
+        let backend = test_backend();
+        let node = env.spawn_node(Arc::clone(&backend));
+        let node_id = env.wait_node_online().await;
+        let computer = create_computer(&env.db, env.pool, org, project, user, test_spec()).await;
+        assert!(
+            env.computers
+                .assign_node(computer.id, node_id)
+                .await
+                .expect("assigns node")
+        );
+        let outcome = env
+            .hub
+            .send_command(
+                node_id,
+                Command::CreateComputer {
+                    computer_id: computer.id,
+                    spec: test_spec(),
+                },
+                WAIT_TIMEOUT,
+            )
+            .await
+            .expect("creates computer on node");
+        assert_eq!(outcome, CommandOutcome::Ok);
+        wait_until(
+            || async {
+                env.computers
+                    .get(computer.id)
+                    .await
+                    .expect("gets computer")
+                    .is_some_and(|row| row.state == ComputerState::Running)
+            },
+            WAIT_TIMEOUT,
+        )
+        .await;
+        let failed = ComputerState::Failed {
+            reason: "node lost".to_owned(),
+        };
+        assert!(
+            env.computers
+                .set_state(computer.id, &failed)
+                .await
+                .expect("marks failed")
+        );
+
+        env.reconnect(node_id).await;
+
+        wait_until(
+            || async { backend.state(computer.id).await.is_err() },
+            WAIT_TIMEOUT,
+        )
+        .await;
+        let row = env
+            .computers
+            .get(computer.id)
+            .await
+            .expect("gets computer")
+            .expect("computer exists");
+        assert_eq!(row.state, failed);
+
+        node.stop().await.expect("node stops");
     }
 }
