@@ -72,6 +72,8 @@ use tokio::{net::TcpListener, sync::mpsc, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
 
 const JOIN_TOKEN: &str = "firecracker-e2e-token";
+const CONTROL_SECRET_KEY_HEX: &str =
+    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 const WAIT_TIMEOUT: Duration = Duration::from_secs(10);
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
 const TEST_TIMEOUT: Duration = Duration::from_secs(90);
@@ -1004,7 +1006,7 @@ async fn start_control() -> Option<ControlEnv> {
         .await
         .expect("bind control listener");
     let addr = listener.local_addr().expect("control listener address");
-    let secret_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let secret_hex = CONTROL_SECRET_KEY_HEX;
     let config = ServerConfig {
         database_url: database_url.clone(),
         listen: addr,
@@ -2356,6 +2358,8 @@ async fn development_image_starts_a_session_with_agent_from_agent_image() {
                 cwd: "/workspace".to_owned(),
                 instructions: "always verify changes before finishing.".to_owned(),
                 goal_tools: false,
+                resume: false,
+                next_local_seq: 0,
             },
         });
         let environment = loop {
@@ -3129,6 +3133,233 @@ async fn secret_injection_reaches_httpbin_without_entering_python_computer() {
             false,
         )
         .await;
+        drop(state);
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test]
+async fn guest_resumes_opencode_session_in_microvm_after_computer_restart() {
+    let Some(harness) = firecracker_harness() else {
+        return;
+    };
+    if harness.config.agent_image_path.is_none() {
+        return;
+    }
+    let Some((_provider, provider_port)) = spawn_fake_provider().await else {
+        return;
+    };
+    let Some(control) = start_control().await else {
+        return;
+    };
+    let FcHarness { state, config } = harness;
+    tokio::time::timeout(Duration::from_secs(300), async move {
+        sqlx::query("UPDATE providers SET base_url = $1 WHERE name = 'test'")
+            .bind(format!("http://127.0.0.1:{provider_port}/v1"))
+            .execute(control.db.pool())
+            .await
+            .expect("points test provider at fake provider");
+        let identity_path = state.path.join("identity.json");
+        let backend =
+            Arc::new(FirecrackerBackend::new(config).expect("create firecracker backend"));
+        let node = RestartableNode::start(
+            control.node_url.clone(),
+            identity_path,
+            Arc::clone(&backend),
+            &control.join_token,
+        );
+        let client = reqwest::Client::new();
+        let response = client
+            .post(format!("{}/v1/projects/web/computers", control.http_url))
+            .bearer_auth(&control.api_key)
+            .json(&serde_json::json!({
+                "resources": {"vcpus": 2, "memory_mib": 512, "disk_gib": 2},
+                "ttl_secs": 3600,
+            }))
+            .send()
+            .await
+            .expect("creates computer");
+        assert_eq!(response.status().as_u16(), 201);
+        let created: serde_json::Value = response.json().await.expect("computer json");
+        let computer: ComputerId = created["id"]
+            .as_str()
+            .expect("computer id")
+            .parse()
+            .expect("computer id parses");
+        wait_computer_running(&control, computer).await;
+
+        let response = client
+            .post(format!("{}/v1/projects/web/sessions", control.http_url))
+            .bearer_auth(&control.api_key)
+            .json(&serde_json::json!({
+                "model": "test/model",
+                "computer_id": computer.to_string(),
+            }))
+            .send()
+            .await
+            .expect("creates session");
+        assert_eq!(response.status().as_u16(), 201);
+        let created: serde_json::Value = response.json().await.expect("session json");
+        let session_id: SessionId = created["id"]
+            .as_str()
+            .expect("session id")
+            .parse()
+            .expect("session id parses");
+        wait_until(
+            || async {
+                let types = session_event_types(&control, session_id).await;
+                session_status(&control, session_id).await == "idle"
+                    && types.iter().any(|kind| kind == "session.started")
+            },
+            Duration::from_secs(180),
+        )
+        .await;
+
+        let response = client
+            .post(format!(
+                "{}/v1/sessions/{session_id}/prompts",
+                control.http_url
+            ))
+            .bearer_auth(&control.api_key)
+            .json(&serde_json::json!({"text": "hello"}))
+            .send()
+            .await
+            .expect("sends first prompt");
+        assert_eq!(response.status().as_u16(), 202);
+        wait_until(
+            || async {
+                let types = session_event_types(&control, session_id).await;
+                session_status(&control, session_id).await == "idle"
+                    && types
+                        .iter()
+                        .filter(|kind| kind.as_str() == "run.completed")
+                        .count()
+                        >= 1
+            },
+            Duration::from_secs(180),
+        )
+        .await;
+
+        backend
+            .stop(computer, StopMode::Shutdown)
+            .await
+            .expect("stops computer");
+        assert_eq!(
+            backend.state(computer).await.expect("reads state"),
+            ComputerState::Stopped
+        );
+        backend.start(computer).await.expect("starts computer");
+        assert_eq!(
+            backend.state(computer).await.expect("reads state"),
+            ComputerState::Running
+        );
+
+        let stream = backend
+            .connect_guest(computer)
+            .await
+            .expect("connects to restarted guest");
+        let mut link = NodeSide::new(stream);
+        link.send(&GuestRequest::Hello {
+            protocol_version: PROTOCOL_VERSION,
+        })
+        .await
+        .expect("sends hello");
+        assert!(matches!(
+            link.recv().await.expect("receives hello"),
+            Some(Incoming::Message(GuestResponse::Hello { .. }))
+        ));
+        let signer = sf_gateway::token::TokenSigner::new(
+            &hex::decode(CONTROL_SECRET_KEY_HEX).expect("decodes secret key"),
+        )
+        .expect("builds token signer");
+        let token = signer.mint(
+            session_id,
+            OffsetDateTime::now_utc() + time::Duration::hours(1),
+        );
+        link.send(&GuestRequest::SessionStart {
+            session_id,
+            agent: "opencode".to_owned(),
+            model: "test/model".to_owned(),
+            gateway_url: format!("{}/gateway", control.http_url),
+            gateway_token: token,
+            gateway_api: sf_proto::GatewayApi::default(),
+            cwd: "/workspace".to_owned(),
+            instructions: String::new(),
+            goal_tools: false,
+            resume: true,
+            next_local_seq: 1,
+        })
+        .await
+        .expect("sends resume session start");
+        let first_local_seq = loop {
+            match link.recv().await.expect("receives session start") {
+                Some(Incoming::Message(GuestResponse::SessionEvents {
+                    session_id: id,
+                    first_local_seq,
+                    events,
+                    ..
+                })) if id == session_id => {
+                    if events.iter().any(|event| {
+                        matches!(
+                            event.body,
+                            sf_core::session::EventBody::SessionStarted { .. }
+                        )
+                    }) {
+                        break first_local_seq;
+                    }
+                }
+                Some(Incoming::Message(GuestResponse::SessionError {
+                    session_id: id,
+                    message,
+                })) if id == session_id => panic!("session resume failed: {message}"),
+                Some(Incoming::Data { .. }) | Some(Incoming::Message(_)) => {}
+                None => panic!("guest closed before session resumed"),
+            }
+        };
+        assert_eq!(first_local_seq, 1);
+
+        let run_id = sf_core::ids::RunId::new();
+        link.send(&GuestRequest::SessionPrompt {
+            session_id,
+            run_id,
+            text: "second".to_owned(),
+        })
+        .await
+        .expect("sends second prompt");
+        let mut completed = false;
+        while !completed {
+            match link.recv().await.expect("receives second prompt events") {
+                Some(Incoming::Message(GuestResponse::SessionEvents {
+                    session_id: id,
+                    events,
+                    ..
+                })) if id == session_id => {
+                    for event in events {
+                        if event.run_id != Some(run_id) {
+                            continue;
+                        }
+                        match event.body {
+                            sf_core::session::EventBody::RunCompleted { .. } => {
+                                completed = true;
+                            }
+                            sf_core::session::EventBody::RunFailed { error } => {
+                                panic!("second prompt failed: {error}");
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Some(Incoming::Message(GuestResponse::SessionError {
+                    session_id: id,
+                    message,
+                })) if id == session_id => panic!("second prompt failed: {message}"),
+                Some(Incoming::Data { .. }) | Some(Incoming::Message(_)) => {}
+                None => panic!("guest closed before second prompt completed"),
+            }
+        }
+
+        node.stop().await;
         drop(state);
     })
     .await

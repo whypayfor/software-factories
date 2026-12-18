@@ -8,6 +8,8 @@ import sys
 SESSION_ID = "ses_fake"
 PERMISSION_REQUEST_ID = 1001
 current_model = "default"
+active_session_id = SESSION_ID
+conversations = {}
 
 
 def send(message):
@@ -27,7 +29,7 @@ def notify(update):
     send({
         "jsonrpc": "2.0",
         "method": "session/update",
-        "params": {"sessionId": SESSION_ID, "update": update},
+        "params": {"sessionId": active_session_id, "update": update},
     })
 
 
@@ -66,13 +68,63 @@ def prompt_text(params):
     return ""
 
 
+def load_conversations():
+    path = os.environ.get("SF_FAKE_AGENT_SESSIONS_FILE")
+    if not path or not os.path.exists(path):
+        return {}
+    with open(path) as handle:
+        data = json.load(handle)
+    if isinstance(data, dict):
+        return data
+    return {}
+
+
+def save_conversations():
+    path = os.environ.get("SF_FAKE_AGENT_SESSIONS_FILE")
+    if not path:
+        return
+    temporary = f"{path}.{os.getpid()}.tmp"
+    with open(temporary, "w") as handle:
+        json.dump(conversations, handle)
+    os.replace(temporary, path)
+
+
+def advertised_capabilities():
+    raw = os.environ.get("SF_FAKE_AGENT_CAPABILITIES")
+    if raw is None:
+        raw = "resume,load"
+    return {part.strip() for part in raw.split(",") if part.strip()}
+
+
+def agent_capabilities():
+    capabilities = {}
+    advertised = advertised_capabilities()
+    if "load" in advertised:
+        capabilities["loadSession"] = True
+    if "resume" in advertised:
+        capabilities["sessionCapabilities"] = {"resume": {}}
+    return capabilities
+
+
+def replay_updates():
+    notify({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "call_replayed",
+        "title": "Replayed tool",
+        "kind": "execute",
+        "status": "completed",
+    })
+    message_chunk("replayed history one")
+    message_chunk("replayed history two")
+
+
 def handle_ask(prompt_id):
     send({
         "jsonrpc": "2.0",
         "id": PERMISSION_REQUEST_ID,
         "method": "session/request_permission",
         "params": {
-            "sessionId": SESSION_ID,
+            "sessionId": active_session_id,
             "toolCall": {"toolCallId": "call_ask", "title": "Delete file"},
             "options": [
                 {"optionId": "allow", "name": "Allow once", "kind": "allow_once"},
@@ -99,9 +151,19 @@ def handle_ask(prompt_id):
 
 
 def handle_prompt(prompt_id, text):
+    conversation = conversations.setdefault(
+        active_session_id,
+        {"cwd": os.getcwd(), "prompts": 0},
+    )
+    conversation["prompts"] = int(conversation.get("prompts", 0)) + 1
+    save_conversations()
+    prompts = conversation["prompts"]
     if text == "hello":
         message_chunk("hello ")
         message_chunk("world")
+        respond(prompt_id, {"stopReason": "end_turn"})
+    elif text == "count":
+        message_chunk(f"prompts: {prompts}")
         respond(prompt_id, {"stopReason": "end_turn"})
     elif text == "think":
         thought_chunk("thinking...")
@@ -186,7 +248,7 @@ def handle_prompt(prompt_id, text):
             message = json.loads(line)
             if (
                 message.get("method") == "session/cancel"
-                and message.get("params", {}).get("sessionId") == SESSION_ID
+                and message.get("params", {}).get("sessionId") == active_session_id
             ):
                 respond(prompt_id, {"stopReason": "cancelled"})
                 return
@@ -215,8 +277,32 @@ def dump_environment():
         }, handle)
 
 
+def handle_resume(request_id, method, params):
+    global active_session_id
+    session_id = params.get("sessionId")
+    cwd = params.get("cwd")
+    if not isinstance(session_id, str) or session_id not in conversations:
+        error(request_id, -32002, f"session not found: {session_id}")
+        return
+    stored = conversations[session_id]
+    if stored.get("cwd") != cwd:
+        error(request_id, -32602, f"cwd mismatch: {cwd} is not {stored.get('cwd')}")
+        return
+    stored["last_resume"] = {
+        "method": method,
+        "sessionId": session_id,
+        "cwd": cwd,
+    }
+    active_session_id = session_id
+    if method == "session/load":
+        replay_updates()
+    save_conversations()
+    respond(request_id, {"configOptions": config_options()})
+
+
 def main():
-    global current_model
+    global current_model, active_session_id, conversations
+    conversations = load_conversations()
     dump_environment()
     for line in sys.stdin:
         line = line.strip()
@@ -230,14 +316,22 @@ def main():
         if method == "initialize":
             respond(request_id, {
                 "protocolVersion": 1,
-                "agentCapabilities": {},
+                "agentCapabilities": agent_capabilities(),
                 "agentInfo": {"name": "fake-agent", "version": "0.1.0"},
             })
         elif method == "session/new":
+            active_session_id = SESSION_ID
+            conversations[SESSION_ID] = {
+                "cwd": params.get("cwd", ""),
+                "prompts": 0,
+            }
+            save_conversations()
             respond(request_id, {
                 "sessionId": SESSION_ID,
                 "configOptions": config_options(),
             })
+        elif method == "session/resume" or method == "session/load":
+            handle_resume(request_id, method, params)
         elif method == "session/set_config_option":
             current_model = params.get("value", current_model)
             respond(request_id, {"configOptions": config_options()})

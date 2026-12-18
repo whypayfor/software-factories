@@ -2312,6 +2312,8 @@ mod tests {
                     cwd: "/workspace".to_owned(),
                     instructions: "node-link-instructions-188".to_owned(),
                     goal_tools: false,
+                    resume: false,
+                    next_local_seq: 0,
                 },
             });
             loop {
@@ -2340,6 +2342,8 @@ mod tests {
                     cwd: "/workspace".to_owned(),
                     instructions: "node-link-instructions-188".to_owned(),
                     goal_tools: false,
+                    resume: false,
+                    next_local_seq: 0,
                 }
             );
             control.send(ControlMessage::Command {
@@ -2446,6 +2450,8 @@ mod tests {
                     cwd: "/workspace".to_owned(),
                     instructions: String::new(),
                     goal_tools: false,
+                    resume: false,
+                    next_local_seq: 0,
                 },
             });
             let mut saw_result = false;
