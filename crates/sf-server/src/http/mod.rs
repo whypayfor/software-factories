@@ -474,7 +474,6 @@ pub(crate) mod test_support {
             signer,
             OrchestratorConfig {
                 gateway_url: "http://gateway.test".to_owned(),
-                token_ttl: time::Duration::minutes(5),
                 workspace_dir: std::env::temp_dir().to_string_lossy().into_owned(),
                 default_egress: EgressDefault::Deny,
             },

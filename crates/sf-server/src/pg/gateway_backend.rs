@@ -270,7 +270,7 @@ mod tests {
     use sf_gateway::{
         pricing::ModelPrice,
         proxy::{GatewayState, router as gateway_router},
-        token::TokenSigner,
+        token::{SESSION_TOKEN_TTL, TokenSigner},
         upstream::{GatewayBackend, ProviderKind},
     };
     use sqlx::Row;
@@ -1107,6 +1107,103 @@ data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usa
             .header(header::AUTHORIZATION, format!("Bearer {token}"))
             .body(Body::from(body.to_owned()))
             .expect("request builds")
+    }
+
+    fn token_minted_ago(signer: &TokenSigner, session: SessionId, age: Duration) -> String {
+        signer.mint(session, OffsetDateTime::now_utc() - age + SESSION_TOKEN_TTL)
+    }
+
+    async fn json_error_response(state: &GatewayState, request: Request) -> (StatusCode, Value) {
+        let response = gateway_router(state.clone())
+            .oneshot(request)
+            .await
+            .expect("router handles request");
+        let status = response.status();
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .expect("response body collects")
+            .to_bytes();
+        let body = serde_json::from_slice(&bytes).expect("error body is json");
+        (status, body)
+    }
+
+    #[tokio::test]
+    async fn gateway_session_token_lasts_for_the_session_and_ends_with_it() {
+        let Some(db) = test_db().await else { return };
+        let env = env_from(db).await;
+        let (base_url, _requests) = spawn_upstream(MockResponse {
+            content_type: "text/event-stream",
+            body: OPENAI_STREAM.as_bytes().to_vec(),
+        })
+        .await;
+        env.providers
+            .create(
+                Some(env.org),
+                "acme",
+                DbProviderKind::OpenAiCompatible,
+                Some(&base_url),
+                UPSTREAM_KEY,
+            )
+            .await
+            .expect("creates provider");
+        let signer = TokenSigner::new(TOKEN_SECRET).expect("valid token secret");
+        let state = GatewayState {
+            backend: Arc::new(backend(&env).await),
+            signer: Arc::new(TokenSigner::new(TOKEN_SECRET).expect("valid token secret")),
+            http: Default::default(),
+        };
+        let live = create_session(&env, Policy::default()).await;
+        env.sessions
+            .set_status(live.id, SessionStatus::Running)
+            .await
+            .expect("sets running status");
+        let body = r#"{"model":"acme/gpt-4o-mini","stream":true,"messages":[{"role":"user","content":"hello"}]}"#;
+        for age in [Duration::minutes(61), Duration::days(30)] {
+            let token = token_minted_ago(&signer, live.id, age);
+            let response = gateway_router(state.clone())
+                .oneshot(openai_request(&token, body))
+                .await
+                .expect("router handles request");
+            assert_eq!(
+                response.status(),
+                StatusCode::OK,
+                "token minted {age:?} ago"
+            );
+            let _ = response
+                .into_body()
+                .collect()
+                .await
+                .expect("response body collects");
+        }
+
+        let bad_signer =
+            TokenSigner::new(b"other-secret-0123456789abcdef01234567").expect("valid other secret");
+        let bad_token = token_minted_ago(&bad_signer, live.id, Duration::ZERO);
+        let (invalid_status, invalid_body) =
+            json_error_response(&state, openai_request(&bad_token, body)).await;
+        assert_eq!(invalid_status, StatusCode::UNAUTHORIZED);
+
+        for status in [
+            SessionStatus::Completed,
+            SessionStatus::Cancelled,
+            SessionStatus::Failed,
+        ] {
+            let terminal = create_session(&env, Policy::default()).await;
+            env.sessions
+                .set_status(terminal.id, status)
+                .await
+                .expect("sets terminal status");
+            let token = token_minted_ago(&signer, terminal.id, Duration::minutes(1));
+            let (response_status, response_body) =
+                json_error_response(&state, openai_request(&token, body)).await;
+            assert_eq!(
+                (response_status, &response_body),
+                (invalid_status, &invalid_body),
+                "terminal session {status:?}"
+            );
+        }
     }
 
     fn anthropic_request(token: &str, body: &str) -> Request {

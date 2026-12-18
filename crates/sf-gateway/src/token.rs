@@ -13,6 +13,9 @@ type HmacSha256 = Hmac<Sha256>;
 /// Minimum secret length in bytes accepted by [`TokenSigner::new`].
 const MIN_SECRET_LEN: usize = 32;
 
+/// Lifetime of a session token, ten years, so it outlives the session itself.
+pub const SESSION_TOKEN_TTL: time::Duration = time::Duration::days(3650);
+
 /// Failure to create or verify a session token.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum TokenError {

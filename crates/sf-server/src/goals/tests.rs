@@ -20,7 +20,7 @@ use sf_db::{
     GoalPullRequestStore, GoalStore, MinionId, ModelPriceRow, NewGithubApp, NewGithubInstallation,
     ProviderKind, Sessions, WakeupKind, insert_test_node, insert_test_pool,
 };
-use sf_gateway::token::TokenSigner;
+use sf_gateway::token::{SESSION_TOKEN_TTL, TokenSigner};
 use sf_proto::node::{Command, CommandOutcome, ControlMessage};
 use sqlx::Row;
 use time::{Duration, OffsetDateTime};
@@ -56,6 +56,10 @@ fn valid_token(session: SessionId) -> String {
 
 fn expired_token(session: SessionId) -> String {
     signer().mint(session, OffsetDateTime::now_utc() - Duration::seconds(1))
+}
+
+fn token_minted_ago(session: SessionId, age: Duration) -> String {
+    signer().mint(session, OffsetDateTime::now_utc() - age + SESSION_TOKEN_TTL)
 }
 
 fn mcp_state(env: &RouteEnv) -> GoalMcpState {
@@ -429,7 +433,54 @@ async fn endpoint_refuses_bad_tokens_and_lists_role_tools_after_initialize() {
     .await;
     assert_eq!(status, StatusCode::OK);
     let (status, _, body) = mcp_request(&state, "POST", Some(&token), Some(&pong.clone())).await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "response was {body}");
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "response was {body}");
+}
+
+#[tokio::test]
+async fn mcp_accepts_session_tokens_minted_long_ago_and_refuses_terminal_sessions() {
+    let Some(env) = test_env().await else { return };
+    let goal = create_goal(&env, json!({"name": "Lifetime", "visibility": "private"})).await;
+    let orchestrator =
+        insert_goal_session(&env, goal, "orchestrator", SessionStatus::Running, None).await;
+    let state = mcp_state(&env);
+    let initialize = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "test", "version": "1.0"},
+        },
+    });
+    for age in [Duration::minutes(61), Duration::days(30)] {
+        let token = token_minted_ago(orchestrator, age);
+        let (status, _, body) = mcp_request(&state, "POST", Some(&token), Some(&initialize)).await;
+        assert_eq!(status, StatusCode::OK, "token minted {age:?} ago: {body}");
+    }
+
+    let bad_signer =
+        TokenSigner::new(b"other-secret-0123456789abcdef01234567").expect("valid other secret");
+    let bad_token = bad_signer.mint(orchestrator, OffsetDateTime::now_utc() + SESSION_TOKEN_TTL);
+    let (invalid_status, _, invalid_body) =
+        mcp_request(&state, "POST", Some(&bad_token), Some(&initialize)).await;
+    assert_eq!(invalid_status, StatusCode::UNAUTHORIZED);
+
+    for status in [
+        SessionStatus::Completed,
+        SessionStatus::Cancelled,
+        SessionStatus::Failed,
+    ] {
+        let terminal = insert_goal_session(&env, goal, "orchestrator", status, None).await;
+        let token = token_minted_ago(terminal, Duration::minutes(1));
+        let (response_status, _, response_body) =
+            mcp_request(&state, "POST", Some(&token), Some(&initialize)).await;
+        assert_eq!(
+            (response_status, &response_body),
+            (invalid_status, &invalid_body),
+            "terminal session {status:?}"
+        );
+    }
 }
 
 #[tokio::test]

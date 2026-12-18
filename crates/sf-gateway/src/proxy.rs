@@ -106,26 +106,12 @@ async fn handle(
     };
     let session_id = match state.signer.verify(token, OffsetDateTime::now_utc()) {
         Ok(session_id) => session_id,
-        Err(_) => {
-            return error_response(
-                endpoint,
-                StatusCode::UNAUTHORIZED,
-                "authentication_error",
-                "invalid or expired session token",
-            );
-        }
+        Err(_) => return invalid_session_token(endpoint),
     };
 
     let grant = match state.backend.grant(session_id).await {
         Ok(Some(grant)) => grant,
-        Ok(None) => {
-            return error_response(
-                endpoint,
-                StatusCode::UNAUTHORIZED,
-                "authentication_error",
-                "unknown session",
-            );
-        }
+        Ok(None) => return invalid_session_token(endpoint),
         Err(error) => {
             tracing::error!(
                 session_id = %session_id,
@@ -386,6 +372,15 @@ fn internal_error(endpoint: Endpoint) -> Response {
         StatusCode::INTERNAL_SERVER_ERROR,
         "api_error",
         "internal error",
+    )
+}
+
+fn invalid_session_token(endpoint: Endpoint) -> Response {
+    error_response(
+        endpoint,
+        StatusCode::UNAUTHORIZED,
+        "authentication_error",
+        "invalid or expired session token",
     )
 }
 

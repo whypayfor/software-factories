@@ -83,6 +83,14 @@ fn bearer_token(headers: &HeaderMap) -> Option<&str> {
     Some(token)
 }
 
+fn invalid_session_token() -> Response {
+    rpc_error(
+        StatusCode::UNAUTHORIZED,
+        -32001,
+        "invalid or expired session token",
+    )
+}
+
 async fn authenticate(state: &GoalMcpState, headers: &HeaderMap) -> Result<ToolCaller, Response> {
     let Some(token) = bearer_token(headers) else {
         return Err(rpc_error(
@@ -93,23 +101,11 @@ async fn authenticate(state: &GoalMcpState, headers: &HeaderMap) -> Result<ToolC
     };
     let session_id = match state.signer.verify(token, OffsetDateTime::now_utc()) {
         Ok(session_id) => session_id,
-        Err(_) => {
-            return Err(rpc_error(
-                StatusCode::UNAUTHORIZED,
-                -32001,
-                "invalid or expired session token",
-            ));
-        }
+        Err(_) => return Err(invalid_session_token()),
     };
     let session = match state.state.sessions.get(session_id).await {
         Ok(Some(session)) => session,
-        Ok(None) => {
-            return Err(rpc_error(
-                StatusCode::UNAUTHORIZED,
-                -32001,
-                "unknown session",
-            ));
-        }
+        Ok(None) => return Err(invalid_session_token()),
         Err(error) => {
             error!(session_id = %session_id, error = %error, "failed to load session for goal tools");
             return Err(rpc_error(
@@ -120,11 +116,7 @@ async fn authenticate(state: &GoalMcpState, headers: &HeaderMap) -> Result<ToolC
         }
     };
     if session.status.is_terminal() {
-        return Err(rpc_error(
-            StatusCode::FORBIDDEN,
-            -32003,
-            "session has ended",
-        ));
+        return Err(invalid_session_token());
     }
     let extras = match state.state.sessions.extras(session_id).await {
         Ok(extras) => extras.unwrap_or_default(),
