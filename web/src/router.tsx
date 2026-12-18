@@ -34,6 +34,7 @@ import {
 } from './pages/IntegrationsPage'
 import { MinionPage } from './pages/MinionPage'
 import { MinionsPage } from './pages/MinionsPage'
+import { ModelsPage } from './pages/ModelsPage'
 import { MorePage } from './pages/MorePage'
 import { NodesPage } from './pages/NodesPage'
 import { PeoplePage } from './pages/PeoplePage'
@@ -208,6 +209,12 @@ const providersRoute = createRoute({
   component: ProvidersPage,
 })
 
+const modelsRoute = createRoute({
+  getParentRoute: () => projectRoute,
+  path: '/settings/models',
+  component: ModelsPage,
+})
+
 const auditRoute = createRoute({
   getParentRoute: () => projectRoute,
   path: '/settings/audit',
@@ -289,6 +296,7 @@ const routeTree = rootRoute.addChildren([
     apiKeysRoute,
     peopleRoute,
     providersRoute,
+    modelsRoute,
     auditRoute,
     minionsSettingsRoute,
     minionSettingsRoute,

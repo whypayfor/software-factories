@@ -122,10 +122,10 @@ impl ProviderKind {
 /// A provider row without its credential.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderRow {
+    /// Legacy owning org column, always `None` for instance-owned providers.
+    pub org_id: Option<OrgId>,
     /// Provider id.
     pub id: ProviderId,
-    /// Owning org, or `None` for a platform provider.
-    pub org_id: Option<OrgId>,
     /// Name used in model ids.
     pub name: String,
     /// Wire API kind.
@@ -134,8 +134,59 @@ pub struct ProviderRow {
     pub base_url: Option<String>,
     /// Whether the provider can be resolved.
     pub enabled: bool,
+    /// Whether every organisation may use the provider.
+    pub all_orgs: bool,
     /// When the provider was created.
     pub created_at: OffsetDateTime,
+}
+
+/// One organisation's access to a provider.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderAccessRow {
+    /// Organisation id.
+    pub org_id: OrgId,
+    /// Organisation display name.
+    pub name: String,
+    /// Organisation slug.
+    pub slug: String,
+    /// Allowed model names, or `None` for every model.
+    pub models: Option<Vec<String>>,
+}
+
+/// An organisation referenced by provider access settings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderOrgRow {
+    /// Organisation id.
+    pub id: OrgId,
+    /// Organisation display name.
+    pub name: String,
+    /// Organisation slug.
+    pub slug: String,
+}
+
+/// The current access settings for a provider.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderAccessSettings {
+    /// Whether every organisation may use the provider.
+    pub all_orgs: bool,
+    /// Organisations with an explicit access row.
+    pub orgs: Vec<ProviderAccessRow>,
+    /// Every organisation on the instance, ordered by name.
+    pub available_orgs: Vec<ProviderOrgRow>,
+}
+
+/// Error changing provider access.
+#[derive(Debug, thiserror::Error)]
+pub enum ProviderAccessError {
+    /// The provider does not exist.
+    #[error("not found")]
+    NotFound,
+    /// The access request named an unknown organisation or model.
+    #[error("{0}")]
+    BadRequest(String),
+    /// The storage backend failed.
+    #[error(transparent)]
+    Store(#[from] StoreError),
 }
 
 /// A provider with its decrypted credential.
@@ -225,30 +276,80 @@ impl Providers {
         actor: AuditActor,
         context: &AuditContext,
     ) -> StoreResult<ProviderId> {
+        let all_orgs = org.is_none();
+        self.create_with_access_audited(
+            name, kind, base_url, credential, prices, all_orgs, org, actor, context,
+        )
+        .await
+    }
+
+    /// Creates an instance provider with its model prices and records the change.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_instance_audited(
+        &self,
+        name: &str,
+        kind: ProviderKind,
+        base_url: Option<&str>,
+        credential: &str,
+        prices: &[(String, ModelPriceRow)],
+        all_orgs: bool,
+        actor: AuditActor,
+        context: &AuditContext,
+    ) -> StoreResult<ProviderId> {
+        self.create_with_access_audited(
+            name, kind, base_url, credential, prices, all_orgs, None, actor, context,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn create_with_access_audited(
+        &self,
+        name: &str,
+        kind: ProviderKind,
+        base_url: Option<&str>,
+        credential: &str,
+        prices: &[(String, ModelPriceRow)],
+        all_orgs: bool,
+        access_org: Option<OrgId>,
+        actor: AuditActor,
+        context: &AuditContext,
+    ) -> StoreResult<ProviderId> {
         let id = ProviderId::new();
         let (ciphertext, nonce) = self.encrypt(id, credential)?;
         let model_names: Vec<&str> = prices.iter().map(|(model, _)| model.as_str()).collect();
         let mut tx = self.db.pool().begin().await.store()?;
         sqlx::query(
             "INSERT INTO providers
-             (id, org_id, name, kind, base_url, credential_ciphertext, credential_nonce)
-             VALUES ($1, $2, $3, $4, $5, $6, $7)",
+             (id, org_id, name, kind, base_url, credential_ciphertext, credential_nonce, all_orgs)
+             VALUES ($1, NULL, $2, $3, $4, $5, $6, $7)",
         )
         .bind(id.as_uuid())
-        .bind(org.map(|org| org.as_uuid()))
         .bind(name)
         .bind(kind.as_str())
         .bind(base_url)
         .bind(ciphertext)
         .bind(nonce.to_vec())
+        .bind(all_orgs)
         .execute(&mut *tx)
         .await
         .store()?;
+        if let Some(org) = access_org {
+            sqlx::query(
+                "INSERT INTO provider_org_access (provider_id, org_id, models)
+                 VALUES ($1, $2, NULL)",
+            )
+            .bind(id.as_uuid())
+            .bind(org.as_uuid())
+            .execute(&mut *tx)
+            .await
+            .store()?;
+        }
         insert_prices(&mut tx, Some(id), kind, prices).await?;
         AuditLog::new(self.db.clone())
             .record(
                 &mut tx,
-                org,
+                None,
                 actor,
                 AuditAction::ProviderCreated,
                 &id.to_string(),
@@ -257,6 +358,7 @@ impl Providers {
                     "kind": kind.as_str(),
                     "base_url": base_url,
                     "enabled": true,
+                    "all_orgs": all_orgs,
                     "models": model_names,
                     "api_key": "set",
                 }),
@@ -267,13 +369,29 @@ impl Providers {
         Ok(id)
     }
 
-    /// Lists the org's providers and platform providers without credentials.
+    /// Lists every provider on the instance without credentials.
+    pub async fn list_instance(&self) -> StoreResult<Vec<ProviderRow>> {
+        let rows = sqlx::query(
+            "SELECT id, org_id, name, kind, base_url, enabled, all_orgs, created_at
+             FROM providers
+             ORDER BY name ASC, id ASC",
+        )
+        .fetch_all(self.db.pool())
+        .await
+        .store()?;
+        rows.iter().map(provider_row_from_row).collect()
+    }
+
+    /// Lists the providers accessible to `org` without credentials.
     pub async fn list(&self, org: OrgId) -> StoreResult<Vec<ProviderRow>> {
         let rows = sqlx::query(
-            "SELECT id, org_id, name, kind, base_url, enabled, created_at
-             FROM providers
-             WHERE org_id = $1 OR org_id IS NULL
-             ORDER BY name ASC, id ASC",
+            "SELECT p.id, p.org_id, p.name, p.kind, p.base_url, p.enabled, p.all_orgs,
+                    p.created_at
+             FROM providers p
+             LEFT JOIN provider_org_access a
+                    ON a.provider_id = p.id AND a.org_id = $1
+             WHERE p.all_orgs OR a.org_id IS NOT NULL
+             ORDER BY p.name ASC, p.id ASC",
         )
         .bind(org.as_uuid())
         .fetch_all(self.db.pool())
@@ -282,14 +400,16 @@ impl Providers {
         rows.iter().map(provider_row_from_row).collect()
     }
 
-    /// Lists the enabled providers usable by `org`, resolving name shadowing.
+    /// Lists the enabled providers usable by `org`.
     pub async fn list_enabled(&self, org: OrgId) -> StoreResult<Vec<ProviderRow>> {
         let rows = sqlx::query(
-            "SELECT DISTINCT ON (name)
-                    id, org_id, name, kind, base_url, enabled, created_at
-             FROM providers
-             WHERE enabled AND (org_id = $1 OR org_id IS NULL)
-             ORDER BY name ASC, (org_id IS NULL) ASC, id ASC",
+            "SELECT p.id, p.org_id, p.name, p.kind, p.base_url, p.enabled, p.all_orgs,
+                    p.created_at
+             FROM providers p
+             LEFT JOIN provider_org_access a
+                    ON a.provider_id = p.id AND a.org_id = $1
+             WHERE p.enabled AND (p.all_orgs OR a.org_id IS NOT NULL)
+             ORDER BY p.name ASC, p.id ASC",
         )
         .bind(org.as_uuid())
         .fetch_all(self.db.pool())
@@ -298,46 +418,187 @@ impl Providers {
         rows.iter().map(provider_row_from_row).collect()
     }
 
-    /// Lists the providers owned by `org` without credentials.
-    pub async fn list_for_org(&self, org: OrgId) -> StoreResult<Vec<ProviderRow>> {
-        let rows = sqlx::query(
-            "SELECT id, org_id, name, kind, base_url, enabled, created_at
-             FROM providers
-             WHERE org_id = $1
-             ORDER BY name ASC, id ASC",
-        )
-        .bind(org.as_uuid())
-        .fetch_all(self.db.pool())
-        .await
-        .store()?;
-        rows.iter().map(provider_row_from_row).collect()
-    }
-
-    /// Returns one provider owned by `org`, without its credential.
-    pub async fn get_for_org(
-        &self,
-        org: OrgId,
-        id: ProviderId,
-    ) -> StoreResult<Option<ProviderRow>> {
+    /// Returns one provider by id without its credential.
+    pub async fn get(&self, id: ProviderId) -> StoreResult<Option<ProviderRow>> {
         let row = sqlx::query(
-            "SELECT id, org_id, name, kind, base_url, enabled, created_at
+            "SELECT id, org_id, name, kind, base_url, enabled, all_orgs, created_at
              FROM providers
-             WHERE id = $1 AND org_id = $2",
+             WHERE id = $1",
         )
         .bind(id.as_uuid())
-        .bind(org.as_uuid())
         .fetch_optional(self.db.pool())
         .await
         .store()?;
         row.as_ref().map(provider_row_from_row).transpose()
     }
 
-    /// Returns whether an enabled provider usable by `org` exists.
-    pub async fn has_enabled_for_org(&self, org: OrgId) -> StoreResult<bool> {
+    /// Returns the current access settings for `provider_id`.
+    pub async fn access_settings(
+        &self,
+        provider_id: ProviderId,
+    ) -> StoreResult<Option<ProviderAccessSettings>> {
+        let Some(row) = self.get(provider_id).await? else {
+            return Ok(None);
+        };
+        let org_rows = sqlx::query(
+            "SELECT a.org_id, o.name, o.slug, a.models
+             FROM provider_org_access a
+             JOIN orgs o ON o.id = a.org_id
+             WHERE a.provider_id = $1
+             ORDER BY o.name ASC, o.id ASC",
+        )
+        .bind(provider_id.as_uuid())
+        .fetch_all(self.db.pool())
+        .await
+        .store()?;
+        let mut orgs = Vec::with_capacity(org_rows.len());
+        for org_row in org_rows {
+            orgs.push(ProviderAccessRow {
+                org_id: OrgId::from_uuid(org_row.try_get::<Uuid, _>("org_id").store()?),
+                name: org_row.try_get("name").store()?,
+                slug: org_row.try_get("slug").store()?,
+                models: org_row.try_get("models").store()?,
+            });
+        }
+        let available = sqlx::query("SELECT id, name, slug FROM orgs ORDER BY name ASC, id ASC")
+            .fetch_all(self.db.pool())
+            .await
+            .store()?;
+        let mut available_orgs = Vec::with_capacity(available.len());
+        for org_row in available {
+            available_orgs.push(ProviderOrgRow {
+                id: OrgId::from_uuid(org_row.try_get::<Uuid, _>("id").store()?),
+                name: org_row.try_get("name").store()?,
+                slug: org_row.try_get("slug").store()?,
+            });
+        }
+        Ok(Some(ProviderAccessSettings {
+            all_orgs: row.all_orgs,
+            orgs,
+            available_orgs,
+        }))
+    }
+
+    /// Replaces a provider's organisation access list and records the change.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn set_access_audited(
+        &self,
+        provider_id: ProviderId,
+        all_orgs: bool,
+        orgs: &[(OrgId, Option<Vec<String>>)],
+        actor: AuditActor,
+        context: &AuditContext,
+    ) -> Result<(), ProviderAccessError> {
+        let mut tx = self.db.pool().begin().await.store()?;
+        let row = sqlx::query("SELECT all_orgs, kind FROM providers WHERE id = $1 FOR UPDATE")
+            .bind(provider_id.as_uuid())
+            .fetch_optional(&mut *tx)
+            .await
+            .store()?
+            .ok_or(ProviderAccessError::NotFound)?;
+        let kind_name: String = row.try_get("kind").store()?;
+        let kind = ProviderKind::from_str(&kind_name)?;
+        let available_models: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT model FROM model_prices
+             WHERE provider_id = $1 OR (provider_id IS NULL AND provider_kind = $2)
+             ORDER BY model ASC",
+        )
+        .bind(provider_id.as_uuid())
+        .bind(kind.as_str())
+        .fetch_all(&mut *tx)
+        .await
+        .store()?;
+        let mut seen_orgs = std::collections::BTreeSet::new();
+        let mut unknown_org_ids = Vec::new();
+        for (org_id, _) in orgs {
+            if !seen_orgs.insert(org_id.as_uuid()) {
+                return Err(ProviderAccessError::BadRequest(format!(
+                    "duplicate organisation id: {org_id}"
+                )));
+            }
+            let exists: bool =
+                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM orgs WHERE id = $1)")
+                    .bind(org_id.as_uuid())
+                    .fetch_one(&mut *tx)
+                    .await
+                    .store()?;
+            if !exists {
+                unknown_org_ids.push(org_id.to_string());
+            }
+        }
+        if !unknown_org_ids.is_empty() {
+            return Err(ProviderAccessError::BadRequest(format!(
+                "unknown organisation ids: {}",
+                unknown_org_ids.join(", ")
+            )));
+        }
+        let available_set: std::collections::BTreeSet<&str> =
+            available_models.iter().map(String::as_str).collect();
+        let mut unknown_models = Vec::new();
+        for (_, models) in orgs {
+            if let Some(models) = models {
+                for model in models {
+                    if !available_set.contains(model.as_str()) && !unknown_models.contains(model) {
+                        unknown_models.push(model.clone());
+                    }
+                }
+            }
+        }
+        if !unknown_models.is_empty() {
+            return Err(ProviderAccessError::BadRequest(format!(
+                "unknown models for provider: {}",
+                unknown_models.join(", ")
+            )));
+        }
+        let before_rows = load_access_rows(&mut tx, provider_id).await?;
+        let before = access_snapshot(row.try_get("all_orgs").store()?, &before_rows);
+        sqlx::query("UPDATE providers SET all_orgs = $2 WHERE id = $1")
+            .bind(provider_id.as_uuid())
+            .bind(all_orgs)
+            .execute(&mut *tx)
+            .await
+            .store()?;
+        sqlx::query("DELETE FROM provider_org_access WHERE provider_id = $1")
+            .bind(provider_id.as_uuid())
+            .execute(&mut *tx)
+            .await
+            .store()?;
+        for (org_id, models) in orgs {
+            sqlx::query(
+                "INSERT INTO provider_org_access (provider_id, org_id, models)
+                 VALUES ($1, $2, $3)",
+            )
+            .bind(provider_id.as_uuid())
+            .bind(org_id.as_uuid())
+            .bind(models.as_ref())
+            .execute(&mut *tx)
+            .await
+            .store()?;
+        }
+        let after = access_snapshot(all_orgs, orgs);
+        AuditLog::new(self.db.clone())
+            .record(
+                &mut tx,
+                None,
+                actor,
+                AuditAction::ProviderAccessUpdated,
+                &provider_id.to_string(),
+                serde_json::json!({"before": before, "after": after}),
+                context,
+            )
+            .await?;
+        tx.commit().await.store()?;
+        Ok(())
+    }
+
+    /// Returns whether an enabled provider accessible to `org` uses a restricted grant.
+    pub async fn has_enabled_scoped_for_org(&self, org: OrgId) -> StoreResult<bool> {
         sqlx::query_scalar(
             "SELECT EXISTS(
-                 SELECT 1 FROM providers
-                 WHERE enabled AND (org_id = $1 OR org_id IS NULL)
+                 SELECT 1
+                 FROM providers p
+                 JOIN provider_org_access a ON a.provider_id = p.id
+                 WHERE a.org_id = $1 AND p.enabled AND NOT p.all_orgs
              )",
         )
         .bind(org.as_uuid())
@@ -346,16 +607,79 @@ impl Providers {
         .store()
     }
 
-    /// Resolves an enabled provider by name, preferring the org's own provider.
+    /// Returns whether an enabled provider usable by `org` exists.
+    pub async fn has_enabled_for_org(&self, org: OrgId) -> StoreResult<bool> {
+        sqlx::query_scalar(
+            "SELECT EXISTS(
+                 SELECT 1
+                 FROM providers p
+                 LEFT JOIN provider_org_access a
+                        ON a.provider_id = p.id AND a.org_id = $1
+                 WHERE p.enabled AND (p.all_orgs OR a.org_id IS NOT NULL)
+             )",
+        )
+        .bind(org.as_uuid())
+        .fetch_one(self.db.pool())
+        .await
+        .store()
+    }
+
+    /// Returns the model prices of `provider_id` allowed for `org`.
+    pub async fn allowed_prices_for_org(
+        &self,
+        org: OrgId,
+        provider_id: ProviderId,
+        kind: ProviderKind,
+    ) -> StoreResult<Vec<(String, ModelPriceRow)>> {
+        let row = sqlx::query(
+            "SELECT p.all_orgs, a.org_id IS NOT NULL AS has_access, a.models
+             FROM providers p
+             LEFT JOIN provider_org_access a
+                    ON a.provider_id = p.id AND a.org_id = $2
+             WHERE p.id = $1 AND p.enabled",
+        )
+        .bind(provider_id.as_uuid())
+        .bind(org.as_uuid())
+        .fetch_optional(self.db.pool())
+        .await
+        .store()?;
+        let Some(row) = row else {
+            return Ok(Vec::new());
+        };
+        let all_orgs: bool = row.try_get("all_orgs").store()?;
+        let has_access: bool = row.try_get("has_access").store()?;
+        if !all_orgs && !has_access {
+            return Ok(Vec::new());
+        }
+        let restriction: Option<Vec<String>> = row.try_get("models").store()?;
+        let mut prices = std::collections::BTreeMap::new();
+        for (model, price) in self.prices_for_kind(kind).await? {
+            prices.insert(model, price);
+        }
+        for (model, price) in self.prices_for_provider(provider_id).await? {
+            prices.insert(model, price);
+        }
+        let rows = prices
+            .into_iter()
+            .filter(|(model, _)| match &restriction {
+                Some(allowed) => allowed.contains(model),
+                None => true,
+            })
+            .collect();
+        Ok(rows)
+    }
+
+    /// Resolves an enabled provider accessible to `org` by name.
     pub async fn resolve(&self, org: OrgId, name: &str) -> StoreResult<Option<ResolvedProvider>> {
         let row = sqlx::query(
-            "SELECT id, org_id, kind, base_url, credential_ciphertext, credential_nonce
-             FROM providers
-             WHERE name = $2
-               AND enabled
-               AND (org_id = $1 OR org_id IS NULL)
-             ORDER BY (org_id IS NULL) ASC, id ASC
-             LIMIT 1",
+            "SELECT p.id, p.kind, p.base_url, p.all_orgs, p.credential_ciphertext,
+                    p.credential_nonce
+             FROM providers p
+             LEFT JOIN provider_org_access a
+                    ON a.provider_id = p.id AND a.org_id = $1
+             WHERE p.name = $2
+               AND p.enabled
+               AND (p.all_orgs OR a.org_id IS NOT NULL)",
         )
         .bind(org.as_uuid())
         .bind(name)
@@ -366,10 +690,6 @@ impl Providers {
             return Ok(None);
         };
         let id = ProviderId::from_uuid(row.try_get::<Uuid, _>("id").store()?);
-        let org_id = row
-            .try_get::<Option<Uuid>, _>("org_id")
-            .store()?
-            .map(OrgId::from_uuid);
         let kind_name: String = row.try_get("kind").store()?;
         let kind = ProviderKind::from_str(&kind_name)?;
         let base_url: Option<String> = row.try_get("base_url").store()?;
@@ -381,23 +701,73 @@ impl Providers {
             kind,
             base_url,
             credential,
-            platform: org_id.is_none(),
+            platform: row.try_get("all_orgs").store()?,
         }))
     }
 
-    /// Resolves an org-owned provider by id, regardless of whether it is enabled.
+    /// Resolves an enabled provider and model accessible to `org` by name.
+    pub async fn resolve_model(
+        &self,
+        org: OrgId,
+        name: &str,
+        model: &str,
+    ) -> StoreResult<Option<ResolvedProvider>> {
+        let row = sqlx::query(
+            "SELECT p.id, p.kind, p.base_url, p.all_orgs, p.credential_ciphertext,
+                    p.credential_nonce, a.models
+             FROM providers p
+             LEFT JOIN provider_org_access a
+                    ON a.provider_id = p.id AND a.org_id = $1
+             WHERE p.name = $2
+               AND p.enabled
+               AND (p.all_orgs OR a.org_id IS NOT NULL)",
+        )
+        .bind(org.as_uuid())
+        .bind(name)
+        .fetch_optional(self.db.pool())
+        .await
+        .store()?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let allowed_models: Option<Vec<String>> = row.try_get("models").store()?;
+        if let Some(allowed) = allowed_models
+            && !allowed.iter().any(|candidate| candidate == model)
+        {
+            return Ok(None);
+        }
+        let id = ProviderId::from_uuid(row.try_get::<Uuid, _>("id").store()?);
+        let kind_name: String = row.try_get("kind").store()?;
+        let kind = ProviderKind::from_str(&kind_name)?;
+        let base_url: Option<String> = row.try_get("base_url").store()?;
+        let ciphertext: Vec<u8> = row.try_get("credential_ciphertext").store()?;
+        let nonce: Vec<u8> = row.try_get("credential_nonce").store()?;
+        let credential = self.decrypt(id, &ciphertext, &nonce)?;
+        Ok(Some(ResolvedProvider {
+            id,
+            kind,
+            base_url,
+            credential,
+            platform: row.try_get("all_orgs").store()?,
+        }))
+    }
+
+    /// Resolves a provider accessible to `org` by id, regardless of whether it is enabled.
     pub async fn resolve_by_id(
         &self,
         org: OrgId,
         id: ProviderId,
     ) -> StoreResult<Option<ResolvedProvider>> {
         let row = sqlx::query(
-            "SELECT id, org_id, kind, base_url, credential_ciphertext, credential_nonce
-             FROM providers
-             WHERE id = $1 AND org_id = $2",
+            "SELECT p.id, p.kind, p.base_url, p.all_orgs, p.credential_ciphertext,
+                    p.credential_nonce
+             FROM providers p
+             LEFT JOIN provider_org_access a
+                    ON a.provider_id = p.id AND a.org_id = $1
+             WHERE p.id = $2 AND (p.all_orgs OR a.org_id IS NOT NULL)",
         )
-        .bind(id.as_uuid())
         .bind(org.as_uuid())
+        .bind(id.as_uuid())
         .fetch_optional(self.db.pool())
         .await
         .store()?;
@@ -405,10 +775,6 @@ impl Providers {
             return Ok(None);
         };
         let id = ProviderId::from_uuid(row.try_get::<Uuid, _>("id").store()?);
-        let org_id = row
-            .try_get::<Option<Uuid>, _>("org_id")
-            .store()?
-            .map(OrgId::from_uuid);
         let kind_name: String = row.try_get("kind").store()?;
         let kind = ProviderKind::from_str(&kind_name)?;
         let base_url: Option<String> = row.try_get("base_url").store()?;
@@ -420,23 +786,49 @@ impl Providers {
             kind,
             base_url,
             credential,
-            platform: org_id.is_none(),
+            platform: row.try_get("all_orgs").store()?,
+        }))
+    }
+
+    /// Resolves any provider by id regardless of access or enabled state.
+    pub async fn resolve_by_id_any(&self, id: ProviderId) -> StoreResult<Option<ResolvedProvider>> {
+        let row = sqlx::query(
+            "SELECT id, kind, base_url, all_orgs, credential_ciphertext, credential_nonce
+             FROM providers
+             WHERE id = $1",
+        )
+        .bind(id.as_uuid())
+        .fetch_optional(self.db.pool())
+        .await
+        .store()?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let id = ProviderId::from_uuid(row.try_get::<Uuid, _>("id").store()?);
+        let kind_name: String = row.try_get("kind").store()?;
+        let kind = ProviderKind::from_str(&kind_name)?;
+        let base_url: Option<String> = row.try_get("base_url").store()?;
+        let ciphertext: Vec<u8> = row.try_get("credential_ciphertext").store()?;
+        let nonce: Vec<u8> = row.try_get("credential_nonce").store()?;
+        let credential = self.decrypt(id, &ciphertext, &nonce)?;
+        Ok(Some(ResolvedProvider {
+            id,
+            kind,
+            base_url,
+            credential,
+            platform: row.try_get("all_orgs").store()?,
         }))
     }
 
     /// Enables or disables a provider.
     pub async fn set_enabled(&self, id: ProviderId, enabled: bool) -> StoreResult<()> {
         let mut tx = self.db.pool().begin().await.store()?;
-        let row = sqlx::query("SELECT org_id FROM providers WHERE id = $1 FOR UPDATE")
+        sqlx::query("SELECT id FROM providers WHERE id = $1 FOR UPDATE")
             .bind(id.as_uuid())
             .fetch_optional(&mut *tx)
             .await
             .store()?
             .ok_or(StoreError::NotFound)?;
-        let org = row
-            .try_get::<Option<Uuid>, _>("org_id")
-            .store()?
-            .map(OrgId::from_uuid);
         sqlx::query("UPDATE providers SET enabled = $2 WHERE id = $1")
             .bind(id.as_uuid())
             .bind(enabled)
@@ -446,7 +838,7 @@ impl Providers {
         AuditLog::new(self.db.clone())
             .record(
                 &mut tx,
-                org,
+                None,
                 AuditActor::System,
                 AuditAction::ProviderUpdated,
                 &id.to_string(),
@@ -462,16 +854,12 @@ impl Providers {
     pub async fn set_credential(&self, id: ProviderId, credential: &str) -> StoreResult<()> {
         let (ciphertext, nonce) = self.encrypt(id, credential)?;
         let mut tx = self.db.pool().begin().await.store()?;
-        let row = sqlx::query("SELECT org_id FROM providers WHERE id = $1 FOR UPDATE")
+        sqlx::query("SELECT id FROM providers WHERE id = $1 FOR UPDATE")
             .bind(id.as_uuid())
             .fetch_optional(&mut *tx)
             .await
             .store()?
             .ok_or(StoreError::NotFound)?;
-        let org = row
-            .try_get::<Option<Uuid>, _>("org_id")
-            .store()?
-            .map(OrgId::from_uuid);
         sqlx::query(
             "UPDATE providers
              SET credential_ciphertext = $2, credential_nonce = $3
@@ -486,7 +874,7 @@ impl Providers {
         AuditLog::new(self.db.clone())
             .record(
                 &mut tx,
-                org,
+                None,
                 AuditActor::System,
                 AuditAction::ProviderUpdated,
                 &id.to_string(),
@@ -498,15 +886,15 @@ impl Providers {
         Ok(())
     }
 
-    /// Applies an update to one org-owned provider and records it.
+    /// Applies an update to one provider and records it.
     #[allow(clippy::too_many_arguments)]
     pub async fn update_audited(
         &self,
-        org: OrgId,
         id: ProviderId,
         enabled: Option<bool>,
         credential: Option<&str>,
         prices: Option<&[(String, ModelPriceRow)]>,
+        all_orgs: Option<bool>,
         actor: AuditActor,
         context: &AuditContext,
     ) -> StoreResult<()> {
@@ -515,14 +903,12 @@ impl Providers {
             None => None,
         };
         let mut tx = self.db.pool().begin().await.store()?;
-        let row =
-            sqlx::query("SELECT kind FROM providers WHERE id = $1 AND org_id = $2 FOR UPDATE")
-                .bind(id.as_uuid())
-                .bind(org.as_uuid())
-                .fetch_optional(&mut *tx)
-                .await
-                .store()?
-                .ok_or(StoreError::NotFound)?;
+        let row = sqlx::query("SELECT kind FROM providers WHERE id = $1 FOR UPDATE")
+            .bind(id.as_uuid())
+            .fetch_optional(&mut *tx)
+            .await
+            .store()?
+            .ok_or(StoreError::NotFound)?;
         let kind_name: String = row.try_get("kind").store()?;
         let kind = ProviderKind::from_str(&kind_name)?;
         let mut detail = serde_json::Map::new();
@@ -559,10 +945,19 @@ impl Providers {
             let models: Vec<&str> = prices.iter().map(|(model, _)| model.as_str()).collect();
             detail.insert("models".to_owned(), serde_json::json!(models));
         }
+        if let Some(all_orgs) = all_orgs {
+            sqlx::query("UPDATE providers SET all_orgs = $2 WHERE id = $1")
+                .bind(id.as_uuid())
+                .bind(all_orgs)
+                .execute(&mut *tx)
+                .await
+                .store()?;
+            detail.insert("all_orgs".to_owned(), serde_json::json!(all_orgs));
+        }
         AuditLog::new(self.db.clone())
             .record(
                 &mut tx,
-                Some(org),
+                None,
                 actor,
                 AuditAction::ProviderUpdated,
                 &id.to_string(),
@@ -576,44 +971,26 @@ impl Providers {
 
     /// Deletes a provider.
     pub async fn delete(&self, id: ProviderId) -> StoreResult<()> {
-        self.delete_audited(None, id, AuditActor::System, &AuditContext::default())
+        self.delete_audited(id, AuditActor::System, &AuditContext::default())
             .await
     }
 
-    /// Deletes a provider, optionally scoped to `org`, and records it.
+    /// Deletes a provider and records it.
     pub async fn delete_audited(
         &self,
-        org: Option<OrgId>,
         id: ProviderId,
         actor: AuditActor,
         context: &AuditContext,
     ) -> StoreResult<()> {
         let mut tx = self.db.pool().begin().await.store()?;
-        let row = match org {
-            Some(org) => sqlx::query(
-                "SELECT org_id, name, kind FROM providers
-                 WHERE id = $1 AND org_id = $2 FOR UPDATE",
-            )
+        let row = sqlx::query("SELECT name, kind FROM providers WHERE id = $1 FOR UPDATE")
             .bind(id.as_uuid())
-            .bind(org.as_uuid())
             .fetch_optional(&mut *tx)
             .await
-            .store()?,
-            None => {
-                sqlx::query("SELECT org_id, name, kind FROM providers WHERE id = $1 FOR UPDATE")
-                    .bind(id.as_uuid())
-                    .fetch_optional(&mut *tx)
-                    .await
-                    .store()?
-            }
-        };
+            .store()?;
         let Some(row) = row else {
             return Err(StoreError::NotFound);
         };
-        let row_org = row
-            .try_get::<Option<Uuid>, _>("org_id")
-            .store()?
-            .map(OrgId::from_uuid);
         let name: String = row.try_get("name").store()?;
         let kind: String = row.try_get("kind").store()?;
         sqlx::query("DELETE FROM providers WHERE id = $1")
@@ -624,7 +1001,7 @@ impl Providers {
         AuditLog::new(self.db.clone())
             .record(
                 &mut tx,
-                row_org,
+                None,
                 actor,
                 AuditAction::ProviderDeleted,
                 &id.to_string(),
@@ -907,6 +1284,48 @@ impl Providers {
     }
 }
 
+async fn load_access_rows(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    provider_id: ProviderId,
+) -> StoreResult<Vec<(OrgId, Option<Vec<String>>)>> {
+    let rows = sqlx::query(
+        "SELECT org_id, models
+         FROM provider_org_access
+         WHERE provider_id = $1
+         ORDER BY org_id",
+    )
+    .bind(provider_id.as_uuid())
+    .fetch_all(&mut **tx)
+    .await
+    .store()?;
+    let mut access = Vec::with_capacity(rows.len());
+    for row in rows {
+        access.push((
+            OrgId::from_uuid(row.try_get::<Uuid, _>("org_id").store()?),
+            row.try_get("models").store()?,
+        ));
+    }
+    Ok(access)
+}
+
+fn access_snapshot(all_orgs: bool, rows: &[(OrgId, Option<Vec<String>>)]) -> serde_json::Value {
+    let mut sorted = rows.to_vec();
+    sorted.sort_by_key(|(org_id, _)| org_id.to_string());
+    let orgs: Vec<serde_json::Value> = sorted
+        .into_iter()
+        .map(|(org_id, models)| {
+            serde_json::json!({
+                "org_id": org_id.to_string(),
+                "models": models,
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "all_orgs": all_orgs,
+        "orgs": orgs,
+    })
+}
+
 async fn insert_prices(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     provider_id: Option<ProviderId>,
@@ -966,6 +1385,7 @@ fn provider_row_from_row(row: &sqlx::postgres::PgRow) -> StoreResult<ProviderRow
         kind: ProviderKind::from_str(&kind_name)?,
         base_url: row.try_get("base_url").store()?,
         enabled: row.try_get("enabled").store()?,
+        all_orgs: row.try_get("all_orgs").store()?,
         created_at: row.try_get("created_at").store()?,
     })
 }
@@ -1124,46 +1544,59 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn org_provider_shadows_platform_provider_with_same_name() {
+    async fn scoped_provider_is_usable_only_by_its_org_until_deleted() {
         let Some(db) = test_db().await else { return };
-        let org = org(&db, "acme").await;
-        let providers = Providers::new(db, key());
-        let platform_id = providers
-            .create(None, "shared", ProviderKind::OpenAi, None, "platform-key")
-            .await
-            .expect("creates platform provider");
-        let org_id = providers
+        let acme = org(&db, "acme").await;
+        let other = org(&db, "other").await;
+        let providers = Providers::new(db.clone(), key());
+        let id = providers
             .create(
-                Some(org),
+                Some(acme),
                 "shared",
                 ProviderKind::OpenAiCompatible,
                 Some("https://example.test"),
                 "org-key",
             )
             .await
-            .expect("creates org provider");
+            .expect("creates scoped provider");
 
         let resolved = providers
-            .resolve(org, "shared")
+            .resolve(acme, "shared")
             .await
             .expect("resolves")
             .expect("provider exists");
-        assert_eq!(resolved.id, org_id);
+        assert_eq!(resolved.id, id);
         assert_eq!(resolved.credential, "org-key");
         assert!(!resolved.platform);
+        assert_eq!(
+            providers.resolve(other, "shared").await.expect("resolves"),
+            None
+        );
+        assert!(
+            providers
+                .has_enabled_for_org(acme)
+                .await
+                .expect("checks acme")
+        );
+        assert!(
+            !providers
+                .has_enabled_for_org(other)
+                .await
+                .expect("checks other")
+        );
 
-        providers
-            .delete(org_id)
-            .await
-            .expect("deletes org provider");
-        let fallback = providers
-            .resolve(org, "shared")
-            .await
-            .expect("resolves")
-            .expect("platform provider remains");
-        assert_eq!(fallback.id, platform_id);
-        assert_eq!(fallback.credential, "platform-key");
-        assert!(fallback.platform);
+        providers.delete(id).await.expect("deletes scoped provider");
+        assert_eq!(
+            providers.resolve(acme, "shared").await.expect("resolves"),
+            None
+        );
+        let remaining: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM provider_org_access WHERE provider_id = $1")
+                .bind(id.as_uuid())
+                .fetch_one(db.pool())
+                .await
+                .expect("counts access rows");
+        assert_eq!(remaining, 0);
     }
 
     #[tokio::test]
@@ -1244,30 +1677,32 @@ mod tests {
         let listed = providers.list(org_id_value).await.expect("lists providers");
         assert_eq!(listed.len(), 2);
         assert_eq!(listed[0].id, org_id);
-        assert_eq!(listed[0].org_id, Some(org_id_value));
+        assert_eq!(listed[0].org_id, None);
         assert_eq!(listed[0].name, "mine");
         assert_eq!(listed[0].kind, ProviderKind::OpenAi);
         assert_eq!(listed[0].base_url, Some("https://mine.test".to_owned()));
         assert!(listed[0].enabled);
+        assert!(!listed[0].all_orgs);
         assert_eq!(listed[1].id, platform_id);
         assert_eq!(listed[1].org_id, None);
         assert_eq!(listed[1].name, "platform");
         assert_eq!(listed[1].kind, ProviderKind::Anthropic);
         assert_eq!(listed[1].base_url, None);
         assert!(listed[1].enabled);
+        assert!(listed[1].all_orgs);
     }
 
     #[tokio::test]
     async fn duplicate_names_in_the_same_scope_conflict() {
         let Some(db) = test_db().await else { return };
-        let org = org(&db, "acme").await;
-        let providers = Providers::new(db, key());
+        let acme = org(&db, "acme").await;
+        let providers = Providers::new(db.clone(), key());
         providers
-            .create(Some(org), "dup", ProviderKind::OpenAi, None, "one")
+            .create(Some(acme), "dup", ProviderKind::OpenAi, None, "one")
             .await
             .expect("creates first org provider");
         let duplicate = providers
-            .create(Some(org), "dup", ProviderKind::Anthropic, None, "two")
+            .create(Some(acme), "dup", ProviderKind::Anthropic, None, "two")
             .await
             .expect_err("duplicate org provider conflicts");
         assert!(matches!(duplicate, StoreError::Conflict(_)));
@@ -1281,6 +1716,13 @@ mod tests {
             .await
             .expect_err("duplicate platform provider conflicts");
         assert!(matches!(platform_duplicate, StoreError::Conflict(_)));
+
+        let other_org = org(&db, "other").await;
+        let cross_org = providers
+            .create(Some(other_org), "dup", ProviderKind::OpenAi, None, "three")
+            .await
+            .expect_err("duplicate name across orgs conflicts");
+        assert!(matches!(cross_org, StoreError::Conflict(_)));
     }
 
     #[tokio::test]
@@ -1370,7 +1812,7 @@ mod tests {
         let acme_id = providers
             .create(
                 Some(acme),
-                "shared",
+                "acme-shared",
                 ProviderKind::Anthropic,
                 None,
                 "acme-key",
@@ -1380,7 +1822,7 @@ mod tests {
         let other_id = providers
             .create(
                 Some(other),
-                "shared",
+                "other-shared",
                 ProviderKind::Anthropic,
                 None,
                 "other-key",
@@ -1541,6 +1983,512 @@ mod tests {
                 .await
                 .expect("resolves fallback after delete"),
             Some(default_price)
+        );
+    }
+
+    #[tokio::test]
+    async fn access_scoping_limits_providers_and_models_per_org() {
+        let Some(db) = test_db().await else { return };
+        let acme = org(&db, "acme").await;
+        let globex = org(&db, "globex").await;
+        let providers = Providers::new(db.clone(), key());
+        let price = ModelPriceRow {
+            input_micros_per_mtok: 1_000_000,
+            cached_input_micros_per_mtok: 0,
+            output_micros_per_mtok: 2_000_000,
+        };
+        let id = providers
+            .create_instance_audited(
+                "scoped",
+                ProviderKind::OpenAi,
+                None,
+                "secret",
+                &[
+                    ("m1".to_owned(), price),
+                    ("m2".to_owned(), price),
+                    ("m3".to_owned(), price),
+                ],
+                false,
+                AuditActor::System,
+                &AuditContext::default(),
+            )
+            .await
+            .expect("creates provider");
+        providers
+            .set_access_audited(
+                id,
+                false,
+                &[(acme, Some(vec!["m1".to_owned(), "m2".to_owned()]))],
+                AuditActor::System,
+                &AuditContext::default(),
+            )
+            .await
+            .expect("sets access");
+
+        let acme_models: Vec<String> = providers
+            .allowed_prices_for_org(acme, id, ProviderKind::OpenAi)
+            .await
+            .expect("lists acme models")
+            .into_iter()
+            .map(|(model, _)| model)
+            .collect();
+        assert_eq!(acme_models, vec!["m1".to_owned(), "m2".to_owned()]);
+        assert!(
+            providers
+                .allowed_prices_for_org(globex, id, ProviderKind::OpenAi)
+                .await
+                .expect("lists globex models")
+                .is_empty()
+        );
+        assert_eq!(
+            providers
+                .list_enabled(acme)
+                .await
+                .expect("lists acme")
+                .len(),
+            1
+        );
+        assert!(
+            providers
+                .list_enabled(globex)
+                .await
+                .expect("lists globex")
+                .is_empty()
+        );
+        assert!(
+            providers
+                .resolve_model(acme, "scoped", "m1")
+                .await
+                .expect("resolves")
+                .is_some()
+        );
+        assert!(
+            providers
+                .resolve_model(acme, "scoped", "m2")
+                .await
+                .expect("resolves")
+                .is_some()
+        );
+        assert!(
+            providers
+                .resolve_model(acme, "scoped", "m3")
+                .await
+                .expect("resolves")
+                .is_none()
+        );
+        assert!(
+            providers
+                .resolve_model(globex, "scoped", "m1")
+                .await
+                .expect("resolves")
+                .is_none()
+        );
+        assert!(
+            providers
+                .has_enabled_for_org(acme)
+                .await
+                .expect("checks acme")
+        );
+        assert!(
+            !providers
+                .has_enabled_for_org(globex)
+                .await
+                .expect("checks globex")
+        );
+
+        providers
+            .set_access_audited(id, true, &[], AuditActor::System, &AuditContext::default())
+            .await
+            .expect("enables every org");
+        for org_id in [acme, globex] {
+            assert_eq!(
+                providers
+                    .allowed_prices_for_org(org_id, id, ProviderKind::OpenAi)
+                    .await
+                    .expect("lists models")
+                    .len(),
+                3
+            );
+            assert!(
+                providers
+                    .resolve_model(org_id, "scoped", "m3")
+                    .await
+                    .expect("resolves")
+                    .is_some()
+            );
+        }
+
+        providers
+            .set_access_audited(id, false, &[], AuditActor::System, &AuditContext::default())
+            .await
+            .expect("disables every org");
+        for org_id in [acme, globex] {
+            assert!(
+                providers
+                    .resolve_model(org_id, "scoped", "m1")
+                    .await
+                    .expect("resolves")
+                    .is_none()
+            );
+        }
+
+        let audit_rows: Vec<(String, Option<Uuid>, serde_json::Value)> = {
+            let rows = sqlx::query(
+                "SELECT action, org_id, detail FROM audit_events
+                 WHERE action IN ('provider.created', 'provider.access_updated')
+                 ORDER BY id ASC",
+            )
+            .fetch_all(db.pool())
+            .await
+            .expect("reads audit events");
+            rows.into_iter()
+                .map(|row| {
+                    (
+                        row.try_get("action").expect("action"),
+                        row.try_get("org_id").expect("org id"),
+                        row.try_get("detail").expect("detail"),
+                    )
+                })
+                .collect()
+        };
+        assert_eq!(audit_rows.len(), 4);
+        assert!(audit_rows.iter().all(|(_, org_id, _)| org_id.is_none()));
+        assert_eq!(audit_rows[0].0, "provider.created");
+        assert_eq!(audit_rows[1].0, "provider.access_updated");
+        assert_eq!(audit_rows[1].2["before"]["all_orgs"], false);
+        assert_eq!(audit_rows[1].2["after"]["all_orgs"], false);
+        assert_eq!(
+            audit_rows[1].2["after"]["orgs"][0]["org_id"],
+            acme.to_string()
+        );
+        assert_eq!(
+            audit_rows[1].2["after"]["orgs"][0]["models"],
+            serde_json::json!(["m1", "m2"])
+        );
+        assert_eq!(audit_rows[2].2["before"]["all_orgs"], false);
+        assert_eq!(audit_rows[2].2["after"]["all_orgs"], true);
+    }
+
+    #[tokio::test]
+    async fn replacing_access_with_unknown_org_or_model_changes_nothing() {
+        let Some(db) = test_db().await else { return };
+        let acme = org(&db, "acme").await;
+        let providers = Providers::new(db, key());
+        let price = ModelPriceRow {
+            input_micros_per_mtok: 1_000_000,
+            cached_input_micros_per_mtok: 0,
+            output_micros_per_mtok: 2_000_000,
+        };
+        let id = providers
+            .create_instance_audited(
+                "scoped",
+                ProviderKind::OpenAi,
+                None,
+                "secret",
+                &[("m1".to_owned(), price)],
+                false,
+                AuditActor::System,
+                &AuditContext::default(),
+            )
+            .await
+            .expect("creates provider");
+        providers
+            .set_access_audited(
+                id,
+                false,
+                &[(acme, Some(vec!["m1".to_owned()]))],
+                AuditActor::System,
+                &AuditContext::default(),
+            )
+            .await
+            .expect("sets initial access");
+        let before: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM audit_events WHERE action = 'provider.access_updated'",
+        )
+        .fetch_one(providers.db.pool())
+        .await
+        .expect("counts audit");
+        assert_eq!(before, 1);
+
+        let unknown_org = OrgId::new();
+        let error = providers
+            .set_access_audited(
+                id,
+                true,
+                &[(acme, Some(vec!["m1".to_owned()])), (unknown_org, None)],
+                AuditActor::System,
+                &AuditContext::default(),
+            )
+            .await
+            .expect_err("unknown org rejected");
+        let message = error.to_string();
+        assert!(message.contains(&unknown_org.to_string()), "{message}");
+        let settings = providers
+            .access_settings(id)
+            .await
+            .expect("reads access")
+            .expect("provider exists");
+        assert!(!settings.all_orgs);
+        assert_eq!(settings.orgs.len(), 1);
+        assert_eq!(settings.orgs[0].models, Some(vec!["m1".to_owned()]));
+
+        let error = providers
+            .set_access_audited(
+                id,
+                true,
+                &[(acme, Some(vec!["missing".to_owned()]))],
+                AuditActor::System,
+                &AuditContext::default(),
+            )
+            .await
+            .expect_err("unknown model rejected");
+        assert!(error.to_string().contains("missing"));
+        let settings = providers
+            .access_settings(id)
+            .await
+            .expect("reads access")
+            .expect("provider exists");
+        assert!(!settings.all_orgs);
+        assert_eq!(settings.orgs.len(), 1);
+        let after: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM audit_events WHERE action = 'provider.access_updated'",
+        )
+        .fetch_one(providers.db.pool())
+        .await
+        .expect("counts audit");
+        assert_eq!(after, before);
+    }
+
+    async fn db_at_migration_0019() -> Option<Db> {
+        let url = std::env::var("SF_TEST_DATABASE_URL")
+            .ok()
+            .filter(|url| !url.is_empty())?;
+        let schema = format!("sf_test_0019_{}", Uuid::now_v7().simple());
+        let admin = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&url)
+            .await
+            .expect("connects to test database");
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA \"{schema}\"")))
+            .execute(&admin)
+            .await
+            .expect("creates schema");
+        admin.close().await;
+        let options: sqlx::postgres::PgConnectOptions = url.parse().expect("parses database url");
+        let options = options.options([("search_path", schema.as_str())]);
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(3)
+            .connect_with(options)
+            .await
+            .expect("connects to schema");
+        let db = Db::from_pool(pool);
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
+        let mut files: Vec<_> = std::fs::read_dir(&dir)
+            .expect("reads migrations")
+            .map(|entry| entry.expect("entry").path())
+            .filter(|path| {
+                path.extension().and_then(|ext| ext.to_str()) == Some("sql")
+                    && path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name < "0020_")
+            })
+            .collect();
+        files.sort();
+        for file in files {
+            let sql = std::fs::read_to_string(&file).expect("reads migration");
+            sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+                .execute(db.pool())
+                .await
+                .expect("applies migration before 0020");
+        }
+        Some(db)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn insert_0019_provider(
+        db: &Db,
+        providers: &Providers,
+        id: ProviderId,
+        org_id: Option<OrgId>,
+        name: &str,
+        credential: &str,
+        created_at: &str,
+    ) {
+        let (ciphertext, nonce) = providers
+            .encrypt(id, credential)
+            .expect("encrypts credential");
+        sqlx::query(
+            "INSERT INTO providers
+             (id, org_id, name, kind, base_url, credential_ciphertext,
+              credential_nonce, enabled, created_at)
+             VALUES ($1, $2, $3, 'openai', NULL, $4, $5, true, $6::timestamptz)",
+        )
+        .bind(id.as_uuid())
+        .bind(org_id.map(|org| org.as_uuid()))
+        .bind(name)
+        .bind(ciphertext)
+        .bind(nonce.to_vec())
+        .bind(created_at)
+        .execute(db.pool())
+        .await
+        .expect("inserts provider at 0019");
+    }
+
+    #[tokio::test]
+    async fn migration_0020_preserves_ownership_and_renames_name_clashes() {
+        let Some(db) = db_at_migration_0019().await else {
+            return;
+        };
+        let acme = org(&db, "acme").await;
+        let globex = org(&db, "globex").await;
+        let providers = Providers::new(db.clone(), key());
+        let owned = ProviderId::new();
+        let shared = ProviderId::new();
+        let acme_clash = ProviderId::new();
+        let globex_clash = ProviderId::new();
+        insert_0019_provider(
+            &db,
+            &providers,
+            owned,
+            Some(acme),
+            "owned",
+            "owned-key",
+            "2025-01-01T00:00:00Z",
+        )
+        .await;
+        insert_0019_provider(
+            &db,
+            &providers,
+            shared,
+            None,
+            "shared",
+            "shared-key",
+            "2025-01-01T00:00:00Z",
+        )
+        .await;
+        insert_0019_provider(
+            &db,
+            &providers,
+            acme_clash,
+            Some(acme),
+            "clash",
+            "acme-clash-key",
+            "2025-01-01T00:00:00Z",
+        )
+        .await;
+        insert_0019_provider(
+            &db,
+            &providers,
+            globex_clash,
+            Some(globex),
+            "clash",
+            "globex-clash-key",
+            "2025-01-02T00:00:00Z",
+        )
+        .await;
+
+        let migration = include_str!("../migrations/0020_instance_providers.sql");
+        sqlx::raw_sql(migration)
+            .execute(db.pool())
+            .await
+            .expect("applies 0020");
+
+        let org_ids: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM providers WHERE org_id IS NOT NULL")
+                .fetch_one(db.pool())
+                .await
+                .expect("counts legacy org ids");
+        assert_eq!(org_ids, 0);
+
+        let owned_row = providers
+            .get(owned)
+            .await
+            .expect("reads owned")
+            .expect("owned exists");
+        assert_eq!(owned_row.name, "owned");
+        assert!(!owned_row.all_orgs);
+        let owned_settings = providers
+            .access_settings(owned)
+            .await
+            .expect("reads access")
+            .expect("owned exists");
+        assert_eq!(owned_settings.orgs.len(), 1);
+        assert_eq!(owned_settings.orgs[0].org_id, acme);
+        assert_eq!(owned_settings.orgs[0].models, None);
+        assert!(
+            providers
+                .resolve_model(acme, "owned", "any")
+                .await
+                .expect("resolves")
+                .is_some()
+        );
+        assert!(
+            providers
+                .resolve_model(globex, "owned", "any")
+                .await
+                .expect("resolves")
+                .is_none()
+        );
+
+        let shared_row = providers
+            .get(shared)
+            .await
+            .expect("reads shared")
+            .expect("shared exists");
+        assert!(shared_row.all_orgs);
+        for org_id in [acme, globex] {
+            assert!(
+                providers
+                    .resolve_model(org_id, "shared", "any")
+                    .await
+                    .expect("resolves")
+                    .is_some()
+            );
+        }
+
+        let renamed = providers
+            .get(globex_clash)
+            .await
+            .expect("reads renamed")
+            .expect("renamed exists");
+        assert_eq!(renamed.name, "clash-globex");
+        assert_eq!(
+            providers
+                .get(acme_clash)
+                .await
+                .expect("reads acme clash")
+                .expect("acme clash exists")
+                .name,
+            "clash"
+        );
+        assert!(
+            providers
+                .resolve_model(acme, "clash", "any")
+                .await
+                .expect("resolves")
+                .is_some()
+        );
+        assert!(
+            providers
+                .resolve_model(globex, "clash", "any")
+                .await
+                .expect("resolves")
+                .is_none()
+        );
+        assert!(
+            providers
+                .resolve_model(globex, "clash-globex", "any")
+                .await
+                .expect("resolves")
+                .is_some()
+        );
+        assert!(
+            providers
+                .resolve_model(acme, "clash-globex", "any")
+                .await
+                .expect("resolves")
+                .is_none()
         );
     }
 }

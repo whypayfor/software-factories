@@ -1599,7 +1599,7 @@ mod tests {
         let base = format!("http://{}", server.addr);
 
         let response = client
-            .post(format!("{base}/v1/providers"))
+            .post(format!("{base}/v1/instance/providers"))
             .bearer_auth(&boot.api_key)
             .json(&json!({
                 "name": "fake",
@@ -1612,6 +1612,24 @@ mod tests {
             .await
             .expect("provider request succeeds");
         assert_eq!(response.status().as_u16(), 201);
+        let created: Value = response.json().await.expect("provider is json");
+        let provider_id = created["id"].as_str().expect("provider id").to_owned();
+        let org = Tenancy::new(db.clone())
+            .get_org_by_slug(&boot.org_slug)
+            .await
+            .expect("reads org")
+            .expect("org exists");
+        let response = client
+            .put(format!("{base}/v1/instance/providers/{provider_id}/access"))
+            .bearer_auth(&boot.api_key)
+            .json(&json!({
+                "all_orgs": false,
+                "orgs": [{"org_id": org.id.to_string(), "models": null}],
+            }))
+            .send()
+            .await
+            .expect("provider access request succeeds");
+        assert_eq!(response.status().as_u16(), 200);
 
         let response = client
             .post(format!("{base}/v1/projects/{}/goals", boot.project_slug))

@@ -2,6 +2,7 @@
 
 use axum::{
     Json, Router,
+    extract::State,
     routing::{get, post, put},
 };
 use serde::Serialize;
@@ -32,15 +33,25 @@ pub(super) fn router(state: AppState) -> Router {
             "/v1/pools/{id}/join-tokens",
             get(nodes::list_join_tokens).post(nodes::create_join_token),
         )
+        .route("/v1/providers", get(providers::list))
         .route(
-            "/v1/providers",
-            get(providers::list).post(providers::create),
+            "/v1/instance/providers",
+            get(providers::list_instance).post(providers::create_instance),
         )
         .route(
-            "/v1/providers/{id}",
-            axum::routing::patch(providers::update).delete(providers::delete),
+            "/v1/instance/providers/{id}",
+            get(providers::get_instance)
+                .patch(providers::update_instance)
+                .delete(providers::delete_instance),
         )
-        .route("/v1/providers/{id}/test", post(providers::test))
+        .route(
+            "/v1/instance/providers/{id}/test",
+            post(providers::test_instance),
+        )
+        .route(
+            "/v1/instance/providers/{id}/access",
+            get(providers::get_access).put(providers::set_access),
+        )
         .route("/v1/github", get(github::status))
         .route("/v1/github/app/manifest", post(github::create_app_manifest))
         .route("/v1/github/app/callback", post(github::app_callback))
@@ -227,11 +238,23 @@ async fn healthz() -> Json<HealthResponse> {
 struct WhoamiResponse {
     principal: Principal,
     org: Option<OrgId>,
+    org_name: Option<String>,
     instance_admin: bool,
     permissions: Vec<&'static str>,
 }
 
-async fn whoami(auth: Auth) -> Json<WhoamiResponse> {
+async fn whoami(
+    State(state): State<AppState>,
+    auth: Auth,
+) -> Result<Json<WhoamiResponse>, ApiError> {
+    let org_name = match auth.0.org {
+        Some(org) => sqlx::query_scalar("SELECT name FROM orgs WHERE id = $1")
+            .bind(org.as_uuid())
+            .fetch_optional(state.db.pool())
+            .await
+            .map_err(|error| ApiError::Internal(Box::new(error)))?,
+        None => None,
+    };
     let mut permissions: Vec<&'static str> = auth
         .0
         .org_permissions
@@ -239,12 +262,13 @@ async fn whoami(auth: Auth) -> Json<WhoamiResponse> {
         .map(|permission| permission.as_str())
         .collect();
     permissions.sort_unstable();
-    Json(WhoamiResponse {
+    Ok(Json(WhoamiResponse {
         principal: auth.0.principal,
         org: auth.0.org,
+        org_name,
         instance_admin: auth.0.instance_admin,
         permissions,
-    })
+    }))
 }
 
 async fn not_found() -> ApiError {

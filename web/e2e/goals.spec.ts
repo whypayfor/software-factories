@@ -45,9 +45,32 @@ test.describe('goals web UI', () => {
     throw new Error('the e2e node did not become online')
   }
 
+  async function grantDefaultOrg(
+    request: APIRequestContext,
+    providerId: string,
+  ): Promise<void> {
+    const cfg = stack()
+    const whoami = await request.get(`${cfg.baseURL}/v1/whoami`, {
+      headers: authHeaders(),
+    })
+    expect(whoami.status(), await whoami.text()).toBe(200)
+    const { org } = (await whoami.json()) as { org: string }
+    const granted = await request.put(
+      `${cfg.baseURL}/v1/instance/providers/${providerId}/access`,
+      {
+        headers: authHeaders(),
+        data: {
+          all_orgs: false,
+          orgs: [{ org_id: org, models: null }],
+        },
+      },
+    )
+    expect(granted.status(), await granted.text()).toBe(200)
+  }
+
   async function ensureProvider(request: APIRequestContext): Promise<void> {
     const cfg = stack()
-    const listed = await request.get(`${cfg.baseURL}/v1/providers`, {
+    const listed = await request.get(`${cfg.baseURL}/v1/instance/providers`, {
       headers: authHeaders(),
     })
     expect(listed.status(), await listed.text()).toBe(200)
@@ -58,13 +81,14 @@ test.describe('goals web UI', () => {
     const disabled = body.providers[0]
     if (disabled) {
       const patched = await request.patch(
-        `${cfg.baseURL}/v1/providers/${disabled.id}`,
+        `${cfg.baseURL}/v1/instance/providers/${disabled.id}`,
         { headers: authHeaders(), data: { enabled: true } },
       )
       expect(patched.status(), await patched.text()).toBe(200)
+      await grantDefaultOrg(request, disabled.id)
       return
     }
-    const created = await request.post(`${cfg.baseURL}/v1/providers`, {
+    const created = await request.post(`${cfg.baseURL}/v1/instance/providers`, {
       headers: authHeaders(),
       data: {
         name: 'fake',
@@ -82,6 +106,8 @@ test.describe('goals web UI', () => {
       },
     })
     expect(created.status(), await created.text()).toBe(201)
+    const provider = (await created.json()) as { id: string }
+    await grantDefaultOrg(request, provider.id)
   }
 
   async function saveGoalShots(page: Page, name: string): Promise<void> {

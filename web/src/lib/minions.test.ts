@@ -20,6 +20,7 @@ function whoami(
   return {
     principal: { kind, id },
     org: 'org_1',
+    org_name: null,
     instance_admin: false,
     permissions,
   }

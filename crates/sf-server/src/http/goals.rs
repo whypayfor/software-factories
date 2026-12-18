@@ -1573,6 +1573,7 @@ mod tests {
         env: &RouteEnv,
         body: Value,
     ) -> (MinionId, sf_core::ids::ServiceAccountId) {
+        seed_test_models(env).await;
         let (status, minion) = send_json(
             &env.state,
             "POST",

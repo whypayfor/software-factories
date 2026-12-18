@@ -300,6 +300,7 @@ mod tests {
             json!({
                 "principal": {"kind": "user", "id": env.owner_user.to_string()},
                 "org": env.org.to_string(),
+                "org_name": "Acme",
                 "instance_admin": false,
                 "permissions": sorted_permissions(BuiltinRole::Owner),
             })
@@ -488,6 +489,7 @@ mod tests {
             json!({
                 "principal": {"kind": "user", "id": env.owner_user.to_string()},
                 "org": env.other_org.to_string(),
+                "org_name": "Globex",
                 "instance_admin": false,
                 "permissions": sorted_permissions(BuiltinRole::Member),
             })

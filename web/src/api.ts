@@ -24,6 +24,7 @@ import type {
   GithubAppCallbackRequest,
   GithubManifestResponse,
   GithubOAuthCallbackRequest,
+  GithubRepositoriesResponse,
   GithubStatus,
   GithubUrlResponse,
   Goal,
@@ -48,11 +49,13 @@ import type {
   MinionCandidates,
   MinionRecord,
   ModelInfo,
+  OrgProvider,
   OrgRole,
   OwnApiKey,
   Project,
   PromptResponse,
   Provider,
+  ProviderAccess,
   RoleBinding,
   RoleBindingRequest,
   SecretOwner,
@@ -61,6 +64,7 @@ import type {
   SessionEventsResponse,
   SessionManifest,
   SessionResponse,
+  SetProviderAccessRequest,
   SetupStatus,
   StartGoalAgentRequest,
   StopMode,
@@ -565,53 +569,90 @@ export async function listModels(apiKey: string): Promise<ModelInfo[]> {
   return body.models
 }
 
-export async function listProviders(apiKey: string): Promise<Provider[]> {
-  const body = await request<{ providers: Provider[] }>(apiKey, '/v1/providers')
+export async function listOrgProviders(
+  apiKey: string,
+): Promise<OrgProvider[]> {
+  const body = await request<{ providers: OrgProvider[] }>(
+    apiKey,
+    '/v1/providers',
+  )
   return body.providers
 }
 
-export function createProvider(
+export async function listInstanceProviders(
+  apiKey: string,
+): Promise<Provider[]> {
+  const body = await request<{ providers: Provider[] }>(
+    apiKey,
+    '/v1/instance/providers',
+  )
+  return body.providers
+}
+
+export function createInstanceProvider(
   apiKey: string,
   body: CreateProviderRequest,
 ): Promise<Provider> {
   return request<Provider>(
     apiKey,
-    '/v1/providers',
+    '/v1/instance/providers',
     { method: 'POST', body: JSON.stringify(body) },
   )
 }
 
-export function updateProvider(
+export function updateInstanceProvider(
   apiKey: string,
   providerId: string,
   body: UpdateProviderRequest,
 ): Promise<Provider> {
   return request<Provider>(
     apiKey,
-    `/v1/providers/${encodeURIComponent(providerId)}`,
+    `/v1/instance/providers/${encodeURIComponent(providerId)}`,
     { method: 'PATCH', body: JSON.stringify(body) },
   )
 }
 
-export function deleteProvider(
+export function deleteInstanceProvider(
   apiKey: string,
   providerId: string,
 ): Promise<void> {
   return request<void>(
     apiKey,
-    `/v1/providers/${encodeURIComponent(providerId)}`,
+    `/v1/instance/providers/${encodeURIComponent(providerId)}`,
     { method: 'DELETE' },
   )
 }
 
-export function testProvider(
+export function testInstanceProvider(
   apiKey: string,
   providerId: string,
 ): Promise<TestProviderResponse> {
   return request<TestProviderResponse>(
     apiKey,
-    `/v1/providers/${encodeURIComponent(providerId)}/test`,
+    `/v1/instance/providers/${encodeURIComponent(providerId)}/test`,
     { method: 'POST' },
+  )
+}
+
+export function getProviderAccess(
+  apiKey: string,
+  providerId: string,
+): Promise<ProviderAccess> {
+  return request<ProviderAccess>(
+    apiKey,
+    `/v1/instance/providers/${encodeURIComponent(providerId)}/access`,
+  )
+}
+
+export function setProviderAccess(
+  apiKey: string,
+  providerId: string,
+  body: SetProviderAccessRequest,
+): Promise<ProviderAccess> {
+  return request<ProviderAccess>(
+    apiKey,
+    `/v1/instance/providers/${encodeURIComponent(providerId)}/access`,
+    { method: 'PUT', body: JSON.stringify(body) },
   )
 }
 
@@ -1338,6 +1379,15 @@ export function listAuditEvents(
 
 export function getGithubStatus(apiKey: string): Promise<GithubStatus> {
   return request<GithubStatus>(apiKey, '/v1/github')
+}
+
+export function listGithubRepositories(
+  apiKey: string,
+): Promise<GithubRepositoriesResponse> {
+  return request<GithubRepositoriesResponse>(
+    apiKey,
+    '/v1/github/repositories?per_page=100',
+  )
 }
 
 export function createGithubAppManifest(

@@ -11,10 +11,12 @@ import {
 function whoami(
   permissions: string[],
   instanceAdmin = false,
+  orgName: string | null = 'Acme',
 ): Whoami {
   return {
     principal: { kind: 'user', id: 'usr_1' },
     org: 'org_1',
+    org_name: orgName,
     instance_admin: instanceAdmin,
     permissions,
   }
@@ -89,13 +91,15 @@ describe('settings navigation permissions', () => {
       'people',
       'minions',
       'secrets',
+      'models',
       'integrations',
       'audit',
     ])
-    expect(groups[2]?.items.map((item) => item.id)).toEqual([
-      'providers',
-      'nodes',
-    ])
+    expect(groups[2]?.items.map((item) => item.id)).toEqual(['nodes'])
+    expect(canSeeSettingsPage(whoami(ownerPermissions), 'providers')).toBe(
+      false,
+    )
+    expect(canSeeSettingsPage(whoami(ownerPermissions), 'models')).toBe(true)
   })
 
   it('omits audit log and GitHub for an organisation admin', () => {
@@ -109,12 +113,10 @@ describe('settings navigation permissions', () => {
       'people',
       'minions',
       'secrets',
+      'models',
       'integrations',
     ])
-    expect(groups[2]?.items.map((item) => item.id)).toEqual([
-      'providers',
-      'nodes',
-    ])
+    expect(groups[2]?.items.map((item) => item.id)).toEqual(['nodes'])
     expect(canSeeSettingsPage(whoami(adminPermissions), 'audit')).toBe(false)
     expect(canSeeSettingsPage(whoami(adminPermissions), 'integrations')).toBe(
       true,
@@ -137,6 +139,7 @@ describe('settings navigation permissions', () => {
     expect(groups[2]?.items.map((item) => item.id)).toEqual(['nodes'])
     expect(canSeeSettingsPage(member, 'people')).toBe(false)
     expect(canSeeSettingsPage(member, 'providers')).toBe(false)
+    expect(canSeeSettingsPage(member, 'models')).toBe(false)
     expect(canSeeSettingsPage(member, 'audit')).toBe(false)
     expect(canSeeSettingsPage(member, 'github')).toBe(false)
     expect(canSeeSettingsPage(member, 'integrations')).toBe(true)
@@ -173,6 +176,14 @@ describe('settings navigation permissions', () => {
       'nodes',
       'github',
     ])
+    expect(admin[1]?.items.map((item) => item.id)).toEqual([
+      'people',
+      'minions',
+      'secrets',
+      'models',
+      'integrations',
+      'audit',
+    ])
     const instanceManager = settingsGroups(
       whoami([...memberPermissions, 'instance.manage'], false),
       'Acme',
@@ -199,8 +210,13 @@ describe('settings navigation permissions', () => {
     expect(settingsGroups(null).map((group) => group.id)).toEqual(['you'])
   })
 
+  it('reads the organisation caption from whoami instead of the sign-in response', () => {
+    const groups = settingsGroups(whoami(memberPermissions), 'Other')
+    expect(groups[1]?.caption).toBe(organisationCaption)
+  })
+
   it('falls back to a generic organisation caption without a name', () => {
-    const groups = settingsGroups(whoami(memberPermissions))
+    const groups = settingsGroups(whoami(memberPermissions, false, null))
     expect(groups[1]?.caption).toBe(
       'Shared by everyone in your organisation',
     )
@@ -217,6 +233,8 @@ describe('settings routing helpers', () => {
     expect(settingsPageForPath('web', '/p/web/settings/providers')).toBe(
       'providers',
     )
+    expect(settingsPageForPath('web', '/p/web/settings/models')).toBe('models')
+    expect(settingsPath('web', 'models')).toBe('/p/web/settings/models')
     expect(settingsPageForPath('web', '/p/web/settings/api-keys')).toBe(
       'api-keys',
     )

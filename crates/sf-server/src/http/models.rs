@@ -40,10 +40,11 @@ pub(super) async fn list(
     let mut models = BTreeMap::new();
     for row in rows {
         let mut names = BTreeSet::new();
-        for (model, _) in state.providers.prices_for_provider(row.id).await? {
-            names.insert(model);
-        }
-        for (model, _) in state.providers.prices_for_kind(row.kind).await? {
+        for (model, _) in state
+            .providers
+            .allowed_prices_for_org(org, row.id, row.kind)
+            .await?
+        {
             names.insert(model);
         }
         for model in names {
@@ -267,40 +268,38 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn org_provider_shadows_platform_provider_with_same_name() {
+    async fn access_scoping_filters_provider_models_per_org() {
         let Some(env) = test_env().await else { return };
-        env.state
+        let id = env
+            .state
             .providers
-            .create(
-                None,
+            .create_instance_audited(
                 "shared",
                 ProviderKind::OpenAi,
                 None,
                 "platform-secret",
+                &[
+                    ("m1".to_owned(), price()),
+                    ("m2".to_owned(), price()),
+                    ("m3".to_owned(), price()),
+                ],
+                false,
+                sf_db::AuditActor::System,
+                &sf_db::AuditContext::default(),
             )
             .await
-            .expect("creates platform provider");
+            .expect("creates provider");
         env.state
             .providers
-            .set_price(ProviderKind::OpenAi, "platform-model", price())
-            .await
-            .expect("stores openai default price");
-        env.state
-            .providers
-            .create(
-                Some(env.org),
-                "shared",
-                ProviderKind::Anthropic,
-                None,
-                "org-secret",
+            .set_access_audited(
+                id,
+                false,
+                &[(env.org, Some(vec!["m1".to_owned(), "m2".to_owned()]))],
+                sf_db::AuditActor::System,
+                &sf_db::AuditContext::default(),
             )
             .await
-            .expect("creates org provider");
-        env.state
-            .providers
-            .set_price(ProviderKind::Anthropic, "org-model", price())
-            .await
-            .expect("stores anthropic default price");
+            .expect("sets access");
 
         let (status, body) = models(&env, Some(&env.owner_key)).await;
         assert_eq!(status, StatusCode::OK, "response was {body}");
@@ -308,25 +307,47 @@ mod tests {
             body,
             json!({
                 "models": [
-                    {"id": "shared/org-model", "provider": "shared", "model": "org-model"}
+                    {"id": "shared/m1", "provider": "shared", "model": "m1"},
+                    {"id": "shared/m2", "provider": "shared", "model": "m2"},
                 ]
             })
         );
-
         let (status, other_body) = models(&env, Some(&env.other_org_key)).await;
         assert_eq!(status, StatusCode::OK, "response was {other_body}");
-        assert_eq!(
-            other_body,
-            json!({
-                "models": [
-                    {
-                        "id": "shared/platform-model",
-                        "provider": "shared",
-                        "model": "platform-model",
-                    }
-                ]
-            })
-        );
+        assert_eq!(other_body, json!({"models": []}));
+
+        env.state
+            .providers
+            .set_access_audited(
+                id,
+                true,
+                &[],
+                sf_db::AuditActor::System,
+                &sf_db::AuditContext::default(),
+            )
+            .await
+            .expect("opens to every org");
+        for token in [&env.owner_key, &env.other_org_key] {
+            let (status, body) = models(&env, Some(token)).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(body["models"].as_array().expect("models").len(), 3);
+        }
+        env.state
+            .providers
+            .set_access_audited(
+                id,
+                false,
+                &[],
+                sf_db::AuditActor::System,
+                &sf_db::AuditContext::default(),
+            )
+            .await
+            .expect("closes to every org");
+        for token in [&env.owner_key, &env.other_org_key] {
+            let (status, body) = models(&env, Some(token)).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(body, json!({"models": []}));
+        }
     }
 
     #[tokio::test]

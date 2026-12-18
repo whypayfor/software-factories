@@ -229,7 +229,7 @@ Stores a model provider credential, encrypted with the instance secret key. The 
 | `--name <NAME>` | — | — | Name used in model ids. Required. |
 | `--kind <KIND>` | — | — | Wire protocol: `anthropic` (Anthropic Messages API), `openai` (OpenAI Chat Completions API) or `openai-compatible` (any OpenAI-compatible endpoint). Required. |
 | `--base-url <BASE_URL>` | — | provider default | Base URL override. Required for `openai-compatible`. |
-| `--org <ORG>` | — | platform-wide | Org slug that owns the credential; omit for a platform-wide provider. |
+| `--org <ORG>` | — | every organisation | Slug of the one organisation allowed to use the provider; omit to share it with every organisation. Providers belong to the instance; access can be changed later under Settings → Instance → Model providers. |
 | `--api-key-env <API_KEY_ENV>` | — | — | Name of the environment variable holding the provider's API key. Required; the key is never taken from the command line. |
 
 ### `sf server set-price`

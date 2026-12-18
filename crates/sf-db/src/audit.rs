@@ -100,6 +100,8 @@ pub enum AuditAction {
     ProviderDeleted,
     /// A model provider connection was tested.
     ProviderTested,
+    /// A model provider's organisation access was replaced.
+    ProviderAccessUpdated,
     /// A model price was set.
     PriceSet,
     /// A secret was created.
@@ -277,6 +279,7 @@ impl AuditAction {
         Self::ProviderUpdated,
         Self::ProviderDeleted,
         Self::ProviderTested,
+        Self::ProviderAccessUpdated,
         Self::PriceSet,
         Self::SecretCreated,
         Self::SecretUpdated,
@@ -374,6 +377,7 @@ impl AuditAction {
             Self::ProviderUpdated => "provider.updated",
             Self::ProviderDeleted => "provider.deleted",
             Self::ProviderTested => "provider.tested",
+            Self::ProviderAccessUpdated => "provider.access_updated",
             Self::PriceSet => "price.set",
             Self::SecretCreated => "secret.created",
             Self::SecretUpdated => "secret.updated",

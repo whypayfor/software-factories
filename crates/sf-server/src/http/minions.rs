@@ -18,6 +18,7 @@ use sf_db::{
 use time::OffsetDateTime;
 
 use super::{AppState, auth::Auth, computers::validate_minion_computer, error::ApiError};
+use crate::goals::models;
 
 #[derive(Serialize)]
 struct MinionAccessResponse {
@@ -380,6 +381,13 @@ pub(super) async fn create(
         Some(computer) => validate_minion_computer(&MinionComputer::from(computer))?,
         None => MinionComputer::default(),
     };
+    let default_model = match request.default_model {
+        Some(model) => {
+            let available = models::available_models(&state, org).await?;
+            Some(models::validate_model(&model, &available).map_err(ApiError::BadRequest)?)
+        }
+        None => None,
+    };
     let created_by = match auth.0.principal {
         Principal::User(id) => Some(id),
         Principal::ServiceAccount(_) => None,
@@ -393,7 +401,7 @@ pub(super) async fn create(
             NewMinion {
                 name: request.name,
                 description: request.description.unwrap_or_default(),
-                default_model: request.default_model,
+                default_model,
                 instructions: request.instructions.unwrap_or_default(),
                 computer,
                 locked: request.locked,
@@ -509,6 +517,15 @@ pub(super) async fn update(
         Some(computer) => Some(validate_minion_computer(&MinionComputer::from(computer))?),
         None => None,
     };
+    let default_model = match request.default_model {
+        Some(Some(model)) => {
+            let available = models::available_models(&state, org).await?;
+            Some(Some(
+                models::validate_model(&model, &available).map_err(ApiError::BadRequest)?,
+            ))
+        }
+        other => other,
+    };
     let record = state
         .minion_store()
         .update_audited(
@@ -518,7 +535,7 @@ pub(super) async fn update(
             UpdateMinion {
                 name: request.name,
                 description: request.description,
-                default_model: request.default_model,
+                default_model,
                 instructions: request.instructions,
                 computer,
                 locked: request.locked,
@@ -813,6 +830,7 @@ mod tests {
     }
 
     async fn create_minion(env: &RouteEnv, body: &serde_json::Value) -> MinionId {
+        seed_test_models(env).await;
         let (status, created) = send_json(
             &env.state,
             "POST",

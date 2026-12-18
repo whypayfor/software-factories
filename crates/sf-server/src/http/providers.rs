@@ -17,7 +17,10 @@ use sf_core::{
     net::is_public_address,
     store::StoreError,
 };
-use sf_db::{AuditAction, AuditActor, ModelPriceRow, ProviderKind, ProviderRow, ResolvedProvider};
+use sf_db::{
+    AuditAction, AuditActor, ModelPriceRow, ProviderKind, ProviderRow, ResolvedProvider,
+    providers::ProviderAccessError,
+};
 use time::OffsetDateTime;
 
 use super::{AppState, auth::Auth, error::ApiError};
@@ -74,7 +77,7 @@ pub(super) struct ModelPriceResponse {
     output: f64,
 }
 
-/// A provider returned by the API, without its credential.
+/// A provider returned by the instance API, without its credential.
 #[derive(Debug, Serialize)]
 pub(super) struct ProviderResponse {
     id: ProviderId,
@@ -82,15 +85,74 @@ pub(super) struct ProviderResponse {
     kind: &'static str,
     base_url: Option<String>,
     enabled: bool,
+    all_orgs: bool,
     #[serde(with = "time::serde::rfc3339")]
     created_at: OffsetDateTime,
     models: Vec<ModelPriceResponse>,
 }
 
-/// The provider list response.
+/// The instance provider list response.
 #[derive(Debug, Serialize)]
 pub(super) struct ProvidersResponse {
     providers: Vec<ProviderResponse>,
+}
+
+/// A provider visible to an organisation, without its credential or base URL.
+#[derive(Debug, Serialize)]
+pub(super) struct OrgProviderResponse {
+    id: ProviderId,
+    name: String,
+    kind: &'static str,
+    #[serde(with = "time::serde::rfc3339")]
+    created_at: OffsetDateTime,
+    models: Vec<ModelPriceResponse>,
+}
+
+/// The organisation provider list response.
+#[derive(Debug, Serialize)]
+pub(super) struct OrgProvidersResponse {
+    providers: Vec<OrgProviderResponse>,
+}
+
+/// One organisation access row returned by the access API.
+#[derive(Debug, Serialize)]
+pub(super) struct AccessOrgResponse {
+    org_id: OrgId,
+    name: String,
+    slug: String,
+    models: Option<Vec<String>>,
+}
+
+/// An organisation available to grant provider access to.
+#[derive(Debug, Serialize)]
+pub(super) struct AvailableOrgResponse {
+    id: OrgId,
+    name: String,
+    slug: String,
+}
+
+/// The provider access settings response.
+#[derive(Debug, Serialize)]
+pub(super) struct AccessResponse {
+    all_orgs: bool,
+    orgs: Vec<AccessOrgResponse>,
+    available_orgs: Vec<AvailableOrgResponse>,
+}
+
+/// One organisation entry in an access replacement request.
+#[derive(Debug, Deserialize)]
+pub(super) struct AccessOrgInput {
+    org_id: OrgId,
+    #[serde(default)]
+    models: Option<Vec<String>>,
+}
+
+/// Request body for replacing a provider's organisation access list.
+#[derive(Debug, Deserialize)]
+pub(super) struct SetAccessRequest {
+    all_orgs: bool,
+    #[serde(default)]
+    orgs: Vec<AccessOrgInput>,
 }
 
 /// Request body for creating a provider.
@@ -101,6 +163,7 @@ pub(super) struct CreateProviderRequest {
     base_url: Option<String>,
     api_key: String,
     models: Vec<ModelPriceInput>,
+    all_orgs: Option<bool>,
 }
 
 /// Request body for updating a provider.
@@ -109,6 +172,7 @@ pub(super) struct UpdateProviderRequest {
     enabled: Option<bool>,
     api_key: Option<String>,
     models: Option<Vec<ModelPriceInput>>,
+    all_orgs: Option<bool>,
 }
 
 /// The result of testing a provider connection.
@@ -232,54 +296,95 @@ async fn provider_response(
         kind: kind_name(row.kind),
         base_url: row.base_url,
         enabled: row.enabled,
+        all_orgs: row.all_orgs,
         created_at: row.created_at,
         models: model_responses(prices),
     })
 }
 
-async fn load_owned(state: &AppState, auth: &Auth, raw_id: &str) -> Result<ProviderRow, ApiError> {
-    let id = raw_id
-        .parse::<ProviderId>()
-        .map_err(|_| ApiError::BadRequest("invalid provider id".to_owned()))?;
-    let org = auth.0.org.ok_or(ApiError::NotFound)?;
-    state
-        .providers
-        .get_for_org(org, id)
-        .await?
-        .ok_or(ApiError::NotFound)
-}
-
-async fn require_manage(
-    state: &AppState,
-    auth: &Auth,
-    action: AuditAction,
-    target: &str,
-) -> Result<OrgId, ApiError> {
-    let org = auth.0.org.ok_or(ApiError::NotFound)?;
-    if !auth.0.can(Permission::ProvidersManage, None) {
-        crate::audit::record_denied(
-            &state.audit,
-            Some(org),
-            AuditActor::from_principal(auth.0.principal),
-            action,
-            target,
-            &auth.audit_context(None, None),
-            "providers.manage",
-        )
-        .await?;
-        return Err(ApiError::Forbidden);
+fn require_instance_admin(auth: &Auth) -> Result<(), ApiError> {
+    if auth.0.instance_admin {
+        Ok(())
+    } else {
+        Err(ApiError::NotFound)
     }
-    Ok(org)
 }
 
-/// Lists the caller org's providers and their model prices.
+fn parse_provider_id(raw_id: &str) -> Result<ProviderId, ApiError> {
+    raw_id
+        .parse::<ProviderId>()
+        .map_err(|_| ApiError::BadRequest("invalid provider id".to_owned()))
+}
+
+async fn load_instance_provider(state: &AppState, raw_id: &str) -> Result<ProviderRow, ApiError> {
+    let id = parse_provider_id(raw_id)?;
+    state.providers.get(id).await?.ok_or(ApiError::NotFound)
+}
+
+async fn access_response(state: &AppState, id: ProviderId) -> Result<AccessResponse, ApiError> {
+    let settings = state
+        .providers
+        .access_settings(id)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    Ok(AccessResponse {
+        all_orgs: settings.all_orgs,
+        orgs: settings
+            .orgs
+            .into_iter()
+            .map(|row| AccessOrgResponse {
+                org_id: row.org_id,
+                name: row.name,
+                slug: row.slug,
+                models: row.models,
+            })
+            .collect(),
+        available_orgs: settings
+            .available_orgs
+            .into_iter()
+            .map(|row| AvailableOrgResponse {
+                id: row.id,
+                name: row.name,
+                slug: row.slug,
+            })
+            .collect(),
+    })
+}
+
+/// Lists the providers accessible to the caller's organisation.
 pub(super) async fn list(
     State(state): State<AppState>,
     auth: Auth,
-) -> Result<Json<ProvidersResponse>, ApiError> {
-    auth.require(Permission::ProvidersManage, None)?;
+) -> Result<Json<OrgProvidersResponse>, ApiError> {
+    if !auth.0.can(Permission::ProvidersManage, None) && !auth.0.can(Permission::AuditView, None) {
+        return Err(ApiError::Forbidden);
+    }
     let org = auth.0.org.ok_or(ApiError::NotFound)?;
-    let rows = state.providers.list_for_org(org).await?;
+    let rows = state.providers.list_enabled(org).await?;
+    let mut providers = Vec::with_capacity(rows.len());
+    for row in rows {
+        let prices = state
+            .providers
+            .allowed_prices_for_org(org, row.id, row.kind)
+            .await?;
+        providers.push(OrgProviderResponse {
+            id: row.id,
+            name: row.name,
+            kind: kind_name(row.kind),
+            created_at: row.created_at,
+            models: model_responses(prices),
+        });
+    }
+    Ok(Json(OrgProvidersResponse { providers }))
+}
+
+/// Lists every instance provider with its model prices.
+pub(super) async fn list_instance(
+    State(state): State<AppState>,
+    auth: Auth,
+) -> Result<Json<ProvidersResponse>, ApiError> {
+    require_instance_admin(&auth)?;
+    let rows = state.providers.list_instance().await?;
     let mut providers = Vec::with_capacity(rows.len());
     for row in rows {
         providers.push(provider_response(&state, row).await?);
@@ -287,15 +392,24 @@ pub(super) async fn list(
     Ok(Json(ProvidersResponse { providers }))
 }
 
-/// Creates an org-owned provider and stores its model prices.
-pub(super) async fn create(
+/// Returns one instance provider.
+pub(super) async fn get_instance(
+    State(state): State<AppState>,
+    auth: Auth,
+    Path(raw_id): Path<String>,
+) -> Result<Json<ProviderResponse>, ApiError> {
+    require_instance_admin(&auth)?;
+    let row = load_instance_provider(&state, &raw_id).await?;
+    Ok(Json(provider_response(&state, row).await?))
+}
+
+/// Creates an instance provider and stores its model prices.
+pub(super) async fn create_instance(
     State(state): State<AppState>,
     auth: Auth,
     payload: Result<Json<CreateProviderRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<ProviderResponse>), ApiError> {
-    let org = auth.0.org.ok_or(ApiError::NotFound)?;
-    let org_for_denied = org.to_string();
-    let org = require_manage(&state, &auth, AuditAction::ProviderCreated, &org_for_denied).await?;
+    require_instance_admin(&auth)?;
     let Json(request) =
         payload.map_err(|_| ApiError::BadRequest("invalid request body".to_owned()))?;
     validate_name(&request.name)?;
@@ -307,20 +421,20 @@ pub(super) async fn create(
     let prices = parse_prices(&request.models)?;
     let id = state
         .providers
-        .create_audited(
-            Some(org),
+        .create_instance_audited(
             &request.name,
             kind,
             base_url.as_deref(),
             &request.api_key,
             &prices,
+            request.all_orgs.unwrap_or(false),
             AuditActor::from_principal(auth.0.principal),
             &auth.audit_context(None, None),
         )
         .await?;
     let row = state
         .providers
-        .get_for_org(org, id)
+        .get(id)
         .await?
         .ok_or_else(|| ApiError::Internal(Box::new(StoreError::NotFound)))?;
     Ok((
@@ -329,16 +443,15 @@ pub(super) async fn create(
     ))
 }
 
-/// Updates a provider's enabled flag, credential or model prices.
-pub(super) async fn update(
+/// Updates a provider's enabled flag, credential, model prices or access flag.
+pub(super) async fn update_instance(
     State(state): State<AppState>,
     auth: Auth,
     Path(raw_id): Path<String>,
     payload: Result<Json<UpdateProviderRequest>, JsonRejection>,
 ) -> Result<Json<ProviderResponse>, ApiError> {
-    let org = auth.0.org.ok_or(ApiError::NotFound)?;
-    require_manage(&state, &auth, AuditAction::ProviderUpdated, &raw_id).await?;
-    let row = load_owned(&state, &auth, &raw_id).await?;
+    require_instance_admin(&auth)?;
+    let row = load_instance_provider(&state, &raw_id).await?;
     let Json(request) =
         payload.map_err(|_| ApiError::BadRequest("invalid request body".to_owned()))?;
     if let Some(api_key) = &request.api_key
@@ -353,36 +466,34 @@ pub(super) async fn update(
     state
         .providers
         .update_audited(
-            org,
             row.id,
             request.enabled,
             request.api_key.as_deref(),
             prices.as_deref(),
+            request.all_orgs,
             AuditActor::from_principal(auth.0.principal),
             &auth.audit_context(None, None),
         )
         .await?;
     let row = state
         .providers
-        .get_for_org(org, row.id)
+        .get(row.id)
         .await?
         .ok_or(ApiError::NotFound)?;
     Ok(Json(provider_response(&state, row).await?))
 }
 
-/// Deletes one provider owned by the caller org.
-pub(super) async fn delete(
+/// Deletes one instance provider.
+pub(super) async fn delete_instance(
     State(state): State<AppState>,
     auth: Auth,
     Path(raw_id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
-    let org = auth.0.org.ok_or(ApiError::NotFound)?;
-    require_manage(&state, &auth, AuditAction::ProviderDeleted, &raw_id).await?;
-    let row = load_owned(&state, &auth, &raw_id).await?;
+    require_instance_admin(&auth)?;
+    let row = load_instance_provider(&state, &raw_id).await?;
     state
         .providers
         .delete_audited(
-            Some(org),
             row.id,
             AuditActor::from_principal(auth.0.principal),
             &auth.audit_context(None, None),
@@ -391,20 +502,17 @@ pub(super) async fn delete(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Sends one minimal request to the provider and reports whether it succeeded.
-pub(super) async fn test(
+/// Sends one minimal request to an instance provider and reports whether it succeeded.
+pub(super) async fn test_instance(
     State(state): State<AppState>,
     auth: Auth,
     Path(raw_id): Path<String>,
 ) -> Result<Json<TestProviderResponse>, ApiError> {
-    let org = auth.0.org.ok_or(ApiError::NotFound)?;
-    require_manage(&state, &auth, AuditAction::ProviderTested, &raw_id).await?;
-    let id = raw_id
-        .parse::<ProviderId>()
-        .map_err(|_| ApiError::BadRequest("invalid provider id".to_owned()))?;
+    require_instance_admin(&auth)?;
+    let id = parse_provider_id(&raw_id)?;
     let provider = state
         .providers
-        .resolve_by_id(org, id)
+        .resolve_by_id_any(id)
         .await?
         .ok_or(ApiError::NotFound)?;
     let result = test_provider(&state, &provider).await;
@@ -415,7 +523,7 @@ pub(super) async fn test(
     }
     crate::audit::record_now(
         &state.audit,
-        Some(org),
+        None,
         AuditActor::from_principal(auth.0.principal),
         AuditAction::ProviderTested,
         &provider.id.to_string(),
@@ -430,6 +538,51 @@ pub(super) async fn test(
         },
         Err(message) => TestProviderResponse { ok: false, message },
     }))
+}
+
+/// Returns the access settings for one instance provider.
+pub(super) async fn get_access(
+    State(state): State<AppState>,
+    auth: Auth,
+    Path(raw_id): Path<String>,
+) -> Result<Json<AccessResponse>, ApiError> {
+    require_instance_admin(&auth)?;
+    let id = parse_provider_id(&raw_id)?;
+    Ok(Json(access_response(&state, id).await?))
+}
+
+/// Replaces the organisation access list for one instance provider.
+pub(super) async fn set_access(
+    State(state): State<AppState>,
+    auth: Auth,
+    Path(raw_id): Path<String>,
+    payload: Result<Json<SetAccessRequest>, JsonRejection>,
+) -> Result<Json<AccessResponse>, ApiError> {
+    require_instance_admin(&auth)?;
+    let id = parse_provider_id(&raw_id)?;
+    let Json(request) =
+        payload.map_err(|_| ApiError::BadRequest("invalid request body".to_owned()))?;
+    let orgs: Vec<(OrgId, Option<Vec<String>>)> = request
+        .orgs
+        .into_iter()
+        .map(|org| (org.org_id, org.models))
+        .collect();
+    match state
+        .providers
+        .set_access_audited(
+            id,
+            request.all_orgs,
+            &orgs,
+            AuditActor::from_principal(auth.0.principal),
+            &auth.audit_context(None, None),
+        )
+        .await
+    {
+        Ok(()) => Ok(Json(access_response(&state, id).await?)),
+        Err(ProviderAccessError::NotFound) => Err(ApiError::NotFound),
+        Err(ProviderAccessError::BadRequest(message)) => Err(ApiError::BadRequest(message)),
+        Err(ProviderAccessError::Store(error)) => Err(ApiError::from(error)),
+    }
 }
 
 struct PublicOnlyResolver;
@@ -551,8 +704,11 @@ mod tests {
 
     use axum::{Json, Router, http::StatusCode};
     use serde_json::{Value, json};
-    use sf_core::ids::ProviderId;
-    use sf_db::{ModelPriceRow, ProviderKind};
+    use sf_core::{
+        authz::{BuiltinRole, Principal},
+        ids::{OrgId, ProviderId, UserId},
+    };
+    use sf_db::{ApiKeys, ModelPriceRow, ProviderKind, Tenancy};
     use tokio::net::TcpListener;
 
     use super::{dollars_to_micros, micros_to_dollars};
@@ -579,8 +735,32 @@ mod tests {
         body
     }
 
+    async fn make_instance_admin(env: &RouteEnv) -> (UserId, String) {
+        let tenancy = Tenancy::new(env.db.clone());
+        let user = tenancy
+            .create_user("instance-admin@example.com", "Instance Admin", true)
+            .await
+            .expect("creates instance admin");
+        tenancy
+            .bind_role(env.org, None, Principal::User(user.id), BuiltinRole::Owner)
+            .await
+            .expect("binds role");
+        let (_, key) = ApiKeys::new(env.db.clone())
+            .create(
+                env.org,
+                Principal::User(user.id),
+                "instance-admin",
+                None,
+                None,
+            )
+            .await
+            .expect("creates instance admin key");
+        (user.id, key)
+    }
+
     async fn create_provider(
         env: &RouteEnv,
+        admin_key: &str,
         name: &str,
         kind: &str,
         base_url: Option<&str>,
@@ -596,13 +776,29 @@ mod tests {
         let (status, created) = send_json(
             &env.state,
             "POST",
-            "/v1/providers",
-            Some(&env.owner_key),
+            "/v1/instance/providers",
+            Some(admin_key),
             Some(&body),
         )
         .await;
         assert_eq!(status, StatusCode::CREATED, "response was {created}");
         created["id"].as_str().expect("id is string").to_owned()
+    }
+
+    async fn set_access(
+        env: &RouteEnv,
+        admin_key: &str,
+        id: &str,
+        body: Value,
+    ) -> (StatusCode, Value) {
+        send_json(
+            &env.state,
+            "PUT",
+            &format!("/v1/instance/providers/{id}/access"),
+            Some(admin_key),
+            Some(&body),
+        )
+        .await
     }
 
     async fn spawn_fake_upstream(status: StatusCode) -> (String, Arc<AtomicUsize>) {
@@ -628,18 +824,20 @@ mod tests {
     #[tokio::test]
     async fn provider_routes_crud_and_never_return_the_api_key() {
         let Some(env) = test_env().await else { return };
-        let body = create_body(
+        let (_admin, admin_key) = make_instance_admin(&env).await;
+        let mut body = create_body(
             "openrouter",
             "openai-compatible",
             Some("http://127.0.0.1:9999/v1"),
             SECRET,
             json!([{"model": "m1", "input": 1.5, "cached_input": 0.25, "output": 3.0}]),
         );
+        body["all_orgs"] = json!(true);
         let (status, created) = send_json(
             &env.state,
             "POST",
-            "/v1/providers",
-            Some(&env.owner_key),
+            "/v1/instance/providers",
+            Some(&admin_key),
             Some(&body),
         )
         .await;
@@ -649,6 +847,7 @@ mod tests {
         assert_eq!(created["kind"], "openai-compatible");
         assert_eq!(created["base_url"], "http://127.0.0.1:9999/v1");
         assert_eq!(created["enabled"], true);
+        assert_eq!(created["all_orgs"], true);
         assert!(created["created_at"].is_string());
         assert_eq!(
             created["models"],
@@ -659,8 +858,8 @@ mod tests {
         let (status, listed) = send_json(
             &env.state,
             "GET",
-            "/v1/providers",
-            Some(&env.owner_key),
+            "/v1/instance/providers",
+            Some(&admin_key),
             None,
         )
         .await;
@@ -668,16 +867,29 @@ mod tests {
         assert!(!listed.to_string().contains(SECRET));
         assert_eq!(listed["providers"].as_array().expect("array").len(), 1);
         assert_eq!(listed["providers"][0]["id"], id);
+        assert_eq!(listed["providers"][0]["all_orgs"], true);
         assert_eq!(
             listed["providers"][0]["models"],
             json!([{"model": "m1", "input": 1.5, "cached_input": 0.25, "output": 3.0}])
         );
 
+        let (status, fetched) = send_json(
+            &env.state,
+            "GET",
+            &format!("/v1/instance/providers/{id}"),
+            Some(&admin_key),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "response was {fetched}");
+        assert_eq!(fetched["id"], id);
+        assert_eq!(fetched["all_orgs"], true);
+
         let (status, disabled) = send_json(
             &env.state,
             "PATCH",
-            &format!("/v1/providers/{id}"),
-            Some(&env.owner_key),
+            &format!("/v1/instance/providers/{id}"),
+            Some(&admin_key),
             Some(&json!({"enabled": false})),
         )
         .await;
@@ -688,16 +900,18 @@ mod tests {
         let (status, updated) = send_json(
             &env.state,
             "PATCH",
-            &format!("/v1/providers/{id}"),
-            Some(&env.owner_key),
+            &format!("/v1/instance/providers/{id}"),
+            Some(&admin_key),
             Some(&json!({
                 "api_key": "sk-rotated-secret",
+                "all_orgs": false,
                 "models": [{"model": "m2", "input": 2.0, "output": 4.0}],
             })),
         )
         .await;
         assert_eq!(status, StatusCode::OK);
         assert!(!updated.to_string().contains("sk-rotated-secret"));
+        assert_eq!(updated["all_orgs"], false);
         assert_eq!(
             updated["models"],
             json!([{"model": "m2", "input": 2.0, "cached_input": 0.0, "output": 4.0}])
@@ -706,7 +920,7 @@ mod tests {
         let resolved = env
             .state
             .providers
-            .resolve_by_id(env.org, provider_id)
+            .resolve_by_id_any(provider_id)
             .await
             .expect("resolves provider")
             .expect("provider exists");
@@ -730,8 +944,8 @@ mod tests {
         let response = request(
             &env.state,
             "DELETE",
-            &format!("/v1/providers/{id}"),
-            Some(&env.owner_key),
+            &format!("/v1/instance/providers/{id}"),
+            Some(&admin_key),
             None,
             &[],
         )
@@ -740,8 +954,8 @@ mod tests {
         let (status, listed) = send_json(
             &env.state,
             "GET",
-            "/v1/providers",
-            Some(&env.owner_key),
+            "/v1/instance/providers",
+            Some(&admin_key),
             None,
         )
         .await;
@@ -750,8 +964,8 @@ mod tests {
         let (status, _) = send_json(
             &env.state,
             "PATCH",
-            &format!("/v1/providers/{id}"),
-            Some(&env.owner_key),
+            &format!("/v1/instance/providers/{id}"),
+            Some(&admin_key),
             Some(&json!({"enabled": true})),
         )
         .await;
@@ -761,6 +975,7 @@ mod tests {
     #[tokio::test]
     async fn provider_create_validates_name_url_models_and_prices() {
         let Some(env) = test_env().await else { return };
+        let (_admin, admin_key) = make_instance_admin(&env).await;
         let models = json!([{"model": "m1", "input": 1.0, "output": 2.0}]);
         let long_name = "a".repeat(33);
         for (name, kind, base_url, api_key, bad_models) in [
@@ -812,8 +1027,8 @@ mod tests {
             let (status, response) = send_json(
                 &env.state,
                 "POST",
-                "/v1/providers",
-                Some(&env.owner_key),
+                "/v1/instance/providers",
+                Some(&admin_key),
                 Some(&body),
             )
             .await;
@@ -824,8 +1039,8 @@ mod tests {
         let (status, _) = send_json(
             &env.state,
             "POST",
-            "/v1/providers",
-            Some(&env.owner_key),
+            "/v1/instance/providers",
+            Some(&admin_key),
             Some(&body),
         )
         .await;
@@ -835,8 +1050,8 @@ mod tests {
         let (status, created) = send_json(
             &env.state,
             "POST",
-            "/v1/providers",
-            Some(&env.owner_key),
+            "/v1/instance/providers",
+            Some(&admin_key),
             Some(&body),
         )
         .await;
@@ -844,8 +1059,8 @@ mod tests {
         let (status, duplicate) = send_json(
             &env.state,
             "POST",
-            "/v1/providers",
-            Some(&env.owner_key),
+            "/v1/instance/providers",
+            Some(&admin_key),
             Some(&body),
         )
         .await;
@@ -853,24 +1068,82 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn provider_routes_require_permission_and_isolate_orgs() {
+    async fn provider_routes_require_instance_admin_and_org_view_hides_secrets() {
         let Some(env) = test_env().await else { return };
+        let (_admin, admin_key) = make_instance_admin(&env).await;
         let body = create_body(
             "mine",
             "openai",
-            None,
+            Some("https://secret-url.example.test/v1"),
             SECRET,
             json!([{"model": "m1", "input": 1.0, "output": 2.0}]),
         );
         let (status, _) = send_json(
             &env.state,
             "POST",
-            "/v1/providers",
-            Some(&env.member_key),
+            "/v1/instance/providers",
+            Some(&env.owner_key),
             Some(&body),
         )
         .await;
-        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _) = send_json(
+            &env.state,
+            "GET",
+            "/v1/instance/providers",
+            Some(&env.owner_key),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        let id = create_provider(
+            &env,
+            &admin_key,
+            "mine",
+            "openai",
+            Some("https://secret-url.example.test/v1"),
+            SECRET,
+        )
+        .await;
+        for (method, path, request_body) in [
+            ("GET", "/v1/instance/providers".to_owned(), None),
+            (
+                "POST",
+                "/v1/instance/providers".to_owned(),
+                Some(body.clone()),
+            ),
+            ("GET", format!("/v1/instance/providers/{id}"), None),
+            (
+                "PATCH",
+                format!("/v1/instance/providers/{id}"),
+                Some(json!({"enabled": false})),
+            ),
+            ("DELETE", format!("/v1/instance/providers/{id}"), None),
+            ("POST", format!("/v1/instance/providers/{id}/test"), None),
+            ("GET", format!("/v1/instance/providers/{id}/access"), None),
+            (
+                "PUT",
+                format!("/v1/instance/providers/{id}/access"),
+                Some(json!({"all_orgs": true, "orgs": []})),
+            ),
+            (
+                "PATCH",
+                "/v1/instance/providers/not-an-id".to_owned(),
+                Some(json!({"enabled": false})),
+            ),
+        ] {
+            let (status, _) = send_json(
+                &env.state,
+                method,
+                &path,
+                Some(&env.owner_key),
+                request_body.as_ref(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{method} {path}");
+        }
+
         let (status, _) = send_json(
             &env.state,
             "GET",
@@ -881,27 +1154,43 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::FORBIDDEN);
 
-        let id = create_provider(&env, "mine", "openai", None, SECRET).await;
-        for (method, path, request_body) in [
-            ("GET", "/v1/providers".to_owned(), None),
-            (
-                "PATCH",
-                format!("/v1/providers/{id}"),
-                Some(json!({"enabled": false})),
-            ),
-            ("DELETE", format!("/v1/providers/{id}"), None),
-            ("POST", format!("/v1/providers/{id}/test"), None),
-        ] {
-            let (status, _) = send_json(
-                &env.state,
-                method,
-                &path,
-                Some(&env.member_key),
-                request_body.as_ref(),
-            )
-            .await;
-            assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}");
-        }
+        let (status, _) = send_json(
+            &env.state,
+            "GET",
+            "/v1/providers",
+            Some(&env.viewer_key),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        let (status, _) = set_access(
+            &env,
+            &admin_key,
+            &id,
+            json!({
+                "all_orgs": false,
+                "orgs": [{"org_id": env.org.to_string(), "models": null}],
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, owner_list) = send_json(
+            &env.state,
+            "GET",
+            "/v1/providers",
+            Some(&env.owner_key),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "response was {owner_list}");
+        assert_eq!(owner_list["providers"].as_array().expect("array").len(), 1);
+        assert_eq!(owner_list["providers"][0]["name"], "mine");
+        assert!(owner_list["providers"][0].get("base_url").is_none());
+        assert!(!owner_list.to_string().contains(SECRET));
+        assert!(!owner_list.to_string().contains("secret-url.example.test"));
+        assert!(!owner_list.to_string().contains(&env.other_org.to_string()));
 
         let (status, other_list) = send_json(
             &env.state,
@@ -914,52 +1203,15 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(other_list, json!({"providers": []}));
 
-        for (method, path, request_body) in [
-            (
-                "PATCH",
-                format!("/v1/providers/{id}"),
-                Some(json!({"enabled": false})),
-            ),
-            ("DELETE", format!("/v1/providers/{id}"), None),
-            ("POST", format!("/v1/providers/{id}/test"), None),
-        ] {
-            let (status, _) = send_json(
-                &env.state,
-                method,
-                &path,
-                Some(&env.other_org_key),
-                request_body.as_ref(),
-            )
-            .await;
-            assert_eq!(status, StatusCode::NOT_FOUND, "{method} {path}");
-        }
-
         let (status, _) = send_json(
             &env.state,
             "PATCH",
-            "/v1/providers/not-an-id",
-            Some(&env.owner_key),
+            "/v1/instance/providers/not-an-id",
+            Some(&admin_key),
             Some(&json!({"enabled": false})),
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
-
-        let other_created = create_body(
-            "mine",
-            "openai",
-            None,
-            "sk-other-secret",
-            json!([{"model": "m1", "input": 1.0, "output": 2.0}]),
-        );
-        let (status, other) = send_json(
-            &env.state,
-            "POST",
-            "/v1/providers",
-            Some(&env.other_org_key),
-            Some(&other_created),
-        )
-        .await;
-        assert_eq!(status, StatusCode::CREATED, "response was {other}");
     }
 
     #[tokio::test]
@@ -967,14 +1219,23 @@ mod tests {
         let Some(mut env) = test_env().await else {
             return;
         };
+        let (_admin, admin_key) = make_instance_admin(&env).await;
         env.state.allow_private_providers = true;
         let (base_url, hits) = spawn_fake_upstream(StatusCode::OK).await;
-        let id = create_provider(&env, "local", "openai-compatible", Some(&base_url), SECRET).await;
+        let id = create_provider(
+            &env,
+            &admin_key,
+            "local",
+            "openai-compatible",
+            Some(&base_url),
+            SECRET,
+        )
+        .await;
         let (status, ok_body) = send_json(
             &env.state,
             "POST",
-            &format!("/v1/providers/{id}/test"),
-            Some(&env.owner_key),
+            &format!("/v1/instance/providers/{id}/test"),
+            Some(&admin_key),
             None,
         )
         .await;
@@ -988,6 +1249,7 @@ mod tests {
             spawn_fake_upstream(StatusCode::INTERNAL_SERVER_ERROR).await;
         let failing_id = create_provider(
             &env,
+            &admin_key,
             "failing",
             "openai-compatible",
             Some(&failing_url),
@@ -997,8 +1259,8 @@ mod tests {
         let (status, failing_body) = send_json(
             &env.state,
             "POST",
-            &format!("/v1/providers/{failing_id}/test"),
-            Some(&env.owner_key),
+            &format!("/v1/instance/providers/{failing_id}/test"),
+            Some(&admin_key),
             None,
         )
         .await;
@@ -1017,8 +1279,8 @@ mod tests {
         let (status, refused) = send_json(
             &env.state,
             "POST",
-            &format!("/v1/providers/{id}/test"),
-            Some(&env.owner_key),
+            &format!("/v1/instance/providers/{id}/test"),
+            Some(&admin_key),
             None,
         )
         .await;
@@ -1044,8 +1306,299 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn access_route_scopes_models_for_every_creation_path_and_replaces_atomically() {
+        let Some(env) = test_env().await else { return };
+        let (_admin, admin_key) = make_instance_admin(&env).await;
+        env.state
+            .pools
+            .create_pool(None, "default")
+            .await
+            .expect("creates pool");
+        let price = json!({"input": 1.0, "cached_input": 0.0, "output": 2.0});
+        let mut models = Vec::new();
+        for model in ["m1", "m2", "m3"] {
+            let mut row = price.clone();
+            row["model"] = json!(model);
+            models.push(row);
+        }
+        let body = json!({
+            "name": "scoped",
+            "kind": "openai",
+            "api_key": SECRET,
+            "all_orgs": false,
+            "models": models,
+        });
+        let (status, created) = send_json(
+            &env.state,
+            "POST",
+            "/v1/instance/providers",
+            Some(&admin_key),
+            Some(&body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "response was {created}");
+        let id = created["id"].as_str().expect("id is string").to_owned();
+        let (status, access) = set_access(
+            &env,
+            &admin_key,
+            &id,
+            json!({
+                "all_orgs": false,
+                "orgs": [{
+                    "org_id": env.org.to_string(),
+                    "models": ["m1", "m2"],
+                }],
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "response was {access}");
+        assert_eq!(access["all_orgs"], false);
+        assert_eq!(access["orgs"].as_array().expect("orgs").len(), 1);
+        assert_eq!(access["orgs"][0]["models"], json!(["m1", "m2"]));
+        assert_eq!(
+            access["available_orgs"]
+                .as_array()
+                .expect("available")
+                .len(),
+            2
+        );
+
+        let (status, owner_models) =
+            send_json(&env.state, "GET", "/v1/models", Some(&env.owner_key), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            owner_models,
+            json!({
+                "models": [
+                    {"id": "scoped/m1", "provider": "scoped", "model": "m1"},
+                    {"id": "scoped/m2", "provider": "scoped", "model": "m2"},
+                ]
+            })
+        );
+        let (status, other_models) = send_json(
+            &env.state,
+            "GET",
+            "/v1/models",
+            Some(&env.other_org_key),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(other_models, json!({"models": []}));
+
+        let (status, session) = send_json(
+            &env.state,
+            "POST",
+            "/v1/projects/web/sessions",
+            Some(&env.owner_key),
+            Some(&json!({"model": "scoped/m1", "prompt": "allowed"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "response was {session}");
+        for (token, path, model) in [
+            (&env.owner_key, "/v1/projects/web/sessions", "scoped/m3"),
+            (
+                &env.other_org_key,
+                "/v1/projects/secret/sessions",
+                "scoped/m1",
+            ),
+        ] {
+            let (status, refused) = send_json(
+                &env.state,
+                "POST",
+                path,
+                Some(token),
+                Some(&json!({"model": model, "prompt": "denied"})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "response was {refused}");
+            assert_eq!(refused["error"]["code"], "bad_request");
+            assert!(
+                refused["error"]["message"]
+                    .as_str()
+                    .expect("message")
+                    .starts_with(&format!("unknown model {model:?}")),
+                "response was {refused}"
+            );
+        }
+
+        let (status, minion) = send_json(
+            &env.state,
+            "POST",
+            "/v1/minions",
+            Some(&env.owner_key),
+            Some(&json!({"name": "scoped-minion", "default_model": "scoped/m1"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "response was {minion}");
+        for (token, model) in [
+            (&env.owner_key, "scoped/m3"),
+            (&env.other_org_key, "scoped/m1"),
+        ] {
+            let (status, refused) = send_json(
+                &env.state,
+                "POST",
+                "/v1/minions",
+                Some(token),
+                Some(&json!({"name": "refused-minion", "default_model": model})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "response was {refused}");
+            assert!(
+                refused["error"]["message"]
+                    .as_str()
+                    .expect("message")
+                    .starts_with(&format!("unknown model {model:?}")),
+                "response was {refused}"
+            );
+        }
+
+        let (status, goal) = send_json(
+            &env.state,
+            "POST",
+            "/v1/projects/web/goals",
+            Some(&env.owner_key),
+            Some(&json!({
+                "name": "Allowed goal",
+                "visibility": "private",
+                "orchestrator_model": "scoped/m1",
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "response was {goal}");
+        for (token, path, model) in [
+            (&env.owner_key, "/v1/projects/web/goals", "scoped/m3"),
+            (&env.other_org_key, "/v1/projects/secret/goals", "scoped/m1"),
+        ] {
+            let (status, refused) = send_json(
+                &env.state,
+                "POST",
+                path,
+                Some(token),
+                Some(&json!({
+                    "name": "Refused goal",
+                    "visibility": "private",
+                    "orchestrator_model": model,
+                })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "response was {refused}");
+            assert!(
+                refused["error"]["message"]
+                    .as_str()
+                    .expect("message")
+                    .starts_with(&format!("unknown model {model:?}")),
+                "response was {refused}"
+            );
+        }
+
+        let (status, all_access) =
+            set_access(&env, &admin_key, &id, json!({"all_orgs": true, "orgs": []})).await;
+        assert_eq!(status, StatusCode::OK, "response was {all_access}");
+        for token in [&env.owner_key, &env.other_org_key] {
+            let (status, body) =
+                send_json(&env.state, "GET", "/v1/models", Some(token), None).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(body["models"].as_array().expect("models").len(), 3);
+        }
+        let (status, none_access) = set_access(
+            &env,
+            &admin_key,
+            &id,
+            json!({"all_orgs": false, "orgs": []}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "response was {none_access}");
+        for token in [&env.owner_key, &env.other_org_key] {
+            let (status, body) =
+                send_json(&env.state, "GET", "/v1/models", Some(token), None).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(body, json!({"models": []}));
+        }
+
+        let (status, _) = set_access(
+            &env,
+            &admin_key,
+            &id,
+            json!({
+                "all_orgs": false,
+                "orgs": [{"org_id": env.org.to_string(), "models": ["m1"]}],
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let unknown_org = OrgId::new();
+        let (status, refused) = set_access(
+            &env,
+            &admin_key,
+            &id,
+            json!({
+                "all_orgs": true,
+                "orgs": [
+                    {"org_id": env.org.to_string(), "models": ["m1"]},
+                    {"org_id": unknown_org.to_string(), "models": null},
+                ],
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "response was {refused}");
+        assert!(
+            refused["error"]["message"]
+                .as_str()
+                .expect("message")
+                .contains(&unknown_org.to_string()),
+            "response was {refused}"
+        );
+        let (status, access_after) = send_json(
+            &env.state,
+            "GET",
+            &format!("/v1/instance/providers/{id}/access"),
+            Some(&admin_key),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(access_after["all_orgs"], false);
+        assert_eq!(access_after["orgs"].as_array().expect("orgs").len(), 1);
+        assert_eq!(access_after["orgs"][0]["models"], json!(["m1"]));
+        let (status, owner_models_after) =
+            send_json(&env.state, "GET", "/v1/models", Some(&env.owner_key), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            owner_models_after,
+            json!({
+                "models": [{"id": "scoped/m1", "provider": "scoped", "model": "m1"}]
+            })
+        );
+
+        let rows = sqlx::query_as::<_, (String, Option<uuid::Uuid>, Value)>(
+            "SELECT action, org_id, detail FROM audit_events
+             WHERE action IN ('provider.created', 'provider.access_updated')
+             ORDER BY id ASC",
+        )
+        .fetch_all(env.db.pool())
+        .await
+        .expect("reads provider audit events");
+        assert_eq!(rows.len(), 5);
+        assert!(rows.iter().all(|(_, org_id, _)| org_id.is_none()));
+        assert_eq!(rows[0].0, "provider.created");
+        assert_eq!(rows[0].2["all_orgs"], false);
+        assert_eq!(rows[1].0, "provider.access_updated");
+        assert_eq!(rows[1].2["before"]["all_orgs"], false);
+        assert_eq!(rows[1].2["after"]["orgs"][0]["models"], json!(["m1", "m2"]));
+        let verified = env
+            .state
+            .audit
+            .verify(env.org)
+            .await
+            .expect("verifies org chain");
+        assert!(verified.first_break.is_none());
+    }
+
+    #[tokio::test]
     async fn provider_prices_are_isolated_per_org_and_from_defaults() {
         let Some(env) = test_env().await else { return };
+        let (_admin, admin_key) = make_instance_admin(&env).await;
         let default_price = ModelPriceRow {
             input_micros_per_mtok: 9_000_000,
             cached_input_micros_per_mtok: 900_000,
@@ -1058,7 +1611,7 @@ mod tests {
             .expect("sets default price");
 
         let owner_body = create_body(
-            "shared",
+            "owner-shared",
             "openai",
             None,
             SECRET,
@@ -1067,8 +1620,8 @@ mod tests {
         let (status, created_owner) = send_json(
             &env.state,
             "POST",
-            "/v1/providers",
-            Some(&env.owner_key),
+            "/v1/instance/providers",
+            Some(&admin_key),
             Some(&owner_body),
         )
         .await;
@@ -1078,9 +1631,20 @@ mod tests {
             .expect("id is string")
             .parse::<ProviderId>()
             .expect("provider id parses");
+        let (status, _) = set_access(
+            &env,
+            &admin_key,
+            &owner_id.to_string(),
+            json!({
+                "all_orgs": false,
+                "orgs": [{"org_id": env.org.to_string(), "models": null}],
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
 
         let other_body = create_body(
-            "shared",
+            "other-shared",
             "openai",
             None,
             "sk-other-secret",
@@ -1089,8 +1653,8 @@ mod tests {
         let (status, created_other) = send_json(
             &env.state,
             "POST",
-            "/v1/providers",
-            Some(&env.other_org_key),
+            "/v1/instance/providers",
+            Some(&admin_key),
             Some(&other_body),
         )
         .await;
@@ -1100,6 +1664,17 @@ mod tests {
             .expect("id is string")
             .parse::<ProviderId>()
             .expect("provider id parses");
+        let (status, _) = set_access(
+            &env,
+            &admin_key,
+            &other_id.to_string(),
+            json!({
+                "all_orgs": false,
+                "orgs": [{"org_id": env.other_org.to_string(), "models": null}],
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
 
         let (status, owner_list) = send_json(
             &env.state,
@@ -1193,13 +1768,16 @@ mod tests {
             .iter()
             .find(|provider| provider["id"].as_str() == Some(bare_id_text.as_str()))
             .expect("bare provider is listed");
-        assert_eq!(bare["models"], json!([]));
+        assert_eq!(
+            bare["models"],
+            json!([{"model": "m1", "input": 9.0, "cached_input": 0.9, "output": 90.0}])
+        );
 
         let (status, updated) = send_json(
             &env.state,
             "PATCH",
-            &format!("/v1/providers/{owner_id}"),
-            Some(&env.owner_key),
+            &format!("/v1/instance/providers/{owner_id}"),
+            Some(&admin_key),
             Some(&json!({"models": [{"model": "m2", "input": 2.0, "output": 3.0}]})),
         )
         .await;
@@ -1244,8 +1822,8 @@ mod tests {
         let response = request(
             &env.state,
             "DELETE",
-            &format!("/v1/providers/{owner_id}"),
-            Some(&env.owner_key),
+            &format!("/v1/instance/providers/{owner_id}"),
+            Some(&admin_key),
             None,
             &[],
         )
