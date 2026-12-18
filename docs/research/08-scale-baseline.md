@@ -126,3 +126,73 @@ Across all three scenarios, the control plane's stored event logs remained seque
 - **Suspend idle computers to disk.** An idle 2 GiB session still costs 651.7–799.7 MiB of host PSS including disk page cache and keeps a live Firecracker process for its whole life (17 idle sessions reached 11.05 GiB of Firecracker PSS). Suspending idle computers to disk snapshots and resuming transparently on the next prompt targets the largest cost in the table. The node-kill result also shows that snapshots plus resume on another node would be needed to recover computers that currently disappear with their node.
 - **Smaller memory defaults or ballooning.** The 2 GiB guest default resident-sets to 650.0–666.9 MiB PSS per idle Firecracker VM, while the 512 MiB kill-test computers kept 25 sessions running on this host with 8.85–9.03 GiB `MemAvailable` left after starting all 25. The idle footprint scales with the guest memory touched; smaller defaults or ballooning for idle agents are worth evaluating against real agent workloads, since the default is several times the idle resident cost measured here.
 - **Recovery for lost computers and turns.** The node kill lost all 25 sessions, including 20 idle ones, and the Firecracker kill lost one session and its in-flight turn with an incomplete run; the control-plane kill lost nothing observable. Part 2 issues should cover restoring or resuming lost computers from stored state so a node failure does not end every session on the node and a process death does not silently drop an in-flight turn.
+
+## After node recovery (#239 to #242)
+
+Measured on 2026-12-18 between 18:17:55 UTC and 18:21:31 UTC on the revision `41cb79882105c9ec2ba84105b03c147ef0b37312` (`sf 0.0.0+41cb798`). The binaries were built from that revision; the only uncommitted change at run time was the benchmark script change for this issue and the results file. The raw output is [`bench/scale/results/2026-12-18-kill-after-recovery.json`](../../bench/scale/results/2026-12-18-kill-after-recovery.json); every number below comes from that file or the configuration and host metadata recorded in it. The first-run results above and in [`2026-12-18.json`](../../bench/scale/results/2026-12-18.json) are unchanged.
+
+This run measured the kill tests after Part 1 of [09-recovery-and-suspend.md](09-recovery-and-suspend.md): a restarted node agent adopts its live microVMs and the control plane re-attaches their sessions.
+
+### Hardware and configuration
+
+- **Host:** NixOS 27.05 (Axolotl), host kernel Linux 6.18.66; 13th Gen Intel(R) Core(TM) i5-13500, `nproc` 12 usable CPUs and `os.cpu_count()` 20 online logical CPUs; 31.09 GiB total RAM.
+- **Firecracker:** v1.18.0.
+- **Guest image:** read with `--guest-dir .sf/guest` for the current revision. Guest kernel Linux 6.1.194, SHA-256 `bd5a9e387316661ffbe4fe37c016856c7d9e03123a6842b3e88d2b9d2ce325f9`; `rootfs.ext4` 571,473,920 bytes, SHA-256 `3805cff667d938b2981defcf95ed23e3ad1760e3695c519cedfdb386405ec8fe`; `agent.ext4` 1,548,746,752 bytes, SHA-256 `02b9d8872edee61153d6d4c78fb1604172cdfe969c91eab1262d45523f2846a9`; `sf-guest` SHA-256 `802ea688e24df79b152ba492e58c8aa762535332c0258b60770ec5aa76497fb4`.
+- **Control plane:** `sf server run --listen 127.0.0.1:<port> --public-url http://127.0.0.1:<port> --data-dir <run>/data --allow-private-providers`, against its own database (`postgres:///sf_scale_250_full?host=/tmp/sf-pg`).
+- **Node:** `sf-node --url ws://127.0.0.1:<port>/v1/node/connect --state-dir <run>/node --vcpus 512 --memory-mib 262144 --disk-gib 2048 --kernel vmlinux --rootfs rootfs.ext4 --agent-image agent.ext4 --guest-bin sf-guest --stop-computers-on-exit`. The Firecracker, `resize2fs` and `e2fsck` binaries came from `nix develop`'s `PATH`. The node scenario restarted the node with this same command and the same state directory after the `SIGKILL`; `--stop-computers-on-exit` only affects clean `SIGTERM` teardown, not the `SIGKILL` or adoption.
+- **Model provider:** the local fake provider in `web/e2e/fake-provider.mjs`, registered through the current instance-provider API (`POST /v1/instance/providers`, then scoped to the `default` org through `PUT /v1/instance/providers/{id}/access`) as `fake` (`openai-compatible`, base URL `http://127.0.0.1:<fake_port>/v1`, model `fake/fake-model`, input and output price 1000 USD per million tokens, throwaway key `fake-key-not-real`). No real API key was used and no real model was contacted.
+- **Kill-test computers:** 1 vCPU, 512 MiB RAM and 4 GiB disk per session, with environment `OPENCODE_DISABLE_MODELS_FETCH=1`.
+
+### Method differences from the first run
+
+- This was a kill-only run (`bench/scale/scale.py --mode kill`); no memory ramp was run. The kill tests otherwise used 20 idle sessions and 5 mid-turn sessions on the fake provider, probed every session after the kill, and counted a session as surviving only if the probe returned the expected single assistant reply and the transcript checks of the first run passed.
+- The script now registers the fake provider through the current instance-provider API with access limited to the `default` org; the current revision uses instance-owned providers, so the old `POST /v1/providers` route is no longer a create endpoint and an `all_orgs` provider would require prepaid org credit.
+- The node scenario now expects recovery rather than failing every session. After `SIGKILL` the script starts the node again on the same state directory without wiping it, waits for the node link to reconnect, records cleanup and adoption log lines and the live Firecracker count, then probes sessions as in the other scenarios. It no longer waits for all sessions to end. The script also records the terminal event and payload for each of the 5 mid-turn runs.
+- The script's kill scenarios each start 25 sessions, so at most 25 microVMs were alive at once. Before starting each further session it checked `MemAvailable` and the 1-minute load average, stopped or held dispatch at `MemAvailable` below 8.00 GiB or a 1-minute load average above 6.00 (waiting up to 60 s for the load to settle), took an exclusive lock so only one instance ran, and removed its state directory `/tmp/sf-scale-250-full` and database afterwards, including on failure.
+- The guest image was rebuilt for the current revision and differs from the first run's image hashes; the host hardware and kernel are the same.
+
+### Results
+
+**Probe results**
+
+| Scenario | Sessions usable after recovery | Idle usable | Mid-turn usable | All usable probes: min / p50 / p95 / max, kill to probe completion | Idle usable probes: p50 / p95 | Mid-turn usable probes: p50 / p95 |
+|---|---:|---:|---:|---|---|---|
+| Control plane `SIGKILL` | 25 / 25 | 20 / 20 | 5 / 5 | 1.55 s / 2.60 s / 17.94 s / 18.04 s | 2.44 s / 3.12 s | 17.62 s / 18.04 s |
+| Node agent `SIGKILL` | 25 / 25 | 20 / 20 | 5 / 5 | 1.00 s / 1.96 s / 18.20 s / 18.20 s | 1.85 s / 2.70 s | 17.78 s / 18.20 s |
+| One Firecracker `SIGKILL` | 24 / 25 | 20 / 20 | 4 / 5 | 0.69 s / 2.00 s / 15.77 s / 15.77 s | 1.57 s / 2.52 s | 15.56 s / 15.77 s |
+
+The mid-turn recovery times include the remaining time of the fake provider's ~15.5 s slow response before the session can accept the probe.
+
+**Process and recovery timings**
+
+- **Control plane:** the restarted control plane answered HTTP health checks 0.11 s after the kill; the node link reconnected at 1.21 s; all sessions were settled at 17.82 s.
+- **Node agent:** all 25 Firecracker processes were alive 0.3 s after the node `SIGKILL` and before the restart. The restarted node reconnected at 0.43 s, logged 0 cleanup lines and 25 `adopted running firecracker` lines, and still had 25 live Firecracker processes after the restart. All sessions were settled at 17.99 s.
+- **One Firecracker:** the killed process belonged to mid-turn session `ses_01a28a62d9aa76f0be81d3eb978b1f7c` on computer `cmp_01a28a62d4e070aba0ee245d801cce63`; 24 Firecracker processes remained. The killed session's record became `failed` at 0.15 s with reason `computer failed: firecracker exited unexpectedly`. All sessions were settled at 15.56 s.
+
+**Transcript checks**
+
+All 25 sessions in all three scenarios had contiguous event `seq` values from 1, no missing or duplicate sequence numbers and no duplicate run terminals. In the control-plane and node scenarios all 25 sessions had no incomplete runs, had exactly one probe reply and had exactly one slow reply for each mid-turn session (the 20 idle sessions had no slow turn). In the Firecracker scenario the other 24 sessions passed the same checks; the killed session `ses_01a28a62d9aa76f0be81d3eb978b1f7c` ended `failed` with reason `computer failed: firecracker exited unexpectedly`, rejected the probe with HTTP 409 (`conflict`, `session has ended`), and its transcript had one incomplete run `run_01a28a62fe7575dd9b27672caa362526` containing only `run.started` and the user `message.completed` (no assistant message and no run terminal).
+
+**Node scenario mid-turn outcomes**
+
+All 5 mid-turn runs in the node-agent scenario ended `run.completed` with `stop_reason: end_turn`; none ended `run.failed`. Each produced one slow assistant reply in its transcript and its probe reply once.
+
+| Session | Mid-turn run | Terminal | Reason |
+|---|---|---|---|
+| `ses_01a28a618ab875918533b564175d0d84` | `run_01a28a61aa1370dab383da15c21606e2` | `run.completed` | `end_turn` |
+| `ses_01a28a618b1d731382cd58eb5f68c8db` | `run_01a28a61aa1471c2bb05bdff0d38466a` | `run.completed` | `end_turn` |
+| `ses_01a28a6196a474aeb209f00c5d3295b5` | `run_01a28a61aa1576d4838a2d2f6c788e4e` | `run.completed` | `end_turn` |
+| `ses_01a28a6196637422a560ea875c7ecffc` | `run_01a28a61aa16774781b5b34491a7a5d7` | `run.completed` | `end_turn` |
+| `ses_01a28a61a1ce72ce900b6de5f620a652` | `run_01a28a61aa177716a1ed764cc51ccca7` | `run.completed` | `end_turn` |
+
+**Before and after, per scenario**
+
+- **Control plane `SIGKILL`:** before, 25 / 25 sessions usable (20 idle, 5 mid-turn), usable probes min / p50 / p95 / max 1.54 s / 2.59 s / 18.35 s / 18.35 s, idle p50 / p95 2.37 s / 3.01 s, mid-turn p50 / p95 17.82 s / 18.35 s, control plane ready 0.10 s and node reconnected 1.20 s, all transcripts passing. After, 25 / 25 sessions usable (20 idle, 5 mid-turn), usable probes 1.55 s / 2.60 s / 17.94 s / 18.04 s, idle 2.44 s / 3.12 s, mid-turn 17.62 s / 18.04 s, control plane ready 0.11 s and node reconnected 1.21 s, all transcripts passing; all 5 mid-turn runs ended `run.completed` (`end_turn`).
+- **Node agent `SIGKILL`:** before, 0 / 25 sessions usable (0 idle, 0 mid-turn), no usable recovery times; the restarted node adopted 0 microVMs and logged 25 cleanup lines, all 25 sessions were failed at 0.97 s with reason `lost: not present on node after reconnect`, all 25 stored transcripts stayed contiguous and duplicate-free but the 5 mid-turn runs were incomplete (`run.started` and user `message.completed`, no terminal). After, 25 / 25 sessions usable (20 idle, 5 mid-turn), usable probes 1.00 s / 1.96 s / 18.20 s / 18.20 s, idle 1.85 s / 2.70 s, mid-turn 17.78 s / 18.20 s; the restarted node adopted all 25 microVMs (`25` adoption lines, `0` cleanup lines, 25 Firecracker processes alive) and reconnected at 0.43 s; all 25 transcripts passed with no incomplete runs, and all 5 mid-turn runs ended `run.completed` (`end_turn`).
+- **One Firecracker `SIGKILL`:** before, 24 / 25 sessions usable (20 idle, 4 mid-turn), usable probes 0.46 s / 1.41 s / 15.80 s / 15.80 s, idle 1.25 s / 1.93 s, mid-turn 15.59 s / 15.80 s; the killed session became `failed` at 0.13 s with reason `computer failed: firecracker exited unexpectedly` and had one incomplete run while the other 24 passed the transcript checks. After, 24 / 25 sessions usable (20 idle, 4 mid-turn), usable probes 0.69 s / 2.00 s / 15.77 s / 15.77 s, idle 1.57 s / 2.52 s, mid-turn 15.56 s / 15.77 s; the killed session became `failed` at 0.15 s with the same reason and the same one incomplete run, while the other 24 passed all transcript checks.
+
+### Caveats specific to this run
+
+- **Shared host load.** An earlier invocation of the full kill command stopped during session start at 12 of 25 sessions because the 1-minute load average was 7.10 after a 60 s settle wait, above the 6.00 limit; it performed no kill and its partial output was replaced by the results file above. In the measured run, load averages before the three kills were 3.93, 3.69 and 3.93. Separately, in the Firecracker scenario the script read `MemAvailable` 8.11 GiB before starting the 25th and last session and 7.58 GiB once all 25 were started (7.95 GiB after the probes); no further sessions were started after it crossed below 8.00 GiB.
+- **Provider scope.** The fake provider was scoped to the `default` org so the current revision's provider budget check did not charge prepaid org credit; no real provider or real credit was involved.
+- **Not measured again.** The memory-per-session table, host reboot recovery, restarting a dead microVM from its disk, suspend and resume, and recovery with a real model were not measured in this run. A host reboot is not part of the kill tests.
