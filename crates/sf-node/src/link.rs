@@ -1476,6 +1476,117 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn hello_after_node_restart_lists_crashed_computer() {
+        let computer_id = ComputerId::new();
+        let node_id = NodeId::new();
+        let (hello_tx, mut hello_rx) = mpsc::unbounded_channel::<NodeMessage>();
+        let (created_tx, mut created_rx) = mpsc::unbounded_channel::<()>();
+        let app = test_app(move |mut socket, index| {
+            let hello_tx = hello_tx.clone();
+            let created_tx = created_tx.clone();
+            async move {
+                let hello = recv_node(&mut socket).await;
+                let _ = hello_tx.send(hello);
+                send_control(
+                    &mut socket,
+                    ControlMessage::Welcome {
+                        node_id,
+                        secret: (index == 0).then(|| "node-secret".to_owned()),
+                        heartbeat_secs: 60,
+                        lease_secs: 120,
+                    },
+                )
+                .await;
+                if index == 0 {
+                    send_control(
+                        &mut socket,
+                        ControlMessage::Command {
+                            command_id: 1,
+                            command: Command::CreateComputer {
+                                computer_id,
+                                spec: test_spec(),
+                            },
+                        },
+                    )
+                    .await;
+                    loop {
+                        match socket.recv().await {
+                            Some(Ok(WsMessage::Text(text))) => {
+                                if let Ok(NodeMessage::CommandResult {
+                                    command_id: 1,
+                                    result,
+                                }) = serde_json::from_str::<NodeMessage>(text.as_str())
+                                {
+                                    assert_eq!(result, CommandOutcome::Ok);
+                                    let _ = created_tx.send(());
+                                    break;
+                                }
+                            }
+                            Some(Ok(_)) => {}
+                            Some(Err(_)) | None => return,
+                        }
+                    }
+                }
+                keep_alive(&mut socket).await;
+            }
+        });
+        let server = serve(app).await;
+        let identity_path = temp_identity_path("crashed-restart");
+        let guest: sf_compute::fake::GuestHandler = Arc::new(|_id, stream| drop(stream));
+        let backend = Arc::new(FakeBackend::new(FakeBackend::default_capabilities(), guest));
+        let backend_dyn: Arc<dyn ComputeBackend> = backend.clone();
+
+        let shutdown = CancellationToken::new();
+        let handle = tokio::spawn(run(
+            test_config(
+                server.url.clone(),
+                identity_path.clone(),
+                Some("join".to_owned()),
+            ),
+            Arc::clone(&backend_dyn),
+            shutdown.clone(),
+        ));
+        let first = tokio::time::timeout(Duration::from_secs(5), hello_rx.recv())
+            .await
+            .expect("first hello timeout")
+            .expect("hello channel");
+        assert!(matches!(first, NodeMessage::Hello { .. }));
+        tokio::time::timeout(Duration::from_secs(5), created_rx.recv())
+            .await
+            .expect("create timeout")
+            .expect("created channel");
+        shutdown.cancel();
+        wait_run_ok(handle).await;
+
+        let crashed = ComputerState::Crashed {
+            reason: "firecracker exited unexpectedly".to_owned(),
+        };
+        backend.crash(computer_id, "firecracker exited unexpectedly");
+        let shutdown = CancellationToken::new();
+        let handle = tokio::spawn(run(
+            test_config(server.url.clone(), identity_path.clone(), None),
+            Arc::clone(&backend_dyn),
+            shutdown.clone(),
+        ));
+        let second = tokio::time::timeout(Duration::from_secs(5), hello_rx.recv())
+            .await
+            .expect("second hello timeout")
+            .expect("hello channel");
+        match second {
+            NodeMessage::Hello { computers, .. } => assert_eq!(
+                computers,
+                vec![ComputerReport {
+                    computer_id,
+                    state: crashed,
+                }]
+            ),
+            other => panic!("expected hello, got {other:?}"),
+        }
+        shutdown.cancel();
+        wait_run_ok(handle).await;
+    }
+
+    #[tokio::test]
     async fn rejected_ends_run_with_error() {
         let app = test_app(move |mut socket, _index| async move {
             let _hello = recv_node(&mut socket).await;

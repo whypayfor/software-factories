@@ -516,6 +516,7 @@ impl FirecrackerBackend {
             }
             listeners
         };
+        self.record_stopped(id);
         for listener in listeners {
             listener.shutdown().await;
         }
@@ -711,10 +712,10 @@ impl FirecrackerBackend {
             if !*exit_rx.borrow() || stop_flag.load(std::sync::atomic::Ordering::SeqCst) {
                 return;
             }
-            let failed = ComputerState::Failed {
+            let crashed = ComputerState::Crashed {
                 reason: "firecracker exited unexpectedly".to_owned(),
             };
-            let (event, listeners) = {
+            let (event, listeners, record) = {
                 let mut state = inner.state.lock().expect("state mutex poisoned");
                 let Some(entry) = state.computers.get_mut(&id) else {
                     return;
@@ -722,15 +723,38 @@ impl FirecrackerBackend {
                 if !entry.process.as_ref().is_some_and(|p| p.token() == token) {
                     return;
                 }
+                let record = ComputerRecord {
+                    format: RECORD_FORMAT,
+                    computer_id: id,
+                    spec: entry.spec.clone(),
+                    resolved_digest: entry.resolved_digest.clone(),
+                    firecracker_bin: inner.config.firecracker_bin.to_string_lossy().into_owned(),
+                    firecracker_version: entry.firecracker_version.clone(),
+                    pid: None,
+                    pid_start_ticks: None,
+                    host_boot_id: Some(inner.host_boot_id.clone()),
+                    state: RecordedState::Crashed,
+                };
                 entry.process = None;
                 entry.watcher = None;
-                entry.state = failed.clone();
+                entry.state = crashed.clone();
                 (
-                    Some(BackendEvent::StateChanged { id, state: failed }),
+                    Some(BackendEvent::StateChanged { id, state: crashed }),
                     std::mem::take(&mut entry.listeners),
+                    Some(record),
                 )
             };
             tracing::warn!(computer_id = %id, "firecracker exited unexpectedly");
+            if let Some(record) = record {
+                let dir = inner.config.state_dir.join(id.to_string());
+                if let Err(error) = record::write_record(&dir, &record) {
+                    tracing::warn!(
+                        computer_id = %id,
+                        error = %error,
+                        "failed to update computer record after crash"
+                    );
+                }
+            }
             for listener in listeners {
                 listener.shutdown().await;
             }
@@ -758,6 +782,7 @@ impl FirecrackerBackend {
             }
             listeners
         };
+        self.record_stopped(id);
         for listener in listeners {
             listener.shutdown().await;
         }
@@ -929,7 +954,9 @@ impl ComputeBackend for FirecrackerBackend {
             let state = self.lock();
             let entry = state.computers.get(&id).ok_or(BackendError::NotFound)?;
             match &entry.state {
-                ComputerState::Stopped => Action::Boot(entry.spec.clone()),
+                ComputerState::Stopped | ComputerState::Crashed { .. } => {
+                    Action::Boot(entry.spec.clone())
+                }
                 ComputerState::Paused => {
                     let process = entry.process.clone().ok_or_else(|| {
                         BackendError::InvalidState(format!(
@@ -1270,23 +1297,56 @@ impl FirecrackerBackend {
             );
             match decision {
                 Decision::Adopt => {
-                    if let (RecordLookup::Valid(record), Some(answer)) = (lookup, api_answer) {
-                        let state = match answer.state {
-                            InstanceState::Running => Some(ComputerState::Running),
-                            InstanceState::Paused => Some(ComputerState::Paused),
-                            InstanceState::NotStarted => None,
-                        };
-                        if let Some(state) = state
-                            && self.install_adopted(id, &path, &record, state).is_ok()
-                        {
-                            tracing::info!(computer_id = %id, "adopted running firecracker");
-                            continue;
+                    let adopted = match (&lookup, &api_answer) {
+                        (RecordLookup::Valid(record), Some(answer)) => {
+                            let state = match answer.state {
+                                InstanceState::Running => Some(ComputerState::Running),
+                                InstanceState::Paused => Some(ComputerState::Paused),
+                                InstanceState::NotStarted => None,
+                            };
+                            state.is_some_and(|state| {
+                                self.install_adopted(id, &path, record, state).is_ok()
+                            })
                         }
+                        _ => false,
+                    };
+                    if adopted {
+                        tracing::info!(computer_id = %id, "adopted running firecracker");
+                        continue;
                     }
-                    tracing::warn!(computer_id = %id, "failed to adopt firecracker, cleaning up");
-                    self.clean_up_leftover(id, &path, &api_sock);
+                    tracing::warn!(
+                        computer_id = %id,
+                        "failed to adopt firecracker, keeping its disk as crashed"
+                    );
+                    kill_processes_using(&api_sock);
+                    if let RecordLookup::Valid(record) = lookup {
+                        self.install_crashed(
+                            id,
+                            &record,
+                            "failed to adopt running firecracker".to_owned(),
+                        );
+                    } else {
+                        self.clean_up_leftover(id, &path, &api_sock);
+                    }
                 }
-                Decision::Dead | Decision::Foreign => {
+                Decision::Crashed { reason } => {
+                    tracing::warn!(
+                        computer_id = %id,
+                        reason,
+                        "keeping crashed computer from previous run"
+                    );
+                    kill_processes_using(&api_sock);
+                    if let RecordLookup::Valid(record) = lookup {
+                        self.install_crashed(id, &record, reason.to_owned());
+                    }
+                }
+                Decision::Stopped => {
+                    kill_processes_using(&api_sock);
+                    if let RecordLookup::Valid(record) = lookup {
+                        self.install_without_process(id, &record, ComputerState::Stopped);
+                    }
+                }
+                Decision::Remove => {
                     tracing::info!(
                         computer_id = %id,
                         decision = ?decision,
@@ -1341,6 +1401,49 @@ impl FirecrackerBackend {
         }
         self.spawn_watcher(id, &process);
         Ok(())
+    }
+
+    fn install_crashed(&self, id: ComputerId, record: &ComputerRecord, reason: String) {
+        self.install_without_process(id, record, ComputerState::Crashed { reason });
+    }
+
+    /// Marks the computer's record as stopped on purpose, so a later start-up keeps it stopped.
+    fn record_stopped(&self, id: ComputerId) {
+        let dir = self.dir(id);
+        let RecordLookup::Valid(mut record) = record::read_record(&dir) else {
+            return;
+        };
+        record.state = RecordedState::Stopped;
+        record.pid = None;
+        record.pid_start_ticks = None;
+        if let Err(error) = record::write_record(&dir, &record) {
+            tracing::warn!(
+                computer_id = %id,
+                error = %error,
+                "failed to update computer record after stop"
+            );
+        }
+    }
+
+    fn install_without_process(
+        &self,
+        id: ComputerId,
+        record: &ComputerRecord,
+        state: ComputerState,
+    ) {
+        let mut locked = self.lock();
+        locked.computers.insert(
+            id,
+            ComputerEntry {
+                state,
+                spec: record.spec.clone(),
+                process: None,
+                listeners: Vec::new(),
+                resolved_digest: record.resolved_digest.clone(),
+                firecracker_version: record.firecracker_version.clone(),
+                watcher: None,
+            },
+        );
     }
 
     fn clean_up_leftover(&self, id: ComputerId, path: &Path, api_sock: &Path) {
