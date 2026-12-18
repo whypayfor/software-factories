@@ -88,6 +88,19 @@ pub struct NewComputer {
     pub requested_by: Option<UserId>,
 }
 
+/// Decision made when recording a computer restart attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestartDecision {
+    /// The restart is allowed.
+    Allowed {
+        /// Restarts recorded in the current hour, including this one.
+        count: u32,
+    },
+    /// The restart is refused because three restarts were already recorded in
+    /// the current hour.
+    Refused,
+}
+
 /// A Postgres-backed repository for computers.
 pub struct Computers {
     db: Db,
@@ -340,6 +353,70 @@ impl Computers {
         Ok(updated)
     }
 
+    /// Records a restart attempt for `id` at `now` and applies the hourly limit.
+    ///
+    /// A rolling window of one hour allows at most three restarts. A missing
+    /// window, or one that started more than an hour before `now`, starts a new
+    /// window with count 1. Otherwise the count is incremented while below 3.
+    pub async fn record_restart(
+        &self,
+        id: ComputerId,
+        now: OffsetDateTime,
+    ) -> StoreResult<RestartDecision> {
+        let mut tx = self.db.pool().begin().await.store()?;
+        let row = sqlx::query(
+            "SELECT restart_count, restart_window_started_at
+             FROM computers
+             WHERE id = $1
+             FOR UPDATE",
+        )
+        .bind(id.as_uuid())
+        .fetch_optional(&mut *tx)
+        .await
+        .store()?
+        .ok_or(StoreError::NotFound)?;
+        let count: i32 = row.try_get("restart_count").store()?;
+        let window_started: Option<OffsetDateTime> =
+            row.try_get("restart_window_started_at").store()?;
+        let hour = time::Duration::hours(1);
+        let new_window = match window_started {
+            Some(started) => now - started > hour,
+            None => true,
+        };
+        let decision = if new_window {
+            sqlx::query(
+                "UPDATE computers
+                 SET restart_count = 1, restart_window_started_at = $2
+                 WHERE id = $1",
+            )
+            .bind(id.as_uuid())
+            .bind(now)
+            .execute(&mut *tx)
+            .await
+            .store()?;
+            RestartDecision::Allowed { count: 1 }
+        } else if count < 3 {
+            let next = count + 1;
+            sqlx::query(
+                "UPDATE computers
+                 SET restart_count = $2
+                 WHERE id = $1",
+            )
+            .bind(id.as_uuid())
+            .bind(next)
+            .execute(&mut *tx)
+            .await
+            .store()?;
+            RestartDecision::Allowed {
+                count: u32::try_from(next).map_err(|error| StoreError::Backend(Box::new(error)))?,
+            }
+        } else {
+            RestartDecision::Refused
+        };
+        tx.commit().await.store()?;
+        Ok(decision)
+    }
+
     /// Lists ephemeral computers that are neither destroyed nor failed, oldest
     /// first.
     pub async fn list_live_ephemeral(&self) -> StoreResult<Vec<ComputerRow>> {
@@ -586,12 +663,15 @@ fn state_as_str(state: &ComputerState) -> &'static str {
         ComputerState::Stopped => "stopped",
         ComputerState::Destroyed => "destroyed",
         ComputerState::Failed { .. } => "failed",
+        ComputerState::Crashed { .. } => "crashed",
     }
 }
 
 fn state_reason(state: &ComputerState) -> Option<&str> {
     match state {
-        ComputerState::Failed { reason } => Some(reason.as_str()),
+        ComputerState::Failed { reason } | ComputerState::Crashed { reason } => {
+            Some(reason.as_str())
+        }
         _ => None,
     }
 }
@@ -606,6 +686,9 @@ fn state_from_parts(state: &str, reason: Option<String>) -> StoreResult<Computer
         "stopped" => Ok(ComputerState::Stopped),
         "destroyed" => Ok(ComputerState::Destroyed),
         "failed" => Ok(ComputerState::Failed {
+            reason: reason.unwrap_or_default(),
+        }),
+        "crashed" => Ok(ComputerState::Crashed {
             reason: reason.unwrap_or_default(),
         }),
         other => Err(StoreError::Backend(Box::new(UnknownComputerState(
@@ -1108,6 +1191,164 @@ mod tests {
             }
         );
         assert_eq!(failed.destroyed_at, None);
+    }
+
+    #[test]
+    fn computer_report_round_trips_crashed_state() {
+        let report = sf_proto::node::ComputerReport {
+            computer_id: ComputerId::new(),
+            state: ComputerState::Crashed {
+                reason: "firecracker exited unexpectedly".into(),
+            },
+        };
+        let json = serde_json::to_value(&report).expect("serializes");
+        assert_eq!(json["state"], "crashed");
+        assert_eq!(json["reason"], "firecracker exited unexpectedly");
+        let back: sf_proto::node::ComputerReport =
+            serde_json::from_value(json).expect("deserializes");
+        assert_eq!(back, report);
+    }
+
+    #[tokio::test]
+    async fn crashed_reason_round_trips() {
+        let Some(db) = test_db().await else { return };
+        let (org, project, user) = fixtures(&db).await;
+        let pool = insert_test_pool(&db, Some(org)).await;
+        let computers = Computers::new(db.clone());
+        let computer = create_computer(&computers, org, project, pool, user).await;
+
+        assert!(
+            computers
+                .set_state(
+                    computer.id,
+                    &ComputerState::Crashed {
+                        reason: "firecracker exited unexpectedly".into()
+                    }
+                )
+                .await
+                .expect("sets crashed")
+        );
+        let crashed = computers
+            .get(computer.id)
+            .await
+            .expect("gets crashed")
+            .expect("computer exists");
+        assert_eq!(
+            crashed.state,
+            ComputerState::Crashed {
+                reason: "firecracker exited unexpectedly".into()
+            }
+        );
+        assert_eq!(crashed.destroyed_at, None);
+    }
+
+    #[tokio::test]
+    async fn record_restart_allows_three_in_a_rolling_hour() {
+        let Some(db) = test_db().await else { return };
+        let (org, project, user) = fixtures(&db).await;
+        let pool = insert_test_pool(&db, Some(org)).await;
+        let computers = Computers::new(db.clone());
+        let computer = create_computer(&computers, org, project, pool, user).await;
+        let base = OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(1_700_000_000);
+
+        assert_eq!(
+            computers
+                .record_restart(computer.id, base)
+                .await
+                .expect("records first restart"),
+            RestartDecision::Allowed { count: 1 }
+        );
+        assert_eq!(
+            computers
+                .record_restart(computer.id, base + time::Duration::minutes(10))
+                .await
+                .expect("records second restart"),
+            RestartDecision::Allowed { count: 2 }
+        );
+        assert_eq!(
+            computers
+                .record_restart(computer.id, base + time::Duration::minutes(20))
+                .await
+                .expect("records third restart"),
+            RestartDecision::Allowed { count: 3 }
+        );
+        assert_eq!(
+            computers
+                .record_restart(computer.id, base + time::Duration::minutes(30))
+                .await
+                .expect("refuses fourth restart"),
+            RestartDecision::Refused
+        );
+        assert_eq!(
+            computers
+                .record_restart(computer.id, base + time::Duration::minutes(60))
+                .await
+                .expect("keeps window at exactly an hour"),
+            RestartDecision::Refused
+        );
+        let restart_at = base + time::Duration::minutes(61);
+        assert_eq!(
+            computers
+                .record_restart(computer.id, restart_at)
+                .await
+                .expect("starts new window after an hour"),
+            RestartDecision::Allowed { count: 1 }
+        );
+        let row = sqlx::query(
+            "SELECT restart_count, restart_window_started_at
+             FROM computers
+             WHERE id = $1",
+        )
+        .bind(computer.id.as_uuid())
+        .fetch_one(db.pool())
+        .await
+        .expect("reads restart counters");
+        assert_eq!(row.get::<i32, _>("restart_count"), 1);
+        assert_eq!(
+            row.get::<Option<OffsetDateTime>, _>("restart_window_started_at"),
+            Some(restart_at)
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_record_restart_allows_exactly_three() {
+        let Some(db) = test_db().await else { return };
+        let (org, project, user) = fixtures(&db).await;
+        let pool = insert_test_pool(&db, Some(org)).await;
+        let computers = Computers::new(db.clone());
+        let computer = create_computer(&computers, org, project, pool, user).await;
+        let now = OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(1_700_000_000);
+
+        let handles: Vec<_> = (0..20)
+            .map(|_| {
+                let computers = Computers::new(db.clone());
+                let computer_id = computer.id;
+                tokio::spawn(async move { computers.record_restart(computer_id, now).await })
+            })
+            .collect();
+        let mut decisions = Vec::with_capacity(handles.len());
+        for handle in handles {
+            decisions.push(
+                handle
+                    .await
+                    .expect("task joins")
+                    .expect("records restart attempt"),
+            );
+        }
+        let mut allowed_counts: Vec<u32> = decisions
+            .iter()
+            .filter_map(|decision| match decision {
+                RestartDecision::Allowed { count } => Some(*count),
+                RestartDecision::Refused => None,
+            })
+            .collect();
+        let refused = decisions
+            .iter()
+            .filter(|decision| matches!(decision, RestartDecision::Refused))
+            .count();
+        allowed_counts.sort_unstable();
+        assert_eq!(allowed_counts, vec![1, 2, 3]);
+        assert_eq!(refused, 17);
     }
 
     #[tokio::test]

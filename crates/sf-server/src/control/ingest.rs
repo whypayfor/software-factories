@@ -106,6 +106,12 @@ fn end_reason(state: &sf_core::compute::ComputerState) -> Option<String> {
         sf_core::compute::ComputerState::Failed { reason } => {
             Some(format!("computer failed: {reason}"))
         }
+        sf_core::compute::ComputerState::Crashed { reason } if reason.is_empty() => {
+            Some("computer failed".to_owned())
+        }
+        sf_core::compute::ComputerState::Crashed { reason } => {
+            Some(format!("computer failed: {reason}"))
+        }
         sf_core::compute::ComputerState::Destroyed => Some("computer destroyed".to_owned()),
         sf_core::compute::ComputerState::Stopped => Some("computer stopped".to_owned()),
         _ => None,

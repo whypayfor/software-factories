@@ -173,6 +173,12 @@ pub enum ComputerState {
         /// Human-readable cause.
         reason: String,
     },
+    /// The process is gone, the disk is intact, and the computer can be started
+    /// again.
+    Crashed {
+        /// Human-readable cause.
+        reason: String,
+    },
 }
 
 /// How to stop a running computer.
@@ -228,5 +234,22 @@ mod tests {
             json,
             serde_json::json!({"state": "failed", "reason": "oom"})
         );
+    }
+
+    #[test]
+    fn crashed_state_round_trips() {
+        let state = ComputerState::Crashed {
+            reason: "firecracker exited unexpectedly".into(),
+        };
+        let json = serde_json::to_value(&state).expect("serializes");
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "state": "crashed",
+                "reason": "firecracker exited unexpectedly"
+            })
+        );
+        let back: ComputerState = serde_json::from_value(json).expect("deserializes");
+        assert_eq!(back, state);
     }
 }

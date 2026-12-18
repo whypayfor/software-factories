@@ -1,12 +1,12 @@
 import { describe, expect, it } from 'vitest'
-import type { ComputerResponse } from '../types'
+import type { ComputerResponse, ComputerState } from '../types'
 import {
   COMPUTER_GONE_DETAIL,
   COMPUTER_GONE_TITLE,
   resolveComputerAvailability,
 } from './computerState'
 
-function computer(state: string, reason?: string): ComputerResponse {
+function computer(state: ComputerState, reason?: string): ComputerResponse {
   return {
     id: 'cmp_1',
     project_id: 'prj_1',
@@ -92,6 +92,22 @@ describe('computer availability', () => {
     if (result.kind === 'not-running') {
       expect(result.detail).toBe('failed: boot failed')
       expect(result.canStart).toBe(true)
+    }
+  })
+
+  it('labels a crashed computer as restarting and does not offer Start', () => {
+    const result = resolveComputerAvailability({
+      computerId: 'cmp_1',
+      isPending: false,
+      error: null,
+      computer: computer('crashed', 'firecracker exited unexpectedly'),
+    })
+    expect(result.kind).toBe('not-running')
+    if (result.kind === 'not-running') {
+      expect(result.detail).toBe(
+        'Restarting: firecracker exited unexpectedly',
+      )
+      expect(result.canStart).toBe(false)
     }
   })
 

@@ -98,6 +98,7 @@ impl ComputerResponse {
             ComputerState::Stopped => ("stopped", None),
             ComputerState::Destroyed => ("destroyed", None),
             ComputerState::Failed { reason } => ("failed", Some(reason.clone())),
+            ComputerState::Crashed { reason } => ("failed", Some(reason.clone())),
         };
         let (image, image_digest) = match &row.spec.boot {
             BootSource::Oci { reference, digest } => (

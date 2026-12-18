@@ -152,6 +152,7 @@ export function computerStateDot(state: string): number {
       return 1
     case 'pending':
     case 'creating':
+    case 'crashed':
       return 0.65
     case 'paused':
     case 'suspended':

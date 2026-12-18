@@ -86,7 +86,7 @@ impl SecretDeliverer {
         };
         if matches!(
             computer.state,
-            ComputerState::Destroyed | ComputerState::Failed { .. }
+            ComputerState::Destroyed | ComputerState::Failed { .. } | ComputerState::Crashed { .. }
         ) {
             return Ok(false);
         }

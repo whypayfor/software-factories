@@ -163,11 +163,22 @@ export interface EgressPolicy {
   deny_hosts: string[]
 }
 
+export type ComputerState =
+  | 'pending'
+  | 'creating'
+  | 'running'
+  | 'paused'
+  | 'suspended'
+  | 'stopped'
+  | 'destroyed'
+  | 'failed'
+  | 'crashed'
+
 export interface ComputerResponse {
   id: string
   project_id: string
   name: string | null
-  state: string
+  state: ComputerState
   reason?: string
   persistent: boolean
   resources: Resources

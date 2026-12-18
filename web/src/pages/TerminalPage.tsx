@@ -7,6 +7,7 @@ import { Dither } from '../components/Dither'
 import { TerminalView } from '../components/TerminalView'
 import { Button } from '../components/ui/button'
 import { computerStateDot } from '../lib/computers'
+import { computerStateLabel } from '../lib/format'
 
 export function TerminalPage() {
   const params = useParams({ strict: false }) as {
@@ -63,7 +64,7 @@ export function TerminalPage() {
 
   const computer = computerQuery.data
   const name = computer?.name || computerId
-  const state = computer?.state ?? 'loading'
+  const state = computer?.state ?? null
 
   return (
     <div
@@ -85,11 +86,13 @@ export function TerminalPage() {
         <div className="flex min-w-0 flex-1 items-center gap-2">
           <Dither
             kind="dot"
-            value={computerStateDot(state)}
+            value={computerStateDot(state ?? 'loading')}
             className="size-2.5 shrink-0"
           />
           <h1 className="min-w-0 truncate text-[13px] font-medium">{name}</h1>
-          <span className="font-mono text-[10.5px] text-mut">{state}</span>
+          <span className="font-mono text-[10.5px] text-mut">
+            {state ? computerStateLabel(state) : 'loading'}
+          </span>
         </div>
         <Button
           size="sm"

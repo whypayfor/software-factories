@@ -99,8 +99,8 @@ pub trait ComputeBackend: Send + Sync + 'static {
     /// chosen by the control plane.
     async fn create(&self, id: ComputerId, spec: ComputerSpec) -> BackendResult<()>;
 
-    /// Boots a created or stopped computer, or resumes a paused or suspended
-    /// one. Returns once the guest agent is reachable.
+    /// Boots a created, stopped or crashed computer, or resumes a paused or
+    /// suspended one. Returns once the guest agent is reachable.
     async fn start(&self, id: ComputerId) -> BackendResult<()>;
 
     /// Stops a running computer in the given way.
