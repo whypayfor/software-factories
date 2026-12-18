@@ -81,6 +81,16 @@ impl FakeBackend {
         let _ = self.event_tx.send(event);
     }
 
+    /// Puts a computer into `Crashed` with `reason`, as if its process exited.
+    pub fn crash(&self, id: ComputerId, reason: impl Into<String>) {
+        self.lock().computers.insert(
+            id,
+            ComputerState::Crashed {
+                reason: reason.into(),
+            },
+        );
+    }
+
     /// Simulates a computer dialling `port` on its node, and returns the
     /// computer's end of the connection. The node's end appears on
     /// [`ComputeBackend::guest_dials`].
@@ -121,7 +131,10 @@ impl ComputeBackend for FakeBackend {
         let computer = state.computers.get_mut(&id).ok_or(BackendError::NotFound)?;
         let current = computer.clone();
         match current {
-            ComputerState::Stopped | ComputerState::Paused | ComputerState::Suspended => {
+            ComputerState::Stopped
+            | ComputerState::Paused
+            | ComputerState::Suspended
+            | ComputerState::Crashed { .. } => {
                 *computer = ComputerState::Running;
                 Ok(())
             }
@@ -463,6 +476,27 @@ mod tests {
         assert_eq!(
             backend.state(id).await.expect("state"),
             ComputerState::Stopped
+        );
+    }
+
+    #[tokio::test]
+    async fn start_from_crashed_computer_gives_running() {
+        let backend = backend();
+        let id = ComputerId::new();
+        backend.create(id, spec()).await.expect("create");
+        backend.start(id).await.expect("start");
+        backend.crash(id, "firecracker exited unexpectedly");
+        assert_eq!(
+            backend.state(id).await.expect("state"),
+            ComputerState::Crashed {
+                reason: "firecracker exited unexpectedly".to_owned()
+            }
+        );
+
+        backend.start(id).await.expect("restart crashed computer");
+        assert_eq!(
+            backend.state(id).await.expect("state"),
+            ComputerState::Running
         );
     }
 

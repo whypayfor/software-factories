@@ -1,4 +1,4 @@
-import type { SessionStatus, ToolStatus } from '../types'
+import type { ComputerState, SessionStatus, ToolStatus } from '../types'
 
 export type BadgeVariant =
   | 'default'
@@ -67,12 +67,17 @@ export function toolStatusVariant(status: ToolStatus): BadgeVariant {
   }
 }
 
+export function computerStateLabel(state: ComputerState): string {
+  return state === 'crashed' ? 'Restarting' : state
+}
+
 export function computerStateVariant(state: string): BadgeVariant {
   switch (state) {
     case 'running':
       return 'success'
     case 'pending':
     case 'creating':
+    case 'crashed':
       return 'warning'
     case 'failed':
       return 'destructive'

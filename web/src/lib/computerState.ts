@@ -1,4 +1,5 @@
-import type { ComputerResponse } from '../types'
+import type { ComputerResponse, ComputerState } from '../types'
+import { computerStateLabel } from './format'
 
 export const COMPUTER_GONE_TITLE =
   "This chat's computer was removed when the chat ended"
@@ -54,7 +55,7 @@ function errorMessage(error: unknown): string {
   return 'failed to load the computer'
 }
 
-function startable(state: string): boolean {
+function startable(state: ComputerState): boolean {
   return ['stopped', 'suspended', 'paused', 'failed'].includes(state)
 }
 
@@ -89,9 +90,10 @@ export function resolveComputerAvailability(
       canStart: true,
     }
   }
+  const label = computerStateLabel(computer.state)
   const detail = computer.reason
-    ? `${computer.state}: ${computer.reason}`
-    : `State: ${computer.state}`
+    ? `${label}: ${computer.reason}`
+    : `State: ${label}`
   return {
     kind: 'not-running',
     computer,

@@ -695,6 +695,15 @@ impl SessionOrchestrator {
                     .await?;
                 return self.jobs.complete(job.id).await;
             }
+            ComputerState::Crashed { reason } => {
+                let reason = if reason.is_empty() {
+                    "computer failed".to_owned()
+                } else {
+                    reason
+                };
+                self.end_session_failed(session.id, &reason).await?;
+                return self.jobs.complete(job.id).await;
+            }
             ComputerState::Running => {}
             _ => {
                 debug!(

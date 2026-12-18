@@ -59,6 +59,7 @@ describe('computer status dot', () => {
     expect(computerStateDot('pending')).toBeGreaterThan(
       computerStateDot('paused'),
     )
+    expect(computerStateDot('crashed')).toBe(0.65)
     expect(computerStateDot('unknown')).toBe(0.25)
   })
 })

@@ -56,7 +56,7 @@ pub use audit::{
     UnknownAuditAction, canonical_json, sha256_bytes, sha256_hex,
 };
 pub use blob_store::{FsBlobStore, S3BlobStore, S3BlobStoreConfig, S3BlobStoreError};
-pub use computers::{ComputerRow, Computers, NewComputer};
+pub use computers::{ComputerRow, Computers, NewComputer, RestartDecision};
 pub use event_bus::PgEventBus;
 pub use event_store::PgEventStore;
 pub use github::{

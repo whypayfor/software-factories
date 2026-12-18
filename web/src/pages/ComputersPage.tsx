@@ -51,9 +51,14 @@ import {
   type ComputerFormValues,
 } from '../lib/computers'
 import { useWhoami } from '../hooks/useWhoami'
-import { formatDateTime } from '../lib/format'
+import { computerStateLabel, formatDateTime } from '../lib/format'
 import { cn } from '../lib/utils'
-import type { ComputerResponse, SessionResponse, Whoami } from '../types'
+import type {
+  ComputerResponse,
+  ComputerState,
+  SessionResponse,
+  Whoami,
+} from '../types'
 
 function computerLabel(computer: ComputerResponse): string {
   return computer.name || computer.id
@@ -63,11 +68,11 @@ function resourcesLabel(computer: ComputerResponse): string {
   return `${computer.resources.vcpus} vCPU / ${computer.resources.memory_mib} MiB / ${computer.resources.disk_gib} GiB`
 }
 
-function canStop(state: string): boolean {
-  return !['stopped', 'destroyed', 'failed'].includes(state)
+function canStop(state: ComputerState): boolean {
+  return !['stopped', 'destroyed', 'failed', 'crashed'].includes(state)
 }
 
-function canStart(state: string): boolean {
+function canStart(state: ComputerState): boolean {
   return ['stopped', 'suspended', 'paused', 'failed'].includes(state)
 }
 
@@ -358,7 +363,7 @@ export function ComputersPage() {
 
   async function updateComputer(
     computer: ComputerResponse,
-    optimisticState: string,
+    optimisticState: ComputerState,
     action: () => Promise<ComputerResponse>,
   ) {
     const key = ['computers', apiKey, slug]
@@ -514,7 +519,9 @@ export function ComputersPage() {
           value={computerStateDot(computer.state)}
           className="size-2.5 shrink-0"
         />
-        <span className="font-mono text-[11px]">{computer.state}</span>
+        <span className="font-mono text-[11px]">
+          {computerStateLabel(computer.state)}
+        </span>
       </span>
     )
   }

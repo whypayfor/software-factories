@@ -218,7 +218,7 @@ pub enum EventBody {
         /// Model in use.
         model: String,
     },
-    /// The session was restored on a new computer from its log.
+    /// The session was restored after its computer started again.
     #[serde(rename = "session.resumed")]
     SessionResumed {
         /// Computer it now runs on.
