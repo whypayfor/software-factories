@@ -1098,6 +1098,167 @@ async fn start_control() -> Option<ControlEnv> {
     })
 }
 
+struct FakeProvider {
+    child: tokio::process::Child,
+}
+
+impl Drop for FakeProvider {
+    fn drop(&mut self) {
+        let _ = self.child.start_kill();
+    }
+}
+
+async fn spawn_fake_provider() -> Option<(FakeProvider, u16)> {
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../web/e2e/fake-provider.mjs");
+    if !script.is_file() {
+        return None;
+    }
+    let probe = TcpListener::bind("127.0.0.1:0").await.ok()?;
+    let port = probe.local_addr().ok()?.port();
+    drop(probe);
+    let child = tokio::process::Command::new("node")
+        .arg(&script)
+        .env("FAKE_PROVIDER_PORT", port.to_string())
+        .env("FAKE_PROVIDER_AGENT_MODEL", "test/model")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .ok()?;
+    let client = reqwest::Client::new();
+    let health = format!("http://127.0.0.1:{port}/healthz");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Ok(response) = client.get(&health).send().await
+            && response.status().is_success()
+        {
+            return Some((FakeProvider { child }, port));
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return None;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+struct SpawnedNode {
+    child: tokio::process::Child,
+}
+
+impl Drop for SpawnedNode {
+    fn drop(&mut self) {
+        let _ = self.child.start_kill();
+    }
+}
+
+fn sf_node_binary() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let candidate = exe.parent()?.parent()?.join("sf-node");
+    candidate.is_file().then_some(candidate)
+}
+
+fn spawn_node_process(
+    binary: &Path,
+    control: &ControlEnv,
+    config: &FirecrackerConfig,
+    state_dir: &Path,
+) -> SpawnedNode {
+    let mut command = tokio::process::Command::new(binary);
+    command
+        .arg("--url")
+        .arg(&control.node_url)
+        .arg("--join-token")
+        .arg(&control.join_token)
+        .arg("--state-dir")
+        .arg(state_dir)
+        .arg("--backend")
+        .arg("firecracker")
+        .arg("--firecracker-bin")
+        .arg(&config.firecracker_bin)
+        .arg("--kernel")
+        .arg(&config.kernel_path)
+        .arg("--rootfs")
+        .arg(&config.rootfs_path)
+        .arg("--vcpus")
+        .arg("4")
+        .arg("--memory-mib")
+        .arg("4096")
+        .arg("--disk-gib")
+        .arg("50")
+        .kill_on_drop(true);
+    if let Some(agent_image) = &config.agent_image_path {
+        command.arg("--agent-image").arg(agent_image);
+    }
+    SpawnedNode {
+        child: command.spawn().expect("spawn sf-node"),
+    }
+}
+
+impl SpawnedNode {
+    async fn terminate(mut self) {
+        let pid = self.child.id().expect("node child has pid");
+        let status = std::process::Command::new("kill")
+            .arg("-TERM")
+            .arg(pid.to_string())
+            .status()
+            .expect("send SIGTERM to sf-node");
+        assert!(status.success(), "kill command failed: {status}");
+        let status = tokio::time::timeout(Duration::from_secs(10), self.child.wait())
+            .await
+            .expect("sf-node did not exit after SIGTERM")
+            .expect("wait for sf-node");
+        assert!(status.success(), "sf-node exited with {status}");
+    }
+}
+
+async fn wait_node_online(env: &ControlEnv) {
+    wait_until(
+        || async {
+            let count: i64 =
+                sqlx::query_scalar("SELECT count(*) FROM nodes WHERE status = 'online'")
+                    .fetch_one(env.db.pool())
+                    .await
+                    .expect("counts online nodes");
+            count > 0
+        },
+        Duration::from_secs(60),
+    )
+    .await;
+}
+
+async fn wait_no_node_online(env: &ControlEnv) {
+    wait_until(
+        || async {
+            let count: i64 =
+                sqlx::query_scalar("SELECT count(*) FROM nodes WHERE status = 'online'")
+                    .fetch_one(env.db.pool())
+                    .await
+                    .expect("counts online nodes");
+            count == 0
+        },
+        Duration::from_secs(60),
+    )
+    .await;
+}
+
+async fn session_status(env: &ControlEnv, session: SessionId) -> String {
+    sqlx::query_scalar("SELECT status FROM sessions WHERE id = $1")
+        .bind(session.as_uuid())
+        .fetch_one(env.db.pool())
+        .await
+        .expect("reads session status")
+}
+
+async fn session_event_types(env: &ControlEnv, session: SessionId) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT body->>'type' FROM session_events WHERE session_id = $1 ORDER BY seq",
+    )
+    .bind(session.as_uuid())
+    .fetch_all(env.db.pool())
+    .await
+    .expect("reads session event types")
+}
+
 fn goal_computer_spec() -> ComputerSpec {
     ComputerSpec {
         boot: BootSource::Oci {
@@ -2968,6 +3129,139 @@ async fn secret_injection_reaches_httpbin_without_entering_python_computer() {
             false,
         )
         .await;
+        drop(state);
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test]
+async fn node_restart_reattaches_running_session_in_microvm() {
+    let Some(harness) = firecracker_harness() else {
+        return;
+    };
+    if harness.config.agent_image_path.is_none() {
+        return;
+    }
+    let Some(binary) = sf_node_binary() else {
+        eprintln!("sf-node binary not built; skipping node restart reattach test");
+        return;
+    };
+    let Some((_provider, provider_port)) = spawn_fake_provider().await else {
+        return;
+    };
+    let Some(control) = start_control().await else {
+        return;
+    };
+    let FcHarness { state, config } = harness;
+    tokio::time::timeout(Duration::from_secs(300), async move {
+        sqlx::query("UPDATE providers SET base_url = $1 WHERE name = 'test'")
+            .bind(format!("http://127.0.0.1:{provider_port}/v1"))
+            .execute(control.db.pool())
+            .await
+            .expect("points test provider at fake provider");
+        let node_state_dir = state.path.join("node");
+        let first = spawn_node_process(&binary, &control, &config, &node_state_dir);
+        wait_node_online(&control).await;
+
+        let client = reqwest::Client::new();
+        let response = client
+            .post(format!("{}/v1/projects/web/sessions", control.http_url))
+            .bearer_auth(&control.api_key)
+            .json(&serde_json::json!({
+                "model": "test/model",
+                "prompt": "hello",
+                "resources": {"vcpus": 2, "memory_mib": 512, "disk_gib": 2},
+            }))
+            .send()
+            .await
+            .expect("creates session");
+        assert_eq!(response.status().as_u16(), 201);
+        let created: serde_json::Value = response.json().await.expect("session json");
+        let session_id: SessionId = created["id"]
+            .as_str()
+            .expect("session id")
+            .parse()
+            .expect("session id parses");
+
+        wait_until(
+            || async {
+                let types = session_event_types(&control, session_id).await;
+                session_status(&control, session_id).await == "idle"
+                    && types.iter().any(|kind| kind == "session.started")
+                    && types
+                        .iter()
+                        .filter(|kind| kind.as_str() == "run.completed")
+                        .count()
+                        >= 1
+            },
+            Duration::from_secs(180),
+        )
+        .await;
+        assert!(
+            !firecracker_processes_using(&node_state_dir).is_empty(),
+            "firecracker should be running before the node stops"
+        );
+
+        first.terminate().await;
+        wait_no_node_online(&control).await;
+        assert!(
+            !firecracker_processes_using(&node_state_dir).is_empty(),
+            "firecracker should survive stopping the node without --stop-computers-on-exit"
+        );
+
+        let second = spawn_node_process(&binary, &control, &config, &node_state_dir);
+        wait_node_online(&control).await;
+
+        let response = client
+            .post(format!(
+                "{}/v1/sessions/{session_id}/prompts",
+                control.http_url
+            ))
+            .bearer_auth(&control.api_key)
+            .json(&serde_json::json!({"text": "second"}))
+            .send()
+            .await
+            .expect("sends second prompt");
+        assert_eq!(response.status().as_u16(), 202);
+
+        wait_until(
+            || async {
+                let types = session_event_types(&control, session_id).await;
+                session_status(&control, session_id).await == "idle"
+                    && types
+                        .iter()
+                        .filter(|kind| kind.as_str() == "run.completed")
+                        .count()
+                        >= 2
+            },
+            Duration::from_secs(180),
+        )
+        .await;
+
+        let seqs: Vec<i64> =
+            sqlx::query_scalar("SELECT seq FROM session_events WHERE session_id = $1 ORDER BY seq")
+                .bind(session_id.as_uuid())
+                .fetch_all(control.db.pool())
+                .await
+                .expect("reads event seqs");
+        assert!(!seqs.is_empty(), "session has no stored events");
+        for (index, seq) in seqs.iter().enumerate() {
+            let expected = i64::try_from(index).expect("index fits i64") + 1;
+            assert_eq!(*seq, expected, "non-contiguous event seqs: {seqs:?}");
+        }
+        let unique: std::collections::BTreeSet<i64> = seqs.iter().copied().collect();
+        assert_eq!(unique.len(), seqs.len(), "duplicate event seqs: {seqs:?}");
+        let types = session_event_types(&control, session_id).await;
+        assert_eq!(
+            types
+                .iter()
+                .filter(|kind| kind.as_str() == "run.completed")
+                .count(),
+            2
+        );
+
+        second.terminate().await;
         drop(state);
     })
     .await
