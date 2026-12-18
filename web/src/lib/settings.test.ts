@@ -21,7 +21,10 @@ function whoami(
 }
 
 const ownerPermissions = [
+  'api_keys.manage_all',
+  'api_keys.manage_own',
   'audit.view',
+  'github.manage',
   'members.manage',
   'members.view',
   'pools.manage',
@@ -32,6 +35,9 @@ const ownerPermissions = [
 ]
 
 const adminPermissions = [
+  'api_keys.manage_all',
+  'api_keys.manage_own',
+  'github.manage',
   'members.manage',
   'members.view',
   'pools.manage',
@@ -55,14 +61,25 @@ const viewerPermissions = [
   'sessions.view_own',
 ]
 
+const organisationCaption = 'Shared by everyone in Acme'
+
 describe('settings navigation permissions', () => {
-  it('shows every group to an owner or instance admin', () => {
-    const groups = settingsGroups(whoami(ownerPermissions))
+  it('shows the three groups in order with captions to an owner', () => {
+    const groups = settingsGroups(whoami(ownerPermissions), 'Acme')
+    expect(groups.map((group) => group.id)).toEqual([
+      'you',
+      'organisation',
+      'instance',
+    ])
     expect(groups.map((group) => group.label)).toEqual([
       'You',
       'Organisation',
-      'Identity',
       'Instance',
+    ])
+    expect(groups.map((group) => group.caption)).toEqual([
+      'Only affects your account',
+      organisationCaption,
+      'This installation: the machines, models and apps behind every organisation',
     ])
     expect(groups[0]?.items.map((item) => item.id)).toEqual([
       'appearance',
@@ -70,100 +87,123 @@ describe('settings navigation permissions', () => {
     ])
     expect(groups[1]?.items.map((item) => item.id)).toEqual([
       'people',
-      'providers',
+      'minions',
+      'secrets',
+      'integrations',
       'audit',
     ])
     expect(groups[2]?.items.map((item) => item.id)).toEqual([
-      'minions',
-      'secrets',
-    ])
-    expect(groups[3]?.items.map((item) => item.id)).toEqual([
+      'providers',
       'nodes',
-      'github',
     ])
-    expect(settingsGroups(whoami([], true)).map((group) => group.id)).toEqual(
-      ['you', 'identity', 'instance'],
-    )
   })
 
-  it('shows organisation pages except audit log to an admin', () => {
-    const groups = settingsGroups(whoami(adminPermissions))
+  it('omits audit log and GitHub for an organisation admin', () => {
+    const groups = settingsGroups(whoami(adminPermissions), 'Acme')
     expect(groups.map((group) => group.id)).toEqual([
       'you',
       'organisation',
-      'identity',
       'instance',
     ])
     expect(groups[1]?.items.map((item) => item.id)).toEqual([
       'people',
-      'providers',
-    ])
-    expect(canSeeSettingsPage(whoami(adminPermissions), 'audit')).toBe(false)
-  })
-
-  it('hides restricted organisation entries from members but keeps minions, personal secrets and nodes', () => {
-    const groups = settingsGroups(whoami(memberPermissions))
-    expect(groups.map((group) => group.id)).toEqual([
-      'you',
-      'identity',
-      'instance',
-    ])
-    expect(groups[1]?.items.map((item) => item.id)).toEqual([
       'minions',
       'secrets',
+      'integrations',
     ])
     expect(groups[2]?.items.map((item) => item.id)).toEqual([
+      'providers',
       'nodes',
-      'github',
     ])
-    expect(canSeeSettingsPage(whoami(memberPermissions), 'people')).toBe(false)
-    expect(canSeeSettingsPage(whoami(memberPermissions), 'providers')).toBe(
-      false,
+    expect(canSeeSettingsPage(whoami(adminPermissions), 'audit')).toBe(false)
+    expect(canSeeSettingsPage(whoami(adminPermissions), 'integrations')).toBe(
+      true,
     )
-    expect(canSeeSettingsPage(whoami(memberPermissions), 'audit')).toBe(false)
-    expect(canSeeSettingsPage(whoami(memberPermissions), 'minions')).toBe(true)
-    expect(canSeeSettingsPage(whoami(memberPermissions), 'secrets')).toBe(true)
-    expect(canSeeSettingsPage(whoami(memberPermissions), 'nodes')).toBe(true)
-    expect(canSeeSettingsPage(whoami(memberPermissions), 'github')).toBe(true)
   })
 
-  it('shows People, minions, personal secrets and nodes to a viewer with pools.view', () => {
-    const groups = settingsGroups(whoami(viewerPermissions))
+  it('shows organisation and nodes to a member but hides restricted pages', () => {
+    const member = whoami(memberPermissions)
+    const groups = settingsGroups(member, 'Acme')
     expect(groups.map((group) => group.id)).toEqual([
       'you',
       'organisation',
-      'identity',
-      'instance',
-    ])
-    expect(groups[1]?.items.map((item) => item.id)).toEqual(['people'])
-    expect(groups[2]?.items.map((item) => item.id)).toEqual([
-      'minions',
-      'secrets',
-    ])
-    expect(groups[3]?.items.map((item) => item.id)).toEqual([
-      'nodes',
-      'github',
-    ])
-    expect(canSeeSettingsPage(whoami(viewerPermissions), 'people')).toBe(true)
-    expect(canSeeSettingsPage(whoami(viewerPermissions), 'minions')).toBe(true)
-    expect(canSeeSettingsPage(whoami(viewerPermissions), 'secrets')).toBe(true)
-    expect(canSeeSettingsPage(whoami(viewerPermissions), 'nodes')).toBe(true)
-    expect(canSeeSettingsPage(whoami(viewerPermissions), 'audit')).toBe(false)
-  })
-
-  it('shows minions, personal settings and GitHub when there are no permissions', () => {
-    const groups = settingsGroups(whoami([]))
-    expect(groups.map((group) => group.id)).toEqual([
-      'you',
-      'identity',
       'instance',
     ])
     expect(groups[1]?.items.map((item) => item.id)).toEqual([
       'minions',
       'secrets',
+      'integrations',
     ])
-    expect(groups[2]?.items.map((item) => item.id)).toEqual(['github'])
+    expect(groups[2]?.items.map((item) => item.id)).toEqual(['nodes'])
+    expect(canSeeSettingsPage(member, 'people')).toBe(false)
+    expect(canSeeSettingsPage(member, 'providers')).toBe(false)
+    expect(canSeeSettingsPage(member, 'audit')).toBe(false)
+    expect(canSeeSettingsPage(member, 'github')).toBe(false)
+    expect(canSeeSettingsPage(member, 'integrations')).toBe(true)
+    expect(canSeeSettingsPage(member, 'minions')).toBe(true)
+    expect(canSeeSettingsPage(member, 'secrets')).toBe(true)
+    expect(canSeeSettingsPage(member, 'nodes')).toBe(true)
+  })
+
+  it('shows People and nodes to a viewer', () => {
+    const viewer = whoami(viewerPermissions)
+    const groups = settingsGroups(viewer, 'Acme')
+    expect(groups.map((group) => group.id)).toEqual([
+      'you',
+      'organisation',
+      'instance',
+    ])
+    expect(groups[1]?.items.map((item) => item.id)).toEqual([
+      'people',
+      'minions',
+      'secrets',
+      'integrations',
+    ])
+    expect(groups[2]?.items.map((item) => item.id)).toEqual(['nodes'])
+    expect(canSeeSettingsPage(viewer, 'people')).toBe(true)
+    expect(canSeeSettingsPage(viewer, 'integrations')).toBe(true)
+    expect(canSeeSettingsPage(viewer, 'audit')).toBe(false)
+    expect(canSeeSettingsPage(viewer, 'github')).toBe(false)
+  })
+
+  it('shows GitHub under Instance only to instance admins and instance.manage', () => {
+    const admin = settingsGroups(whoami(ownerPermissions, true), 'Acme')
+    expect(admin[2]?.items.map((item) => item.id)).toEqual([
+      'providers',
+      'nodes',
+      'github',
+    ])
+    const instanceManager = settingsGroups(
+      whoami([...memberPermissions, 'instance.manage'], false),
+      'Acme',
+    )
+    expect(instanceManager[2]?.items.map((item) => item.id)).toEqual([
+      'nodes',
+      'github',
+    ])
+    expect(instanceManager[1]?.items.map((item) => item.id)).toEqual([
+      'minions',
+      'secrets',
+      'integrations',
+    ])
+  })
+
+  it('hides the Instance group when it has no visible pages', () => {
+    const groups = settingsGroups(whoami([]), 'Acme')
+    expect(groups.map((group) => group.id)).toEqual(['you', 'organisation'])
+    expect(groups[1]?.items.map((item) => item.id)).toEqual([
+      'minions',
+      'secrets',
+      'integrations',
+    ])
     expect(settingsGroups(null).map((group) => group.id)).toEqual(['you'])
+  })
+
+  it('falls back to a generic organisation caption without a name', () => {
+    const groups = settingsGroups(whoami(memberPermissions))
+    expect(groups[1]?.caption).toBe(
+      'Shared by everyone in your organisation',
+    )
   })
 })
 
@@ -180,11 +220,19 @@ describe('settings routing helpers', () => {
     expect(settingsPageForPath('web', '/p/web/settings/api-keys')).toBe(
       'api-keys',
     )
+    expect(
+      settingsPageForPath('web', '/p/web/settings/integrations'),
+    ).toBe('integrations')
+    expect(settingsPageForPath('web', '/settings/integrations')).toBe(
+      'integrations',
+    )
     expect(settingsPageForPath('web', '/p/web/settings/github')).toBe(
       'github',
     )
     expect(settingsPageForPath('web', '/settings/github')).toBe('github')
     expect(settingsPath('web', 'github')).toBe('/settings/github')
+    expect(settingsPath('web', 'integrations')).toBe('/settings/integrations')
+    expect(settingsPath('web', 'people')).toBe('/p/web/settings/people')
     expect(settingsPageForPath('web', '/p/web/chats')).toBeNull()
   })
 

@@ -80,7 +80,7 @@ export function MinionPage() {
         {backLink}
         <div className="flex flex-wrap items-center gap-2">
           <div className="min-w-0">
-            <div className="label-mono">Identity</div>
+            <div className="label-mono">Organisation</div>
             <h1 className="mt-1 text-2xl font-medium tracking-[-0.04em] break-words">
               {minion.name}
             </h1>

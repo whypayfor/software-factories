@@ -31,12 +31,12 @@ type CallbackState =
   | { kind: 'success'; status: GithubStatus }
   | { kind: 'error'; message: string }
 
-function replaceWithSettingsUrl(): void {
+function replaceWithSettingsUrl(path: string): void {
   History.prototype.replaceState.call(
     window.history,
     window.history.state,
     '',
-    '/settings/github',
+    path,
   )
 }
 
@@ -67,10 +67,10 @@ function CallbackCard({
   )
 }
 
-function SettingsLink({ label }: { label: string }) {
+function SettingsLink({ href, label }: { href: string; label: string }) {
   return (
     <a
-      href="/settings/github"
+      href={href}
       className={cn(buttonVariants({ variant: 'outline', size: 'sm' }))}
     >
       {label}
@@ -107,11 +107,11 @@ export function GithubAppCallbackPage() {
     promise
       .then((status) => {
         queryClient.setQueryData(['github', apiKey], status)
-        replaceWithSettingsUrl()
+        replaceWithSettingsUrl('/settings/github')
         setState({ kind: 'success', status })
       })
       .catch((cause) => {
-        replaceWithSettingsUrl()
+        replaceWithSettingsUrl('/settings/github')
         setState({
           kind: 'error',
           message: githubErrorMessage(
@@ -144,7 +144,7 @@ export function GithubAppCallbackPage() {
         <p className="text-[12px] text-bad" role="alert">
           {state.message}
         </p>
-        <SettingsLink label="Back to GitHub settings" />
+        <SettingsLink href="/settings/github" label="Back to GitHub settings" />
       </CallbackCard>
     )
   }
@@ -166,7 +166,7 @@ export function GithubAppCallbackPage() {
           'The GitHub App is connected.'
         )}
       </p>
-      <SettingsLink label="Go to GitHub settings" />
+      <SettingsLink href="/settings/github" label="Go to GitHub settings" />
     </CallbackCard>
   )
 }
@@ -198,11 +198,11 @@ export function GithubOAuthCallbackPage() {
     promise
       .then((status) => {
         queryClient.setQueryData(['github', apiKey], status)
-        replaceWithSettingsUrl()
+        replaceWithSettingsUrl('/settings/integrations')
         setState({ kind: 'success', status })
       })
       .catch((cause) => {
-        replaceWithSettingsUrl()
+        replaceWithSettingsUrl('/settings/integrations')
         const reason = cause instanceof ApiError ? cause.code : null
         setState({
           kind: 'error',
@@ -233,7 +233,7 @@ export function GithubOAuthCallbackPage() {
         <p className="text-[12px] text-bad" role="alert">
           {state.message}
         </p>
-        <SettingsLink label="Try again" />
+        <SettingsLink href="/settings/integrations" label="Try again" />
       </CallbackCard>
     )
   }
@@ -261,7 +261,7 @@ export function GithubOAuthCallbackPage() {
       ) : (
         <p className="text-[12px] text-fg">The installation is linked.</p>
       )}
-      <SettingsLink label="Go to GitHub settings" />
+      <SettingsLink href="/settings/integrations" label="Go to Integrations" />
     </CallbackCard>
   )
 }

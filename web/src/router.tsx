@@ -28,6 +28,10 @@ import { GoalSetupPage } from './pages/GoalSetupPage'
 import { HomePage } from './pages/HomePage'
 import { HomeRedirect } from './pages/HomeRedirect'
 import { InboxPage } from './pages/InboxPage'
+import {
+  IntegrationsPage,
+  IntegrationsRootPage,
+} from './pages/IntegrationsPage'
 import { MinionPage } from './pages/MinionPage'
 import { MinionsPage } from './pages/MinionsPage'
 import { MorePage } from './pages/MorePage'
@@ -85,6 +89,12 @@ const githubSettingsRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: '/settings/github',
   component: GithubSettingsRootPage,
+})
+
+const integrationsSettingsRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: '/settings/integrations',
+  component: IntegrationsRootPage,
 })
 
 const githubAppCallbackRoute = createRoute({
@@ -234,6 +244,12 @@ const githubProjectRoute = createRoute({
   component: GithubSettingsPage,
 })
 
+const integrationsProjectRoute = createRoute({
+  getParentRoute: () => projectRoute,
+  path: '/settings/integrations',
+  component: IntegrationsPage,
+})
+
 const moreRoute = createRoute({
   getParentRoute: () => projectRoute,
   path: '/more',
@@ -256,6 +272,7 @@ const routeTree = rootRoute.addChildren([
   indexRoute,
   acceptInviteRoute,
   githubSettingsRoute,
+  integrationsSettingsRoute,
   githubAppCallbackRoute,
   githubOAuthCallbackRoute,
   projectRoute.addChildren([
@@ -278,6 +295,7 @@ const routeTree = rootRoute.addChildren([
     secretsRoute,
     nodesRoute,
     githubProjectRoute,
+    integrationsProjectRoute,
     moreRoute,
     computersRoute,
     terminalRoute,
