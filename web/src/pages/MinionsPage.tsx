@@ -122,7 +122,7 @@ export function MinionsPage() {
     <div className="space-y-5">
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
-          <div className="label-mono">Identity</div>
+          <div className="label-mono">Organisation</div>
           <h1 className="mt-1 text-2xl font-medium tracking-[-0.04em]">
             Minions
           </h1>

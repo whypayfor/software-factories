@@ -1575,19 +1575,31 @@ test.describe('web UI end to end', () => {
       'Appearance',
       'API keys',
       'People',
-      'Model providers',
-      'Audit log',
       'Minions',
       'Secrets',
+      'Integrations',
+      'Audit log',
+      'Model providers',
       'Nodes',
+      'GitHub',
     ]) {
       await expect(
         nav.getByRole('link', { name: label, exact: true }),
       ).toBeVisible()
     }
-    for (const group of ['You', 'Organisation', 'Identity', 'Instance']) {
+    for (const group of ['You', 'Organisation', 'Instance']) {
       await expect(nav.getByText(group, { exact: true })).toBeVisible()
     }
+    await expect(nav.getByText('Identity', { exact: true })).toHaveCount(0)
+    await expect(nav.getByText('Only affects your account')).toBeVisible()
+    await expect(
+      nav.getByText('Shared by everyone in your organisation'),
+    ).toBeVisible()
+    await expect(
+      nav.getByText(
+        'This installation: the machines, models and apps behind every organisation',
+      ),
+    ).toBeVisible()
 
     await page.getByRole('link', { name: '← Back to Factories' }).click()
     await expect(page).toHaveURL(/\/p\/default\/chats$/)
@@ -1723,7 +1735,16 @@ test.describe('web UI end to end', () => {
         inviteeNav.getByRole('link', { name: 'People', exact: true }),
       ).toHaveCount(0)
       await expect(
+        inviteeNav.getByRole('link', { name: 'Integrations', exact: true }),
+      ).toBeVisible()
+      await expect(
         inviteeNav.getByText('Organisation', { exact: true }),
+      ).toBeVisible()
+      await expect(
+        inviteeNav.getByText('Shared by everyone in default'),
+      ).toBeVisible()
+      await expect(
+        inviteeNav.getByRole('link', { name: 'GitHub', exact: true }),
       ).toHaveCount(0)
       await inviteePage.goto(`${cfg.baseURL}/p/default/settings/people`)
       await expect(
@@ -2277,6 +2298,11 @@ test.describe('web UI end to end', () => {
     await page.goto(`${cfg.baseURL}/p/default/settings/nodes`)
     await expect(
       page.getByRole('heading', { name: 'Nodes', exact: true }),
+    ).toBeVisible()
+    await expect(
+      page.getByText(
+        "A node is a machine that runs computers for agents. Each session's microVM starts on one of these.",
+      ),
     ).toBeVisible()
     await expect(
       page.getByRole('heading', { name: 'default', exact: true }),

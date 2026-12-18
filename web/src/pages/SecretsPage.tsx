@@ -63,7 +63,7 @@ export function SecretsPage() {
   return (
     <div className="space-y-5">
       <div>
-        <div className="label-mono">Identity</div>
+        <div className="label-mono">Organisation</div>
         <h1 className="mt-1 text-2xl font-medium tracking-[-0.04em]">
           Secrets
         </h1>

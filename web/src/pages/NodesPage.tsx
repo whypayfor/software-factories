@@ -345,6 +345,10 @@ export function NodesPage() {
         <div className="label-mono">Instance</div>
         <h1 className="mt-1 text-2xl font-medium tracking-[-0.04em]">Nodes</h1>
         <p className="mt-1 max-w-3xl text-[12px] text-mut">
+          A node is a machine that runs computers for agents. Each session&apos;s
+          microVM starts on one of these.
+        </p>
+        <p className="mt-1 max-w-3xl text-[12px] text-mut">
           Pools group the machines that run computers. A node dials the control
           plane and keeps its capacity and labels up to date.
         </p>

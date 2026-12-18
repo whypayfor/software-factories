@@ -67,6 +67,45 @@ test.describe('github settings and callbacks', () => {
     ).toBeVisible()
   }
 
+  async function signInWithPassword(page: Page): Promise<void> {
+    const cfg = stack()
+    await page.goto(cfg.baseURL)
+    await page.getByLabel('Email').fill(cfg.email)
+    await page.getByLabel('Password').fill(cfg.password)
+    await page.getByRole('button', { name: 'Sign in' }).click()
+    await expect(page).toHaveURL(/\/p\/default$/)
+    await expect(
+      page.getByRole('heading', { name: 'What should we work on?' }),
+    ).toBeVisible()
+  }
+
+  async function save234Shots(page: Page, name: string): Promise<void> {
+    await mkdir('/tmp/sf-shots/234', { recursive: true })
+    const originalViewport = page.viewportSize() ?? {
+      width: 1280,
+      height: 900,
+    }
+    await page.evaluate(() => {
+      window.scrollTo(0, 0)
+    })
+    for (const scheme of ['dark', 'light'] as const) {
+      await page.emulateMedia({ colorScheme: scheme })
+      for (const width of [1280, 390] as const) {
+        await page.setViewportSize({
+          width,
+          height: width === 390 ? 844 : 900,
+        })
+        await page.waitForTimeout(120)
+        await page.screenshot({
+          path: `/tmp/sf-shots/234/${name}-${scheme}-${width}.png`,
+          fullPage: true,
+        })
+      }
+    }
+    await page.emulateMedia({ colorScheme: null })
+    await page.setViewportSize(originalViewport)
+  }
+
   async function deleteMemberByEmail(
     request: APIRequestContext,
     email: string,
@@ -135,7 +174,7 @@ test.describe('github settings and callbacks', () => {
     }
   }
 
-  test('a member without instance.manage sees the owner has not connected GitHub', async ({
+  test('a member without instance.manage sees no GitHub App yet and cannot open instance GitHub settings', async ({
     page,
     request,
   }) => {
@@ -158,16 +197,30 @@ test.describe('github settings and callbacks', () => {
         .getByRole('complementary', { name: 'Sidebar' })
         .getByRole('link', { name: 'Settings', exact: true })
         .click()
-      await page
-        .getByRole('complementary', { name: 'Settings navigation' })
-        .getByRole('link', { name: 'GitHub', exact: true })
-        .click()
-      await expect(page).toHaveURL(/\/settings\/github$/)
+      const nav = page.getByRole('complementary', {
+        name: 'Settings navigation',
+      })
       await expect(
-        page.getByRole('heading', { name: 'GitHub', exact: true }),
+        nav.getByRole('link', { name: 'Integrations', exact: true }),
       ).toBeVisible()
       await expect(
-        page.getByText('The instance owner has not connected GitHub yet.'),
+        nav.getByRole('link', { name: 'GitHub', exact: true }),
+      ).toHaveCount(0)
+      await nav.getByRole('link', { name: 'Integrations', exact: true }).click()
+      await expect(page).toHaveURL(/\/settings\/integrations$/)
+      await expect(
+        page.getByRole('heading', { name: 'Integrations', exact: true }),
+      ).toBeVisible()
+      await expect(
+        page.getByText('An instance admin needs to create the GitHub App first.'),
+      ).toBeVisible()
+      await expect(
+        page.getByRole('link', { name: 'Go to Instance → GitHub' }),
+      ).toHaveCount(0)
+
+      await page.goto(`${cfg.baseURL}/settings/github`)
+      await expect(
+        page.getByRole('heading', { name: 'You do not have access' }),
       ).toBeVisible()
       await expect(
         page.getByRole('button', { name: 'Create on GitHub' }),
@@ -183,12 +236,22 @@ test.describe('github settings and callbacks', () => {
     request,
   }) => {
     const cfg = stack()
-    await signInWithApiKey(page)
+    await signInWithPassword(page)
     await page.goto(`${cfg.baseURL}/p/default/settings`)
-    await page
-      .getByRole('complementary', { name: 'Settings navigation' })
-      .getByRole('link', { name: 'GitHub', exact: true })
-      .click()
+    const nav = page.getByRole('complementary', {
+      name: 'Settings navigation',
+    })
+    await expect(nav.getByText('Only affects your account')).toBeVisible()
+    await expect(
+      nav.getByText('Shared by everyone in default'),
+    ).toBeVisible()
+    await expect(
+      nav.getByText(
+        'This installation: the machines, models and apps behind every organisation',
+      ),
+    ).toBeVisible()
+    await save234Shots(page, 'settings-sidebar')
+    await nav.getByRole('link', { name: 'GitHub', exact: true }).click()
     await expect(page).toHaveURL(/\/settings\/github$/)
     await expect(
       page.getByRole('heading', { name: 'GitHub', exact: true }),
@@ -245,18 +308,30 @@ test.describe('github settings and callbacks', () => {
 
     await page.getByRole('link', { name: 'Go to GitHub settings' }).click()
     await expect(
-      page.getByRole('heading', { name: 'Install the GitHub App' }),
+      page.getByRole('heading', { name: 'GitHub App', exact: true }),
+    ).toBeVisible()
+    await expect(page.getByText('E2E Factory')).toHaveCount(0)
+    await expect(
+      page.getByRole('link', { name: 'View the App on GitHub' }),
     ).toBeVisible()
     await expect(
       page.getByRole('button', { name: 'Install on GitHub' }),
-    ).toBeVisible()
+    ).toHaveCount(0)
     await expect(
       page.getByRole('button', { name: 'I already installed it' }),
-    ).toBeVisible()
+    ).toHaveCount(0)
+    await saveShots(page, 'app-created')
+    await page
+      .getByRole('link', { name: 'Go to Organisation → Integrations' })
+      .click()
+    await expect(page).toHaveURL(/\/settings\/integrations$/)
     await expect(
-      page.getByText('You must be an admin of the GitHub organisation.'),
+      page.getByRole('heading', { name: 'Integrations', exact: true }),
     ).toBeVisible()
-    await saveShots(page, 'app-no-installation')
+    await expect(page.getByText('Not connected')).toBeVisible()
+    await expect(
+      page.getByRole('button', { name: 'Install on GitHub' }),
+    ).toBeVisible()
 
     const status = await getGithubStatus(request)
     expect(status.app).toEqual({
@@ -285,10 +360,12 @@ test.describe('github settings and callbacks', () => {
       await page.getByRole('button', { name: 'Accept invite' }).click()
       await expect(page).toHaveURL(/\/p\/default$/)
 
-      await page.goto(`${cfg.baseURL}/settings/github`)
+      await page.goto(`${cfg.baseURL}/p/default/settings/integrations`)
       await expect(
-        page.getByRole('heading', { name: 'Install the GitHub App' }),
+        page.getByRole('heading', { name: 'Integrations', exact: true }),
       ).toBeVisible()
+      await expect(page.getByText('software-factory')).toBeVisible()
+      await expect(page.getByText('Not connected')).toBeVisible()
       await expect(
         page.getByRole('button', { name: 'Install on GitHub' }),
       ).toHaveCount(0)
@@ -316,16 +393,36 @@ test.describe('github settings and callbacks', () => {
     fake.installInstallationId = 7001
     fake.setInstallationSuspended(7001, null)
 
-    await signInWithApiKey(page)
-    await page.goto(`${cfg.baseURL}/settings/github`)
+    const repositories = [
+      { full_name: 'acme/site', default_branch: 'main', private: true },
+      { full_name: 'acme/docs', default_branch: 'main', private: false },
+    ]
+    await page.route(/\/v1\/github\/repositories(?:\?|$)/, async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          repositories,
+          total_count: repositories.length,
+          page: 1,
+          per_page: 100,
+          next_page: null,
+        }),
+      })
+    })
+    await signInWithPassword(page)
+    await page.goto(`${cfg.baseURL}/p/default/settings/integrations`)
     await page.getByRole('button', { name: 'Install on GitHub' }).click()
     await expect(
       page.getByRole('heading', { name: 'GitHub installation linked' }),
     ).toBeVisible()
-    await expect(page).toHaveURL(/\/settings\/github$/)
+    await expect(page).toHaveURL(/\/settings\/integrations$/)
     await saveShots(page, 'oauth-callback-result')
 
-    await page.getByRole('link', { name: 'Go to GitHub settings' }).click()
+    await page.getByRole('link', { name: 'Go to Integrations' }).click()
+    await expect(
+      page.getByRole('heading', { name: 'Integrations', exact: true }),
+    ).toBeVisible()
     await expect(
       page.getByRole('heading', { name: 'acme-github' }),
     ).toBeVisible()
@@ -337,6 +434,9 @@ test.describe('github settings and callbacks', () => {
       'href',
       `${fake.baseUrl}/settings/installations/7001`,
     )
+    await expect(page.getByText('Repositories covered')).toBeVisible()
+    await expect(page.getByText('acme/site')).toBeVisible()
+    await expect(page.getByText('acme/docs')).toBeVisible()
     await expect(
       page.getByText(
         'Agents can push to any branch the App can reach; protect your default branch with a ruleset on GitHub.',
@@ -346,6 +446,7 @@ test.describe('github settings and callbacks', () => {
       0,
     )
     await saveShots(page, 'linked')
+    await save234Shots(page, 'integrations-connected')
 
     const status = await getGithubStatus(request)
     expect(status.installation).toEqual({
@@ -358,13 +459,58 @@ test.describe('github settings and callbacks', () => {
     expect(fake.paths).toContain('GET /api/v3/user/installations')
   })
 
+  test('a member without github.manage sees the connected installation and no actions', async ({
+    page,
+    request,
+  }) => {
+    const cfg = stack()
+    const email = `e2e-github-connected-member-${Date.now()}@example.com`
+    const invited = await request.post(`${cfg.baseURL}/v1/invites`, {
+      headers: authHeaders(),
+      data: { email, role: 'member' },
+    })
+    expect(invited.status(), await invited.text()).toBe(201)
+    const invite = (await invited.json()) as { token: string }
+    try {
+      await page.goto(`${cfg.baseURL}/accept-invite?token=${invite.token}`)
+      await page.getByLabel('Name').fill('GitHub Connected Member')
+      await page.getByLabel('Password').fill('e2e-github-password')
+      await page.getByRole('button', { name: 'Accept invite' }).click()
+      await expect(page).toHaveURL(/\/p\/default$/)
+
+      await page.goto(`${cfg.baseURL}/p/default/settings/integrations`)
+      await expect(
+        page.getByRole('heading', { name: 'Integrations', exact: true }),
+      ).toBeVisible()
+      await expect(
+        page.getByRole('heading', { name: 'acme-github' }),
+      ).toBeVisible()
+      await expect(page.getByText('connected', { exact: true })).toBeVisible()
+      await expect(page.getByText('Repositories covered')).toBeVisible()
+      await expect(
+        page.getByRole('button', { name: 'Disconnect' }),
+      ).toHaveCount(0)
+      await expect(
+        page.getByRole('link', { name: 'Manage repositories on GitHub' }),
+      ).toHaveCount(0)
+      await expect(
+        page.getByRole('button', { name: 'Install on GitHub' }),
+      ).toHaveCount(0)
+      await expect(
+        page.getByRole('button', { name: 'I already installed it' }),
+      ).toHaveCount(0)
+    } finally {
+      await deleteMemberByEmail(request, email)
+    }
+  })
+
   test('disconnect asks for confirmation and unlinks the installation', async ({
     page,
     request,
   }) => {
     const cfg = stack()
     await signInWithApiKey(page)
-    await page.goto(`${cfg.baseURL}/settings/github`)
+    await page.goto(`${cfg.baseURL}/p/default/settings/integrations`)
     await expect(
       page.getByRole('heading', { name: 'acme-github' }),
     ).toBeVisible()
@@ -386,8 +532,9 @@ test.describe('github settings and callbacks', () => {
       .getByRole('button', { name: 'Disconnect' })
       .click()
     await expect(
-      page.getByRole('heading', { name: 'Install the GitHub App' }),
+      page.getByRole('button', { name: 'Install on GitHub' }),
     ).toBeVisible()
+    await expect(page.getByText('Not connected')).toBeVisible()
     const status = await getGithubStatus(request)
     expect(status.installation).toBeNull()
   })
@@ -401,12 +548,12 @@ test.describe('github settings and callbacks', () => {
     fake.setMembership('acme-github', 'octoadmin', 'member')
 
     await signInWithApiKey(page)
-    await page.goto(`${cfg.baseURL}/settings/github`)
+    await page.goto(`${cfg.baseURL}/p/default/settings/integrations`)
     await page.getByRole('button', { name: 'Install on GitHub' }).click()
     await expect(
       page.getByRole('heading', { name: 'Could not link GitHub' }),
     ).toBeVisible()
-    await expect(page).toHaveURL(/\/settings\/github$/)
+    await expect(page).toHaveURL(/\/settings\/integrations$/)
     await expect(page.getByRole('alert')).toContainText(
       'You need to be an admin of the GitHub organisation to link this installation.',
     )
@@ -431,12 +578,12 @@ test.describe('github settings and callbacks', () => {
     fake.setInstallationSuspended(7001, null)
 
     await signInWithApiKey(page)
-    await page.goto(`${cfg.baseURL}/settings/github`)
+    await page.goto(`${cfg.baseURL}/p/default/settings/integrations`)
     await page.getByRole('button', { name: 'I already installed it' }).click()
     await expect(
       page.getByRole('heading', { name: 'GitHub installation linked' }),
     ).toBeVisible()
-    await page.getByRole('link', { name: 'Go to GitHub settings' }).click()
+    await page.getByRole('link', { name: 'Go to Integrations' }).click()
     await expect(
       page.getByRole('heading', { name: 'acme-github' }),
     ).toBeVisible()
@@ -462,12 +609,12 @@ test.describe('github settings and callbacks', () => {
     fake.setInstallationSuspended(7001, '2026-12-16T00:00:00Z')
 
     await signInWithApiKey(page)
-    await page.goto(`${cfg.baseURL}/settings/github`)
+    await page.goto(`${cfg.baseURL}/p/default/settings/integrations`)
     await page.getByRole('button', { name: 'I already installed it' }).click()
     await expect(
       page.getByRole('heading', { name: 'GitHub installation linked' }),
     ).toBeVisible()
-    await page.getByRole('link', { name: 'Go to GitHub settings' }).click()
+    await page.getByRole('link', { name: 'Go to Integrations' }).click()
     await expect(
       page.getByRole('heading', { name: 'acme-github' }),
     ).toBeVisible()
@@ -536,9 +683,9 @@ test.describe('github settings and callbacks', () => {
           name: 'GitHub installation linked',
         }),
       ).toBeVisible()
-      await expect(callbackPage).toHaveURL(/\/settings\/github$/)
+      await expect(callbackPage).toHaveURL(/\/settings\/integrations$/)
       await callbackPage
-        .getByRole('link', { name: 'Go to GitHub settings' })
+        .getByRole('link', { name: 'Go to Integrations' })
         .click()
       await expect(
         callbackPage.getByRole('heading', { name: 'acme-github' }),

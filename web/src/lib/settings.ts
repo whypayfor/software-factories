@@ -8,10 +8,11 @@ export type SettingsPageId =
   | 'audit'
   | 'minions'
   | 'secrets'
+  | 'integrations'
   | 'nodes'
   | 'github'
 
-export type SettingsGroupId = 'you' | 'organisation' | 'identity' | 'instance'
+export type SettingsGroupId = 'you' | 'organisation' | 'instance'
 
 export interface SettingsNavItem {
   id: SettingsPageId
@@ -21,6 +22,7 @@ export interface SettingsNavItem {
 export interface SettingsNavGroup {
   id: SettingsGroupId
   label: string
+  caption: string
   items: SettingsNavItem[]
 }
 
@@ -63,8 +65,13 @@ export function canSeeSettingsPage(
       return hasPermission(whoami, SETTINGS_PERMISSIONS.auditView)
     case 'minions':
     case 'secrets':
-    case 'github':
+    case 'integrations':
       return true
+    case 'github':
+      return (
+        whoami.instance_admin ||
+        hasPermission(whoami, 'instance.manage')
+      )
     case 'nodes':
       return (
         whoami.instance_admin ||
@@ -75,11 +82,13 @@ export function canSeeSettingsPage(
 
 export function settingsGroups(
   whoami: Whoami | null | undefined,
+  orgName?: string | null,
 ): SettingsNavGroup[] {
   const groups: SettingsNavGroup[] = [
     {
       id: 'you',
       label: 'You',
+      caption: 'Only affects your account',
       items: [
         { id: 'appearance', label: 'Appearance' },
         { id: 'api-keys', label: 'API keys' },
@@ -90,30 +99,33 @@ export function settingsGroups(
   if (canSeeSettingsPage(whoami, 'people')) {
     organisation.push({ id: 'people', label: 'People' })
   }
-  if (canSeeSettingsPage(whoami, 'providers')) {
-    organisation.push({ id: 'providers', label: 'Model providers' })
+  if (canSeeSettingsPage(whoami, 'minions')) {
+    organisation.push({ id: 'minions', label: 'Minions' })
+  }
+  if (canSeeSettingsPage(whoami, 'secrets')) {
+    organisation.push({ id: 'secrets', label: 'Secrets' })
+  }
+  if (canSeeSettingsPage(whoami, 'integrations')) {
+    organisation.push({ id: 'integrations', label: 'Integrations' })
   }
   if (canSeeSettingsPage(whoami, 'audit')) {
     organisation.push({ id: 'audit', label: 'Audit log' })
   }
   if (organisation.length > 0) {
+    const name = orgName?.trim()
     groups.push({
       id: 'organisation',
       label: 'Organisation',
+      caption: name
+        ? `Shared by everyone in ${name}`
+        : 'Shared by everyone in your organisation',
       items: organisation,
     })
   }
-  const identity: SettingsNavItem[] = []
-  if (canSeeSettingsPage(whoami, 'minions')) {
-    identity.push({ id: 'minions', label: 'Minions' })
-  }
-  if (canSeeSettingsPage(whoami, 'secrets')) {
-    identity.push({ id: 'secrets', label: 'Secrets' })
-  }
-  if (identity.length > 0) {
-    groups.push({ id: 'identity', label: 'Identity', items: identity })
-  }
   const instance: SettingsNavItem[] = []
+  if (canSeeSettingsPage(whoami, 'providers')) {
+    instance.push({ id: 'providers', label: 'Model providers' })
+  }
   if (canSeeSettingsPage(whoami, 'nodes')) {
     instance.push({ id: 'nodes', label: 'Nodes' })
   }
@@ -121,13 +133,20 @@ export function settingsGroups(
     instance.push({ id: 'github', label: 'GitHub' })
   }
   if (instance.length > 0) {
-    groups.push({ id: 'instance', label: 'Instance', items: instance })
+    groups.push({
+      id: 'instance',
+      label: 'Instance',
+      caption:
+        'This installation: the machines, models and apps behind every organisation',
+      items: instance,
+    })
   }
   return groups
 }
 
 export function settingsPath(slug: string, pageId: SettingsPageId): string {
   if (pageId === 'github') return '/settings/github'
+  if (pageId === 'integrations') return '/settings/integrations'
   return `/p/${slug}/settings/${pageId}`
 }
 
@@ -138,6 +157,7 @@ export function settingsPageForPath(
   const base = `/p/${slug}/settings`
   const normalized = pathname.replace(/\/+$/, '')
   if (normalized === '/settings/github') return 'github'
+  if (normalized === '/settings/integrations') return 'integrations'
   if (normalized === base || normalized === `${base}/appearance`) {
     return 'appearance'
   }
@@ -152,6 +172,7 @@ export function settingsPageForPath(
     case 'audit':
     case 'minions':
     case 'secrets':
+    case 'integrations':
     case 'nodes':
     case 'github':
       return rest
