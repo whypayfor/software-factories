@@ -13,8 +13,8 @@ To see what changed: `gh api repos/OWNER/REPO/compare/LAST_REVIEWED...HEAD --jq 
 
 | Idea | Where it lands here | State |
 |---|---|---|
-| An idle session costs almost nothing: a waiting session is saved state, not a running process (they report about 42 KiB per waiting session, with in-memory history and a simulated provider). | Suspend idle computers to disk and resume on the next prompt; baseline in `docs/research/08-scale-baseline.md`. Our unit is a microVM with a coding agent, so the comparable target is memory per *suspended* session. | Baseline measured (#213) |
-| A published table of what survives each failure: client disconnect, lost reply, restart, deploy, cancellation. | The kill tests in the scale baseline, then a "What survives" section in `docs/architecture.md`. | Baseline measured (#213) |
+| An idle session costs almost nothing: a waiting session is saved state, not a running process (they report about 42 KiB per waiting session, with in-memory history and a simulated provider). | Suspend idle computers to disk and resume on the next prompt; baseline in `docs/research/08-scale-baseline.md`. Our unit is a microVM with a coding agent, so the comparable target is memory per *suspended* session. | Baseline measured (#213); recovery measured (#250) |
+| A published table of what survives each failure: client disconnect, lost reply, restart, deploy, cancellation. | The kill tests in the scale baseline, then a "What survives" section in `docs/architecture.md`. | Kill tests rerun and table in `docs/architecture.md` (#250); restarts and microVM deaths measured |
 | An external action whose result is not known is recorded as `unknown` with a receipt and is never retried blindly. | Server-side pull request creation and other boundary actions (decision 25). | Built (#230) |
 | A session in flight stays pinned to the version of the package it started with across deploys. | Environments and image upgrades. | Not started |
 | Evaluations with a hard spend ceiling, and a compare command. | `bench/`. | Not started |

@@ -688,12 +688,13 @@ class Stack:
         api = self.api()
         status, body = api.request(
             "POST",
-            "/v1/providers",
+            "/v1/instance/providers",
             {
                 "name": "fake",
                 "kind": "openai-compatible",
                 "base_url": f"http://127.0.0.1:{self.fake_port}/v1",
                 "api_key": "fake-key-not-real",
+                "all_orgs": False,
                 "models": [
                     {
                         "model": "fake-model",
@@ -706,6 +707,23 @@ class Stack:
         )
         if status not in (200, 201):
             raise RuntimeError(f"failed to create fake provider: {status} {body}")
+        provider_id = body["id"]
+        status, access = api.request("GET", f"/v1/instance/providers/{provider_id}/access")
+        if status != 200:
+            raise RuntimeError(f"failed to read fake provider access: {status} {access}")
+        org_ids = [org["id"] for org in access["available_orgs"] if org.get("slug") == "default"]
+        if len(org_ids) != 1:
+            raise RuntimeError(f"could not find the default org for the fake provider: {access}")
+        status, body = api.request(
+            "PUT",
+            f"/v1/instance/providers/{provider_id}/access",
+            {
+                "all_orgs": False,
+                "orgs": [{"org_id": org_ids[0], "models": None}],
+            },
+        )
+        if status != 200:
+            raise RuntimeError(f"failed to scope fake provider to the default org: {status} {body}")
         self.node_seq += 1
         self.node_log = self.log_dir / f"node-{self.node_seq}.log"
         self.node_proc = self.spawn(self.node_command(), self.node_log)
@@ -1687,6 +1705,39 @@ def snapshot_transcripts(stack: Stack, session_ids: list[str], label: str) -> di
     return snapshot
 
 
+def midturn_run_outcomes(stack: Stack, midturn_ids: list[str], prompt_responses: dict) -> dict:
+    outcomes = {}
+    for session_id in midturn_ids:
+        response = prompt_responses.get(session_id, {})
+        body = response.get("body") if isinstance(response, dict) else None
+        run_id = body.get("run_id") if isinstance(body, dict) else None
+        events = stack.all_events(session_id)
+        run_events = [
+            event for event in events if run_id is not None and event.get("run_id") == run_id
+        ]
+        terminals = [
+            event for event in run_events if event["type"] in ("run.completed", "run.failed")
+        ]
+        assistant_texts = [
+            event["payload"].get("text", "")
+            for event in run_events
+            if event["type"] == "message.completed" and event["payload"].get("role") == "assistant"
+        ]
+        outcomes[session_id] = {
+            "run_id": run_id,
+            "run_event_types": [event["type"] for event in run_events],
+            "terminal_event": terminals[-1] if terminals else None,
+            "terminal_types": [event["type"] for event in terminals],
+            "assistant_texts": assistant_texts,
+            "slow_response_count": sum(
+                1
+                for text in assistant_texts
+                if text.startswith("Slow response from the fake provider.")
+            ),
+        }
+    return outcomes
+
+
 def run_kill_scenario(
     args, paths: GuestPaths, output: dict, output_path: str, scenario: str
 ) -> dict:
@@ -1813,29 +1864,14 @@ def run_kill_scenario(
             result["cleanup_log_lines"] = log_count(
                 stack.node_log, "cleaned up computer left behind by a previous run"
             )
+            result["adopted_log_lines"] = log_count(stack.node_log, "adopted running firecracker")
             result["firecrackers_after_node_restart"] = len(stack.firecracker_pids())
             log(
                 f"node restarted and reconnected at "
                 f"{result['node_reconnected_seconds_from_kill']:.2f}s after kill; "
                 f"cleanup lines {result['cleanup_log_lines']}; "
+                f"adopted lines {result['adopted_log_lines']}; "
                 f"firecrackers alive {result['firecrackers_after_node_restart']}"
-            )
-            wait_until(
-                lambda: (
-                    all(
-                        state in ("failed", "completed", "cancelled")
-                        for state in stack.session_statuses(all_ids).values()
-                    )
-                    and len(stack.session_statuses(all_ids)) == len(all_ids)
-                ),
-                120,
-                0.2,
-                "node kill sessions ended",
-            )
-            result["all_sessions_ended_seconds_from_kill"] = time.monotonic() - kill_at
-            log(
-                f"all sessions ended at "
-                f"{result['all_sessions_ended_seconds_from_kill']:.2f}s after kill"
             )
         elif scenario == "firecracker":
             target_session = midturn_ids[0]
@@ -1955,6 +1991,9 @@ def run_kill_scenario(
             ),
         }
         result["post_probe"] = snapshot_transcripts(stack, all_ids, "post-probe")
+        result["midturn_outcomes"] = midturn_run_outcomes(
+            stack, midturn_ids, result["mid_turn_prompt_responses"]
+        )
         post_transcripts = {
             session_id: value["transcript"] for session_id, value in result["post_probe"].items()
         }
