@@ -398,6 +398,20 @@ export function GoalTasksTab({
                             </Badge>
                           </button>
                         ) : null}
+                        {task.pull_request &&
+                        task.pull_request.url !== '' ? (
+                          <a
+                            href={task.pull_request.url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="truncate text-acc underline-offset-2 hover:underline"
+                          >
+                            {task.pull_request.repository}
+                            {task.pull_request.number !== null
+                              ? `#${task.pull_request.number}`
+                              : ''}
+                          </a>
+                        ) : null}
                       </div>
                     </div>
                   </div>

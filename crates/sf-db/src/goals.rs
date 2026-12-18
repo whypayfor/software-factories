@@ -1,6 +1,6 @@
 //! Postgres-backed goals, members, tasks and goal agents.
 
-pub use sf_core::ids::{GoalId, GoalTaskId};
+pub use sf_core::ids::{GoalId, GoalTaskId, PullRequestId};
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -268,6 +268,8 @@ pub enum WakeupKind {
     GoalChanged,
     /// A person sent a message to the goal's thread.
     Message,
+    /// A pull request tracked on the goal changed.
+    PullRequestChanged,
 }
 
 impl WakeupKind {
@@ -282,6 +284,7 @@ impl WakeupKind {
             Self::TaskChanged => "task_changed",
             Self::GoalChanged => "goal_changed",
             Self::Message => "message",
+            Self::PullRequestChanged => "pull_request_changed",
         }
     }
 
@@ -295,6 +298,7 @@ impl WakeupKind {
             "task_changed" => Ok(Self::TaskChanged),
             "goal_changed" => Ok(Self::GoalChanged),
             "message" => Ok(Self::Message),
+            "pull_request_changed" => Ok(Self::PullRequestChanged),
             other => Err(unknown("wake-up kind", other)),
         }
     }
@@ -495,6 +499,8 @@ pub struct GoalTaskRecord {
     pub depends_on: Vec<i32>,
     /// Live agent working on the task, when any.
     pub agent: Option<TaskAgentRecord>,
+    /// Latest tracked pull request for the task, when any.
+    pub pull_request: Option<crate::pull_requests::GoalTaskPullRequestRecord>,
 }
 
 /// Fields needed to create a task.
@@ -1223,7 +1229,50 @@ impl GoalStore {
         for task in &mut tasks {
             task.depends_on = by_task.remove(&task.id.as_uuid()).unwrap_or_default();
         }
+        self.attach_task_pull_requests(&mut tasks).await?;
         Ok(tasks)
+    }
+
+    async fn attach_task_pull_requests(
+        &self,
+        tasks: &mut [GoalTaskRecord],
+    ) -> Result<(), GoalError> {
+        if tasks.is_empty() {
+            return Ok(());
+        }
+        let ids: Vec<Uuid> = tasks.iter().map(|task| task.id.as_uuid()).collect();
+        let rows = sqlx::query(
+            "SELECT DISTINCT ON (task_id)
+                    task_id, id, repo_full_name, number, title, state, url
+             FROM goal_pull_requests
+             WHERE task_id = ANY($1) AND state <> 'failed'
+             ORDER BY task_id, created_at DESC, id DESC",
+        )
+        .bind(&ids)
+        .fetch_all(self.db.pool())
+        .await
+        .store()?;
+        let mut by_task: HashMap<Uuid, crate::pull_requests::GoalTaskPullRequestRecord> =
+            HashMap::new();
+        for row in &rows {
+            let task_id: Uuid = row.try_get("task_id").store()?;
+            let state_name: String = row.try_get("state").store()?;
+            by_task.insert(
+                task_id,
+                crate::pull_requests::GoalTaskPullRequestRecord {
+                    id: PullRequestId::from_uuid(row.try_get::<Uuid, _>("id").store()?),
+                    repository: row.try_get("repo_full_name").store()?,
+                    number: row.try_get("number").store()?,
+                    title: row.try_get("title").store()?,
+                    state: crate::pull_requests::PullRequestState::from_db(&state_name)?,
+                    url: row.try_get("url").store()?,
+                },
+            );
+        }
+        for task in tasks {
+            task.pull_request = by_task.remove(&task.id.as_uuid());
+        }
+        Ok(())
     }
 
     /// Creates a task, allocating its number in the goal transaction.
@@ -1538,6 +1587,8 @@ impl GoalStore {
         };
         let mut task = task_from_row(&row)?;
         task.depends_on = self.dep_numbers(task.id).await?;
+        self.attach_task_pull_requests(std::slice::from_mut(&mut task))
+            .await?;
         Ok(Some(task))
     }
 
@@ -2764,6 +2815,7 @@ fn task_from_row(row: &PgRow) -> Result<GoalTaskRecord, GoalError> {
         updated_at: row.try_get("updated_at").store()?,
         depends_on: Vec::new(),
         agent,
+        pull_request: None,
     })
 }
 

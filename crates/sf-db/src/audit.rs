@@ -254,6 +254,14 @@ pub enum AuditAction {
     GoalOrchestratorStarted,
     /// An installation access token was minted for goal computers.
     GithubTokenIssued,
+    /// The server opened a pull request on a goal's board.
+    PullRequestOpened,
+    /// A request to open a pull request was refused.
+    PullRequestOpenRefused,
+    /// A request to open a pull request had an unknown outcome.
+    PullRequestOutcomeUnknown,
+    /// An unknown pull request outcome was reconciled against GitHub.
+    PullRequestReconciled,
 }
 
 impl AuditAction {
@@ -346,6 +354,10 @@ impl AuditAction {
         Self::GoalMessagePosted,
         Self::GoalOrchestratorStarted,
         Self::GithubTokenIssued,
+        Self::PullRequestOpened,
+        Self::PullRequestOpenRefused,
+        Self::PullRequestOutcomeUnknown,
+        Self::PullRequestReconciled,
     ];
 
     /// The stored `area.verb` string.
@@ -439,6 +451,10 @@ impl AuditAction {
             Self::GoalMessagePosted => "goal.message_posted",
             Self::GoalOrchestratorStarted => "goal.orchestrator_started",
             Self::GithubTokenIssued => "github.token_issued",
+            Self::PullRequestOpened => "pull_request.opened",
+            Self::PullRequestOpenRefused => "pull_request.open_refused",
+            Self::PullRequestOutcomeUnknown => "pull_request.outcome_unknown",
+            Self::PullRequestReconciled => "pull_request.reconciled",
         }
     }
 }

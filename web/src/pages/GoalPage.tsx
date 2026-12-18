@@ -24,6 +24,7 @@ import { ActivitySection } from '../components/ActivitySection'
 import { ChatView } from '../components/ChatView'
 import { GoalAgentsTab } from '../components/goals/GoalAgentsTab'
 import { GoalFilesTab } from '../components/goals/GoalFilesTab'
+import { GoalPullRequestsTab } from '../components/goals/GoalPullRequestsTab'
 import { GoalSettingsTab } from '../components/goals/GoalSettingsTab'
 import { GoalStatusStrip } from '../components/goals/GoalStatusStrip'
 import { GoalTasksTab } from '../components/goals/GoalTasksTab'
@@ -92,6 +93,9 @@ function GoalChat({
         })
         void queryClient.invalidateQueries({
           queryKey: ['goal-agents', apiKey, goalId],
+        })
+        void queryClient.invalidateQueries({
+          queryKey: ['goal-prs', apiKey, goalId],
         })
         void queryClient.invalidateQueries({
           queryKey: ['goal-thread', apiKey, goalId],
@@ -337,19 +341,7 @@ export function GoalPage() {
             items={[
               { value: 'tasks', label: 'Tasks' },
               { value: 'agents', label: 'Agents' },
-              {
-                value: 'prs',
-                label: (
-                  <span className="inline-flex items-center gap-1">
-                    Pull requests
-                    <span className="font-mono text-[9px] text-mut">
-                      coming
-                    </span>
-                  </span>
-                ),
-                disabled: true,
-                title: 'coming soon',
-              },
+              { value: 'prs', label: 'Pull requests' },
               { value: 'files', label: 'Files' },
               { value: 'activity', label: 'Activity' },
               { value: 'settings', label: 'Settings' },
@@ -378,6 +370,15 @@ export function GoalPage() {
               error={agentsQuery.error}
               onSelectAgent={(agentId) => selectAgent(agentId)}
               onStartAgent={() => setStartDialog({ task: null })}
+            />
+          ) : null}
+          {activeTab === 'prs' ? (
+            <GoalPullRequestsTab
+              apiKey={apiKey}
+              slug={slug}
+              goal={activeGoal}
+              agents={agents}
+              pollInterval={pollWhileLive}
             />
           ) : null}
           {activeTab === 'files' ? (

@@ -180,6 +180,14 @@ pub(super) fn router(state: AppState) -> Router {
             "/v1/goals/{id}/agents",
             get(goals::list_agents).post(goals::start_agent),
         )
+        .route(
+            "/v1/goals/{id}/pull-requests",
+            get(goals::list_pull_requests).post(goals::open_pull_request),
+        )
+        .route(
+            "/v1/goals/{id}/pull-requests/{pr}/refresh",
+            post(goals::refresh_pull_request),
+        )
         .route("/v1/goals/{id}/messages", post(goals::post_goal_message))
         .route("/v1/goals/{id}/thread", get(goals::get_thread))
         .route("/v1/goals/{id}/thread/cancel", post(goals::cancel_thread))

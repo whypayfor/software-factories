@@ -310,8 +310,8 @@ test.describe('goals web UI', () => {
         'true',
       )
       await expect(
-        page.getByRole('tab', { name: /Pull requests/ }),
-      ).toBeDisabled()
+        page.getByRole('tab', { name: 'Pull requests' }),
+      ).toBeEnabled()
       await expect(page.getByRole('tab', { name: /Files/ })).toBeEnabled()
       await expect(
         page.getByRole('heading', { name: 'What should this goal reach?' }),

@@ -5,6 +5,7 @@ use std::{
     fmt,
     fmt::Write as _,
     sync::{Arc, Mutex, PoisonError},
+    time::Duration,
 };
 
 use axum::{
@@ -42,7 +43,16 @@ struct FakeState {
     access_token_requests: Vec<Value>,
     issued_tokens: BTreeSet<String>,
     repositories: Vec<Value>,
+    repository_details: BTreeMap<String, (i64, String)>,
+    repository_branches: BTreeMap<String, BTreeSet<String>>,
     block_next_token: bool,
+    pull_requests: Vec<FakePullRequest>,
+    pull_request_outcomes: VecDeque<FakePullRequestOutcome>,
+    pull_request_requests: Vec<Value>,
+    next_pull_number: i32,
+    graphql_failures: VecDeque<u16>,
+    graphql_rate: Option<(i64, i64, Option<i64>)>,
+    base_url: String,
 }
 
 #[derive(Clone)]
@@ -66,6 +76,41 @@ struct FakeToken {
     expires_at: String,
 }
 
+/// A pull request stored by the fake GitHub server.
+#[derive(Clone)]
+pub(crate) struct FakePullRequest {
+    pub(crate) repository: String,
+    pub(crate) node_id: String,
+    pub(crate) number: i32,
+    pub(crate) url: String,
+    pub(crate) title: String,
+    pub(crate) head_ref: String,
+    pub(crate) base_ref: String,
+    pub(crate) head_sha: String,
+    pub(crate) state: String,
+    pub(crate) merged: bool,
+    pub(crate) draft: bool,
+    pub(crate) review_decision: Option<String>,
+    pub(crate) checks_state: Option<String>,
+}
+
+/// A scripted outcome for the next create-pull-request call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum FakePullRequestOutcome {
+    /// Create the pull request and return 201.
+    Success,
+    /// Refuse with the status and message without creating anything.
+    Refuse { status: u16, message: String },
+    /// Return GitHub's 422 already-exists response without creating anything.
+    AlreadyExists,
+    /// Return a 500 without creating a pull request.
+    ServerErrorWithoutCreate,
+    /// Create the pull request, then return a 500.
+    ServerErrorAfterCreate,
+    /// Create the pull request, then hang until the client times out.
+    HangAfterCreate,
+}
+
 /// A request recorded by the fake GitHub server.
 #[derive(Clone)]
 pub(crate) struct RecordedRequest {
@@ -84,6 +129,137 @@ impl FakeGithub {
             token_started: Arc::new(Notify::new()),
             token_release: Arc::new(Notify::new()),
         }
+    }
+
+    fn set_base_url(&self, base_url: String) {
+        self.inner.lock().expect("fake lock").base_url = base_url;
+    }
+
+    /// Adds a repository with its default branch and other existing branches.
+    pub(crate) fn add_repository(
+        &self,
+        full_name: &str,
+        id: i64,
+        default_branch: &str,
+        branches: &[&str],
+    ) {
+        let mut state = self.inner.lock().expect("fake lock");
+        state
+            .repository_details
+            .insert(full_name.to_owned(), (id, default_branch.to_owned()));
+        let set = state
+            .repository_branches
+            .entry(full_name.to_owned())
+            .or_default();
+        set.insert(default_branch.to_owned());
+        for branch in branches {
+            set.insert((*branch).to_owned());
+        }
+        let entry = json!({
+            "full_name": full_name,
+            "default_branch": default_branch,
+            "private": false,
+            "id": id,
+        });
+        if let Some(existing) = state
+            .repositories
+            .iter_mut()
+            .find(|value| value["full_name"] == full_name)
+        {
+            *existing = entry;
+        } else {
+            state.repositories.push(entry);
+        }
+    }
+
+    /// Queues the outcome of the next create-pull-request call.
+    pub(crate) fn queue_pull_request_outcome(&self, outcome: FakePullRequestOutcome) {
+        self.inner
+            .lock()
+            .expect("fake lock")
+            .pull_request_outcomes
+            .push_back(outcome);
+    }
+
+    /// Seeds an open pull request and returns its node id.
+    pub(crate) fn add_open_pull_request(
+        &self,
+        full_name: &str,
+        number: i32,
+        head: &str,
+        base: &str,
+        title: &str,
+    ) -> String {
+        let mut state = self.inner.lock().expect("fake lock");
+        let node_id = format!("PR_{number}");
+        let base_url = if state.base_url.is_empty() {
+            "https://github.com".to_owned()
+        } else {
+            state.base_url.clone()
+        };
+        state.next_pull_number = state.next_pull_number.max(number + 1);
+        state.pull_requests.push(FakePullRequest {
+            repository: full_name.to_owned(),
+            node_id: node_id.clone(),
+            number,
+            url: format!("{base_url}/{full_name}/pull/{number}"),
+            title: title.to_owned(),
+            head_ref: head.to_owned(),
+            base_ref: base.to_owned(),
+            head_sha: format!("sha-{number}"),
+            state: "open".to_owned(),
+            merged: false,
+            draft: false,
+            review_decision: None,
+            checks_state: None,
+        });
+        node_id
+    }
+
+    /// Returns all pull requests stored by the fake.
+    pub(crate) fn pull_requests(&self) -> Vec<FakePullRequest> {
+        self.inner.lock().expect("fake lock").pull_requests.clone()
+    }
+
+    /// Returns the decoded bodies sent to create-pull-request endpoints.
+    pub(crate) fn pull_request_requests(&self) -> Vec<Value> {
+        self.inner
+            .lock()
+            .expect("fake lock")
+            .pull_request_requests
+            .clone()
+    }
+
+    /// Changes fields on a stored pull request by node id.
+    pub(crate) fn update_pull_request(
+        &self,
+        node_id: &str,
+        update: impl FnOnce(&mut FakePullRequest),
+    ) -> bool {
+        let mut state = self.inner.lock().expect("fake lock");
+        let Some(pull) = state
+            .pull_requests
+            .iter_mut()
+            .find(|pull| pull.node_id == node_id)
+        else {
+            return false;
+        };
+        update(pull);
+        true
+    }
+
+    /// Sets the rate-limit headers returned by GraphQL queries.
+    pub(crate) fn set_graphql_rate_limit(&self, remaining: i64, limit: i64, reset: Option<i64>) {
+        self.inner.lock().expect("fake lock").graphql_rate = Some((remaining, limit, reset));
+    }
+
+    /// Makes the next GraphQL query fail with `status`.
+    pub(crate) fn fail_next_graphql(&self, status: u16) {
+        self.inner
+            .lock()
+            .expect("fake lock")
+            .graphql_failures
+            .push_back(status);
     }
 
     fn record(&self, path: &str, headers: &HeaderMap) {
@@ -255,6 +431,314 @@ fn bearer_token(headers: &HeaderMap) -> Option<String> {
         .ok()?
         .strip_prefix("Bearer ")
         .map(str::to_owned)
+}
+
+fn pull_request_json(pull: &FakePullRequest) -> Value {
+    json!({
+        "id": pull.number,
+        "node_id": pull.node_id,
+        "number": pull.number,
+        "html_url": pull.url,
+        "url": pull.url,
+        "state": pull.state,
+        "merged": pull.merged,
+        "draft": pull.draft,
+        "title": pull.title,
+        "head": {"ref": pull.head_ref, "sha": pull.head_sha},
+        "base": {"ref": pull.base_ref, "sha": "base-sha"},
+    })
+}
+
+fn graphql_node(pull: &FakePullRequest) -> Value {
+    let rollup = match &pull.checks_state {
+        Some(state) => json!({"state": state}),
+        None => Value::Null,
+    };
+    json!({
+        "id": pull.node_id,
+        "number": pull.number,
+        "url": pull.url,
+        "state": if pull.state == "open" { "OPEN" } else { "CLOSED" },
+        "merged": pull.merged,
+        "isDraft": pull.draft,
+        "reviewDecision": pull.review_decision,
+        "headRefOid": pull.head_sha,
+        "statusCheckRollup": rollup,
+    })
+}
+
+fn create_stored_pull_request(
+    state: &mut FakeState,
+    owner: &str,
+    repo: &str,
+    body: &Value,
+) -> FakePullRequest {
+    let full_name = format!("{owner}/{repo}");
+    let number = state.next_pull_number.max(1);
+    state.next_pull_number = number + 1;
+    let base_url = if state.base_url.is_empty() {
+        "https://github.com".to_owned()
+    } else {
+        state.base_url.clone()
+    };
+    let head = body["head"].as_str().unwrap_or_default().to_owned();
+    let pull = FakePullRequest {
+        repository: full_name.clone(),
+        node_id: format!("PR_{number}"),
+        number,
+        url: format!("{base_url}/{full_name}/pull/{number}"),
+        title: body["title"].as_str().unwrap_or_default().to_owned(),
+        head_ref: head.clone(),
+        base_ref: body["base"].as_str().unwrap_or_default().to_owned(),
+        head_sha: format!("sha-{number}"),
+        state: "open".to_owned(),
+        merged: false,
+        draft: body["draft"].as_bool().unwrap_or(false),
+        review_decision: None,
+        checks_state: None,
+    };
+    state.pull_requests.push(pull.clone());
+    pull
+}
+
+fn token_authorized(state: &FakeState, headers: &HeaderMap) -> bool {
+    bearer_token(headers).is_some_and(|token| state.issued_tokens.contains(&token))
+}
+
+async fn get_repository(
+    State(fake): State<FakeGithub>,
+    Path((owner, repo)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> (StatusCode, Json<Value>) {
+    let full_name = format!("{owner}/{repo}");
+    fake.record(&format!("/api/v3/repos/{full_name}"), &headers);
+    let state = fake.inner.lock().expect("fake lock");
+    if !token_authorized(&state, &headers) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"message": "Bad credentials"})),
+        );
+    }
+    let Some((id, default_branch)) = state.repository_details.get(&full_name) else {
+        return (StatusCode::NOT_FOUND, Json(json!({"message": "Not Found"})));
+    };
+    (
+        StatusCode::OK,
+        Json(json!({
+            "id": id,
+            "full_name": full_name,
+            "default_branch": default_branch,
+        })),
+    )
+}
+
+async fn get_branch(
+    State(fake): State<FakeGithub>,
+    Path((owner, repo, branch)): Path<(String, String, String)>,
+    headers: HeaderMap,
+) -> (StatusCode, Json<Value>) {
+    let full_name = format!("{owner}/{repo}");
+    fake.record(
+        &format!("/api/v3/repos/{full_name}/branches/{branch}"),
+        &headers,
+    );
+    let state = fake.inner.lock().expect("fake lock");
+    if !token_authorized(&state, &headers) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"message": "Bad credentials"})),
+        );
+    }
+    let exists = state
+        .repository_branches
+        .get(&full_name)
+        .is_some_and(|branches| branches.contains(&branch));
+    if exists {
+        (
+            StatusCode::OK,
+            Json(json!({"name": branch, "commit": {"sha": "branch-sha"}})),
+        )
+    } else {
+        (
+            StatusCode::NOT_FOUND,
+            Json(json!({"message": "Branch not found"})),
+        )
+    }
+}
+
+async fn list_pull_requests(
+    State(fake): State<FakeGithub>,
+    Path((owner, repo)): Path<(String, String)>,
+    headers: HeaderMap,
+    Query(query): Query<BTreeMap<String, String>>,
+) -> (StatusCode, Json<Value>) {
+    let full_name = format!("{owner}/{repo}");
+    fake.record(&format!("/api/v3/repos/{full_name}/pulls"), &headers);
+    let state = fake.inner.lock().expect("fake lock");
+    if !token_authorized(&state, &headers) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"message": "Bad credentials"})),
+        );
+    }
+    let head_filter = query
+        .get("head")
+        .and_then(|value| value.split_once(':').map(|(_, branch)| branch.to_owned()));
+    let state_filter = query.get("state").map(String::as_str).unwrap_or("open");
+    let pulls: Vec<Value> = state
+        .pull_requests
+        .iter()
+        .filter(|pull| pull.repository == full_name)
+        .filter(|pull| state_filter == "all" || state_filter == pull.state)
+        .filter(|pull| {
+            head_filter
+                .as_ref()
+                .is_none_or(|head| head == &pull.head_ref)
+        })
+        .map(pull_request_json)
+        .collect();
+    (StatusCode::OK, Json(Value::Array(pulls)))
+}
+
+async fn create_pull_request(
+    State(fake): State<FakeGithub>,
+    Path((owner, repo)): Path<(String, String)>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> (StatusCode, Json<Value>) {
+    let full_name = format!("{owner}/{repo}");
+    fake.record(&format!("/api/v3/repos/{full_name}/pulls"), &headers);
+    let outcome = {
+        let mut state = fake.inner.lock().expect("fake lock");
+        if !token_authorized(&state, &headers) {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({"message": "Bad credentials"})),
+            );
+        }
+        if !state.repository_details.contains_key(&full_name) {
+            return (StatusCode::NOT_FOUND, Json(json!({"message": "Not Found"})));
+        }
+        state.pull_request_requests.push(body.clone());
+        state
+            .pull_request_outcomes
+            .pop_front()
+            .unwrap_or(FakePullRequestOutcome::Success)
+    };
+    match outcome {
+        FakePullRequestOutcome::Success => {
+            let pull = {
+                let mut state = fake.inner.lock().expect("fake lock");
+                create_stored_pull_request(&mut state, &owner, &repo, &body)
+            };
+            (StatusCode::CREATED, Json(pull_request_json(&pull)))
+        }
+        FakePullRequestOutcome::Refuse { status, message } => {
+            let status = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
+            (status, Json(json!({"message": message})))
+        }
+        FakePullRequestOutcome::AlreadyExists => {
+            let head = body["head"].as_str().unwrap_or_default();
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(json!({
+                    "message": "Validation Failed",
+                    "errors": [{
+                        "resource": "PullRequest",
+                        "code": "custom",
+                        "field": "head",
+                        "message": format!("A pull request already exists for {owner}:{head}."),
+                    }],
+                })),
+            )
+        }
+        FakePullRequestOutcome::ServerErrorWithoutCreate => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"message": "Server Error"})),
+        ),
+        FakePullRequestOutcome::ServerErrorAfterCreate => {
+            let _ = {
+                let mut state = fake.inner.lock().expect("fake lock");
+                create_stored_pull_request(&mut state, &owner, &repo, &body)
+            };
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"message": "Server Error"})),
+            )
+        }
+        FakePullRequestOutcome::HangAfterCreate => {
+            let pull = {
+                let mut state = fake.inner.lock().expect("fake lock");
+                create_stored_pull_request(&mut state, &owner, &repo, &body)
+            };
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            (StatusCode::CREATED, Json(pull_request_json(&pull)))
+        }
+    }
+}
+
+async fn graphql(
+    State(fake): State<FakeGithub>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> (StatusCode, HeaderMap, Json<Value>) {
+    fake.record("/api/graphql", &headers);
+    let ids: Vec<String> = body["variables"]["ids"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut state = fake.inner.lock().expect("fake lock");
+    let mut response_headers = HeaderMap::new();
+    if let Some((remaining, limit, reset)) = state.graphql_rate {
+        if let Ok(value) = header::HeaderValue::from_str(&remaining.to_string()) {
+            response_headers.insert("x-ratelimit-remaining", value);
+        }
+        if let Ok(value) = header::HeaderValue::from_str(&limit.to_string()) {
+            response_headers.insert("x-ratelimit-limit", value);
+        }
+        if let Some(reset) = reset
+            && let Ok(value) = header::HeaderValue::from_str(&reset.to_string())
+        {
+            response_headers.insert("x-ratelimit-reset", value);
+        }
+    }
+    if !token_authorized(&state, &headers) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            response_headers,
+            Json(json!({"message": "Bad credentials"})),
+        );
+    }
+    if let Some(status) = state.graphql_failures.pop_front() {
+        let status = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
+        return (
+            status,
+            response_headers,
+            Json(json!({"message": "fake graphql failure"})),
+        );
+    }
+    let nodes: Vec<Value> = ids
+        .into_iter()
+        .map(|id| {
+            state
+                .pull_requests
+                .iter()
+                .find(|pull| pull.node_id == id)
+                .map(graphql_node)
+                .unwrap_or(Value::Null)
+        })
+        .collect();
+    (
+        StatusCode::OK,
+        response_headers,
+        Json(json!({"data": {"nodes": nodes}})),
+    )
 }
 
 fn fake_router(fake: FakeGithub) -> Router {
@@ -569,9 +1053,16 @@ fn fake_router(fake: FakeGithub) -> Router {
         )
         .route("/installation/repositories", get(installation_repositories))
         .route("/orgs/{org}/memberships/{username}", get(org_membership))
+        .route("/repos/{owner}/{repo}", get(get_repository))
+        .route("/repos/{owner}/{repo}/branches/{branch}", get(get_branch))
+        .route(
+            "/repos/{owner}/{repo}/pulls",
+            get(list_pull_requests).post(create_pull_request),
+        )
         .with_state(fake.clone());
     Router::new()
         .route("/login/oauth/access_token", post(oauth_token))
+        .route("/api/graphql", post(graphql))
         .nest("/api/v3", api)
         .with_state(fake)
 }
@@ -591,12 +1082,14 @@ impl FakeServer {
             .expect("binds fake github");
         let addr = listener.local_addr().expect("fake github address");
         let fake = FakeGithub::new();
+        let base_url = format!("http://{addr}");
+        fake.set_base_url(base_url.clone());
         let app = fake_router(fake.clone());
         let task = tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
         });
         Self {
-            base_url: format!("http://{addr}"),
+            base_url,
             fake,
             task,
         }

@@ -181,6 +181,10 @@ define_id!(
     /// One in-progress upload of a goal file.
     GoalUploadId, "gup"
 );
+define_id!(
+    /// A pull request on a goal board.
+    PullRequestId, "gpr"
+);
 
 #[cfg(test)]
 mod tests {

@@ -44,6 +44,8 @@ pub(crate) struct ToolCaller {
     pub model: String,
     /// Computer the calling session runs on.
     pub computer_id: Option<ComputerId>,
+    /// Principal the calling session runs as.
+    pub created_by: Principal,
 }
 
 fn board_read_tool() -> Value {
@@ -57,9 +59,31 @@ fn board_read_tool() -> Value {
     })
 }
 
+fn pull_request_open_tool() -> Value {
+    json!({
+        "name": "pull_request_open",
+        "description": "Open a pull request on GitHub for a pushed branch on the goal board.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "repository": {"type": "string"},
+                "head": {"type": "string"},
+                "base": {"type": "string"},
+                "title": {"type": "string"},
+                "body": {"type": "string"},
+                "draft": {"type": "boolean"},
+                "task": {"type": "integer"},
+            },
+            "required": ["repository", "head", "title"],
+            "additionalProperties": false,
+        },
+    })
+}
+
 fn orchestrator_tools() -> Vec<Value> {
     vec![
         board_read_tool(),
+        pull_request_open_tool(),
         json!({
             "name": "task_create",
             "description": "Create a task on the goal board.",
@@ -144,6 +168,7 @@ fn orchestrator_tools() -> Vec<Value> {
 fn agent_tools() -> Vec<Value> {
     vec![
         board_read_tool(),
+        pull_request_open_tool(),
         json!({
             "name": "task_report",
             "description": "Report the status and result of your own task.",
@@ -243,6 +268,14 @@ fn optional_i32(args: &Map<String, Value>, name: &str) -> Result<Option<i32>, To
     }
 }
 
+fn optional_bool(args: &Map<String, Value>, name: &str) -> Result<Option<bool>, ToolError> {
+    match args.get(name) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(value)) => Ok(Some(*value)),
+        Some(_) => Err(ToolError::Failed(format!("{name} must be a boolean"))),
+    }
+}
+
 fn optional_i32_vec(args: &Map<String, Value>, name: &str) -> Result<Option<Vec<i32>>, ToolError> {
     match args.get(name) {
         None | Some(Value::Null) => Ok(None),
@@ -292,6 +325,10 @@ async fn board_read(state: &AppState, caller: &ToolCaller) -> Result<String, Too
         .list_agents(caller.org, caller.goal.id)
         .await
         .map_err(map_goal_error)?;
+    let pull_requests = sf_db::GoalPullRequestStore::new(state.db.clone())
+        .list_for_goal(caller.org, caller.goal.id)
+        .await
+        .map_err(map_goal_error)?;
     let tasks_json: Vec<Value> = tasks
         .into_iter()
         .map(|task| {
@@ -329,6 +366,22 @@ async fn board_read(state: &AppState, caller: &ToolCaller) -> Result<String, Too
         },
         "tasks": tasks_json,
         "agents": agents_json,
+        "pull_requests": pull_requests
+            .into_iter()
+            .map(|pull| {
+                json!({
+                    "repository": pull.repository,
+                    "number": pull.number,
+                    "title": pull.title,
+                    "state": pull.state.as_str(),
+                    "draft": pull.draft,
+                    "checks": pull.checks.as_str(),
+                    "review": pull.review.as_str(),
+                    "task": pull.task_number,
+                    "url": pull.url,
+                })
+            })
+            .collect::<Vec<_>>(),
     });
     serde_json::to_string_pretty(&body)
         .map_err(|error| ToolError::Failed(format!("could not encode the board: {error}")))
@@ -679,6 +732,86 @@ async fn ask_orchestrator(
     Ok("question queued for the orchestrator".to_owned())
 }
 
+async fn pull_request_open(
+    state: &AppState,
+    caller: &ToolCaller,
+    args: &Map<String, Value>,
+) -> Result<String, ToolError> {
+    let repository = required_string(args, "repository")?;
+    let head = required_string(args, "head")?;
+    let base = optional_string(args, "base")?;
+    let title = required_string(args, "title")?;
+    let body = optional_string(args, "body")?;
+    let draft = optional_bool(args, "draft")?.unwrap_or(false);
+    let task = match optional_i32(args, "task")? {
+        Some(number) => Some(number),
+        None if caller.role == GoalRole::Agent => caller.task_number,
+        None => None,
+    };
+    let result = crate::github::pull_requests::open_pull_request(
+        state,
+        caller.org,
+        &caller.goal,
+        crate::github::pull_requests::OpenPullRequestInput {
+            repository,
+            head,
+            base,
+            title,
+            body,
+            draft,
+            task,
+        },
+        caller.created_by,
+        Some(caller.session_id),
+        AuditActor::Agent(caller.session_id),
+        &context_for(caller),
+    )
+    .await
+    .map_err(|error| match error {
+        crate::github::pull_requests::OpenPullRequestError::Refused { message, .. } => {
+            ToolError::Failed(format!("cannot open pull request: {message}"))
+        }
+        crate::github::pull_requests::OpenPullRequestError::GithubRefused { message, .. } => {
+            ToolError::Failed(format!(
+                "GitHub refused to open the pull request: {message}"
+            ))
+        }
+        crate::github::pull_requests::OpenPullRequestError::BadRequest(message)
+        | crate::github::pull_requests::OpenPullRequestError::Conflict(message) => {
+            ToolError::Failed(message)
+        }
+        crate::github::pull_requests::OpenPullRequestError::Github(message) => {
+            ToolError::Failed(format!("could not reach GitHub: {message}"))
+        }
+        crate::github::pull_requests::OpenPullRequestError::Store(error) => {
+            ToolError::Failed(error.to_string())
+        }
+    })?;
+    if result.outcome == crate::github::pull_requests::OpenPullRequestOutcome::Unknown
+        || result.record.state == sf_db::PullRequestState::Unknown
+    {
+        return Err(ToolError::Failed(
+            crate::github::pull_requests::unknown_outcome_sentence(&result.record),
+        ));
+    }
+    let number = result.record.number.unwrap_or_default();
+    let text = match result.outcome {
+        crate::github::pull_requests::OpenPullRequestOutcome::Opened => format!(
+            "opened pull request {}#{}: {}",
+            result.record.repository, number, result.record.url
+        ),
+        crate::github::pull_requests::OpenPullRequestOutcome::AlreadyTracked => format!(
+            "pull request {}#{} is already tracked ({}): {}",
+            result.record.repository,
+            number,
+            result.record.state.as_str(),
+            result.record.url
+        ),
+        crate::github::pull_requests::OpenPullRequestOutcome::Unknown => unreachable!(),
+    };
+    Ok(text)
+}
+
 /// Runs one goal board tool and returns its text result.
 pub(crate) async fn call(
     state: &AppState,
@@ -689,6 +822,7 @@ pub(crate) async fn call(
     let args = args_object(&arguments)?;
     match name {
         "board_read" => board_read(state, caller).await,
+        "pull_request_open" => pull_request_open(state, caller, &args).await,
         "task_create" => task_create(state, caller, &args).await,
         "task_update" => task_update(state, caller, &args).await,
         "agent_start" => agent_start(state, caller, &args).await,

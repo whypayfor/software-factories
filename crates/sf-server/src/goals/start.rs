@@ -22,7 +22,7 @@ const START_COMPUTER_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_IMAGE: &str = "sf/dev";
 
 /// Standing instructions written by the server for every goal task agent.
-pub(crate) const AGENT_BRIEF: &str = "You are a goal agent working on one task of a goal. When the work is done, call task_report with status in_review (or done if the prompt says so) and a result of a few sentences saying what was done and where it is. When you cannot proceed, call task_report with status blocked and why, or ask_orchestrator. Do not start other agents.";
+pub(crate) const AGENT_BRIEF: &str = "You are a goal agent working on one task of a goal. When the work is done, call task_report with status in_review (or done if the prompt says so) and a result of a few sentences saying what was done and where it is. When you cannot proceed, call task_report with status blocked and why, or ask_orchestrator. Push your branch, then call pull_request_open, and put the link in your task_report result. Do not start other agents.";
 
 /// Errors raised while starting a goal agent.
 #[derive(Debug, thiserror::Error)]
@@ -566,6 +566,7 @@ mod tests {
             "When the work is done, call task_report with status in_review (or done if the prompt says so)",
             "a result of a few sentences saying what was done and where it is",
             "When you cannot proceed, call task_report with status blocked and why, or ask_orchestrator",
+            "Push your branch, then call pull_request_open, and put the link in your task_report result",
             "Do not start other agents",
         ] {
             assert!(

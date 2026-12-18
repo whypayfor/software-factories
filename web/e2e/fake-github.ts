@@ -43,6 +43,34 @@ export interface FakeInstallation {
   suspendedAt: string | null
 }
 
+export interface FakePullRequest {
+  repository: string
+  nodeId: string
+  number: number
+  url: string
+  title: string
+  headRef: string
+  baseRef: string
+  headSha: string
+  state: string
+  merged: boolean
+  draft: boolean
+  reviewDecision: string | null
+  checksState: string | null
+}
+
+type FakePullRequestOutcome =
+  | 'success'
+  | 'already_exists'
+  | 'server_error_after_create'
+  | 'hang_after_create'
+
+interface FakeRepository {
+  id: number
+  defaultBranch: string
+  branches: Set<string>
+}
+
 export interface RecordedManifest {
   path: string
   state: string
@@ -91,6 +119,37 @@ function isJwt(token: string | null): boolean {
   return token !== null && token.split('.').length === 3
 }
 
+function pullRequestJson(pull: FakePullRequest): unknown {
+  return {
+    id: pull.number,
+    node_id: pull.nodeId,
+    number: pull.number,
+    html_url: pull.url,
+    url: pull.url,
+    state: pull.state,
+    merged: pull.merged,
+    draft: pull.draft,
+    title: pull.title,
+    head: { ref: pull.headRef, sha: pull.headSha },
+    base: { ref: pull.baseRef, sha: 'base-sha' },
+  }
+}
+
+function graphqlNode(pull: FakePullRequest): unknown {
+  return {
+    id: pull.nodeId,
+    number: pull.number,
+    url: pull.url,
+    state: pull.state === 'open' ? 'OPEN' : 'CLOSED',
+    merged: pull.merged,
+    isDraft: pull.draft,
+    reviewDecision: pull.reviewDecision,
+    headRefOid: pull.headSha,
+    statusCheckRollup:
+      pull.checksState === null ? null : { state: pull.checksState },
+  }
+}
+
 export class FakeGithubServer {
   private server: http.Server | null = null
   private port = 0
@@ -103,6 +162,10 @@ export class FakeGithubServer {
   private appId = 4242
   private clientId = 'Iv1.e2e-client'
   private clientSecret = 'e2e-client-secret'
+  private repositories = new Map<string, FakeRepository>()
+  private nextRepositoryId = 1001
+  private pullRequestOutcomes: FakePullRequestOutcome[] = []
+  private nextPullNumber = 1
 
   manifestCode = 'manifest-code'
   installCode = 'install-admin'
@@ -110,6 +173,8 @@ export class FakeGithubServer {
   linkCode = 'link-admin'
   manifests: RecordedManifest[] = []
   paths: string[] = []
+  pullRequests: FakePullRequest[] = []
+  lastPullRequestBody: Record<string, unknown> | null = null
 
   get baseUrl(): string {
     return `http://127.0.0.1:${this.port}`
@@ -159,6 +224,63 @@ export class FakeGithubServer {
 
   setMembership(org: string, username: string, role: string): void {
     this.memberships.set(`${org}\u0000${username}`, role)
+  }
+
+  setCallbackUrl(url: string): void {
+    this.oauthCallbackUrl = url
+  }
+
+  addRepository(
+    fullName: string,
+    defaultBranch = 'main',
+    branches: string[] = [],
+  ): void {
+    const set = new Set<string>([defaultBranch, ...branches])
+    this.repositories.set(fullName, {
+      id: this.nextRepositoryId,
+      defaultBranch,
+      branches: set,
+    })
+    this.nextRepositoryId += 1
+  }
+
+  queuePullRequestOutcome(outcome: FakePullRequestOutcome): void {
+    this.pullRequestOutcomes.push(outcome)
+  }
+
+  updatePullRequest(
+    nodeId: string,
+    patch: Partial<FakePullRequest>,
+  ): boolean {
+    const pull = this.pullRequests.find((entry) => entry.nodeId === nodeId)
+    if (!pull) return false
+    Object.assign(pull, patch)
+    return true
+  }
+
+  private createStoredPullRequest(
+    fullName: string,
+    body: Record<string, unknown>,
+  ): FakePullRequest {
+    const number = Math.max(1, this.nextPullNumber)
+    this.nextPullNumber = number + 1
+    const pull: FakePullRequest = {
+      repository: fullName,
+      nodeId: `PR_${number}`,
+      number,
+      url: `${this.baseUrl}/${fullName}/pull/${number}`,
+      title: typeof body.title === 'string' ? body.title : '',
+      headRef: typeof body.head === 'string' ? body.head : '',
+      baseRef: typeof body.base === 'string' ? body.base : '',
+      headSha: `sha-${number}`,
+      state: 'open',
+      merged: false,
+      draft: body.draft === true,
+      reviewDecision: null,
+      checksState: null,
+    }
+    this.pullRequests.push(pull)
+    return pull
   }
 
   configureAdmin(org = 'acme-github', installationId = 7001): void {
@@ -384,6 +506,135 @@ export class FakeGithubServer {
         token: 'ghs-e2e-token',
         expires_at: '2026-12-17T02:00:00Z',
       })
+      return
+    }
+
+    const repoMatch = /^\/api\/v3\/repos\/([^/]+)\/([^/]+)$/.exec(path)
+    if (method === 'GET' && repoMatch) {
+      if (bearerToken(req) !== 'ghs-e2e-token') {
+        sendJson(res, 401, { message: 'Bad credentials' })
+        return
+      }
+      const owner = decodeURIComponent(repoMatch[1] ?? '')
+      const repo = decodeURIComponent(repoMatch[2] ?? '')
+      const fullName = `${owner}/${repo}`
+      const repository = this.repositories.get(fullName)
+      if (!repository) {
+        sendJson(res, 404, { message: 'Not Found' })
+        return
+      }
+      sendJson(res, 200, {
+        id: repository.id,
+        full_name: fullName,
+        default_branch: repository.defaultBranch,
+      })
+      return
+    }
+
+    const branchMatch =
+      /^\/api\/v3\/repos\/([^/]+)\/([^/]+)\/branches\/(.+)$/.exec(path)
+    if (method === 'GET' && branchMatch) {
+      if (bearerToken(req) !== 'ghs-e2e-token') {
+        sendJson(res, 401, { message: 'Bad credentials' })
+        return
+      }
+      const owner = decodeURIComponent(branchMatch[1] ?? '')
+      const repo = decodeURIComponent(branchMatch[2] ?? '')
+      const branch = decodeURIComponent(branchMatch[3] ?? '')
+      const repository = this.repositories.get(`${owner}/${repo}`)
+      if (!repository || !repository.branches.has(branch)) {
+        sendJson(res, 404, { message: 'Branch not found' })
+        return
+      }
+      sendJson(res, 200, { name: branch, commit: { sha: 'branch-sha' } })
+      return
+    }
+
+    const pullsMatch =
+      /^\/api\/v3\/repos\/([^/]+)\/([^/]+)\/pulls$/.exec(path)
+    if (pullsMatch) {
+      if (bearerToken(req) !== 'ghs-e2e-token') {
+        sendJson(res, 401, { message: 'Bad credentials' })
+        return
+      }
+      const owner = decodeURIComponent(pullsMatch[1] ?? '')
+      const repo = decodeURIComponent(pullsMatch[2] ?? '')
+      const fullName = `${owner}/${repo}`
+      if (method === 'GET') {
+        const headQuery = url.searchParams.get('head')
+        const headBranch = headQuery?.includes(':')
+          ? headQuery.slice(headQuery.indexOf(':') + 1)
+          : null
+        const stateFilter = url.searchParams.get('state') ?? 'open'
+        const pulls = this.pullRequests
+          .filter((pull) => pull.repository === fullName)
+          .filter((pull) => stateFilter === 'all' || stateFilter === pull.state)
+          .filter(
+            (pull) => headBranch === null || pull.headRef === headBranch,
+          )
+          .map(pullRequestJson)
+        sendJson(res, 200, pulls)
+        return
+      }
+      if (method === 'POST') {
+        const raw = await readBody(req)
+        const body = JSON.parse(raw) as Record<string, unknown>
+        if (!this.repositories.has(fullName)) {
+          sendJson(res, 404, { message: 'Not Found' })
+          return
+        }
+        this.lastPullRequestBody = body
+        const outcome = this.pullRequestOutcomes.shift() ?? 'success'
+        if (outcome === 'already_exists') {
+          sendJson(res, 422, {
+            message: 'Validation Failed',
+            errors: [
+              {
+                resource: 'PullRequest',
+                code: 'custom',
+                field: 'head',
+                message: 'A pull request already exists for this head.',
+              },
+            ],
+          })
+          return
+        }
+        if (outcome === 'server_error_after_create') {
+          this.createStoredPullRequest(fullName, body)
+          sendJson(res, 500, { message: 'Server Error' })
+          return
+        }
+        if (outcome === 'hang_after_create') {
+          this.createStoredPullRequest(fullName, body)
+          await new Promise((resolve) => setTimeout(resolve, 20_000))
+          sendJson(res, 201, { message: 'late' })
+          return
+        }
+        const pull = this.createStoredPullRequest(fullName, body)
+        sendJson(res, 201, pullRequestJson(pull))
+        return
+      }
+    }
+
+    if (method === 'POST' && path === '/api/graphql') {
+      if (bearerToken(req) !== 'ghs-e2e-token') {
+        sendJson(res, 401, { message: 'Bad credentials' })
+        return
+      }
+      const raw = await readBody(req)
+      const body = JSON.parse(raw) as {
+        variables?: { ids?: unknown }
+      }
+      const ids = Array.isArray(body.variables?.ids)
+        ? body.variables.ids.filter(
+            (id): id is string => typeof id === 'string',
+          )
+        : []
+      const nodes = ids.map((id) => {
+        const pull = this.pullRequests.find((entry) => entry.nodeId === id)
+        return pull ? graphqlNode(pull) : null
+      })
+      sendJson(res, 200, { data: { nodes } })
       return
     }
 

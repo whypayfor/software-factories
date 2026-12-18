@@ -451,6 +451,14 @@ enum GoalsCommand {
         #[arg(long)]
         json: bool,
     },
+    /// List pull requests tracked on a goal board
+    Prs {
+        /// Goal id
+        goal: GoalId,
+        /// Print raw JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Manage goal tasks
     Tasks {
         #[command(subcommand)]
@@ -1486,6 +1494,10 @@ async fn run() -> Result<i32, CommandError> {
                 commands::goals_thread(&client, goal, follow, json, &mut stdout).await?;
                 Ok(0)
             }
+            GoalsCommand::Prs { goal, json } => {
+                commands::goals_prs(&client, goal, json, &mut stdout).await?;
+                Ok(0)
+            }
             GoalsCommand::Tasks { command } => match command {
                 GoalTasksCommand::Add {
                     goal,
@@ -2211,6 +2223,27 @@ mod cli_tests {
                 assert_eq!(dst, target);
             }
             _ => panic!("expected computers cp"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod goal_prs_parse_tests {
+    use super::*;
+
+    #[test]
+    fn goals_prs_parses_goal_and_json_flag() {
+        let goal = GoalId::new();
+        let cli = Cli::try_parse_from(["sf", "goals", "prs", &goal.to_string(), "--json"])
+            .expect("parses");
+        match cli.command {
+            Command::Goals {
+                command: GoalsCommand::Prs { goal: parsed, json },
+            } => {
+                assert_eq!(parsed, goal);
+                assert!(json);
+            }
+            _ => panic!("expected goals prs"),
         }
     }
 }

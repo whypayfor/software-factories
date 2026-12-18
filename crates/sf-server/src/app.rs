@@ -10,9 +10,9 @@ use sf_core::{
 };
 use sf_db::{
     ApiKeys, AuditAction, AuditActor, AuditContext, AuditCredential, AuditLog, Computers, Db,
-    DbError, FsBlobStore, GoalFileStore, LoginTokens, PgEventBus, PgEventStore, PgJobQueue,
-    PgUsageLedger, Providers, S3BlobStore, S3BlobStoreConfig, SecretKey, Secrets, Sessions,
-    Tenancy, find_pool,
+    DbError, FsBlobStore, GoalFileStore, GoalPullRequestStore, LoginTokens, PgEventBus,
+    PgEventStore, PgJobQueue, PgUsageLedger, Providers, S3BlobStore, S3BlobStoreConfig, SecretKey,
+    Secrets, Sessions, Tenancy, find_pool,
 };
 use sf_gateway::{
     proxy::{GatewayState, router as gateway_router},
@@ -27,6 +27,7 @@ use crate::{
         AuditSealer, GoalFileGc, OrchestratorConfig, Reaper, SecretDeliverer, SessionOrchestrator,
         ingest::ControlEvents, scheduler::Scheduler,
     },
+    github::pull_requests::PullRequestPoller,
     goals::{GoalMcpState, WakeupDeliverer, router as goal_router},
     http::{
         AppState,
@@ -131,6 +132,7 @@ pub struct Server {
     wakeup_deliverer: WakeupDeliverer,
     goal_file_gc: GoalFileGc,
     secret_delivery: Arc<SecretDeliverer>,
+    pull_request_poller: PullRequestPoller,
     audit_sealer: AuditSealer,
     _blob_store: Arc<dyn BlobStore>,
 }
@@ -185,6 +187,11 @@ impl Server {
                 .run_github_token_refresh(refresh_shutdown)
                 .await;
         });
+        let poller_shutdown = shutdown.clone();
+        let pull_request_poller = self.pull_request_poller;
+        let poller_task = tokio::spawn(async move {
+            pull_request_poller.run(poller_shutdown).await;
+        });
         let sealer_shutdown = shutdown.clone();
         let audit_sealer = self.audit_sealer;
         let sealer_task = tokio::spawn(async move {
@@ -205,6 +212,7 @@ impl Server {
         let _ = wakeups_task.await;
         let _ = gc_task.await;
         let _ = refresh_task.await;
+        let _ = poller_task.await;
         let _ = sealer_task.await;
         serve.map_err(AppError::Io)
     }
@@ -432,6 +440,11 @@ pub async fn build(config: ServerConfig) -> Result<Server, AppError> {
         default_min_isolation: config.default_min_isolation,
         default_egress: config.default_egress,
     };
+    let pull_request_poller = PullRequestPoller::new(
+        state.github_store(),
+        GoalPullRequestStore::new(state.db.clone()),
+        state.audit.clone(),
+    );
     let goal_state = GoalMcpState::new(state.clone(), signer);
     let router = api_router(state).merge(node_router(hub)).nest(
         "/gateway",
@@ -455,6 +468,7 @@ pub async fn build(config: ServerConfig) -> Result<Server, AppError> {
         wakeup_deliverer,
         goal_file_gc,
         secret_delivery,
+        pull_request_poller,
         audit_sealer,
         _blob_store: blob_store,
     })

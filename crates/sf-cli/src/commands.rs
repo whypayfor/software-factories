@@ -1312,6 +1312,45 @@ pub async fn goals_tasks_add(
     Ok(())
 }
 
+/// Lists pull requests tracked on a goal board.
+pub async fn goals_prs(
+    client: &Client,
+    goal: GoalId,
+    json: bool,
+    out: &mut impl Write,
+) -> Result<(), CommandError> {
+    let pull_requests = client.list_goal_pull_requests(goal).await?;
+    if json {
+        return write_json(out, &pull_requests);
+    }
+    writeln!(
+        out,
+        "ID\tREPOSITORY\tNUMBER\tTASK\tSTATE\tCHECKS\tREVIEW\tTITLE\tURL"
+    )?;
+    for pull in pull_requests {
+        let number = pull
+            .number
+            .map_or_else(|| "-".to_owned(), |number| number.to_string());
+        let task = pull
+            .task
+            .map_or_else(|| "-".to_owned(), |number| format!("T-{number}"));
+        writeln!(
+            out,
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            pull.id,
+            pull.repository,
+            number,
+            task,
+            pull.state,
+            pull.checks,
+            pull.review,
+            pull.title,
+            pull.url
+        )?;
+    }
+    Ok(())
+}
+
 /// Lists tasks on a goal board.
 pub async fn goals_tasks_list(
     client: &Client,
@@ -3496,6 +3535,63 @@ mod tests {
         let text = String::from_utf8(out).expect("utf8");
         assert!(text.contains("events: 3"));
         assert!(text.contains("first_break: 2:2"));
+        let requests = recorded.lock().expect("recorded lock").clone();
+        assert_eq!(requests.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn goals_prs_prints_table_and_json() {
+        let goal = GoalId::new();
+        let pull_id = sf_core::ids::PullRequestId::new();
+        let pull = json!({
+            "id": pull_id.to_string(),
+            "goal_id": goal.to_string(),
+            "repository": "acme/site",
+            "number": 12,
+            "title": "Add checkout",
+            "state": "open",
+            "draft": false,
+            "checks": "success",
+            "review": "approved",
+            "task": 1,
+            "task_id": null,
+            "session_id": null,
+            "url": "https://github.com/acme/site/pull/12",
+            "head": "feature",
+            "base": "main",
+            "head_sha": "abc",
+            "request_id": "req",
+            "failure_reason": null,
+            "created_at": "2026-01-01T00:00:00Z",
+            "synced_at": "2026-01-01T00:00:01Z",
+        });
+        let response = json!({"pull_requests": [pull]});
+        let (base, recorded) = start_mock(move |request| {
+            if request.method == "GET" && request.path == format!("/v1/goals/{goal}/pull-requests")
+            {
+                MockReply::json(200, response.clone())
+            } else {
+                MockReply::empty(404)
+            }
+        })
+        .await;
+        let client = Client::new(base, "key");
+        let mut out = Vec::new();
+        goals_prs(&client, goal, false, &mut out)
+            .await
+            .expect("lists pulls");
+        let text = String::from_utf8(out).expect("utf8");
+        assert!(text.contains("REPOSITORY"));
+        assert!(text.contains("acme/site"));
+        assert!(text.contains("open"));
+        assert!(text.contains("https://github.com/acme/site/pull/12"));
+        let mut out = Vec::new();
+        goals_prs(&client, goal, true, &mut out)
+            .await
+            .expect("lists pulls json");
+        let printed: Value = serde_json::from_slice(&out).expect("json");
+        assert_eq!(printed[0]["id"], pull_id.to_string());
+        assert_eq!(printed[0]["number"], 12);
         let requests = recorded.lock().expect("recorded lock").clone();
         assert_eq!(requests.len(), 2);
     }
