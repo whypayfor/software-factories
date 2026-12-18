@@ -13,7 +13,43 @@ kernel="$root/.sf/guest/vmlinux"
 rootfs="$root/.sf/guest/rootfs.ext4"
 web_dist="$root/web/dist"
 
+kill_state_firecrackers() {
+  local state_dir="${1:-}"
+  [ -n "$state_dir" ] || return 0
+  local proc comm cmdline
+  for proc in /proc/[0-9]*; do
+    [ -r "$proc/comm" ] || continue
+    comm="$(cat "$proc/comm" 2>/dev/null || true)"
+    [ "$comm" = "firecracker" ] || continue
+    cmdline="$(tr '\0' ' ' < "$proc/cmdline" 2>/dev/null || true)"
+    case "$cmdline" in
+      *"$state_dir"*) kill -KILL "${proc#/proc/}" 2>/dev/null || true ;;
+    esac
+  done
+}
+
+wait_for_pids_exit() {
+  local loops="${1:-}"
+  local alive pid
+  for _ in $(seq 1 "$loops"); do
+    alive=0
+    while IFS=' ' read -r name pid; do
+      [ -n "${pid:-}" ] || continue
+      if kill -0 "$pid" 2>/dev/null; then
+        alive=1
+      fi
+    done < "$pid_file"
+    [ "$alive" -eq 0 ] && return 0
+    sleep 0.1
+  done
+}
+
 stop_stack() {
+  local run_dir=""
+  if [ -f "$env_file" ]; then
+    source "$env_file"
+    run_dir="${SF_E2E_RUN_DIR:-}"
+  fi
   if [ -f "$pid_file" ]; then
     while IFS=' ' read -r name pid; do
       [ -n "${pid:-}" ] || continue
@@ -21,27 +57,20 @@ stop_stack() {
         kill -TERM "$pid" 2>/dev/null || true
       fi
     done < "$pid_file"
-    for _ in $(seq 1 100); do
-      alive=0
-      while IFS=' ' read -r name pid; do
-        [ -n "${pid:-}" ] || continue
-        if kill -0 "$pid" 2>/dev/null; then
-          alive=1
-        fi
-      done < "$pid_file"
-      [ "$alive" -eq 0 ] && break
-      sleep 0.1
-    done
+    wait_for_pids_exit 100
     while IFS=' ' read -r name pid; do
       [ -n "${pid:-}" ] || continue
       if kill -0 "$pid" 2>/dev/null; then
         kill -KILL "$pid" 2>/dev/null || true
       fi
     done < "$pid_file"
+    wait_for_pids_exit 20
     rm -f "$pid_file"
   fi
+  if [ -n "$run_dir" ]; then
+    kill_state_firecrackers "$run_dir/node"
+  fi
   if [ -f "$env_file" ]; then
-    source "$env_file"
     if [ -n "${SF_E2E_DB:-}" ]; then
       dropdb -h /tmp/sf-pg --if-exists --force "$SF_E2E_DB" >/dev/null 2>&1 || true
     fi
@@ -153,6 +182,7 @@ start_stack() {
     [ -n "$fake_pid" ] && kill -TERM "$fake_pid" 2>/dev/null || true
     [ -n "$server_pid" ] && kill -TERM "$server_pid" 2>/dev/null || true
     [ -n "$node_pid" ] && kill -TERM "$node_pid" 2>/dev/null || true
+    kill_state_firecrackers "$run_dir/node"
     dropdb -h /tmp/sf-pg --if-exists --force "$db" >/dev/null 2>&1 || true
     rm -rf "$run_dir"
   }
@@ -214,6 +244,7 @@ start_stack() {
     --rootfs "$rootfs" \
     --agent-image "$(dirname "$rootfs")/agent.ext4" \
     --guest-bin "$(dirname "$rootfs")/sf-guest" \
+    --stop-computers-on-exit \
     >"$log_dir/node.log" 2>&1 </dev/null &
   node_pid=$!
   if ! wait_for_log "$log_dir/node.log" "node link connected" "$node_pid" node; then

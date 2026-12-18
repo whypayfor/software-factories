@@ -114,6 +114,28 @@ impl SecretStore {
         *count = count.saturating_add(1);
     }
 
+    /// Takes every recorded use for matching computers, regardless of the report interval.
+    pub(crate) fn take_uses_matching(
+        &self,
+        mut include: impl FnMut(ComputerId) -> bool,
+    ) -> Vec<(ComputerId, Vec<SecretUse>)> {
+        let mut computers = self
+            .computers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut selected = Vec::new();
+        let now = Instant::now();
+        for (computer, entry) in computers.iter_mut() {
+            if entry.uses.is_empty() || !include(*computer) {
+                continue;
+            }
+            entry.last_report = now;
+            selected.push((*computer, drain_uses(&mut entry.uses)));
+        }
+        selected.sort_by_key(|(computer, _)| *computer);
+        selected
+    }
+
     /// Takes every use for `computer` that is due at `now`.
     pub(crate) fn take_due_uses(&self, now: Instant) -> Vec<(ComputerId, Vec<SecretUse>)> {
         let mut computers = self

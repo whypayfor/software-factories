@@ -90,6 +90,9 @@ struct Args {
         default_value_t = DEFAULT_GOAL_CACHE_BYTES
     )]
     goal_cache_bytes: u64,
+    /// Stop every computer when the node exits instead of leaving it running.
+    #[arg(long, env = "SF_NODE_STOP_COMPUTERS_ON_EXIT", default_value_t = false)]
+    stop_computers_on_exit: bool,
 }
 
 #[tokio::main]
@@ -262,7 +265,11 @@ async fn main() -> anyhow::Result<()> {
     shutdown.cancel();
     let egress_result = egress_task.await;
     if let Some(backend) = firecracker_backend {
-        backend.shutdown().await;
+        if args.stop_computers_on_exit {
+            backend.shutdown().await;
+        } else {
+            backend.detach().await;
+        }
     }
     link_result.context("node link failed")?;
     egress_result.context("egress task panicked")?;

@@ -2,9 +2,13 @@
 
 use std::{
     collections::BTreeMap,
+    net::SocketAddr,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
-    time::Duration,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
 };
 
 use axum::{
@@ -27,11 +31,7 @@ use sf_core::{
     ids::{ComputerId, NodeId},
 };
 use sf_proto::node::{Command, CommandOutcome, ControlMessage, NodeMessage};
-use tokio::{
-    net::TcpListener,
-    sync::mpsc,
-    time::{Instant, sleep},
-};
+use tokio::{net::TcpListener, sync::mpsc, time::sleep};
 
 const JOIN_TOKEN: &str = "shutdown-test-token";
 const TEST_TIMEOUT: Duration = Duration::from_secs(120);
@@ -52,8 +52,47 @@ impl TempState {
     }
 }
 
+fn firecracker_processes_using(state_dir: &Path) -> Vec<i32> {
+    let needle = state_dir.to_string_lossy().into_owned();
+    let needle = needle.as_bytes();
+    let mut pids = Vec::new();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return pids;
+    };
+    let self_pid = i32::try_from(std::process::id()).ok();
+    for entry in entries.flatten() {
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<i32>() else {
+            continue;
+        };
+        if pid <= 0 || Some(pid) == self_pid {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(comm) = std::fs::read_to_string(path.join("comm")) else {
+            continue;
+        };
+        if comm.trim() != "firecracker" {
+            continue;
+        }
+        let Ok(cmdline) = std::fs::read(path.join("cmdline")) else {
+            continue;
+        };
+        if !needle.is_empty() && cmdline.windows(needle.len()).any(|window| window == needle) {
+            pids.push(pid);
+        }
+    }
+    pids
+}
+
 impl Drop for TempState {
     fn drop(&mut self) {
+        for pid in firecracker_processes_using(&self.path) {
+            let _ = kill(Pid::from_raw(pid), Signal::SIGKILL);
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !firecracker_processes_using(&self.path).is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
         let _ = std::fs::remove_dir_all(&self.path);
     }
 }
@@ -82,6 +121,7 @@ fn spec() -> ComputerSpec {
 struct ControlState {
     computer_id: ComputerId,
     messages: mpsc::UnboundedSender<NodeMessage>,
+    connections: Arc<AtomicUsize>,
 }
 
 async fn upgrade(ws: WebSocketUpgrade, State(state): State<ControlState>) -> Response {
@@ -89,6 +129,7 @@ async fn upgrade(ws: WebSocketUpgrade, State(state): State<ControlState>) -> Res
 }
 
 async fn handle_socket(mut socket: WebSocket, state: ControlState) {
+    let connection = state.connections.fetch_add(1, Ordering::SeqCst);
     loop {
         match socket.recv().await {
             Some(Ok(WsMessage::Text(text))) => {
@@ -114,17 +155,19 @@ async fn handle_socket(mut socket: WebSocket, state: ControlState) {
         },
     )
     .await;
-    send_control(
-        &mut socket,
-        ControlMessage::Command {
-            command_id: 1,
-            command: Command::CreateComputer {
-                computer_id: state.computer_id,
-                spec: spec(),
+    if connection == 0 {
+        send_control(
+            &mut socket,
+            ControlMessage::Command {
+                command_id: 1,
+                command: Command::CreateComputer {
+                    computer_id: state.computer_id,
+                    spec: spec(),
+                },
             },
-        },
-    )
-    .await;
+        )
+        .await;
+    }
     loop {
         match socket.recv().await {
             Some(Ok(WsMessage::Text(text))) => {
@@ -146,66 +189,63 @@ async fn send_control(socket: &mut WebSocket, message: ControlMessage) {
         .expect("send control message");
 }
 
-fn find_firecracker_using(state_dir: &Path) -> Option<i32> {
-    let needle = state_dir.to_string_lossy().into_owned();
-    let needle = needle.as_bytes();
-    let entries = std::fs::read_dir("/proc").ok()?;
-    for entry in entries.flatten() {
-        let Ok(pid) = entry.file_name().to_string_lossy().parse::<i32>() else {
-            continue;
-        };
-        if pid <= 0 {
-            continue;
-        }
-        let path = entry.path();
-        let Ok(comm) = std::fs::read_to_string(path.join("comm")) else {
-            continue;
-        };
-        if comm.trim() != "firecracker" {
-            continue;
-        }
-        let Ok(cmdline) = std::fs::read(path.join("cmdline")) else {
-            continue;
-        };
-        if !needle.is_empty() && cmdline.windows(needle.len()).any(|window| window == needle) {
-            return Some(pid);
-        }
-    }
-    None
+struct NodeRun {
+    child: tokio::process::Child,
 }
 
-#[tokio::test]
-async fn sigterm_stops_node_and_kills_firecracker() {
-    let Some(firecracker_bin) = std::env::var_os("SF_TEST_FC_BIN") else {
-        return;
-    };
-    let Some(kernel_path) = std::env::var_os("SF_TEST_FC_KERNEL") else {
-        return;
-    };
-    let Some(rootfs_path) = std::env::var_os("SF_TEST_FC_ROOTFS") else {
-        return;
-    };
-    let rootfs_path = PathBuf::from(rootfs_path);
-    let agent_image = std::env::var_os("SF_TEST_FC_AGENT_IMAGE")
-        .map(PathBuf::from)
-        .filter(|path| path.is_file())
-        .or_else(|| {
-            rootfs_path
-                .parent()
-                .map(|parent| parent.join("agent.ext4"))
-                .filter(|path| path.is_file())
-        });
-    let state = TempState::new();
-    let vms_dir = state.path.join("vms");
-    tokio::time::timeout(TEST_TIMEOUT, async {
-        let (message_tx, mut message_rx) = mpsc::unbounded_channel::<NodeMessage>();
-        let computer_id = ComputerId::new();
+impl NodeRun {
+    async fn terminate(self) {
+        let pid = self.child.id().expect("child pid");
+        kill(
+            Pid::from_raw(i32::try_from(pid).expect("pid fits in i32")),
+            Signal::SIGTERM,
+        )
+        .expect("send SIGTERM");
+        let mut child = self.child;
+        let status = tokio::time::timeout(EXIT_TIMEOUT, child.wait())
+            .await
+            .expect("sf-node did not exit after SIGTERM")
+            .expect("wait for sf-node");
+        assert!(status.success(), "sf-node exited with {status}");
+    }
+}
+
+struct Harness {
+    state: TempState,
+    firecracker_bin: PathBuf,
+    kernel_path: PathBuf,
+    rootfs_path: PathBuf,
+    agent_image: Option<PathBuf>,
+    addr: SocketAddr,
+    server: tokio::task::JoinHandle<()>,
+    control: ControlState,
+    message_rx: mpsc::UnboundedReceiver<NodeMessage>,
+}
+
+impl Harness {
+    async fn start() -> Option<Self> {
+        let firecracker_bin = PathBuf::from(std::env::var_os("SF_TEST_FC_BIN")?);
+        let kernel_path = PathBuf::from(std::env::var_os("SF_TEST_FC_KERNEL")?);
+        let rootfs_path = PathBuf::from(std::env::var_os("SF_TEST_FC_ROOTFS")?);
+        let agent_image = std::env::var_os("SF_TEST_FC_AGENT_IMAGE")
+            .map(PathBuf::from)
+            .filter(|path| path.is_file())
+            .or_else(|| {
+                rootfs_path
+                    .parent()
+                    .map(|parent| parent.join("agent.ext4"))
+                    .filter(|path| path.is_file())
+            });
+        let state = TempState::new();
+        let (message_tx, message_rx) = mpsc::unbounded_channel::<NodeMessage>();
+        let control = ControlState {
+            computer_id: ComputerId::new(),
+            messages: message_tx,
+            connections: Arc::new(AtomicUsize::new(0)),
+        };
         let app = Router::new()
             .route("/ws", any(upgrade))
-            .with_state(ControlState {
-                computer_id,
-                messages: message_tx,
-            });
+            .with_state(control.clone());
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind test listener");
@@ -213,38 +253,61 @@ async fn sigterm_stops_node_and_kills_firecracker() {
         let server = tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
         });
+        Some(Self {
+            state,
+            firecracker_bin,
+            kernel_path,
+            rootfs_path,
+            agent_image,
+            addr,
+            server,
+            control,
+            message_rx,
+        })
+    }
 
+    fn vms_dir(&self) -> PathBuf {
+        self.state.path.join("vms")
+    }
+
+    fn spawn_node(&self, stop_computers_on_exit: bool) -> NodeRun {
         let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_sf-node"));
         command
             .arg("--url")
-            .arg(format!("ws://{addr}/ws"))
+            .arg(format!("ws://{}/ws", self.addr))
             .arg("--join-token")
             .arg(JOIN_TOKEN)
             .arg("--state-dir")
-            .arg(&state.path)
+            .arg(&self.state.path)
             .arg("--backend")
             .arg("firecracker")
             .arg("--firecracker-bin")
-            .arg(&firecracker_bin)
+            .arg(&self.firecracker_bin)
             .arg("--kernel")
-            .arg(&kernel_path)
+            .arg(&self.kernel_path)
             .arg("--rootfs")
-            .arg(&rootfs_path)
+            .arg(&self.rootfs_path)
             .arg("--vcpus")
             .arg("2")
             .arg("--memory-mib")
             .arg("1024")
             .kill_on_drop(true);
-        if let Some(agent_image) = &agent_image {
+        if stop_computers_on_exit {
+            command.arg("--stop-computers-on-exit");
+        }
+        if let Some(agent_image) = &self.agent_image {
             command.arg("--agent-image").arg(agent_image);
         }
-        let mut child = command.spawn().expect("spawn sf-node");
-        let pid = child.id().expect("child pid");
+        NodeRun {
+            child: command.spawn().expect("spawn sf-node"),
+        }
+    }
 
+    async fn wait_for_first_run(&mut self) {
         let mut got_result = false;
         let mut got_running = false;
         while !got_result || !got_running {
-            let message = tokio::time::timeout(Duration::from_secs(60), message_rx.recv())
+            let message = tokio::time::timeout(Duration::from_secs(60), self.message_rx.recv())
                 .await
                 .expect("node message timeout")
                 .expect("node message channel");
@@ -257,7 +320,7 @@ async fn sigterm_stops_node_and_kills_firecracker() {
                     got_result = true;
                 }
                 NodeMessage::ComputerState(report)
-                    if report.computer_id == computer_id
+                    if report.computer_id == self.control.computer_id
                         && report.state == ComputerState::Running =>
                 {
                     got_running = true;
@@ -265,31 +328,90 @@ async fn sigterm_stops_node_and_kills_firecracker() {
                 _ => {}
             }
         }
+    }
+
+    async fn wait_for_adopted_hello(&mut self) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(!remaining.is_zero(), "timed out waiting for adopted hello");
+            let message = tokio::time::timeout(remaining, self.message_rx.recv())
+                .await
+                .expect("node message timeout")
+                .expect("node message channel");
+            if let NodeMessage::Hello { computers, .. } = message {
+                assert_eq!(computers.len(), 1, "adopted computers were {computers:?}");
+                assert_eq!(computers[0].computer_id, self.control.computer_id);
+                assert_eq!(computers[0].state, ComputerState::Running);
+                return;
+            }
+        }
+    }
+}
+
+impl Drop for Harness {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
+async fn wait_until_firecracker_gone(vms_dir: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !firecracker_processes_using(vms_dir).is_empty() && Instant::now() < deadline {
+        sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn sigterm_with_stop_computers_on_exit_stops_firecracker() {
+    let Some(mut harness) = Harness::start().await else {
+        return;
+    };
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let node = harness.spawn_node(true);
+        harness.wait_for_first_run().await;
+        let vms_dir = harness.vms_dir();
         assert!(
-            find_firecracker_using(&vms_dir).is_some(),
+            !firecracker_processes_using(&vms_dir).is_empty(),
             "firecracker process should be running before SIGTERM"
         );
-
-        kill(
-            Pid::from_raw(i32::try_from(pid).expect("pid fits in i32")),
-            Signal::SIGTERM,
-        )
-        .expect("send SIGTERM");
-        let status = tokio::time::timeout(EXIT_TIMEOUT, child.wait())
-            .await
-            .expect("sf-node did not exit after SIGTERM")
-            .expect("wait for sf-node");
-        assert!(status.success(), "sf-node exited with {status}");
-
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while find_firecracker_using(&vms_dir).is_some() && Instant::now() < deadline {
-            sleep(Duration::from_millis(20)).await;
-        }
+        node.terminate().await;
+        wait_until_firecracker_gone(&vms_dir).await;
         assert!(
-            find_firecracker_using(&vms_dir).is_none(),
-            "firecracker process survived sf-node SIGTERM"
+            firecracker_processes_using(&vms_dir).is_empty(),
+            "firecracker process survived sf-node SIGTERM with --stop-computers-on-exit"
         );
-        server.abort();
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test]
+async fn sigterm_without_flag_keeps_firecracker_for_next_run_to_adopt() {
+    let Some(mut harness) = Harness::start().await else {
+        return;
+    };
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let node = harness.spawn_node(false);
+        harness.wait_for_first_run().await;
+        let vms_dir = harness.vms_dir();
+        assert!(
+            !firecracker_processes_using(&vms_dir).is_empty(),
+            "firecracker process should be running before SIGTERM"
+        );
+        node.terminate().await;
+        sleep(Duration::from_millis(100)).await;
+        assert!(
+            !firecracker_processes_using(&vms_dir).is_empty(),
+            "firecracker process exited with sf-node without --stop-computers-on-exit"
+        );
+        let second = harness.spawn_node(false);
+        harness.wait_for_adopted_hello().await;
+        assert!(
+            !firecracker_processes_using(&vms_dir).is_empty(),
+            "second node should adopt the running firecracker process"
+        );
+        second.terminate().await;
     })
     .await
     .expect("test timed out");
