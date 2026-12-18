@@ -460,6 +460,10 @@ async fn handle_request(
             }
             RequestOutcome::Continue
         }
+        GuestRequest::SessionAttach { session_id } => match host.attach(session_id, outbox).await {
+            Ok(()) => RequestOutcome::Continue,
+            Err(message) => send_session_error(outbox, session_id, message).await,
+        },
         GuestRequest::SessionPrompt {
             session_id,
             run_id,
@@ -1469,8 +1473,8 @@ mod tests {
             }
         }
 
-        async fn recv_one(&mut self) {
-            match recv_message(&mut self.node).await {
+        fn record(&mut self, message: GuestResponse) {
+            match message {
                 GuestResponse::SessionEvents {
                     first_local_seq,
                     events,
@@ -1488,6 +1492,26 @@ mod tests {
                     message,
                 } => self.collected.errors.push((session_id, message)),
                 other => panic!("unexpected response {other:?}"),
+            }
+        }
+
+        async fn recv_one(&mut self) {
+            let message = recv_message(&mut self.node).await;
+            self.record(message);
+        }
+
+        async fn hello_barrier(&mut self) {
+            self.node
+                .send(&GuestRequest::Hello {
+                    protocol_version: PROTOCOL_VERSION,
+                })
+                .await
+                .expect("send hello");
+            loop {
+                match recv_message(&mut self.node).await {
+                    GuestResponse::Hello { .. } => return,
+                    other => self.record(other),
+                }
             }
         }
 
@@ -2021,6 +2045,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn repeated_approval_answer_is_acknowledged_and_applied_once() {
+        if !enter_fake_agent(
+            "server::tests::repeated_approval_answer_is_acknowledged_and_applied_once",
+        ) {
+            return;
+        }
+        tokio::time::timeout(TEST_TIMEOUT, async {
+            let host = Arc::new(SessionHost::new());
+            let mut client = SessionClient::new(host);
+            let session_id = SessionId::new();
+            client.start_session(session_id, "test-model").await;
+            client.prompt(session_id, RunId::new(), "ask").await;
+            client
+                .wait_for_last(|body| matches!(body, EventBody::ApprovalRequested { .. }))
+                .await;
+            let approval_id = match &client.collected.durable.last().expect("approval").1.body {
+                EventBody::ApprovalRequested { approval_id, .. } => *approval_id,
+                other => panic!("expected approval, got {other:?}"),
+            };
+            client.respond_approval(session_id, approval_id, true).await;
+            client.respond_approval(session_id, approval_id, true).await;
+            client
+                .wait_for_last(|body| matches!(body, EventBody::RunCompleted { .. }))
+                .await;
+            client.hello_barrier().await;
+            assert!(
+                client.collected.errors.is_empty(),
+                "unexpected errors: {:?}",
+                client.collected.errors
+            );
+            let run_completed = client
+                .bodies()
+                .iter()
+                .filter(|body| matches!(body, EventBody::RunCompleted { .. }))
+                .count();
+            let chosen = client
+                .bodies()
+                .iter()
+                .filter(|body| {
+                    matches!(
+                        body,
+                        EventBody::MessageCompleted {
+                            role: Role::Assistant,
+                            text,
+                            ..
+                        } if text == "chosen: allow"
+                    )
+                })
+                .count();
+            assert_eq!(run_completed, 1);
+            assert_eq!(chosen, 1);
+            client.finish().await;
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[tokio::test]
     async fn session_cancel_produces_cancelled_run_completed() {
         if !enter_fake_agent("server::tests::session_cancel_produces_cancelled_run_completed") {
             return;
@@ -2234,6 +2316,320 @@ mod tests {
         })
         .await
         .expect("test timed out");
+    }
+
+    #[tokio::test]
+    async fn duplicate_prompt_while_running_is_acknowledged_without_starting_a_run() {
+        if !enter_fake_agent(
+            "server::tests::duplicate_prompt_while_running_is_acknowledged_without_starting_a_run",
+        ) {
+            return;
+        }
+        tokio::time::timeout(TEST_TIMEOUT, async {
+            let host = Arc::new(SessionHost::new());
+            let mut client = SessionClient::new(host);
+            let session_id = SessionId::new();
+            client.start_session(session_id, "test-model").await;
+            let run_id = RunId::new();
+            client.prompt(session_id, run_id, "slow").await;
+            client
+                .wait_for_last(|body| {
+                    matches!(
+                        body,
+                        EventBody::MessageCompleted {
+                            role: Role::User,
+                            ..
+                        }
+                    )
+                })
+                .await;
+            client.prompt(session_id, run_id, "slow").await;
+            client.hello_barrier().await;
+            assert!(
+                client.collected.errors.is_empty(),
+                "unexpected errors: {:?}",
+                client.collected.errors
+            );
+            let run_started = client
+                .bodies()
+                .iter()
+                .filter(|body| matches!(body, EventBody::RunStarted))
+                .count();
+            let user_prompts = client
+                .bodies()
+                .iter()
+                .filter(|body| {
+                    matches!(
+                        body,
+                        EventBody::MessageCompleted {
+                            role: Role::User,
+                            text,
+                            ..
+                        } if text == "slow"
+                    )
+                })
+                .count();
+            assert_eq!(run_started, 1);
+            assert_eq!(user_prompts, 1);
+            client.cancel(session_id).await;
+            client
+                .wait_for_last(|body| matches!(body, EventBody::RunCompleted { .. }))
+                .await;
+            assert!(client.collected.errors.is_empty());
+            assert_eq!(
+                client
+                    .bodies()
+                    .iter()
+                    .filter(|body| matches!(body, EventBody::RunStarted))
+                    .count(),
+                1
+            );
+            client.finish().await;
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[tokio::test]
+    async fn duplicate_prompt_after_finish_is_acknowledged_without_prompting_again() {
+        if !enter_fake_agent(
+            "server::tests::duplicate_prompt_after_finish_is_acknowledged_without_prompting_again",
+        ) {
+            return;
+        }
+        tokio::time::timeout(TEST_TIMEOUT, async {
+            let host = Arc::new(SessionHost::new());
+            let mut client = SessionClient::new(host);
+            let session_id = SessionId::new();
+            client.start_session(session_id, "test-model").await;
+            let run_id = RunId::new();
+            client.prompt(session_id, run_id, "hello").await;
+            client
+                .wait_for_last(|body| matches!(body, EventBody::RunCompleted { .. }))
+                .await;
+            client.prompt(session_id, run_id, "hello").await;
+            client.hello_barrier().await;
+            assert!(
+                client.collected.errors.is_empty(),
+                "unexpected errors: {:?}",
+                client.collected.errors
+            );
+            let run_started = client
+                .bodies()
+                .iter()
+                .filter(|body| matches!(body, EventBody::RunStarted))
+                .count();
+            let user_prompts = client
+                .bodies()
+                .iter()
+                .filter(|body| {
+                    matches!(
+                        body,
+                        EventBody::MessageCompleted {
+                            role: Role::User,
+                            text,
+                            ..
+                        } if text == "hello"
+                    )
+                })
+                .count();
+            let assistant_messages = client
+                .bodies()
+                .iter()
+                .filter(|body| {
+                    matches!(
+                        body,
+                        EventBody::MessageCompleted {
+                            role: Role::Assistant,
+                            text,
+                            ..
+                        } if text == "hello world"
+                    )
+                })
+                .count();
+            assert_eq!(run_started, 1);
+            assert_eq!(user_prompts, 1);
+            assert_eq!(assistant_messages, 1);
+            client.finish().await;
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[tokio::test]
+    async fn sixty_fifth_distinct_run_id_evicts_the_first() {
+        if !enter_fake_agent("server::tests::sixty_fifth_distinct_run_id_evicts_the_first") {
+            return;
+        }
+        tokio::time::timeout(TEST_TIMEOUT, async {
+            let host = Arc::new(SessionHost::new());
+            let mut client = SessionClient::new(host);
+            let session_id = SessionId::new();
+            client.start_session(session_id, "test-model").await;
+            let first_run = RunId::new();
+            client.prompt(session_id, first_run, "hello").await;
+            client
+                .wait_for_last(|body| matches!(body, EventBody::RunCompleted { .. }))
+                .await;
+            let mut latest_run = first_run;
+            for _ in 1..65 {
+                let run_id = RunId::new();
+                client.prompt(session_id, run_id, "hello").await;
+                client
+                    .wait_for_last(|body| matches!(body, EventBody::RunCompleted { .. }))
+                    .await;
+                latest_run = run_id;
+            }
+            assert_eq!(
+                client
+                    .bodies()
+                    .iter()
+                    .filter(|body| matches!(body, EventBody::RunStarted))
+                    .count(),
+                65
+            );
+            client.prompt(session_id, first_run, "hello").await;
+            client
+                .wait_for_last(|body| matches!(body, EventBody::RunCompleted { .. }))
+                .await;
+            assert_eq!(
+                client
+                    .bodies()
+                    .iter()
+                    .filter(|body| matches!(body, EventBody::RunStarted))
+                    .count(),
+                66
+            );
+            assert_eq!(
+                client
+                    .collected
+                    .durable
+                    .iter()
+                    .filter(|(_, event)| {
+                        matches!(event.body, EventBody::RunStarted)
+                            && event.run_id == Some(first_run)
+                    })
+                    .count(),
+                2
+            );
+            client.prompt(session_id, latest_run, "hello").await;
+            client.hello_barrier().await;
+            assert!(
+                client.collected.errors.is_empty(),
+                "unexpected errors: {:?}",
+                client.collected.errors
+            );
+            assert_eq!(
+                client
+                    .bodies()
+                    .iter()
+                    .filter(|body| matches!(body, EventBody::RunStarted))
+                    .count(),
+                66
+            );
+            client.finish().await;
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[tokio::test]
+    async fn session_attach_resends_buffered_events_with_original_local_seqs() {
+        if !enter_fake_agent(
+            "server::tests::session_attach_resends_buffered_events_with_original_local_seqs",
+        ) {
+            return;
+        }
+        tokio::time::timeout(TEST_TIMEOUT, async {
+            let host = Arc::new(SessionHost::new());
+            let session_id = SessionId::new();
+            let mut first = SessionClient::new(Arc::clone(&host));
+            first.start_session(session_id, "test-model").await;
+            first.prompt(session_id, RunId::new(), "hello").await;
+            first
+                .wait_for_last(|body| matches!(body, EventBody::RunCompleted { .. }))
+                .await;
+            first.assert_consecutive_seqs();
+            assert_eq!(first.collected.durable.len(), 5);
+            first.ack(session_id, 3).await;
+            first.finish().await;
+
+            let mut second = SessionClient::new(Arc::clone(&host));
+            second
+                .node
+                .send(&GuestRequest::SessionAttach { session_id })
+                .await
+                .expect("send session attach");
+            second
+                .wait_for_last(|body| matches!(body, EventBody::RunCompleted { .. }))
+                .await;
+            assert!(second.collected.errors.is_empty());
+            let seqs: Vec<u64> = second
+                .collected
+                .durable
+                .iter()
+                .map(|(seq, _)| *seq)
+                .collect();
+            assert_eq!(seqs, vec![4, 5]);
+            let bodies = second.bodies();
+            assert_eq!(bodies.len(), 2);
+            assert!(matches!(
+                bodies[0],
+                EventBody::MessageCompleted {
+                    role: Role::Assistant,
+                    channel: Channel::Text,
+                    text,
+                } if text == "hello world"
+            ));
+            assert!(matches!(
+                bodies[1],
+                EventBody::RunCompleted {
+                    stop_reason: StopReason::EndTurn
+                }
+            ));
+            second.finish().await;
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[tokio::test]
+    async fn session_attach_unknown_session_returns_error_without_starting_an_agent() {
+        let host_root = temp_dir("attach-root");
+        let dump_dir = temp_dir("attach-dump");
+        let Some(host) = fake_host_with_dump(&host_root, &dump_dir) else {
+            return;
+        };
+        tokio::time::timeout(TEST_TIMEOUT, async {
+            let mut client = SessionClient::new(host);
+            let session_id = SessionId::new();
+            client
+                .node
+                .send(&GuestRequest::SessionAttach { session_id })
+                .await
+                .expect("send session attach");
+            client.wait_for_error().await;
+            assert_eq!(client.collected.errors.len(), 1);
+            let (failed_session, message) = &client.collected.errors[0];
+            assert_eq!(*failed_session, session_id);
+            assert!(
+                message.contains("not running"),
+                "unexpected error: {message}"
+            );
+            assert!(client.collected.durable.is_empty());
+            assert!(
+                std::fs::read_dir(&dump_dir)
+                    .expect("read dump dir")
+                    .next()
+                    .is_none(),
+                "an agent process was started for an unknown session"
+            );
+            client.finish().await;
+        })
+        .await
+        .expect("test timed out");
+        let _ = std::fs::remove_dir_all(&host_root);
+        let _ = std::fs::remove_dir_all(&dump_dir);
     }
 
     #[tokio::test]
