@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import contextlib
 import fcntl
 import hashlib
 import json
@@ -155,7 +156,7 @@ def default_guest_dir() -> Path:
     return ROOT / ".sf" / "guest"
 
 
-def collect_host_info(paths: "GuestPaths") -> dict:
+def collect_host_info(paths: GuestPaths) -> dict:
     meminfo = read_meminfo()
     nproc = subprocess.run(["nproc"], text=True, capture_output=True, timeout=10)
     git_head = subprocess.run(
@@ -562,7 +563,7 @@ class Stack:
         if env_extra:
             env.update(env_extra)
         log_path.parent.mkdir(parents=True, exist_ok=True)
-        handle = open(log_path, "ab")
+        handle = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
         process = subprocess.Popen(
             command,
             env=env,
@@ -571,7 +572,7 @@ class Stack:
             stderr=subprocess.STDOUT,
             start_new_session=True,
         )
-        handle.close()
+        os.close(handle)
         return process
 
     def server_command(self) -> list[str]:
@@ -636,8 +637,7 @@ class Stack:
         found = self.leftover_processes()
         if found:
             raise RuntimeError(
-                f"leftover processes for state directory {self.run_dir}: "
-                f"{', '.join(sorted(found))}"
+                f"leftover processes for state directory {self.run_dir}: {', '.join(sorted(found))}"
             )
         log(f"leftover process check: 0 firecracker processes for {self.node_dir / 'vms'}")
 
@@ -891,9 +891,7 @@ class Stack:
                 "rss_mean": fc_rss / len(firecrackers) if firecrackers else 0,
                 "pss_min": min((item.get("Pss", 0) for item in firecrackers), default=0),
                 "pss_max": max((item.get("Pss", 0) for item in firecrackers), default=0),
-                "pss_p50": statistics.median(
-                    [item.get("Pss", 0) for item in firecrackers]
-                )
+                "pss_p50": statistics.median([item.get("Pss", 0) for item in firecrackers])
                 if firecrackers
                 else 0,
                 "processes": firecrackers,
@@ -938,33 +936,23 @@ class Stack:
                 timeout=300,
             )
             if computer_status != 201:
-                raise RuntimeError(
-                    f"create computer failed: {computer_status} {computer}"
-                )
+                raise RuntimeError(f"create computer failed: {computer_status} {computer}")
             computer_id = computer["id"]
             self.recorded_computers.add(computer_id)
             while True:
-                poll_status, info = api.request(
-                    "GET", f"/v1/computers/{computer_id}", timeout=60
-                )
+                poll_status, info = api.request("GET", f"/v1/computers/{computer_id}", timeout=60)
                 if poll_status == 0:
                     if time.monotonic() - started > 900:
-                        raise TimeoutError(
-                            f"computer {computer_id} did not become running: {info}"
-                        )
+                        raise TimeoutError(f"computer {computer_id} did not become running: {info}")
                     time.sleep(POLL_INTERVAL)
                     continue
                 if poll_status != 200:
-                    raise RuntimeError(
-                        f"get computer {computer_id} failed: {poll_status} {info}"
-                    )
+                    raise RuntimeError(f"get computer {computer_id} failed: {poll_status} {info}")
                 state = info["state"]
                 if state == "running":
                     break
                 if state in ("failed", "destroyed"):
-                    raise RuntimeError(
-                        f"computer {computer_id} ended during start: {info}"
-                    )
+                    raise RuntimeError(f"computer {computer_id} ended during start: {info}")
                 if time.monotonic() - started > 900:
                     raise TimeoutError(f"computer {computer_id} did not become running")
                 time.sleep(POLL_INTERVAL)
@@ -986,20 +974,14 @@ class Stack:
         session_id = response["id"]
         computer_id = response.get("computer_id") or computer_id
         while True:
-            poll_status, session = api.request(
-                "GET", f"/v1/sessions/{session_id}", timeout=60
-            )
+            poll_status, session = api.request("GET", f"/v1/sessions/{session_id}", timeout=60)
             if poll_status == 0:
                 if time.monotonic() - started > 900:
-                    raise TimeoutError(
-                        f"session {session_id} did not become idle: {session}"
-                    )
+                    raise TimeoutError(f"session {session_id} did not become idle: {session}")
                 time.sleep(POLL_INTERVAL)
                 continue
             if poll_status != 200:
-                raise RuntimeError(
-                    f"get session {session_id} failed: {poll_status} {session}"
-                )
+                raise RuntimeError(f"get session {session_id} failed: {poll_status} {session}")
             state = session["status"]
             if state == "idle":
                 computer = session.get("computer_id") or computer_id
@@ -1031,9 +1013,7 @@ class Stack:
         next_index = 0
         stopped = None
         stop_dispatch = False
-        with concurrent.futures.ThreadPoolExecutor(
-            max_workers=MAX_START_CONCURRENCY
-        ) as pool:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=MAX_START_CONCURRENCY) as pool:
             while len(added) < needed or inflight:
                 while (
                     not stop_dispatch
@@ -1058,9 +1038,7 @@ class Stack:
                             stopped = stop_reason
                             stop_dispatch = True
                         break
-                    future = pool.submit(
-                        self.start_session, prefix, next_index, resources, env
-                    )
+                    future = pool.submit(self.start_session, prefix, next_index, resources, env)
                     next_index += 1
                     inflight[future] = (time.monotonic(), info)
                     log(
@@ -1205,8 +1183,7 @@ class Stack:
         assistant_texts = [
             event["payload"].get("text", "")
             for event in events
-            if event["type"] == "message.completed"
-            and event["payload"].get("role") == "assistant"
+            if event["type"] == "message.completed" and event["payload"].get("role") == "assistant"
         ]
         run_events: dict[str, list[str]] = {}
         for event in events:
@@ -1265,10 +1242,8 @@ class Stack:
                     process.wait(timeout=15)
                 except subprocess.TimeoutExpired:
                     process.kill()
-                    try:
+                    with contextlib.suppress(subprocess.TimeoutExpired):
                         process.wait(timeout=10)
-                    except subprocess.TimeoutExpired:
-                        pass
             log(f"stopped {label} pid {process.pid} rc {process.returncode}")
         try:
             self.recorded_firecrackers.update(self.firecracker_pids().keys())
@@ -1290,9 +1265,7 @@ class Stack:
         if leftovers:
             log(f"killed leftover firecracker pids {leftovers}")
             deadline = time.monotonic() + 5.0
-            while time.monotonic() < deadline and any(
-                process_alive(pid) for pid in leftovers
-            ):
+            while time.monotonic() < deadline and any(process_alive(pid) for pid in leftovers):
                 time.sleep(0.05)
         try:
             self.shell(
@@ -1378,6 +1351,7 @@ def run_memory(args, paths: GuestPaths, output: dict, output_path: str) -> dict:
                 inflight_count: int,
                 target_base: int = step_started_current,
                 target_value: int = target,
+                estimate_gib: float | None = estimate_gib,
             ):
                 meminfo = read_meminfo()
                 available_gib = meminfo["MemAvailableGiB"]
@@ -1660,8 +1634,7 @@ def wait_kill_sessions_started(
     )
     if stopped is not None or len(sessions) < total:
         raise RuntimeError(
-            f"could not start {total} kill sessions: reached {len(sessions)}; "
-            f"stopped: {stopped}"
+            f"could not start {total} kill sessions: reached {len(sessions)}; stopped: {stopped}"
         )
     return sessions
 
@@ -1701,7 +1674,9 @@ def snapshot_transcripts(stack: Stack, session_ids: list[str], label: str) -> di
     return snapshot
 
 
-def run_kill_scenario(args, paths: GuestPaths, output: dict, output_path: str, scenario: str) -> dict:
+def run_kill_scenario(
+    args, paths: GuestPaths, output: dict, output_path: str, scenario: str
+) -> dict:
     short = {
         "control_plane": "k-cp",
         "node": "k-node",
@@ -1755,9 +1730,7 @@ def run_kill_scenario(args, paths: GuestPaths, output: dict, output_path: str, s
         prompt_statuses = {}
         with concurrent.futures.ThreadPoolExecutor(max_workers=MIDTURN_COUNT) as pool:
             futures = {
-                session_id: pool.submit(
-                    stack.send_prompt, session_id, f"{SLOW_PROMPT} {index}"
-                )
+                session_id: pool.submit(stack.send_prompt, session_id, f"{SLOW_PROMPT} {index}")
                 for index, session_id in enumerate(midturn_ids)
             }
             for session_id, future in futures.items():
@@ -1765,9 +1738,7 @@ def run_kill_scenario(args, paths: GuestPaths, output: dict, output_path: str, s
                 prompt_statuses[session_id] = {"status": status, "body": body}
         result["mid_turn_prompt_responses"] = prompt_statuses
         wait_until(
-            lambda: all(
-                api.session_status(session_id) == "running" for session_id in midturn_ids
-            ),
+            lambda: all(api.session_status(session_id) == "running" for session_id in midturn_ids),
             60,
             0.1,
             "mid-turn sessions running",
@@ -1780,8 +1751,7 @@ def run_kill_scenario(args, paths: GuestPaths, output: dict, output_path: str, s
         )
         result["mid_turn_statuses_at_kill"] = stack.session_statuses(midturn_ids)
         result["firecracker_pids_before_kill"] = {
-            str(pid): computer_id
-            for pid, computer_id in sorted(stack.firecracker_pids().items())
+            str(pid): computer_id for pid, computer_id in sorted(stack.firecracker_pids().items())
         }
         kill_at = time.monotonic()
         result["kill_time_utc"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
@@ -1802,8 +1772,7 @@ def run_kill_scenario(args, paths: GuestPaths, output: dict, output_path: str, s
                 f"{result['server_ready_seconds_from_kill']:.2f}s after kill"
             )
             wait_until(
-                lambda: log_count(stack.node_log, "node link connected")
-                > initial_connect_count,
+                lambda: log_count(stack.node_log, "node link connected") > initial_connect_count,
                 180,
                 0.1,
                 "node reconnect",
@@ -1822,9 +1791,7 @@ def run_kill_scenario(args, paths: GuestPaths, output: dict, output_path: str, s
             result["killed_pid"] = node_pid
             result["firecrackers_before_node_restart"] = len(old_firecrackers)
             time.sleep(0.3)
-            result["firecrackers_after_node_kill_before_restart"] = len(
-                stack.firecracker_pids()
-            )
+            result["firecrackers_after_node_kill_before_restart"] = len(stack.firecracker_pids())
             stack.node_seq += 1
             stack.node_log = stack.log_dir / f"node-{stack.node_seq}.log"
             stack.node_proc = stack.spawn(stack.node_command(), stack.node_log)
@@ -1841,11 +1808,13 @@ def run_kill_scenario(args, paths: GuestPaths, output: dict, output_path: str, s
                 f"firecrackers alive {result['firecrackers_after_node_restart']}"
             )
             wait_until(
-                lambda: all(
-                    state in ("failed", "completed", "cancelled")
-                    for state in stack.session_statuses(all_ids).values()
-                )
-                and len(stack.session_statuses(all_ids)) == len(all_ids),
+                lambda: (
+                    all(
+                        state in ("failed", "completed", "cancelled")
+                        for state in stack.session_statuses(all_ids).values()
+                    )
+                    and len(stack.session_statuses(all_ids)) == len(all_ids)
+                ),
                 120,
                 0.2,
                 "node kill sessions ended",
@@ -1901,8 +1870,7 @@ def run_kill_scenario(args, paths: GuestPaths, output: dict, output_path: str, s
         while pending and time.monotonic() < probe_loop_deadline:
             statuses = stack.session_statuses(all_ids)
             if all_sessions_settled_seconds is None and all(
-                statuses.get(session_id, "unknown")
-                in ("idle", "failed", "completed", "cancelled")
+                statuses.get(session_id, "unknown") in ("idle", "failed", "completed", "cancelled")
                 for session_id in all_ids
             ):
                 all_sessions_settled_seconds = time.monotonic() - kill_at
@@ -1962,28 +1930,23 @@ def run_kill_scenario(args, paths: GuestPaths, output: dict, output_path: str, s
                 [
                     probe["completed_seconds_from_kill"]
                     for probe in usable_probes
-                    if probe["session_id"] in idle_ids
-                    and "completed_seconds_from_kill" in probe
+                    if probe["session_id"] in idle_ids and "completed_seconds_from_kill" in probe
                 ]
             ),
             "midturn_usable_completed_seconds_from_kill": summarize(
                 [
                     probe["completed_seconds_from_kill"]
                     for probe in usable_probes
-                    if probe["session_id"] in midturn_ids
-                    and "completed_seconds_from_kill" in probe
+                    if probe["session_id"] in midturn_ids and "completed_seconds_from_kill" in probe
                 ]
             ),
         }
         result["post_probe"] = snapshot_transcripts(stack, all_ids, "post-probe")
         post_transcripts = {
-            session_id: value["transcript"]
-            for session_id, value in result["post_probe"].items()
+            session_id: value["transcript"] for session_id, value in result["post_probe"].items()
         }
         result["post_probe_continuity"] = {
-            "all_contiguous": all(
-                item["contiguous_from_1"] for item in post_transcripts.values()
-            ),
+            "all_contiguous": all(item["contiguous_from_1"] for item in post_transcripts.values()),
             "any_missing": {
                 session_id: item["missing_seqs"]
                 for session_id, item in post_transcripts.items()
@@ -2031,11 +1994,12 @@ def run_kill_scenario(args, paths: GuestPaths, output: dict, output_path: str, s
             log_count(stack.fake_log, '"path"') if stack.fake_log.exists() else 0
         )
         result["mem_available_after_probes_gib"] = read_meminfo()["MemAvailableGiB"]
+        usable_times = result["probe_summary"]["usable_completed_seconds_from_kill"]
         log(
             f"{scenario}: usable probes {result['probe_summary']['usable']}/{len(all_ids)}; "
             f"survived {result['survival']['count']}/{len(all_ids)}; "
-            f"usable p50={result['probe_summary']['usable_completed_seconds_from_kill']['p50']:.2f}s "
-            f"max={result['probe_summary']['usable_completed_seconds_from_kill']['max']:.2f}s; "
+            f"usable p50={usable_times['p50']:.2f}s "
+            f"max={usable_times['max']:.2f}s; "
             f"MemAvailable {result['mem_available_after_probes_gib']:.2f} GiB"
         )
         write_output(output_path, output)
@@ -2048,9 +2012,7 @@ def run_kill(args, paths: GuestPaths, output: dict, output_path: str) -> dict:
     results = {"scenarios": []}
     output["kill"] = results
     for scenario in args.scenarios:
-        results["scenarios"].append(
-            run_kill_scenario(args, paths, output, output_path, scenario)
-        )
+        results["scenarios"].append(run_kill_scenario(args, paths, output, output_path, scenario))
         write_output(output_path, output)
     return results
 
@@ -2086,11 +2048,11 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> int:
     args = parse_args()
-    lock_handle = open(LOCK_PATH, "w", encoding="utf-8")
+    lock_handle = os.open(LOCK_PATH, os.O_WRONLY | os.O_CREAT, 0o644)
     try:
         fcntl.flock(lock_handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
-        lock_handle.close()
+        os.close(lock_handle)
         raise RuntimeError("another scale.py instance is already running") from None
     try:
         paths = GuestPaths(Path(args.guest_dir))
@@ -2129,18 +2091,16 @@ def main() -> int:
                 log(f"wrote results to {args.output}")
             shutil.rmtree(Path(args.run_dir), ignore_errors=True)
             log(f"removed run directory {args.run_dir}")
-            try:
+            with contextlib.suppress(FileNotFoundError):
                 LOCK_PATH.unlink()
-            except FileNotFoundError:
-                pass
             fcntl.flock(lock_handle, fcntl.LOCK_UN)
-            lock_handle.close()
+            os.close(lock_handle)
         print(json.dumps(output, indent=2))
         return 0
     except Exception:
         try:
             fcntl.flock(lock_handle, fcntl.LOCK_UN)
-            lock_handle.close()
+            os.close(lock_handle)
         except OSError:
             pass
         raise
