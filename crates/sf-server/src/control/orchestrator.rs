@@ -18,7 +18,7 @@ use sf_db::{
     AuditAction, AuditActor, AuditContext, Computers, GoalRole, NewComputer, NewSession,
     ProviderKind as DbProviderKind, Providers, Sessions,
 };
-use sf_gateway::token::TokenSigner;
+use sf_gateway::token::{SESSION_TOKEN_TTL, TokenSigner};
 use sf_proto::{
     GatewayApi,
     node::{Command, CommandOutcome},
@@ -46,8 +46,6 @@ const MAX_ATTEMPTS: u32 = 5;
 pub struct OrchestratorConfig {
     /// Base URL of the inference gateway given to agents.
     pub gateway_url: String,
-    /// Lifetime of the gateway token minted for a session.
-    pub token_ttl: time::Duration,
     /// Working directory for the agent inside its computer.
     pub workspace_dir: String,
     /// Default egress policy for new computers.
@@ -722,10 +720,9 @@ impl SessionOrchestrator {
             }
             instructions.push_str(crate::goals::GOAL_FILES_INSTRUCTIONS);
         }
-        let token = self.signer.mint(
-            session.id,
-            OffsetDateTime::now_utc() + self.config.token_ttl,
-        );
+        let token = self
+            .signer
+            .mint(session.id, OffsetDateTime::now_utc() + SESSION_TOKEN_TTL);
         let cwd = payload
             .cwd
             .filter(|cwd| !cwd.is_empty())
@@ -1091,7 +1088,6 @@ mod tests {
                 Arc::clone(&signer),
                 OrchestratorConfig {
                     gateway_url: GATEWAY_URL.to_owned(),
-                    token_ttl: time::Duration::minutes(5),
                     workspace_dir: std::env::temp_dir().to_string_lossy().into_owned(),
                     default_egress: EgressDefault::Deny,
                 },
@@ -2084,6 +2080,14 @@ mod tests {
                 .expect("token verifies"),
             session.id
         );
+        for age in [time::Duration::minutes(61), time::Duration::days(30)] {
+            assert_eq!(
+                env.signer
+                    .verify(&token, OffsetDateTime::now_utc() + age)
+                    .expect("token outlives the session"),
+                session.id
+            );
+        }
 
         node.stop().await.expect("node stops");
     }

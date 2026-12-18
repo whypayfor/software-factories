@@ -117,7 +117,7 @@ Agents push branches through the proxy and ask the server to open pull requests 
 
 ## Inference gateway
 
-Agents call models only through the gateway, using a short-lived token scoped to one session. Provider credentials never enter a computer. For each call the gateway:
+Agents call models only through the gateway, using a token scoped to one session. The token stays valid for the session's life, and a token for a session that has ended, failed or been stopped is refused. Provider credentials never enter a computer. For each call the gateway:
 
 1. authenticates the session token and loads the session's frozen policy;
 2. checks the model against the policy and the budget chain (session → principal → project → org);

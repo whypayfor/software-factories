@@ -396,7 +396,6 @@ pub async fn build(config: ServerConfig) -> Result<Server, AppError> {
         Arc::clone(&signer),
         OrchestratorConfig {
             gateway_url,
-            token_ttl: time::Duration::hours(1),
             workspace_dir: config.workspace_dir.clone(),
             default_egress: config.default_egress,
         },
