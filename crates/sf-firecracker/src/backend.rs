@@ -41,9 +41,15 @@ use tokio::{
 };
 
 use crate::{
-    api::{BootSource as ApiBootSource, Drive, FirecrackerApi, MachineConfig, Vsock},
+    api::{
+        BootSource as ApiBootSource, Drive, FirecrackerApi, InstanceState, MachineConfig, Vsock,
+    },
     disk::{self, DiskResize},
     image::{self, ImageCache, ImageTools},
+    record::{
+        self, ApiAnswer, ComputerRecord, Decision, ProcFacts, RECORD_FORMAT, RecordLookup,
+        RecordedState,
+    },
     vm::{VmProcess, connect_guest_stream},
 };
 
@@ -93,6 +99,7 @@ struct Inner {
     dial_tx: mpsc::UnboundedSender<GuestDial>,
     state: Mutex<State>,
     recovered: Mutex<Vec<ComputerId>>,
+    host_boot_id: String,
 }
 
 struct State {
@@ -107,6 +114,8 @@ struct ComputerEntry {
     process: Option<VmProcess>,
     listeners: Vec<VsockListener>,
     resolved_digest: Option<String>,
+    firecracker_version: Option<String>,
+    watcher: Option<oneshot::Sender<()>>,
 }
 
 struct VsockListener {
@@ -226,7 +235,12 @@ impl FirecrackerBackend {
                 config.state_dir.display()
             ))
         })?;
-        let recovered = recover_leftovers(&config.state_dir)?;
+        let host_boot_id = record::read_host_boot_id().map_err(|error| {
+            other(format!(
+                "failed to read host boot id for state directory {}: {error}",
+                config.state_dir.display()
+            ))
+        })?;
         let images = ImageCache::new(&config.state_dir);
         let arch = if cfg!(target_arch = "x86_64") {
             Arch::X86_64
@@ -245,7 +259,7 @@ impl FirecrackerBackend {
         };
         let (event_tx, events_rx) = mpsc::unbounded_channel();
         let (dial_tx, dials_rx) = mpsc::unbounded_channel();
-        Ok(Self {
+        let backend = Self {
             inner: Arc::new(Inner {
                 capabilities,
                 config,
@@ -258,9 +272,12 @@ impl FirecrackerBackend {
                     events_rx: Some(events_rx),
                     dials_rx: Some(dials_rx),
                 }),
-                recovered: Mutex::new(recovered),
+                recovered: Mutex::new(Vec::new()),
+                host_boot_id,
             }),
-        })
+        };
+        backend.adopt_or_clean()?;
+        Ok(backend)
     }
 
     /// Returns and clears the ids of computers cleaned up at startup.
@@ -318,6 +335,34 @@ impl FirecrackerBackend {
             for listener in listeners {
                 listener.shutdown().await;
             }
+        }
+    }
+
+    /// Stops listeners and watchers and leaves Firecracker processes running.
+    pub async fn detach(&self) {
+        let entries: Vec<(ComputerId, Option<VmProcess>, Vec<VsockListener>)> = {
+            let mut state = self.lock();
+            state
+                .computers
+                .drain()
+                .map(|(id, entry)| {
+                    let ComputerEntry {
+                        process,
+                        listeners,
+                        watcher,
+                        ..
+                    } = entry;
+                    drop(watcher);
+                    (id, process, listeners)
+                })
+                .collect()
+        };
+        for (id, process, listeners) in entries {
+            drop(process);
+            for listener in listeners {
+                listener.shutdown().await;
+            }
+            tracing::info!(computer_id = %id, "detached from firecracker");
         }
     }
 
@@ -386,7 +431,42 @@ impl FirecrackerBackend {
             .boot_vm(&process, &spec, &api_sock, &vsock_sock, &disk, &boot_args)
             .await;
         match boot {
-            Ok(()) => {
+            Ok(version) => {
+                let entry_data = {
+                    let state = self.lock();
+                    state.computers.get(&id).and_then(|entry| {
+                        entry
+                            .process
+                            .as_ref()
+                            .is_some_and(|p| p.token() == process.token())
+                            .then(|| (entry.spec.clone(), entry.resolved_digest.clone()))
+                    })
+                };
+                let Some((entry_spec, resolved_digest)) = entry_data else {
+                    process.kill().await;
+                    return Err(other(format!("computer {id} disappeared while starting")));
+                };
+                let record = match self.record_for_process(
+                    id,
+                    &entry_spec,
+                    resolved_digest.as_deref(),
+                    Some(&version),
+                    &process,
+                    RecordedState::Running,
+                ) {
+                    Ok(record) => record,
+                    Err(message) => {
+                        self.abandon_start(id, &process).await;
+                        let tail = console_tail(&console_path);
+                        return Err(other(format!("{message}; console log:\n{tail}")));
+                    }
+                };
+                if let Err(error) = record::write_record(&dir, &record) {
+                    self.abandon_start(id, &process).await;
+                    return Err(other(format!(
+                        "failed to write computer record for {id}: {error}"
+                    )));
+                }
                 let started = {
                     let mut state = self.lock();
                     if let Some(entry) = state.computers.get_mut(&id)
@@ -396,6 +476,7 @@ impl FirecrackerBackend {
                             .is_some_and(|p| p.token() == process.token())
                     {
                         entry.state = ComputerState::Running;
+                        entry.firecracker_version = Some(version);
                         true
                     } else {
                         false
@@ -408,31 +489,67 @@ impl FirecrackerBackend {
                 Err(other(format!("computer {id} disappeared while starting")))
             }
             Err(failure) => {
-                process.mark_intentional_stop();
-                process.kill().await;
+                self.abandon_start(id, &process).await;
                 let tail = console_tail(&console_path);
-                let listeners = {
-                    let mut state = self.lock();
-                    let mut listeners = Vec::new();
-                    if let Some(entry) = state.computers.get_mut(&id) {
-                        if entry
-                            .process
-                            .as_ref()
-                            .is_some_and(|p| p.token() == process.token())
-                        {
-                            entry.process = None;
-                            listeners = std::mem::take(&mut entry.listeners);
-                        }
-                        entry.state = ComputerState::Stopped;
-                    }
-                    listeners
-                };
-                for listener in listeners {
-                    listener.shutdown().await;
-                }
                 Err(failure.into_error(tail))
             }
         }
+    }
+
+    async fn abandon_start(&self, id: ComputerId, process: &VmProcess) {
+        process.mark_intentional_stop();
+        process.kill().await;
+        let listeners = {
+            let mut state = self.lock();
+            let mut listeners = Vec::new();
+            if let Some(entry) = state.computers.get_mut(&id) {
+                if entry
+                    .process
+                    .as_ref()
+                    .is_some_and(|p| p.token() == process.token())
+                {
+                    entry.process = None;
+                    entry.watcher = None;
+                    listeners = std::mem::take(&mut entry.listeners);
+                }
+                entry.state = ComputerState::Stopped;
+            }
+            listeners
+        };
+        for listener in listeners {
+            listener.shutdown().await;
+        }
+    }
+
+    fn record_for_process(
+        &self,
+        id: ComputerId,
+        spec: &ComputerSpec,
+        resolved_digest: Option<&str>,
+        firecracker_version: Option<&str>,
+        process: &VmProcess,
+        state: RecordedState,
+    ) -> Result<ComputerRecord, String> {
+        let pid = process.pid();
+        let pid_start_ticks = record::read_pid_start_ticks(pid)
+            .ok_or_else(|| format!("firecracker process {pid} is not running"))?;
+        Ok(ComputerRecord {
+            format: RECORD_FORMAT,
+            computer_id: id,
+            spec: spec.clone(),
+            resolved_digest: resolved_digest.map(str::to_owned),
+            firecracker_bin: self
+                .inner
+                .config
+                .firecracker_bin
+                .to_string_lossy()
+                .into_owned(),
+            firecracker_version: firecracker_version.map(str::to_owned),
+            pid: Some(pid),
+            pid_start_ticks: Some(pid_start_ticks),
+            host_boot_id: Some(self.inner.host_boot_id.clone()),
+            state,
+        })
     }
 
     async fn boot_vm(
@@ -443,12 +560,12 @@ impl FirecrackerBackend {
         vsock_sock: &Path,
         disk: &Path,
         boot_args: &str,
-    ) -> Result<(), StartFailure> {
+    ) -> Result<String, StartFailure> {
         let api = FirecrackerApi::new(api_sock);
         let deadline = Instant::now() + API_WAIT;
-        loop {
+        let version = loop {
             match api.instance_info().await {
-                Ok(_) => break,
+                Ok(info) => break info.vmm_version,
                 Err(error) => {
                     if process.has_exited() {
                         return Err(StartFailure::Other(format!(
@@ -464,7 +581,7 @@ impl FirecrackerBackend {
                     sleep(API_POLL).await;
                 }
             }
-        }
+        };
 
         api.put_machine_config(&MachineConfig {
             vcpu_count: u32::from(spec.resources.vcpus),
@@ -541,7 +658,7 @@ impl FirecrackerBackend {
                 }
             };
             match tokio::time::timeout(remaining, attempt).await {
-                Ok(Ok(())) => return Ok(()),
+                Ok(Ok(())) => return Ok(version),
                 Ok(Err(error)) => last_error = error,
                 Err(_) => last_error = "hello timed out".to_owned(),
             }
@@ -556,15 +673,38 @@ impl FirecrackerBackend {
     }
 
     fn spawn_watcher(&self, id: ComputerId, process: &VmProcess) {
+        let (stop_tx, mut stop_rx) = oneshot::channel();
+        {
+            let mut state = self.lock();
+            let Some(entry) = state.computers.get_mut(&id) else {
+                return;
+            };
+            if !entry
+                .process
+                .as_ref()
+                .is_some_and(|p| p.token() == process.token())
+            {
+                return;
+            }
+            entry.watcher = Some(stop_tx);
+        }
         let inner = Arc::clone(&self.inner);
         let token = process.token();
         let stop_flag = process.stop_flag();
         let mut exit_rx = process.exit_receiver();
         tokio::spawn(async move {
             if !*exit_rx.borrow() {
-                while exit_rx.changed().await.is_ok() {
-                    if *exit_rx.borrow() {
-                        break;
+                loop {
+                    tokio::select! {
+                        _ = &mut stop_rx => return,
+                        changed = exit_rx.changed() => {
+                            if changed.is_err() {
+                                return;
+                            }
+                            if *exit_rx.borrow() {
+                                break;
+                            }
+                        }
                     }
                 }
             }
@@ -583,6 +723,7 @@ impl FirecrackerBackend {
                     return;
                 }
                 entry.process = None;
+                entry.watcher = None;
                 entry.state = failed.clone();
                 (
                     Some(BackendEvent::StateChanged { id, state: failed }),
@@ -610,6 +751,7 @@ impl FirecrackerBackend {
                     .is_some_and(|p| p.token() == process.token())
                 {
                     entry.process = None;
+                    entry.watcher = None;
                     listeners = std::mem::take(&mut entry.listeners);
                 }
                 entry.state = ComputerState::Stopped;
@@ -650,6 +792,8 @@ impl ComputeBackend for FirecrackerBackend {
                     process: None,
                     listeners: Vec::new(),
                     resolved_digest: None,
+                    firecracker_version: None,
+                    watcher: None,
                 },
             );
         }
@@ -729,6 +873,26 @@ impl ComputeBackend for FirecrackerBackend {
             if let Some(digest) = &image_digest {
                 tracing::info!(computer_id = %id, digest = %digest, "created computer from oci image");
             }
+            let record = ComputerRecord {
+                format: RECORD_FORMAT,
+                computer_id: id,
+                spec: spec.clone(),
+                resolved_digest: image_digest.clone(),
+                firecracker_bin: self
+                    .inner
+                    .config
+                    .firecracker_bin
+                    .to_string_lossy()
+                    .into_owned(),
+                firecracker_version: None,
+                pid: None,
+                pid_start_ticks: None,
+                host_boot_id: None,
+                state: RecordedState::Stopped,
+            };
+            record::write_record(&dir, &record).map_err(|error| {
+                other(format!("failed to write computer record for {id}: {error}"))
+            })?;
             Ok(image_digest)
         }
         .await;
@@ -749,6 +913,7 @@ impl ComputeBackend for FirecrackerBackend {
                     entry.state = ComputerState::Failed { reason };
                     entry.process = None;
                     entry.listeners.clear();
+                    entry.watcher = None;
                 }
                 Err(error)
             }
@@ -790,6 +955,35 @@ impl ComputeBackend for FirecrackerBackend {
                         "failed to resume firecracker for {id}: {error}; console log:\n{tail}"
                     )));
                 }
+                let entry_data = {
+                    let state = self.lock();
+                    let entry = state.computers.get(&id).ok_or(BackendError::NotFound)?;
+                    if !entry
+                        .process
+                        .as_ref()
+                        .is_some_and(|p| p.token() == process.token())
+                    {
+                        return Ok(());
+                    }
+                    (
+                        entry.spec.clone(),
+                        entry.resolved_digest.clone(),
+                        entry.firecracker_version.clone(),
+                    )
+                };
+                let record = self
+                    .record_for_process(
+                        id,
+                        &entry_data.0,
+                        entry_data.1.as_deref(),
+                        entry_data.2.as_deref(),
+                        &process,
+                        RecordedState::Running,
+                    )
+                    .map_err(other)?;
+                record::write_record(&self.dir(id), &record).map_err(|error| {
+                    other(format!("failed to write computer record for {id}: {error}"))
+                })?;
                 let mut state = self.lock();
                 let entry = state.computers.get_mut(&id).ok_or(BackendError::NotFound)?;
                 if entry
@@ -832,6 +1026,35 @@ impl ComputeBackend for FirecrackerBackend {
                         "failed to pause firecracker for {id}: {error}; console log:\n{tail}"
                     )));
                 }
+                let entry_data = {
+                    let state = self.lock();
+                    let entry = state.computers.get(&id).ok_or(BackendError::NotFound)?;
+                    if !entry
+                        .process
+                        .as_ref()
+                        .is_some_and(|p| p.token() == process.token())
+                    {
+                        return Ok(());
+                    }
+                    (
+                        entry.spec.clone(),
+                        entry.resolved_digest.clone(),
+                        entry.firecracker_version.clone(),
+                    )
+                };
+                let record = self
+                    .record_for_process(
+                        id,
+                        &entry_data.0,
+                        entry_data.1.as_deref(),
+                        entry_data.2.as_deref(),
+                        &process,
+                        RecordedState::Paused,
+                    )
+                    .map_err(other)?;
+                record::write_record(&self.dir(id), &record).map_err(|error| {
+                    other(format!("failed to write computer record for {id}: {error}"))
+                })?;
                 let mut state = self.lock();
                 let entry = state.computers.get_mut(&id).ok_or(BackendError::NotFound)?;
                 if entry
@@ -990,60 +1213,153 @@ impl ComputeBackend for FirecrackerBackend {
     }
 }
 
-impl Drop for FirecrackerBackend {
-    fn drop(&mut self) {
-        let processes: Vec<VmProcess> = {
-            let mut state = self.inner.state.lock().expect("state mutex poisoned");
-            state
-                .computers
-                .drain()
-                .filter_map(|(_, entry)| entry.process)
-                .collect()
-        };
-        for process in &processes {
-            process.mark_intentional_stop();
-        }
-        drop(processes);
-    }
-}
-
-fn recover_leftovers(state_dir: &Path) -> Result<Vec<ComputerId>, BackendError> {
-    let entries = std::fs::read_dir(state_dir).map_err(|error| {
-        other(format!(
-            "failed to read state directory {}: {error}",
-            state_dir.display()
-        ))
-    })?;
-    let mut recovered = Vec::new();
-    for entry in entries {
-        let entry = match entry {
-            Ok(entry) => entry,
-            Err(error) => {
-                tracing::warn!(error = %error, "failed to read state directory entry");
+impl FirecrackerBackend {
+    fn adopt_or_clean(&self) -> Result<(), BackendError> {
+        let entries = std::fs::read_dir(&self.inner.config.state_dir).map_err(|error| {
+            other(format!(
+                "failed to read state directory {}: {error}",
+                self.inner.config.state_dir.display()
+            ))
+        })?;
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    tracing::warn!(error = %error, "failed to read state directory entry");
+                    continue;
+                }
+            };
+            let is_dir = matches!(entry.file_type(), Ok(file_type) if file_type.is_dir());
+            if !is_dir {
                 continue;
             }
-        };
-        let is_dir = matches!(entry.file_type(), Ok(file_type) if file_type.is_dir());
-        if !is_dir {
-            continue;
+            let path = entry.path();
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                tracing::warn!(path = %path.display(), "skipping leftover state with a non-utf8 name");
+                continue;
+            };
+            if name == "images" {
+                continue;
+            }
+            let Ok(id) = name.parse::<ComputerId>() else {
+                tracing::warn!(path = %path.display(), "skipping leftover state with an unknown name");
+                continue;
+            };
+            let api_sock = path.join("api.sock");
+            let lookup = record::read_record(&path);
+            let mut proc_facts: Option<ProcFacts> = None;
+            let mut api_answer: Option<ApiAnswer> = None;
+            if let RecordLookup::Valid(record) = &lookup
+                && record.computer_id == id
+                && record.host_boot_id.as_deref() == Some(self.inner.host_boot_id.as_str())
+                && let (Some(pid), Some(pid_start_ticks)) = (record.pid, record.pid_start_ticks)
+                && let Some(facts) = record::read_proc_facts(pid, &api_sock)
+            {
+                if facts.start_ticks == pid_start_ticks && facts.cmdline_contains_api_sock {
+                    api_answer = query_api_answer(&api_sock);
+                }
+                proc_facts = Some(facts);
+            }
+            let decision = record::decide(
+                id,
+                &lookup,
+                &self.inner.host_boot_id,
+                proc_facts.as_ref(),
+                api_answer.as_ref(),
+            );
+            match decision {
+                Decision::Adopt => {
+                    if let (RecordLookup::Valid(record), Some(answer)) = (lookup, api_answer) {
+                        let state = match answer.state {
+                            InstanceState::Running => Some(ComputerState::Running),
+                            InstanceState::Paused => Some(ComputerState::Paused),
+                            InstanceState::NotStarted => None,
+                        };
+                        if let Some(state) = state
+                            && self.install_adopted(id, &path, &record, state).is_ok()
+                        {
+                            tracing::info!(computer_id = %id, "adopted running firecracker");
+                            continue;
+                        }
+                    }
+                    tracing::warn!(computer_id = %id, "failed to adopt firecracker, cleaning up");
+                    self.clean_up_leftover(id, &path, &api_sock);
+                }
+                Decision::Dead | Decision::Foreign => {
+                    tracing::info!(
+                        computer_id = %id,
+                        decision = ?decision,
+                        "cleaning up computer from previous run"
+                    );
+                    self.clean_up_leftover(id, &path, &api_sock);
+                }
+            }
         }
-        let path = entry.path();
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else {
-            tracing::warn!(path = %path.display(), "skipping leftover state with a non-utf8 name");
-            continue;
-        };
-        if name == "images" {
-            continue;
+        Ok(())
+    }
+
+    fn install_adopted(
+        &self,
+        id: ComputerId,
+        path: &Path,
+        record: &ComputerRecord,
+        state: ComputerState,
+    ) -> std::io::Result<()> {
+        let pid = record
+            .pid
+            .ok_or_else(|| std::io::Error::other("record has no pid"))?;
+        let pid_start_ticks = record
+            .pid_start_ticks
+            .ok_or_else(|| std::io::Error::other("record has no pid start time"))?;
+        let mut listeners = Vec::with_capacity(3);
+        for port in [GATEWAY_VSOCK_PORT, EGRESS_VSOCK_PORT, GOAL_FILES_VSOCK_PORT] {
+            let socket_path = path.join(format!("v.sock_{port}"));
+            match VsockListener::start(id, &socket_path, port, self.inner.dial_tx.clone()) {
+                Ok(listener) => listeners.push(listener),
+                Err(error) => {
+                    drop(listeners);
+                    return Err(error);
+                }
+            }
         }
-        let Ok(id) = name.parse::<ComputerId>() else {
-            tracing::warn!(path = %path.display(), "skipping leftover state with an unknown name");
-            continue;
-        };
-        kill_processes_using(&path.join("api.sock"));
-        match std::fs::remove_dir_all(&path) {
-            Ok(()) => recovered.push(id),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => recovered.push(id),
+        let process = VmProcess::adopt(pid, pid_start_ticks);
+        {
+            let mut locked = self.lock();
+            locked.computers.insert(
+                id,
+                ComputerEntry {
+                    state,
+                    spec: record.spec.clone(),
+                    process: Some(process.clone()),
+                    listeners,
+                    resolved_digest: record.resolved_digest.clone(),
+                    firecracker_version: record.firecracker_version.clone(),
+                    watcher: None,
+                },
+            );
+        }
+        self.spawn_watcher(id, &process);
+        Ok(())
+    }
+
+    fn clean_up_leftover(&self, id: ComputerId, path: &Path, api_sock: &Path) {
+        kill_processes_using(api_sock);
+        match std::fs::remove_dir_all(path) {
+            Ok(()) => {
+                self.inner
+                    .recovered
+                    .lock()
+                    .expect("recovered mutex poisoned")
+                    .push(id);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                self.inner
+                    .recovered
+                    .lock()
+                    .expect("recovered mutex poisoned")
+                    .push(id);
+            }
             Err(error) => {
                 tracing::warn!(
                     computer_id = %id,
@@ -1053,7 +1369,27 @@ fn recover_leftovers(state_dir: &Path) -> Result<Vec<ComputerId>, BackendError> 
             }
         }
     }
-    Ok(recovered)
+}
+
+fn query_api_answer(api_sock: &Path) -> Option<ApiAnswer> {
+    let api_sock = api_sock.to_path_buf();
+    std::thread::spawn(move || -> Option<ApiAnswer> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .ok()?;
+        runtime.block_on(async move {
+            match tokio::time::timeout(API_WAIT, FirecrackerApi::new(api_sock).instance_info())
+                .await
+            {
+                Ok(Ok(info)) => Some(ApiAnswer::from_info(info)),
+                _ => None,
+            }
+        })
+    })
+    .join()
+    .ok()
+    .flatten()
 }
 
 fn kill_processes_using(api_sock: &Path) {

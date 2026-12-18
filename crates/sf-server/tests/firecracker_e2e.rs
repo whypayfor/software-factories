@@ -102,8 +102,48 @@ impl TempState {
 
 impl Drop for TempState {
     fn drop(&mut self) {
+        for pid in firecracker_processes_using(&self.path) {
+            let _ = std::process::Command::new("kill")
+                .arg("-KILL")
+                .arg(pid.to_string())
+                .status();
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !firecracker_processes_using(&self.path).is_empty()
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(20));
+        }
         let _ = std::fs::remove_dir_all(&self.path);
     }
+}
+
+fn firecracker_processes_using(state_dir: &std::path::Path) -> Vec<u32> {
+    let needle = state_dir.to_string_lossy().into_owned();
+    let needle = needle.as_bytes();
+    let mut pids = Vec::new();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return pids;
+    };
+    for entry in entries.flatten() {
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        let path = entry.path();
+        let Ok(comm) = std::fs::read_to_string(path.join("comm")) else {
+            continue;
+        };
+        if comm.trim() != "firecracker" {
+            continue;
+        }
+        let Ok(cmdline) = std::fs::read(path.join("cmdline")) else {
+            continue;
+        };
+        if cmdline.windows(needle.len()).any(|window| window == needle) {
+            pids.push(pid);
+        }
+    }
+    pids
 }
 
 struct FcHarness {
