@@ -171,6 +171,7 @@ pub async fn run_with_environment(
 
     loop {
         if shutdown.is_cancelled() {
+            dispatcher.flush_inventory();
             return Ok(());
         }
 
@@ -198,7 +199,10 @@ pub async fn run_with_environment(
         };
 
         let connect = tokio::select! {
-            _ = shutdown.cancelled() => return Ok(()),
+            _ = shutdown.cancelled() => {
+                dispatcher.flush_inventory();
+                return Ok(());
+            }
             result = connect_async(&config.url) => result,
         };
         let websocket = match connect {
@@ -206,6 +210,7 @@ pub async fn run_with_environment(
             Err(error) => {
                 tracing::warn!(url = %config.url, error = %error, "node link connection failed");
                 if wait_or_shutdown(jittered(backoff), &shutdown).await {
+                    dispatcher.flush_inventory();
                     return Ok(());
                 }
                 backoff = next_backoff(backoff);
@@ -231,10 +236,14 @@ pub async fn run_with_environment(
         .await?;
 
         match end {
-            ConnectionEnd::Shutdown => return Ok(()),
+            ConnectionEnd::Shutdown => {
+                dispatcher.flush_inventory();
+                return Ok(());
+            }
             ConnectionEnd::Rejected(reason) => return Err(LinkError::Rejected(reason)),
             ConnectionEnd::Disconnected => {
                 if wait_or_shutdown(jittered(backoff), &shutdown).await {
+                    dispatcher.flush_inventory();
                     return Ok(());
                 }
                 backoff = next_backoff(backoff);
@@ -324,30 +333,23 @@ async fn run_connection(
     *backoff = INITIAL_BACKOFF;
 
     let (out_tx, mut out_rx) = mpsc::channel::<LinkOutgoing>(OUTGOING_CHANNEL_CAPACITY);
-    let writer_shutdown = shutdown.clone();
+    let (writer_stop_tx, mut writer_stop_rx) = tokio::sync::oneshot::channel::<()>();
     let writer: JoinHandle<()> = tokio::spawn(async move {
         loop {
             tokio::select! {
-                _ = writer_shutdown.cancelled() => break,
+                _ = &mut writer_stop_rx => {
+                    while let Ok(outgoing) = out_rx.try_recv() {
+                        if !send_outgoing(&mut sink, outgoing).await {
+                            break;
+                        }
+                    }
+                    break;
+                }
                 outgoing = out_rx.recv() => {
                     let Some(outgoing) = outgoing else {
                         break;
                     };
-                    let message = match outgoing {
-                        LinkOutgoing::Message(message) => {
-                            let text = match serde_json::to_string(&message) {
-                                Ok(text) => text,
-                                Err(error) => {
-                                    tracing::error!(error = %error, "failed to encode node message");
-                                    continue;
-                                }
-                            };
-                            Message::text(text)
-                        }
-                        LinkOutgoing::Binary(bytes) => Message::binary(bytes),
-                    };
-                    if let Err(error) = sink.send(message).await {
-                        tracing::warn!(error = %error, "failed to send node message");
+                    if !send_outgoing(&mut sink, outgoing).await {
                         break;
                     }
                 }
@@ -640,9 +642,42 @@ async fn run_connection(
 
     match end {
         ConnectionEnd::Shutdown => {
+            let mut closed = false;
+            for (computer_id, uses) in dispatcher.take_final_secret_uses() {
+                if out_tx
+                    .send(LinkOutgoing::Message(NodeMessage::SecretsUsed {
+                        computer_id,
+                        uses,
+                    }))
+                    .await
+                    .is_err()
+                {
+                    closed = true;
+                    break;
+                }
+            }
+            if !closed {
+                let shepherded = crate::secrets::default_secret_store()
+                    .take_uses_matching(|computer_id| dispatcher.holds(computer_id));
+                for (computer_id, uses) in shepherded {
+                    if out_tx
+                        .send(LinkOutgoing::Message(NodeMessage::SecretsUsed {
+                            computer_id,
+                            uses,
+                        }))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+            dispatcher.flush_inventory();
+            let _ = writer_stop_tx.send(());
             let _ = writer.await;
         }
         ConnectionEnd::Rejected(reason) => {
+            let _ = writer_stop_tx.send(());
             let _ = writer.await;
             return Ok(ConnectionEnd::Rejected(reason));
         }
@@ -653,6 +688,32 @@ async fn run_connection(
     }
 
     Ok(end)
+}
+
+async fn send_outgoing(
+    sink: &mut futures::stream::SplitSink<NodeWebSocket, Message>,
+    outgoing: LinkOutgoing,
+) -> bool {
+    let message = match outgoing {
+        LinkOutgoing::Message(message) => {
+            let text = match serde_json::to_string(&message) {
+                Ok(text) => text,
+                Err(error) => {
+                    tracing::error!(error = %error, "failed to encode node message");
+                    return true;
+                }
+            };
+            Message::text(text)
+        }
+        LinkOutgoing::Binary(bytes) => Message::binary(bytes),
+    };
+    match sink.send(message).await {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::warn!(error = %error, "failed to send node message");
+            false
+        }
+    }
 }
 
 fn lifecycle_computer_id(command: &Command) -> Option<ComputerId> {

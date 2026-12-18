@@ -2,12 +2,12 @@
 
 use std::{
     collections::HashMap,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, UNIX_EPOCH},
 };
 
 use bytes::Bytes;
@@ -104,6 +104,85 @@ struct CacheState {
     tick: u64,
 }
 
+fn parse_chunk_file_name(name: &str) -> Option<ChunkKey> {
+    let stem = name.strip_suffix(".chunk")?;
+    let (object_hex, index_text) = stem.rsplit_once('-')?;
+    if object_hex.len() != 32 || !object_hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let index = index_text.parse::<u64>().ok()?;
+    let object_id = format!("gfo_{object_hex}")
+        .parse::<GoalFileObjectId>()
+        .ok()?;
+    Some(ChunkKey { object_id, index })
+}
+
+fn rescan_cache(dir: &Path, capacity_bytes: u64) -> CacheState {
+    let mut found = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let file_name = entry.file_name();
+            let Some(name) = file_name.to_str() else {
+                continue;
+            };
+            let Some(key) = parse_chunk_file_name(name) else {
+                continue;
+            };
+            let Ok(metadata) = entry.metadata() else {
+                continue;
+            };
+            if !metadata.is_file() {
+                continue;
+            }
+            let modified = metadata
+                .modified()
+                .unwrap_or(UNIX_EPOCH)
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |duration| {
+                    u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
+                });
+            found.push((modified, key, metadata.len()));
+        }
+    }
+    found.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
+    let mut state = CacheState::default();
+    for (_, key, size) in found {
+        let tick = state.tick.wrapping_add(1);
+        state.tick = tick;
+        state.entries.insert(
+            key,
+            CacheEntry {
+                size,
+                last_used: tick,
+            },
+        );
+        state.total_bytes = state.total_bytes.saturating_add(size);
+    }
+    let mut evicted = Vec::new();
+    while state.total_bytes > capacity_bytes {
+        let victim = state
+            .entries
+            .iter()
+            .min_by_key(|(_, entry)| entry.last_used)
+            .map(|(key, _)| *key);
+        let Some(victim) = victim else {
+            break;
+        };
+        if let Some(entry) = state.entries.remove(&victim) {
+            state.total_bytes = state.total_bytes.saturating_sub(entry.size);
+            evicted.push(victim);
+        }
+    }
+    for key in evicted {
+        let _ = std::fs::remove_file(dir.join(format!(
+            "{}-{}.chunk",
+            key.object_id.as_uuid().simple(),
+            key.index
+        )));
+    }
+    state
+}
+
 struct ChunkCacheInner {
     capacity_bytes: u64,
     dir: PathBuf,
@@ -123,11 +202,12 @@ impl ChunkCache {
     pub fn new(dir: impl Into<PathBuf>, capacity_bytes: u64) -> std::io::Result<Self> {
         let dir = dir.into();
         std::fs::create_dir_all(&dir)?;
+        let state = rescan_cache(&dir, capacity_bytes);
         Ok(Self {
             inner: Arc::new(ChunkCacheInner {
                 capacity_bytes,
                 dir,
-                state: Mutex::new(CacheState::default()),
+                state: Mutex::new(state),
                 key_locks: Mutex::new(HashMap::new()),
                 fetches: AtomicU64::new(0),
             }),
@@ -1258,5 +1338,42 @@ mod tests {
         )
         .expect("config");
         assert_eq!(config.base_url, "https://control.example.com:8443");
+    }
+
+    #[tokio::test]
+    async fn rescan_enforces_cache_limit_on_prefilled_directory() {
+        let dir = temp_dir("rescan");
+        let object = GoalFileObjectId::new();
+        {
+            let cache = ChunkCache::new(&dir, 1024).expect("cache");
+            for index in 0..4_u64 {
+                let byte = u8::try_from(index).expect("index");
+                cache
+                    .get_or_fetch(object, index, move || async move {
+                        Ok(Bytes::from(vec![byte; 8]))
+                    })
+                    .await
+                    .expect("store chunk");
+            }
+            assert_eq!(cache.cached_bytes(), 32);
+        }
+        let cache = ChunkCache::new(&dir, 16).expect("rescan cache");
+        assert_eq!(cache.cached_bytes(), 16);
+        assert_eq!(cache.fetch_count(), 0);
+        let chunk_files = std::fs::read_dir(&dir)
+            .expect("read cache dir")
+            .flatten()
+            .count();
+        assert_eq!(chunk_files, 2);
+        let kept = (0..4_u64)
+            .find(|index| cache.contains(object, *index))
+            .expect("kept chunk");
+        let bytes = cache
+            .get_or_fetch(object, kept, || async { Err(GoalFileError::Unavailable) })
+            .await
+            .expect("cached chunk remains readable");
+        assert_eq!(bytes.len(), 8);
+        assert_eq!(cache.fetch_count(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

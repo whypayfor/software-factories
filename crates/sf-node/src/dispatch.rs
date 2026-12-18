@@ -9,7 +9,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 use sf_compute::{BackendError, ComputeBackend};
 use sf_core::{
-    compute::Resources,
+    compute::{BootSource, EgressPolicy, Resources},
     ids::{ComputerId, SessionId},
 };
 use sf_proto::{
@@ -54,14 +54,33 @@ struct CapacityTracker {
 struct HeldComputer {
     resources: Resources,
     env: BTreeMap<String, String>,
+    egress: EgressPolicy,
+    boot_digest: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct InventoryEntry {
     computer_id: ComputerId,
     resources: Resources,
     #[serde(default)]
     env: BTreeMap<String, String>,
+    #[serde(default)]
+    egress: EgressPolicy,
+    #[serde(default)]
+    boot_digest: Option<String>,
+}
+
+fn boot_digest_for_boot(boot: &BootSource) -> Option<String> {
+    match boot {
+        BootSource::Oci { digest, .. } if !digest.is_empty() => Some(digest.clone()),
+        _ => None,
+    }
+}
+
+fn inventory_temp_path(path: &Path) -> PathBuf {
+    let mut raw = path.as_os_str().to_os_string();
+    raw.push(".tmp");
+    PathBuf::from(raw)
 }
 
 impl CapacityTracker {
@@ -74,12 +93,27 @@ impl CapacityTracker {
         }
     }
 
-    fn reserve(&self, id: ComputerId, resources: Resources, env: BTreeMap<String, String>) -> bool {
+    fn reserve(
+        &self,
+        id: ComputerId,
+        resources: Resources,
+        env: BTreeMap<String, String>,
+        egress: EgressPolicy,
+        boot_digest: Option<String>,
+    ) -> bool {
         let mut held = self.held.lock().expect("capacity mutex poisoned");
         if held.contains_key(&id) {
             return false;
         }
-        held.insert(id, HeldComputer { resources, env });
+        held.insert(
+            id,
+            HeldComputer {
+                resources,
+                env,
+                egress,
+                boot_digest,
+            },
+        );
         true
     }
 
@@ -143,6 +177,8 @@ fn load_inventory(capacity: &CapacityTracker, path: &Path) -> Vec<InventoryEntry
             HeldComputer {
                 resources: entry.resources,
                 env: entry.env.clone(),
+                egress: entry.egress.clone(),
+                boot_digest: entry.boot_digest.clone(),
             },
         );
     }
@@ -183,8 +219,17 @@ impl Dispatcher {
         inventory_path: Option<PathBuf>,
     ) -> Self {
         let capacity = CapacityTracker::new(capacity);
+        let egress_policies = default_egress_policies();
+        let boot_digests = Mutex::new(HashMap::new());
         if let Some(path) = &inventory_path {
             for entry in load_inventory(&capacity, path) {
+                egress_policies.insert(entry.computer_id, entry.egress.clone());
+                if let Some(digest) = &entry.boot_digest {
+                    boot_digests
+                        .lock()
+                        .expect("boot digests mutex poisoned")
+                        .insert(entry.computer_id, digest.clone());
+                }
                 guests.set_environment(entry.computer_id, entry.env);
             }
         }
@@ -199,9 +244,9 @@ impl Dispatcher {
             sessions: Mutex::new(HashMap::new()),
             capacity,
             inventory_path,
-            egress_policies: default_egress_policies(),
+            egress_policies,
             final_secret_uses: Mutex::new(Vec::new()),
-            boot_digests: Mutex::new(HashMap::new()),
+            boot_digests,
         }
     }
 
@@ -270,7 +315,14 @@ impl Dispatcher {
         reports
     }
 
+    /// Writes the current computer inventory to disk.
+    pub(crate) fn flush_inventory(&self) {
+        self.persist_inventory();
+    }
+
     fn persist_inventory(&self) {
+        use std::io::Write as _;
+
         let Some(path) = &self.inventory_path else {
             return;
         };
@@ -281,6 +333,8 @@ impl Dispatcher {
                 computer_id: *id,
                 resources: computer.resources,
                 env: computer.env.clone(),
+                egress: computer.egress.clone(),
+                boot_digest: computer.boot_digest.clone(),
             })
             .collect();
         entries.sort_by_key(|entry| entry.computer_id);
@@ -291,7 +345,21 @@ impl Dispatcher {
                 return;
             }
         };
-        if let Err(error) = std::fs::write(path, bytes) {
+        let tmp = inventory_temp_path(path);
+        let result = (|| -> std::io::Result<()> {
+            let mut file = std::fs::File::create(&tmp)?;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            std::fs::rename(&tmp, path)?;
+            if let Some(parent) = path.parent()
+                && let Ok(dir) = std::fs::File::open(parent)
+            {
+                let _ = dir.sync_all();
+            }
+            Ok(())
+        })();
+        if let Err(error) = result {
+            let _ = std::fs::remove_file(&tmp);
             tracing::warn!(
                 path = %path.display(),
                 error = %error,
@@ -415,19 +483,18 @@ impl Dispatcher {
         match command {
             Command::CreateComputer { computer_id, spec } => {
                 let env = spec.env.clone();
-                let boot_digest = match &spec.boot {
-                    sf_core::compute::BootSource::Oci { digest, .. } if !digest.is_empty() => {
-                        Some(digest.clone())
-                    }
-                    _ => None,
-                };
-                let reserved = self
-                    .capacity
-                    .reserve(computer_id, spec.resources, env.clone());
+                let boot_digest = boot_digest_for_boot(&spec.boot);
+                let egress = spec.egress.clone();
+                let reserved = self.capacity.reserve(
+                    computer_id,
+                    spec.resources,
+                    env.clone(),
+                    egress.clone(),
+                    boot_digest.clone(),
+                );
                 if reserved {
                     self.persist_inventory();
                 }
-                let egress = spec.egress.clone();
                 if let Err(error) = self.backend.create(computer_id, spec).await {
                     if reserved {
                         self.capacity.release(computer_id);
@@ -1556,5 +1623,162 @@ mod tests {
         })
         .await
         .expect("test timed out");
+    }
+
+    #[test]
+    fn inventory_entry_round_trips_egress_and_boot_digest() {
+        let policy = EgressPolicy {
+            default: EgressDefault::Deny,
+            allow_hosts: vec!["api.example.com".to_owned()],
+            deny_hosts: vec!["blocked.example".to_owned()],
+        };
+        let entry = InventoryEntry {
+            computer_id: ComputerId::new(),
+            resources: Resources {
+                vcpus: 2,
+                memory_mib: 1024,
+                disk_gib: 4,
+            },
+            env: BTreeMap::from([("KEY".to_owned(), "value".to_owned())]),
+            egress: policy.clone(),
+            boot_digest: Some("sha256:roundtrip".to_owned()),
+        };
+        let encoded = serde_json::to_vec(&entry).expect("encode inventory");
+        let decoded: InventoryEntry = serde_json::from_slice(&encoded).expect("decode inventory");
+        assert_eq!(decoded, entry);
+        assert_eq!(decoded.egress, policy);
+        assert_eq!(decoded.boot_digest.as_deref(), Some("sha256:roundtrip"));
+    }
+
+    #[tokio::test]
+    async fn restart_restores_adopted_computer_egress_policy() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        let inventory = std::env::temp_dir().join(format!(
+            "sf-node-egress-inventory-{}-{nanos}.json",
+            std::process::id()
+        ));
+        let fake = backend();
+        let computer_id = ComputerId::new();
+        let policy = EgressPolicy {
+            default: EgressDefault::Deny,
+            allow_hosts: vec!["allowed.example".to_owned()],
+            deny_hosts: vec!["denied.example".to_owned()],
+        };
+        {
+            let (updates_tx, mut updates_rx) = mpsc::channel(16);
+            tokio::spawn(async move { while updates_rx.recv().await.is_some() {} });
+            let guests = Arc::new(GuestConnections::new(fake.clone(), updates_tx));
+            let dispatcher = Dispatcher::with_capacity_and_inventory(
+                fake.clone(),
+                guests,
+                test_capacity(),
+                Some(inventory.clone()),
+            );
+            let mut request = spec();
+            request.egress = policy.clone();
+            request.boot = BootSource::Oci {
+                reference: "ghcr.io/acme/dev".to_owned(),
+                digest: "sha256:persisted".to_owned(),
+            };
+            assert_eq!(
+                dispatcher
+                    .handle(
+                        1,
+                        Command::CreateComputer {
+                            computer_id,
+                            spec: request,
+                        },
+                    )
+                    .await,
+                CommandOutcome::Ok
+            );
+            assert_eq!(
+                default_egress_policies().get(computer_id),
+                Some(policy.clone())
+            );
+            assert_eq!(
+                dispatcher.boot_digest(computer_id).as_deref(),
+                Some("sha256:persisted")
+            );
+        }
+        let (updates_tx, mut updates_rx) = mpsc::channel(16);
+        tokio::spawn(async move { while updates_rx.recv().await.is_some() {} });
+        let guests = Arc::new(GuestConnections::new(fake.clone(), updates_tx));
+        let dispatcher = Dispatcher::with_capacity_and_inventory(
+            fake.clone(),
+            guests,
+            test_capacity(),
+            Some(inventory.clone()),
+        );
+        let reports = dispatcher.computer_reports().await;
+        assert_eq!(
+            reports,
+            vec![ComputerReport {
+                computer_id,
+                state: ComputerState::Running,
+            }]
+        );
+        assert_eq!(default_egress_policies().get(computer_id), Some(policy));
+        assert_eq!(
+            dispatcher.boot_digest(computer_id).as_deref(),
+            Some("sha256:persisted")
+        );
+        let _ = std::fs::remove_file(inventory);
+    }
+
+    #[tokio::test]
+    async fn truncated_temporary_inventory_file_leaves_previous_inventory_readable() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(5, |duration| duration.as_nanos());
+        let inventory = std::env::temp_dir().join(format!(
+            "sf-node-truncated-inventory-{}-{nanos}.json",
+            std::process::id()
+        ));
+        let fake = backend();
+        let computer_id = ComputerId::new();
+        {
+            let (updates_tx, mut updates_rx) = mpsc::channel(16);
+            tokio::spawn(async move { while updates_rx.recv().await.is_some() {} });
+            let guests = Arc::new(GuestConnections::new(fake.clone(), updates_tx));
+            let dispatcher = Dispatcher::with_capacity_and_inventory(
+                fake.clone(),
+                guests,
+                test_capacity(),
+                Some(inventory.clone()),
+            );
+            assert_eq!(
+                dispatcher
+                    .handle(
+                        1,
+                        Command::CreateComputer {
+                            computer_id,
+                            spec: spec(),
+                        },
+                    )
+                    .await,
+                CommandOutcome::Ok
+            );
+        }
+        let before = std::fs::read(&inventory).expect("read inventory");
+        let temp = inventory_temp_path(&inventory);
+        std::fs::write(&temp, b"[{\"computer_id\":").expect("write truncated temp inventory");
+        let (updates_tx, mut updates_rx) = mpsc::channel(16);
+        tokio::spawn(async move { while updates_rx.recv().await.is_some() {} });
+        let guests = Arc::new(GuestConnections::new(fake.clone(), updates_tx));
+        let dispatcher = Dispatcher::with_capacity_and_inventory(
+            fake.clone(),
+            guests,
+            test_capacity(),
+            Some(inventory.clone()),
+        );
+        let reports = dispatcher.computer_reports().await;
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].computer_id, computer_id);
+        assert_eq!(std::fs::read(&inventory).expect("read inventory"), before);
+        let _ = std::fs::remove_file(temp);
+        let _ = std::fs::remove_file(inventory);
     }
 }

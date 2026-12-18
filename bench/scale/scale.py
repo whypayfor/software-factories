@@ -518,7 +518,6 @@ class Stack:
         self.server_seq = 0
         self.node_seq = 0
         self.recorded_computers: set[str] = set()
-        self.recorded_firecrackers: set[int] = set()
 
     def check_prerequisites(self) -> None:
         required = [
@@ -612,6 +611,7 @@ class Stack:
             str(self.paths.agent_image),
             "--guest-bin",
             str(self.paths.guest_bin),
+            "--stop-computers-on-exit",
         ]
 
     def leftover_processes(self) -> list[str]:
@@ -741,7 +741,6 @@ class Stack:
                 continue
             computer_id = Path(api_sock).parent.name
             found[pid] = computer_id
-        self.recorded_firecrackers.update(found.keys())
         return found
 
     def session_statuses(self, session_ids: list[str]) -> dict:
@@ -1228,6 +1227,39 @@ class Stack:
     def all_events(self, session_id: str) -> list[dict]:
         return self.api().all_events(session_id)
 
+    def kill_state_firecrackers(self) -> list[int]:
+        prefix = str(self.node_dir)
+        pids: list[int] = []
+        for entry in Path("/proc").iterdir():
+            if not entry.name.isdigit():
+                continue
+            pid = int(entry.name)
+            parts = cmdline(pid)
+            if not parts:
+                continue
+            if not Path(parts[0]).name.startswith("firecracker"):
+                continue
+            if prefix not in " ".join(parts):
+                continue
+            pids.append(pid)
+        killed: list[int] = []
+        for pid in sorted(set(pids)):
+            if not process_alive(pid):
+                continue
+            parts = cmdline(pid)
+            if not parts or prefix not in " ".join(parts):
+                continue
+            try:
+                os.kill(pid, signal.SIGKILL)
+                killed.append(pid)
+            except ProcessLookupError:
+                pass
+        if killed:
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline and any(process_alive(pid) for pid in killed):
+                time.sleep(0.05)
+        return killed
+
     def stop(self) -> None:
         for label, process in [
             ("node", self.node_proc),
@@ -1245,28 +1277,9 @@ class Stack:
                     with contextlib.suppress(subprocess.TimeoutExpired):
                         process.wait(timeout=10)
             log(f"stopped {label} pid {process.pid} rc {process.returncode}")
-        try:
-            self.recorded_firecrackers.update(self.firecracker_pids().keys())
-        except Exception as error:
-            log(f"firecracker scan during cleanup failed: {error}")
-        prefix = str(self.node_dir / "vms")
-        leftovers = []
-        for pid in sorted(self.recorded_firecrackers):
-            if not process_alive(pid):
-                continue
-            parts = cmdline(pid)
-            if not parts or prefix not in " ".join(parts):
-                continue
-            try:
-                os.kill(pid, signal.SIGKILL)
-                leftovers.append(pid)
-            except ProcessLookupError:
-                pass
+        leftovers = self.kill_state_firecrackers()
         if leftovers:
             log(f"killed leftover firecracker pids {leftovers}")
-            deadline = time.monotonic() + 5.0
-            while time.monotonic() < deadline and any(process_alive(pid) for pid in leftovers):
-                time.sleep(0.05)
         try:
             self.shell(
                 ["dropdb", "-h", "/tmp/sf-pg", "--if-exists", "--force", self.db],
