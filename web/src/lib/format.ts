@@ -76,7 +76,9 @@ export function toolStatusVariant(status: ToolStatus): BadgeVariant {
 }
 
 export function computerStateLabel(state: ComputerState): string {
-  return state === 'crashed' ? 'Restarting' : state
+  if (state === 'crashed') return 'Restarting'
+  if (state === 'suspended') return 'Suspended'
+  return state
 }
 
 export function computerStateVariant(state: string): BadgeVariant {

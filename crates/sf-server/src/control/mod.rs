@@ -8,6 +8,7 @@ pub mod reaper;
 pub mod scheduler;
 pub mod sealer;
 pub mod secrets;
+pub mod suspend;
 pub mod wake;
 
 use std::{
@@ -117,6 +118,7 @@ pub use orchestrator::{
 pub use reaper::Reaper;
 pub use sealer::AuditSealer;
 pub use secrets::SecretDeliverer;
+pub use suspend::Suspender;
 pub use wake::WakeTrigger;
 
 #[cfg(test)]

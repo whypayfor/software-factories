@@ -2370,6 +2370,27 @@ mod tests {
                     ),
                 )
             }
+            AuditAction::ComputerSuspended => {
+                let id = env.create_running_real_computer().await;
+                assert!(
+                    env.env
+                        .state
+                        .computers
+                        .set_suspended(id, json!({"idle_secs": 60, "duration_ms": 5}),)
+                        .await
+                        .expect("marks suspended")
+                );
+                (
+                    db,
+                    expected(
+                        AuditActor::System,
+                        id.to_string(),
+                        vec!["idle_secs", "duration_ms"],
+                        None,
+                        Some(org),
+                    ),
+                )
+            }
             AuditAction::ComputerStopped => {
                 let id = env.create_running_real_computer().await;
                 let (status, body) = send_json(

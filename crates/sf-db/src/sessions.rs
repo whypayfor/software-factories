@@ -794,6 +794,56 @@ impl Sessions {
         rows.iter().map(session_from_row).collect()
     }
 
+    /// Returns when `id` became idle, or `None` when it is not idle.
+    pub async fn idle_since(&self, id: SessionId) -> StoreResult<Option<OffsetDateTime>> {
+        let idle_since: Option<Option<OffsetDateTime>> = sqlx::query_scalar(
+            "SELECT idle_since
+             FROM sessions
+             WHERE id = $1 AND status = 'idle'",
+        )
+        .bind(id.as_uuid())
+        .fetch_optional(self.db.pool())
+        .await
+        .store()?;
+        Ok(idle_since.flatten())
+    }
+
+    /// Returns whether a queued start, prompt or restart job blocks suspending
+    /// `computer`.
+    pub async fn has_queued_suspend_job(
+        &self,
+        computer: ComputerId,
+        sessions: &[SessionId],
+    ) -> StoreResult<bool> {
+        let restart: bool = sqlx::query_scalar(
+            "SELECT EXISTS(
+                 SELECT 1 FROM jobs
+                 WHERE queue = 'computer_restart'
+                   AND payload->>'computer_id' = $1
+             )",
+        )
+        .bind(computer.to_string())
+        .fetch_one(self.db.pool())
+        .await
+        .store()?;
+        if restart {
+            return Ok(true);
+        }
+        let session_ids: Vec<String> = sessions.iter().map(ToString::to_string).collect();
+        let queued: bool = sqlx::query_scalar(
+            "SELECT EXISTS(
+                 SELECT 1 FROM jobs
+                 WHERE queue IN ('session_start', 'session_prompt')
+                   AND payload->>'session_id' = ANY($1)
+             )",
+        )
+        .bind(session_ids)
+        .fetch_one(self.db.pool())
+        .await
+        .store()?;
+        Ok(queued)
+    }
+
     /// Sets whether the session ends after its current run completes.
     ///
     /// Returns whether a row was updated.

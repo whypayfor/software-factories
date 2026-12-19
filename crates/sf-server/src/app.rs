@@ -25,7 +25,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     control::{
         AuditSealer, GoalFileGc, OrchestratorConfig, Reaper, SecretDeliverer, SessionOrchestrator,
-        ingest::ControlEvents, scheduler::Scheduler,
+        Suspender, ingest::ControlEvents, scheduler::Scheduler,
     },
     github::pull_requests::PullRequestPoller,
     goals::{GoalMcpState, WakeupDeliverer, router as goal_router},
@@ -129,6 +129,7 @@ pub struct Server {
     scheduler: Scheduler,
     orchestrator: Arc<SessionOrchestrator>,
     reaper: Reaper,
+    suspender: Suspender,
     wakeup_deliverer: WakeupDeliverer,
     goal_file_gc: GoalFileGc,
     secret_delivery: Arc<SecretDeliverer>,
@@ -170,6 +171,11 @@ impl Server {
         let reaper_task = tokio::spawn(async move {
             reaper.run(reaper_shutdown).await;
         });
+        let suspender_shutdown = shutdown.clone();
+        let suspender = self.suspender;
+        let suspender_task = tokio::spawn(async move {
+            suspender.run(suspender_shutdown).await;
+        });
         let wakeups_shutdown = shutdown.clone();
         let wakeups = self.wakeup_deliverer;
         let wakeups_task = tokio::spawn(async move {
@@ -209,6 +215,7 @@ impl Server {
         let _ = scheduler_task.await;
         let _ = orchestrator_task.await;
         let _ = reaper_task.await;
+        let _ = suspender_task.await;
         let _ = wakeups_task.await;
         let _ = gc_task.await;
         let _ = refresh_task.await;
@@ -403,6 +410,12 @@ pub async fn build(config: ServerConfig) -> Result<Server, AppError> {
         )
         .with_secret_delivery(Arc::clone(&secret_delivery)),
     );
+    let suspender = Suspender::new(
+        Computers::new(db.clone()),
+        Sessions::new(db.clone()),
+        hub.clone(),
+        Arc::clone(&orchestrator),
+    );
     let gateway_backend: Arc<dyn GatewayBackend> = Arc::new(PgGatewayBackend::new(
         db.clone(),
         providers.clone(),
@@ -467,6 +480,7 @@ pub async fn build(config: ServerConfig) -> Result<Server, AppError> {
         scheduler,
         orchestrator,
         reaper,
+        suspender,
         wakeup_deliverer,
         goal_file_gc,
         secret_delivery,
