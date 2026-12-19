@@ -2487,6 +2487,7 @@ dependencies = [
  "sf-compute",
  "sf-core",
  "sf-proto",
+ "sha2",
  "thiserror",
  "tokio",
  "tracing",

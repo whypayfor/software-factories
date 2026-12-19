@@ -136,6 +136,13 @@ pub struct MemoryBackend {
     pub backend_path: String,
 }
 
+/// Override for the vsock device's Unix domain socket path on snapshot restore.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct VsockOverride {
+    /// Host path of the vsock Unix domain socket.
+    pub uds_path: String,
+}
+
 /// Snapshot load request sent to `PUT /snapshot/load`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SnapshotLoad {
@@ -150,6 +157,12 @@ pub struct SnapshotLoad {
     /// Whether the VM is resumed after loading.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resume_vm: Option<bool>,
+    /// Whether kvmclock advances by host wall-clock time on restore.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clock_realtime: Option<bool>,
+    /// Override for the vsock device's Unix domain socket path.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vsock_override: Option<VsockOverride>,
 }
 
 /// State reported by the Firecracker instance info endpoint.
@@ -689,6 +702,10 @@ mod tests {
             }),
             enable_diff_snapshots: Some(true),
             resume_vm: Some(false),
+            clock_realtime: Some(true),
+            vsock_override: Some(VsockOverride {
+                uds_path: "/snap/v.sock".to_owned(),
+            }),
         })
         .await
         .expect("snapshot loaded");
@@ -704,7 +721,9 @@ mod tests {
                     "backend_path": "/snap/mem"
                 },
                 "enable_diff_snapshots": true,
-                "resume_vm": false
+                "resume_vm": false,
+                "clock_realtime": true,
+                "vsock_override": {"uds_path": "/snap/v.sock"}
             }),
         );
         server.finish().await;
@@ -811,6 +830,8 @@ mod tests {
             mem_backend: None,
             enable_diff_snapshots: None,
             resume_vm: None,
+            clock_realtime: None,
+            vsock_override: None,
         })
         .await
         .expect("snapshot loaded");
