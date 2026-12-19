@@ -81,3 +81,6 @@ todo = "warn"
 lto = "thin"
 codegen-units = 1
 strip = "debuginfo"
+
+[profile.dev.package.sha2]
+opt-level = 3

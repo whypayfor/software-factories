@@ -1537,6 +1537,13 @@ async fn crashed_vm_after_backend_restart_reports_crashed_and_boots_again() {
             .status()
             .expect("run kill");
         assert!(status.success(), "kill -9 failed with {status}");
+        let gone = Instant::now() + Duration::from_secs(10);
+        while std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .is_ok_and(|stat| !stat.contains(") Z "))
+        {
+            assert!(Instant::now() < gone, "firecracker {pid} did not exit");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
 
         let second = FirecrackerBackend::new(config).expect("create second backend");
         assert!(second.take_recovered().is_empty());
