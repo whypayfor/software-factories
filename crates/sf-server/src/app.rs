@@ -384,22 +384,25 @@ pub async fn build(config: ServerConfig) -> Result<Server, AppError> {
         hub.clone(),
     );
     let gateway_url = format!("{}/gateway", config.public_url.trim_end_matches('/'));
-    let orchestrator = Arc::new(SessionOrchestrator::new(
-        Sessions::new(db.clone()),
-        Computers::new(db.clone()),
-        providers.clone(),
-        Arc::clone(&registry),
-        hub.clone(),
-        Arc::clone(&jobs),
-        Arc::clone(&event_store),
-        Arc::clone(&event_bus),
-        Arc::clone(&signer),
-        OrchestratorConfig {
-            gateway_url,
-            workspace_dir: config.workspace_dir.clone(),
-            default_egress: config.default_egress,
-        },
-    ));
+    let orchestrator = Arc::new(
+        SessionOrchestrator::new(
+            Sessions::new(db.clone()),
+            Computers::new(db.clone()),
+            providers.clone(),
+            Arc::clone(&registry),
+            hub.clone(),
+            Arc::clone(&jobs),
+            Arc::clone(&event_store),
+            Arc::clone(&event_bus),
+            Arc::clone(&signer),
+            OrchestratorConfig {
+                gateway_url,
+                workspace_dir: config.workspace_dir.clone(),
+                default_egress: config.default_egress,
+            },
+        )
+        .with_secret_delivery(Arc::clone(&secret_delivery)),
+    );
     let gateway_backend: Arc<dyn GatewayBackend> = Arc::new(PgGatewayBackend::new(
         db.clone(),
         providers.clone(),

@@ -553,6 +553,37 @@ impl Sessions {
         self.set_status_inner(id, status, reason).await
     }
 
+    /// Marks whether the session is waiting for its resumed agent to start.
+    pub async fn set_resume_pending(&self, id: SessionId, pending: bool) -> StoreResult<bool> {
+        let result = sqlx::query(
+            "UPDATE sessions
+             SET resume_pending = $2
+             WHERE id = $1
+               AND status NOT IN ('completed', 'cancelled', 'failed')",
+        )
+        .bind(id.as_uuid())
+        .bind(pending)
+        .execute(self.db.pool())
+        .await
+        .store()?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Clears and returns whether the session was waiting for a resumed agent.
+    pub async fn take_resume_pending(&self, id: SessionId) -> StoreResult<bool> {
+        let pending: Option<bool> = sqlx::query_scalar(
+            "UPDATE sessions
+             SET resume_pending = false
+             WHERE id = $1 AND resume_pending
+             RETURNING true",
+        )
+        .bind(id.as_uuid())
+        .fetch_optional(self.db.pool())
+        .await
+        .store()?;
+        Ok(pending.unwrap_or(false))
+    }
+
     async fn set_status_inner(
         &self,
         id: SessionId,
@@ -563,6 +594,7 @@ impl Sessions {
         let row = sqlx::query(
             "UPDATE sessions
              SET status = $2,
+                 resume_pending = CASE WHEN $3 THEN false ELSE resume_pending END,
                  ended_at = CASE
                      WHEN $3 THEN COALESCE(ended_at, now())
                      ELSE ended_at

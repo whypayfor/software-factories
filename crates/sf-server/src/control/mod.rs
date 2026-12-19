@@ -18,6 +18,11 @@ use std::{
 use sf_core::ids::NodeId;
 use tokio::time::Instant;
 
+pub(crate) const COMPUTER_RESTART_QUEUE: &str = "computer_restart";
+pub(crate) const CRASHED_RUN_ERROR: &str =
+    "computer stopped unexpectedly during this turn; changes made in the turn may be incomplete";
+pub(crate) const RESTART_LIMIT_REASON: &str = "crashed 3 times within an hour";
+
 static NODE_LOSS_DEADLINES: OnceLock<Mutex<HashMap<NodeId, Instant>>> = OnceLock::new();
 
 fn node_loss_deadlines() -> &'static Mutex<HashMap<NodeId, Instant>> {

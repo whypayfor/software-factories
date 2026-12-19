@@ -16,7 +16,7 @@ use sf_core::{
 };
 use sf_db::{
     AuditAction, AuditActor, AuditContext, Computers, GoalRole, NewComputer, NewSession,
-    ProviderKind as DbProviderKind, Providers, Sessions,
+    ProviderKind as DbProviderKind, Providers, RestartDecision, Sessions,
 };
 use sf_gateway::token::{SESSION_TOKEN_TTL, TokenSigner};
 use sf_proto::{
@@ -31,6 +31,8 @@ use crate::{
     nodes::{HubError, NodeHub},
     pg::PgNodeRegistry,
 };
+
+use super::{COMPUTER_RESTART_QUEUE, RESTART_LIMIT_REASON, SecretDeliverer};
 
 pub(crate) const SESSION_START_QUEUE: &str = "session_start";
 const SESSION_PROMPT_QUEUE: &str = "session_prompt";
@@ -135,6 +137,11 @@ struct SessionStartPayload {
 }
 
 #[derive(Debug, Deserialize)]
+struct ComputerRestartPayload {
+    computer_id: ComputerId,
+}
+
+#[derive(Debug, Deserialize)]
 struct SessionPromptPayload {
     session_id: SessionId,
     run_id: RunId,
@@ -154,6 +161,7 @@ pub struct SessionOrchestrator {
     event_store: Arc<dyn EventStore>,
     event_bus: Arc<dyn EventBus>,
     signer: Arc<TokenSigner>,
+    secret_delivery: Option<Arc<SecretDeliverer>>,
     config: OrchestratorConfig,
 }
 
@@ -182,8 +190,15 @@ impl SessionOrchestrator {
             event_store,
             event_bus,
             signer,
+            secret_delivery: None,
             config,
         }
+    }
+
+    /// Attaches the deliverer that sends secrets after a computer restart.
+    pub fn with_secret_delivery(mut self, delivery: Arc<SecretDeliverer>) -> Self {
+        self.secret_delivery = Some(delivery);
+        self
     }
 
     /// Creates a session, attaching to an existing computer when asked, and
@@ -574,6 +589,14 @@ impl SessionOrchestrator {
         }
         if let Some(job) = self
             .jobs
+            .claim(COMPUTER_RESTART_QUEUE, JOB_LEASE_SECS)
+            .await?
+        {
+            self.handle_restart(job).await?;
+            handled += 1;
+        }
+        if let Some(job) = self
+            .jobs
             .claim(SESSION_PROMPT_QUEUE, JOB_LEASE_SECS)
             .await?
         {
@@ -695,15 +718,6 @@ impl SessionOrchestrator {
                     .await?;
                 return self.jobs.complete(job.id).await;
             }
-            ComputerState::Crashed { reason } => {
-                let reason = if reason.is_empty() {
-                    "computer failed".to_owned()
-                } else {
-                    reason
-                };
-                self.end_session_failed(session.id, &reason).await?;
-                return self.jobs.complete(job.id).await;
-            }
             ComputerState::Running => {}
             _ => {
                 debug!(
@@ -719,37 +733,9 @@ impl SessionOrchestrator {
                 .retry_or_fail_start(&job, &session, "computer has no node")
                 .await;
         };
-        let gateway_api = self.gateway_api_for(&session).await?;
-        let extras = self.sessions.extras(session.id).await?.unwrap_or_default();
-        let mut instructions = extras.instructions;
-        let goal_tools = extras.goal_id.is_some();
-        if goal_tools && !instructions.contains(crate::goals::GOAL_FILES_INSTRUCTIONS) {
-            if !instructions.is_empty() {
-                instructions.push_str("\n\n");
-            }
-            instructions.push_str(crate::goals::GOAL_FILES_INSTRUCTIONS);
-        }
-        let token = self
-            .signer
-            .mint(session.id, OffsetDateTime::now_utc() + SESSION_TOKEN_TTL);
-        let cwd = payload
-            .cwd
-            .filter(|cwd| !cwd.is_empty())
-            .unwrap_or_else(|| self.config.workspace_dir.clone());
-        let command = Command::StartSession {
-            computer_id,
-            session_id: session.id,
-            agent: session.agent.clone(),
-            model: session.model.clone(),
-            gateway_url: self.config.gateway_url.clone(),
-            gateway_token: token,
-            gateway_api,
-            cwd,
-            instructions,
-            goal_tools,
-            resume: false,
-            next_local_seq: 0,
-        };
+        let command = self
+            .build_start_command(&session, computer_id, payload.cwd, false, 0)
+            .await?;
         match self.hub.send_command(node_id, command, START_TIMEOUT).await {
             Ok(CommandOutcome::Ok) => self.jobs.complete(job.id).await,
             Ok(CommandOutcome::Error { message, .. }) => {
@@ -768,6 +754,46 @@ impl SessionOrchestrator {
                     .await
             }
         }
+    }
+
+    async fn build_start_command(
+        &self,
+        session: &Session,
+        computer_id: ComputerId,
+        cwd: Option<String>,
+        resume: bool,
+        next_local_seq: u64,
+    ) -> StoreResult<Command> {
+        let gateway_api = self.gateway_api_for(session).await?;
+        let extras = self.sessions.extras(session.id).await?.unwrap_or_default();
+        let mut instructions = extras.instructions;
+        let goal_tools = extras.goal_id.is_some();
+        if goal_tools && !instructions.contains(crate::goals::GOAL_FILES_INSTRUCTIONS) {
+            if !instructions.is_empty() {
+                instructions.push_str("\n\n");
+            }
+            instructions.push_str(crate::goals::GOAL_FILES_INSTRUCTIONS);
+        }
+        let token = self
+            .signer
+            .mint(session.id, OffsetDateTime::now_utc() + SESSION_TOKEN_TTL);
+        let cwd = cwd
+            .filter(|cwd| !cwd.is_empty())
+            .unwrap_or_else(|| self.config.workspace_dir.clone());
+        Ok(Command::StartSession {
+            computer_id,
+            session_id: session.id,
+            agent: session.agent.clone(),
+            model: session.model.clone(),
+            gateway_url: self.config.gateway_url.clone(),
+            gateway_token: token,
+            gateway_api,
+            cwd,
+            instructions,
+            goal_tools,
+            resume,
+            next_local_seq,
+        })
     }
 
     async fn retry_or_fail_start(
@@ -791,6 +817,155 @@ impl SessionOrchestrator {
                 "failed to start session; retrying"
             );
             self.jobs.fail(job.id, message, 2).await
+        }
+    }
+
+    async fn handle_restart(&self, job: Job) -> StoreResult<()> {
+        let payload: ComputerRestartPayload = match serde_json::from_value(job.payload.clone()) {
+            Ok(payload) => payload,
+            Err(error) => {
+                warn!(job_id = %job.id, error = %error, "invalid computer_restart payload");
+                return self.jobs.complete(job.id).await;
+            }
+        };
+        let computer_id = payload.computer_id;
+        let Some(computer) = self.computers.get(computer_id).await? else {
+            debug!(computer_id = %computer_id, "computer_restart for unknown computer");
+            return self.jobs.complete(job.id).await;
+        };
+        if matches!(
+            computer.state,
+            ComputerState::Destroyed | ComputerState::Failed { .. }
+        ) {
+            return self.jobs.complete(job.id).await;
+        }
+        let decision = self
+            .computers
+            .record_restart(computer_id, OffsetDateTime::now_utc())
+            .await?;
+        if decision == RestartDecision::Refused {
+            warn!(
+                computer_id = %computer_id,
+                reason = RESTART_LIMIT_REASON,
+                "refusing computer restart over the hourly limit"
+            );
+            if let Err(error) = self
+                .computers
+                .set_state(
+                    computer_id,
+                    &ComputerState::Failed {
+                        reason: RESTART_LIMIT_REASON.to_owned(),
+                    },
+                )
+                .await
+            {
+                warn!(
+                    computer_id = %computer_id,
+                    error = %error,
+                    "failed to mark crashed computer failed"
+                );
+            }
+            for session in self.sessions.list_active_on_computer(computer_id).await? {
+                self.end_session_failed(session.id, RESTART_LIMIT_REASON)
+                    .await?;
+            }
+            return self.jobs.complete(job.id).await;
+        }
+        let Some(node_id) = computer.node_id else {
+            return self.jobs.fail(job.id, "computer has no node", 2).await;
+        };
+        match self
+            .hub
+            .send_command(
+                node_id,
+                Command::StartComputer { computer_id },
+                START_TIMEOUT,
+            )
+            .await
+        {
+            Ok(CommandOutcome::Ok) => {}
+            Ok(CommandOutcome::Error { message, .. }) => {
+                warn!(
+                    computer_id = %computer_id,
+                    error = %message,
+                    "failed to start crashed computer; retrying"
+                );
+                return self.jobs.fail(job.id, &message, 2).await;
+            }
+            Ok(CommandOutcome::Snapshot(_)) => {
+                return self
+                    .jobs
+                    .fail(job.id, "unexpected snapshot outcome from start computer", 2)
+                    .await;
+            }
+            Err(error) => {
+                warn!(
+                    computer_id = %computer_id,
+                    error = %error,
+                    "failed to send start command for crashed computer; retrying"
+                );
+                return self.jobs.fail(job.id, &error.to_string(), 2).await;
+            }
+        }
+        if let Some(delivery) = &self.secret_delivery
+            && let Err(error) = delivery.deliver_computer(computer_id).await
+        {
+            warn!(
+                computer_id = %computer_id,
+                error = %error,
+                "failed to deliver secrets after computer restart"
+            );
+        }
+        for session in self.sessions.list_active_on_computer(computer_id).await? {
+            self.resume_session(&session, computer_id, node_id).await?;
+        }
+        self.jobs.complete(job.id).await
+    }
+
+    async fn resume_session(
+        &self,
+        session: &Session,
+        computer_id: ComputerId,
+        node_id: NodeId,
+    ) -> StoreResult<()> {
+        if session.status.is_terminal() {
+            return Ok(());
+        }
+        let last_local_seq = self.event_store.last_local_seq(session.id).await?;
+        self.sessions.set_resume_pending(session.id, true).await?;
+        if !self
+            .sessions
+            .set_status(session.id, SessionStatus::Starting)
+            .await?
+        {
+            self.sessions.set_resume_pending(session.id, false).await?;
+            return Ok(());
+        }
+        let next_local_seq = last_local_seq.saturating_add(1);
+        let command = self
+            .build_start_command(session, computer_id, None, true, next_local_seq)
+            .await?;
+        match self.hub.send_command(node_id, command, START_TIMEOUT).await {
+            Ok(CommandOutcome::Ok) => Ok(()),
+            Ok(CommandOutcome::Error { message, .. }) => {
+                warn!(
+                    session_id = %session.id,
+                    error = %message,
+                    "failed to send resume start for session"
+                );
+                self.end_session_failed(session.id, &message).await
+            }
+            Ok(CommandOutcome::Snapshot(_)) => {
+                self.end_session_failed(
+                    session.id,
+                    "unexpected snapshot outcome from start session",
+                )
+                .await
+            }
+            Err(error) => {
+                let message = error.to_string();
+                self.end_session_failed(session.id, &message).await
+            }
         }
     }
 
@@ -991,15 +1166,15 @@ async fn wait_or_shutdown(shutdown: &CancellationToken) -> bool {
 #[cfg(test)]
 mod tests {
     use std::{
-        collections::BTreeMap,
+        collections::{BTreeMap, HashMap},
         future::Future,
         path::{Path, PathBuf},
-        sync::Arc,
+        sync::{Arc, Mutex},
         time::Duration,
     };
 
     use axum::serve;
-    use sf_compute::{ComputeBackend, fake::FakeBackend};
+    use sf_compute::{BackendEvent, ComputeBackend, fake::FakeBackend};
     use sf_core::{
         authz::Principal,
         compute::{ComputerState, EgressDefault, IsolationLevel, Resources, Retention},
@@ -1010,18 +1185,21 @@ mod tests {
         store::{EventBus, EventStore, JobQueue},
     };
     use sf_db::{
-        Computers, Db, PgEventStore, PgJobQueue, ProviderKind as DbProviderKind, Providers,
-        SecretKey, Sessions, Tenancy, insert_test_pool, test_db,
+        AuditActor, AuditContext, AuditLog, Computers, Db, PgEventStore, PgJobQueue,
+        ProviderKind as DbProviderKind, Providers, SecretKey, SecretOwner, Secrets, Sessions,
+        Tenancy, insert_test_node, insert_test_pool, test_db,
     };
     use sf_gateway::token::TokenSigner;
-    use sf_guest::SessionHost;
+    use sf_guest::{SessionHost, SessionHostOptions};
     use sf_proto::{
         GatewayApi, PROTOCOL_VERSION,
         codec::{GuestSide, Incoming},
         guest::{GuestRequest, GuestResponse},
+        node::{Command, CommandOutcome, ComputerReport, ControlMessage, SecretInjection},
     };
     use time::OffsetDateTime;
-    use tokio::{net::TcpListener, sync::mpsc, task::JoinHandle};
+    use tokio::{net::TcpListener, sync::mpsc, task::JoinHandle, time::Instant as TokioInstant};
+    use tokio_util::sync::CancellationToken;
 
     use super::{
         NewSessionRequest, OrchestratorConfig, OrchestratorError, SESSION_START_QUEUE,
@@ -1029,7 +1207,7 @@ mod tests {
     };
     use crate::{
         control::{
-            Reaper,
+            Reaper, SecretDeliverer,
             ingest::ControlEvents,
             scheduler::Scheduler,
             test_support::{
@@ -1037,7 +1215,7 @@ mod tests {
                 test_backend, test_spec, wait_until,
             },
         },
-        nodes::{HubConfig, NodeHub, NodeRegistry, router},
+        nodes::{HubConfig, NodeEvents, NodeHub, NodeRegistry, hub::LinkOutgoing, router},
         pg::PgNodeRegistry,
     };
 
@@ -1062,10 +1240,13 @@ mod tests {
         sessions: Sessions,
         computers: Computers,
         providers: Providers,
+        secrets: Arc<Secrets>,
+        secret_delivery: Arc<SecretDeliverer>,
+        events: Arc<ControlEvents>,
         registry: Arc<dyn NodeRegistry>,
         hub: NodeHub,
         scheduler: Scheduler,
-        orchestrator: SessionOrchestrator,
+        orchestrator: Arc<SessionOrchestrator>,
         store: Arc<PgEventStore>,
         event_bus: Arc<dyn EventBus>,
         signer: Arc<TokenSigner>,
@@ -1133,22 +1314,37 @@ mod tests {
                 db.clone(),
                 SecretKey::from_hex(PROVIDER_KEY_HEX).expect("valid provider key"),
             );
-            let jobs_dyn: Arc<dyn JobQueue> = jobs.clone();
-            let orchestrator = SessionOrchestrator::new(
-                Sessions::new(db.clone()),
-                Computers::new(db.clone()),
-                providers.clone(),
-                Arc::clone(&pg_registry),
+            let secrets = Arc::new(Secrets::new(
+                db.clone(),
+                SecretKey::from_hex(PROVIDER_KEY_HEX).expect("valid secret key"),
+            ));
+            let secret_delivery = Arc::new(SecretDeliverer::new(
+                Arc::clone(&secrets),
+                Arc::new(Computers::new(db.clone())),
+                Arc::new(Sessions::new(db.clone())),
                 hub.clone(),
-                jobs_dyn,
-                event_store,
-                Arc::clone(&event_bus),
-                Arc::clone(&signer),
-                OrchestratorConfig {
-                    gateway_url: GATEWAY_URL.to_owned(),
-                    workspace_dir: std::env::temp_dir().to_string_lossy().into_owned(),
-                    default_egress: EgressDefault::Deny,
-                },
+                AuditLog::new(db.clone()),
+            ));
+            events.set_secret_delivery(Arc::clone(&secret_delivery));
+            let jobs_dyn: Arc<dyn JobQueue> = jobs.clone();
+            let orchestrator = Arc::new(
+                SessionOrchestrator::new(
+                    Sessions::new(db.clone()),
+                    Computers::new(db.clone()),
+                    providers.clone(),
+                    Arc::clone(&pg_registry),
+                    hub.clone(),
+                    jobs_dyn,
+                    event_store,
+                    Arc::clone(&event_bus),
+                    Arc::clone(&signer),
+                    OrchestratorConfig {
+                        gateway_url: GATEWAY_URL.to_owned(),
+                        workspace_dir: std::env::temp_dir().to_string_lossy().into_owned(),
+                        default_egress: EgressDefault::Deny,
+                    },
+                )
+                .with_secret_delivery(Arc::clone(&secret_delivery)),
             );
             let scheduler =
                 Scheduler::new(Computers::new(db.clone()), registry.clone(), hub.clone());
@@ -1157,6 +1353,9 @@ mod tests {
                 sessions,
                 computers,
                 providers,
+                secrets,
+                secret_delivery,
+                events,
                 registry,
                 hub,
                 scheduler,
@@ -1169,6 +1368,28 @@ mod tests {
                 identity: IdentityFile::new("orchestrator"),
                 _server: Server { task },
             }
+        }
+
+        fn new_orchestrator(&self) -> Arc<SessionOrchestrator> {
+            Arc::new(
+                SessionOrchestrator::new(
+                    Sessions::new(self.db.clone()),
+                    Computers::new(self.db.clone()),
+                    self.providers.clone(),
+                    Arc::new(PgNodeRegistry::new(self.db.clone())),
+                    self.hub.clone(),
+                    Arc::new(PgJobQueue::new(self.db.clone())),
+                    self.store.clone(),
+                    Arc::clone(&self.event_bus),
+                    Arc::clone(&self.signer),
+                    OrchestratorConfig {
+                        gateway_url: GATEWAY_URL.to_owned(),
+                        workspace_dir: std::env::temp_dir().to_string_lossy().into_owned(),
+                        default_egress: EgressDefault::Deny,
+                    },
+                )
+                .with_secret_delivery(Arc::clone(&self.secret_delivery)),
+            )
         }
 
         fn spawn_node(&self, backend: Arc<FakeBackend>) -> RunningNode {
@@ -1294,6 +1515,277 @@ mod tests {
             });
         });
         Arc::new(FakeBackend::new(FakeBackend::default_capabilities(), guest))
+    }
+
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |duration| duration.as_nanos());
+            let path = std::env::temp_dir().join(format!(
+                "sf-server-orch-{name}-{}-{nanos}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&path).expect("creates temp dir");
+            Self { path }
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn session_host_with_env(
+        env: BTreeMap<String, String>,
+        pid_file: &Path,
+    ) -> Option<Arc<SessionHost>> {
+        let python = find_on_path("python3")?;
+        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../sf-guest/tests/fake_agent.py");
+        let shell = format!(
+            "echo $$ > '{}'; exec '{}' '{}'",
+            pid_file.display(),
+            python.display(),
+            script.display()
+        );
+        let argv = vec!["sh".to_owned(), "-c".to_owned(), shell];
+        Some(Arc::new(SessionHost::with_options(SessionHostOptions {
+            agent_commands: BTreeMap::from([("opencode".to_owned(), argv)]),
+            defaults: sf_guest::config::ImageDefaults {
+                env,
+                ..Default::default()
+            },
+            gateway_override: None,
+            egress_proxy: None,
+            agent_image: Default::default(),
+        })))
+    }
+
+    fn conversation_prompts(path: &Path) -> Option<u64> {
+        let raw = std::fs::read_to_string(path).ok()?;
+        let value: serde_json::Value = serde_json::from_str(&raw).ok()?;
+        value.get("ses_fake")?.get("prompts")?.as_u64()
+    }
+
+    fn assert_contiguous(events: &[SessionEvent]) {
+        for (index, event) in events.iter().enumerate() {
+            assert_eq!(
+                event.seq,
+                u64::try_from(index).expect("index fits u64") + 1,
+                "non-contiguous event sequence: {events:?}"
+            );
+        }
+    }
+
+    #[derive(Default)]
+    struct GuestCrashControl {
+        links: Mutex<HashMap<ComputerId, Vec<CancellationToken>>>,
+    }
+
+    impl GuestCrashControl {
+        fn register(&self, computer_id: ComputerId) -> CancellationToken {
+            let token = CancellationToken::new();
+            self.links
+                .lock()
+                .expect("guest crash control lock")
+                .entry(computer_id)
+                .or_default()
+                .push(token.clone());
+            token
+        }
+
+        fn cancel_computer(&self, computer_id: ComputerId) {
+            let tokens = self
+                .links
+                .lock()
+                .expect("guest crash control lock")
+                .remove(&computer_id)
+                .unwrap_or_default();
+            for token in tokens {
+                token.cancel();
+            }
+        }
+    }
+
+    fn crashable_guest_backend(
+        host: Arc<SessionHost>,
+    ) -> (Arc<FakeBackend>, Arc<GuestCrashControl>) {
+        let control = Arc::new(GuestCrashControl::default());
+        let control_for_guest = Arc::clone(&control);
+        let guest: sf_compute::fake::GuestHandler = Arc::new(move |id, stream| {
+            let host = Arc::clone(&host);
+            let cancel = control_for_guest.register(id);
+            tokio::spawn(async move {
+                tokio::select! {
+                    _ = cancel.cancelled() => {}
+                    _ = sf_guest::serve(stream, host) => {}
+                }
+            });
+        });
+        (
+            Arc::new(FakeBackend::new(FakeBackend::default_capabilities(), guest)),
+            control,
+        )
+    }
+
+    async fn crash_computer(
+        backend: &FakeBackend,
+        control: &GuestCrashControl,
+        computer_id: ComputerId,
+        pid_file: &Path,
+    ) {
+        control.cancel_computer(computer_id);
+        let raw = std::fs::read_to_string(pid_file).expect("reads paused agent pid");
+        let pid: u32 = raw.trim().parse().expect("agent pid parses");
+        let status = std::process::Command::new("kill")
+            .arg("-9")
+            .arg(pid.to_string())
+            .status()
+            .expect("kills agent process");
+        assert!(status.success(), "kill agent failed: {status}");
+        let deadline = TokioInstant::now() + Duration::from_secs(2);
+        while Path::new(&format!("/proc/{pid}")).exists() && TokioInstant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        backend.inject_event(BackendEvent::StateChanged {
+            id: computer_id,
+            state: ComputerState::Crashed {
+                reason: "firecracker exited unexpectedly".to_owned(),
+            },
+        });
+    }
+
+    async fn idle_session_on_node(
+        env: &TestEnv,
+        org: OrgId,
+        project: ProjectId,
+        user: UserId,
+    ) -> (NodeId, ComputerId, SessionId) {
+        let pool = insert_test_pool(&env.db, Some(org)).await;
+        let node = insert_test_node(&env.db, pool).await;
+        let computer = create_computer(&env.db, pool, org, project, user, test_spec()).await;
+        assert!(
+            env.computers
+                .assign_node(computer.id, node)
+                .await
+                .expect("assigns node")
+        );
+        let session = create_session(&env.db, org, project, user).await;
+        assert!(
+            env.sessions
+                .attach_computer(session.id, computer.id)
+                .await
+                .expect("attaches computer")
+        );
+        assert!(
+            env.sessions
+                .set_status(session.id, SessionStatus::Idle)
+                .await
+                .expect("marks session idle")
+        );
+        (node, computer.id, session.id)
+    }
+
+    struct StartedSession {
+        session_id: SessionId,
+        resume: bool,
+        next_local_seq: u64,
+    }
+
+    struct RestartCycle {
+        actions: Vec<&'static str>,
+        session_starts: Vec<StartedSession>,
+    }
+
+    async fn run_restart_cycle(
+        env: &TestEnv,
+        node_id: NodeId,
+        connection_id: u64,
+        rx: &mut mpsc::Receiver<LinkOutgoing>,
+        expected_secret: Option<(&str, &str)>,
+    ) -> RestartCycle {
+        let orchestrator = Arc::clone(&env.orchestrator);
+        let run = tokio::spawn(async move { orchestrator.run_once().await });
+        let mut actions = Vec::new();
+        let mut session_starts = Vec::new();
+        loop {
+            let outgoing = tokio::time::timeout(WAIT_TIMEOUT, rx.recv())
+                .await
+                .expect("node command timeout")
+                .expect("node connection open");
+            match outgoing {
+                LinkOutgoing::Message(ControlMessage::Command {
+                    command_id,
+                    command,
+                }) => match command {
+                    Command::StartComputer { .. } => {
+                        actions.push("start_computer");
+                        env.hub.complete_command(
+                            node_id,
+                            connection_id,
+                            command_id,
+                            CommandOutcome::Ok,
+                        );
+                    }
+                    Command::StartSession {
+                        session_id,
+                        resume,
+                        next_local_seq,
+                        gateway_token,
+                        ..
+                    } => {
+                        actions.push("start_session");
+                        assert_eq!(
+                            env.signer
+                                .verify(&gateway_token, OffsetDateTime::now_utc())
+                                .expect("minted token verifies"),
+                            session_id
+                        );
+                        session_starts.push(StartedSession {
+                            session_id,
+                            resume,
+                            next_local_seq,
+                        });
+                        env.hub.complete_command(
+                            node_id,
+                            connection_id,
+                            command_id,
+                            CommandOutcome::Ok,
+                        );
+                    }
+                    other => panic!("unexpected command {other:?}"),
+                },
+                LinkOutgoing::Message(ControlMessage::SetComputerSecrets { rules, .. }) => {
+                    actions.push("set_secrets");
+                    if let Some((name, value)) = expected_secret {
+                        let rule = rules
+                            .iter()
+                            .find(|rule| rule.name == name)
+                            .expect("expected secret rule");
+                        assert_eq!(rule.value, value);
+                    }
+                }
+                _ => panic!("unexpected outgoing message"),
+            }
+            if actions.last() == Some(&"start_session") {
+                break;
+            }
+        }
+        let handled = run
+            .await
+            .expect("restart run task")
+            .expect("processes restart job");
+        assert!(handled >= 1, "restart job was not counted");
+        RestartCycle {
+            actions,
+            session_starts,
+        }
     }
 
     fn recording_backend() -> (Arc<FakeBackend>, mpsc::UnboundedReceiver<GuestRequest>) {
@@ -2654,5 +3146,661 @@ mod tests {
                     .any(|event| matches!(event.body, EventBody::RunCompleted { .. }))
         })
         .await;
+    }
+
+    #[tokio::test]
+    async fn crashed_mid_turn_fails_run_once_resumes_session_and_keeps_conversation() {
+        let Some(db) = test_db().await else { return };
+        let (org, project, user) = fixtures(&db).await;
+        let env = TestEnv::start(db, Some(org)).await;
+        let dir = TempDir::new("crash-mid-turn");
+        let conversations = dir.path.join("conversations.json");
+        let pid_file = dir.path.join("agent.pid");
+        let Some(host) = session_host_with_env(
+            BTreeMap::from([
+                (
+                    "SF_FAKE_AGENT_SESSIONS_FILE".to_owned(),
+                    conversations.to_string_lossy().into_owned(),
+                ),
+                (
+                    "SF_FAKE_AGENT_CAPABILITIES".to_owned(),
+                    "resume,load".to_owned(),
+                ),
+            ]),
+            &pid_file,
+        ) else {
+            return;
+        };
+        let (backend, crash) = crashable_guest_backend(host);
+        let node = env.spawn_node(Arc::clone(&backend));
+        env.wait_node_online().await;
+        let session = ready_session(&env, org, project, user).await;
+        let computer = env
+            .sessions
+            .get(session)
+            .await
+            .expect("gets session")
+            .expect("session exists")
+            .computer_id
+            .expect("session computer");
+
+        env.orchestrator
+            .prompt(session, "slow")
+            .await
+            .expect("enqueues slow prompt");
+        env.drive_until(|| async {
+            env.status(session).await == SessionStatus::Running
+                && env.events(session).await.iter().any(|event| {
+                    matches!(
+                        &event.body,
+                        EventBody::MessageCompleted { role: Role::User, text, .. } if text == "slow"
+                    )
+                })
+        })
+        .await;
+        wait_until(
+            || async { conversation_prompts(&conversations) == Some(1) },
+            WAIT_TIMEOUT,
+        )
+        .await;
+
+        crash_computer(&backend, &crash, computer, &pid_file).await;
+        env.drive_until(|| async {
+            let events = env.events(session).await;
+            env.status(session).await == SessionStatus::Idle
+                && events
+                    .iter()
+                    .any(|event| matches!(event.body, EventBody::SessionResumed { .. }))
+                && events
+                    .iter()
+                    .filter(|event| matches!(event.body, EventBody::SessionStarted { .. }))
+                    .count()
+                    >= 2
+        })
+        .await;
+
+        let events = env.events(session).await;
+        assert_contiguous(&events);
+        let run_id = events
+            .iter()
+            .find_map(|event| match event.body {
+                EventBody::RunStarted => event.run_id,
+                _ => None,
+            })
+            .expect("initial run started");
+        let failures: Vec<&SessionEvent> = events
+            .iter()
+            .filter(|event| matches!(event.body, EventBody::RunFailed { .. }))
+            .collect();
+        assert_eq!(failures.len(), 1, "events were {events:?}");
+        assert_eq!(failures[0].run_id, Some(run_id));
+        assert_eq!(
+            failures[0].body,
+            EventBody::RunFailed {
+                error: "computer stopped unexpectedly during this turn; changes made in the turn may be incomplete"
+                    .to_owned()
+            }
+        );
+        let failed_index = events
+            .iter()
+            .position(|event| matches!(event.body, EventBody::RunFailed { .. }))
+            .expect("run.failed present");
+        let resumed_index = events
+            .iter()
+            .position(|event| matches!(event.body, EventBody::SessionResumed { .. }))
+            .expect("session.resumed present");
+        let restarted_index = events
+            .iter()
+            .enumerate()
+            .filter(|(_, event)| matches!(event.body, EventBody::SessionStarted { .. }))
+            .map(|(index, _)| index)
+            .nth(1)
+            .expect("second session.started present");
+        assert!(failed_index < resumed_index, "events were {events:?}");
+        assert!(resumed_index < restarted_index, "events were {events:?}");
+        assert_eq!(
+            events[resumed_index].body,
+            EventBody::SessionResumed {
+                computer_id: computer
+            }
+        );
+
+        env.orchestrator
+            .prompt(session, "count")
+            .await
+            .expect("enqueues count prompt");
+        env.drive_until(|| async {
+            env.status(session).await == SessionStatus::Idle
+                && env.events(session).await.iter().any(|event| {
+                    matches!(
+                        &event.body,
+                        EventBody::MessageCompleted {
+                            role: Role::Assistant,
+                            channel: Channel::Text,
+                            text,
+                        } if text == "prompts: 2"
+                    )
+                })
+        })
+        .await;
+        let events = env.events(session).await;
+        assert_contiguous(&events);
+        assert!(conversation_prompts(&conversations) == Some(2));
+
+        node.stop().await.expect("node stops");
+    }
+
+    #[tokio::test]
+    async fn crashed_idle_session_is_resumed_without_a_failed_run() {
+        let Some(db) = test_db().await else { return };
+        let (org, project, user) = fixtures(&db).await;
+        let env = TestEnv::start(db, Some(org)).await;
+        let dir = TempDir::new("crash-idle");
+        let conversations = dir.path.join("conversations.json");
+        let pid_file = dir.path.join("agent.pid");
+        let Some(host) = session_host_with_env(
+            BTreeMap::from([
+                (
+                    "SF_FAKE_AGENT_SESSIONS_FILE".to_owned(),
+                    conversations.to_string_lossy().into_owned(),
+                ),
+                (
+                    "SF_FAKE_AGENT_CAPABILITIES".to_owned(),
+                    "resume,load".to_owned(),
+                ),
+            ]),
+            &pid_file,
+        ) else {
+            return;
+        };
+        let (backend, crash) = crashable_guest_backend(host);
+        let node = env.spawn_node(Arc::clone(&backend));
+        env.wait_node_online().await;
+        let session = env
+            .orchestrator
+            .create(request(org, project, user, Some("hello")))
+            .await
+            .expect("creates session")
+            .id;
+        let computer = env
+            .sessions
+            .get(session)
+            .await
+            .expect("gets session")
+            .expect("session exists")
+            .computer_id
+            .expect("session computer");
+        env.drive_until(|| async {
+            env.status(session).await == SessionStatus::Idle
+                && env
+                    .events(session)
+                    .await
+                    .iter()
+                    .any(|event| matches!(event.body, EventBody::RunCompleted { .. }))
+        })
+        .await;
+
+        crash_computer(&backend, &crash, computer, &pid_file).await;
+        env.drive_until(|| async {
+            let events = env.events(session).await;
+            env.status(session).await == SessionStatus::Idle
+                && events
+                    .iter()
+                    .any(|event| matches!(event.body, EventBody::SessionResumed { .. }))
+                && events
+                    .iter()
+                    .filter(|event| matches!(event.body, EventBody::SessionStarted { .. }))
+                    .count()
+                    >= 2
+        })
+        .await;
+
+        let events = env.events(session).await;
+        assert_contiguous(&events);
+        assert!(
+            events
+                .iter()
+                .all(|event| !matches!(event.body, EventBody::RunFailed { .. })),
+            "idle crash produced a failed run: {events:?}"
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event.body, EventBody::SessionResumed { .. }))
+                .count(),
+            1
+        );
+
+        env.orchestrator
+            .prompt(session, "count")
+            .await
+            .expect("enqueues count prompt");
+        env.drive_until(|| async {
+            env.status(session).await == SessionStatus::Idle
+                && env.events(session).await.iter().any(|event| {
+                    matches!(
+                        &event.body,
+                        EventBody::MessageCompleted {
+                            role: Role::Assistant,
+                            channel: Channel::Text,
+                            text,
+                        } if text == "prompts: 2"
+                    )
+                })
+        })
+        .await;
+
+        node.stop().await.expect("node stops");
+    }
+
+    #[tokio::test]
+    async fn fourth_crash_within_an_hour_fails_computer_and_ends_sessions() {
+        let Some(db) = test_db().await else { return };
+        let (org, project, user) = fixtures(&db).await;
+        let env = TestEnv::start(db, Some(org)).await;
+        let (backend, _requests) = recording_backend();
+        let node = env.spawn_node(Arc::clone(&backend));
+        let node_id = env.wait_node_online().await;
+        let pool = insert_test_pool(&env.db, Some(org)).await;
+        let computer = create_computer(&env.db, pool, org, project, user, test_spec()).await;
+        assert!(
+            env.computers
+                .assign_node(computer.id, node_id)
+                .await
+                .expect("assigns node")
+        );
+        let session = create_session(&env.db, org, project, user).await;
+        assert!(
+            env.sessions
+                .attach_computer(session.id, computer.id)
+                .await
+                .expect("attaches computer")
+        );
+        assert!(
+            env.sessions
+                .set_status(session.id, SessionStatus::Idle)
+                .await
+                .expect("marks session idle")
+        );
+
+        let crashed = || ComputerState::Crashed {
+            reason: "firecracker exited unexpectedly".to_owned(),
+        };
+        for _ in 0..3 {
+            backend.inject_event(BackendEvent::StateChanged {
+                id: computer.id,
+                state: crashed(),
+            });
+            wait_until(
+                || async {
+                    env.computers
+                        .get(computer.id)
+                        .await
+                        .expect("gets computer")
+                        .is_some_and(|row| row.state == crashed())
+                },
+                WAIT_TIMEOUT,
+            )
+            .await;
+            env.drive_until(|| async {
+                env.computers
+                    .get(computer.id)
+                    .await
+                    .expect("gets computer")
+                    .is_some_and(|row| row.state == ComputerState::Running)
+            })
+            .await;
+        }
+        let restarts: i32 = sqlx::query_scalar("SELECT restart_count FROM computers WHERE id = $1")
+            .bind(computer.id.as_uuid())
+            .fetch_one(env.db.pool())
+            .await
+            .expect("reads restart count");
+        assert_eq!(restarts, 3);
+
+        backend.inject_event(BackendEvent::StateChanged {
+            id: computer.id,
+            state: crashed(),
+        });
+        wait_until(
+            || async {
+                env.computers
+                    .get(computer.id)
+                    .await
+                    .expect("gets computer")
+                    .is_some_and(|row| row.state == crashed())
+            },
+            WAIT_TIMEOUT,
+        )
+        .await;
+        env.drive_until(|| async {
+            let computer_failed = env
+                .computers
+                .get(computer.id)
+                .await
+                .expect("gets computer")
+                .is_some_and(|row| {
+                    row.state
+                        == ComputerState::Failed {
+                            reason: "crashed 3 times within an hour".to_owned(),
+                        }
+                });
+            let session_failed = env
+                .sessions
+                .get(session.id)
+                .await
+                .expect("gets session")
+                .is_some_and(|row| row.status == SessionStatus::Failed);
+            computer_failed && session_failed
+        })
+        .await;
+
+        let events = env.events(session.id).await;
+        assert_contiguous(&events);
+        assert!(matches!(
+            events.last().expect("session ended").body,
+            EventBody::SessionEnded {
+                status: SessionStatus::Failed,
+                reason: Some(ref reason),
+            } if reason == "crashed 3 times within an hour"
+        ));
+        let pending: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM jobs WHERE queue = 'computer_restart'")
+                .fetch_one(env.db.pool())
+                .await
+                .expect("counts restart jobs");
+        assert_eq!(pending, 0);
+
+        node.stop().await.expect("node stops");
+    }
+
+    #[tokio::test]
+    async fn control_plane_restart_between_crash_and_job_still_restarts_computer() {
+        let Some(db) = test_db().await else { return };
+        let (org, project, user) = fixtures(&db).await;
+        let mut env = TestEnv::start(db, None).await;
+        let (node_id, computer, session) = idle_session_on_node(&env, org, project, user).await;
+        env.events
+            .computer_state(
+                node_id,
+                ComputerReport {
+                    computer_id: computer,
+                    state: ComputerState::Crashed {
+                        reason: "firecracker exited unexpectedly".to_owned(),
+                    },
+                },
+            )
+            .await;
+        let queued: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM jobs WHERE queue = 'computer_restart'")
+                .fetch_one(env.db.pool())
+                .await
+                .expect("counts restart jobs");
+        assert_eq!(queued, 1);
+
+        env.orchestrator = env.new_orchestrator();
+        let (connection_id, mut rx, cancel) = env.hub.connect(node_id);
+        let cycle = run_restart_cycle(&env, node_id, connection_id, &mut rx, None).await;
+        assert_eq!(
+            cycle.actions,
+            vec!["start_computer", "set_secrets", "start_session"]
+        );
+        assert_eq!(cycle.session_starts.len(), 1);
+        assert_eq!(cycle.session_starts[0].session_id, session);
+        assert!(cycle.session_starts[0].resume);
+        assert_eq!(cycle.session_starts[0].next_local_seq, 1);
+        let remaining: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM jobs WHERE queue = 'computer_restart'")
+                .fetch_one(env.db.pool())
+                .await
+                .expect("counts restart jobs");
+        assert_eq!(remaining, 0);
+        cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn restart_delivers_secrets_before_resuming_sessions() {
+        let Some(db) = test_db().await else { return };
+        let (org, project, user) = fixtures(&db).await;
+        let env = TestEnv::start(db, None).await;
+        let (node_id, computer, session) = idle_session_on_node(&env, org, project, user).await;
+        env.secrets
+            .create_audited(
+                org,
+                SecretOwner::Org(org),
+                "API_TOKEN",
+                vec!["api.example.com".to_owned()],
+                SecretInjection::Header {
+                    header: "authorization".to_owned(),
+                    prefix: "Bearer ".to_owned(),
+                },
+                "restart-secret-value",
+                AuditActor::User(user),
+                &AuditContext::default(),
+            )
+            .await
+            .expect("creates secret");
+        env.events
+            .computer_state(
+                node_id,
+                ComputerReport {
+                    computer_id: computer,
+                    state: ComputerState::Crashed {
+                        reason: "firecracker exited unexpectedly".to_owned(),
+                    },
+                },
+            )
+            .await;
+
+        let (connection_id, mut rx, cancel) = env.hub.connect(node_id);
+        let cycle = run_restart_cycle(
+            &env,
+            node_id,
+            connection_id,
+            &mut rx,
+            Some(("API_TOKEN", "restart-secret-value")),
+        )
+        .await;
+        assert_eq!(
+            cycle.actions,
+            vec!["start_computer", "set_secrets", "start_session"]
+        );
+        assert_eq!(cycle.session_starts.len(), 1);
+        assert_eq!(cycle.session_starts[0].session_id, session);
+        cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn failed_boot_retries_until_the_restart_limit_is_reached() {
+        let Some(db) = test_db().await else { return };
+        let (org, project, user) = fixtures(&db).await;
+        let env = TestEnv::start(db, None).await;
+        let (node_id, computer, session) = idle_session_on_node(&env, org, project, user).await;
+        env.events
+            .computer_state(
+                node_id,
+                ComputerReport {
+                    computer_id: computer,
+                    state: ComputerState::Crashed {
+                        reason: "firecracker exited unexpectedly".to_owned(),
+                    },
+                },
+            )
+            .await;
+        let (connection_id, mut rx, cancel) = env.hub.connect(node_id);
+        for attempt in 1..=3 {
+            sqlx::query("UPDATE jobs SET run_at = now() WHERE queue = 'computer_restart'")
+                .execute(env.db.pool())
+                .await
+                .expect("makes restart job due");
+            let orchestrator = Arc::clone(&env.orchestrator);
+            let run = tokio::spawn(async move { orchestrator.run_once().await });
+            let outgoing = tokio::time::timeout(WAIT_TIMEOUT, rx.recv())
+                .await
+                .expect("node command timeout")
+                .expect("node connection open");
+            match outgoing {
+                LinkOutgoing::Message(ControlMessage::Command {
+                    command_id,
+                    command: Command::StartComputer { computer_id },
+                }) => {
+                    assert_eq!(computer_id, computer);
+                    env.hub.complete_command(
+                        node_id,
+                        connection_id,
+                        command_id,
+                        CommandOutcome::Error {
+                            code: sf_proto::node::ErrorCode::Internal,
+                            message: "boot failed".to_owned(),
+                        },
+                    );
+                }
+                _ => panic!("unexpected outgoing message"),
+            }
+            let handled = run
+                .await
+                .expect("restart run task")
+                .expect("processes restart job");
+            assert!(handled >= 1, "attempt {attempt} did not process a job");
+        }
+        let restarts: i32 = sqlx::query_scalar("SELECT restart_count FROM computers WHERE id = $1")
+            .bind(computer.as_uuid())
+            .fetch_one(env.db.pool())
+            .await
+            .expect("reads restart count");
+        assert_eq!(restarts, 3);
+
+        sqlx::query("UPDATE jobs SET run_at = now() WHERE queue = 'computer_restart'")
+            .execute(env.db.pool())
+            .await
+            .expect("makes restart job due");
+        env.orchestrator
+            .run_once()
+            .await
+            .expect("processes refused job");
+        let row = env
+            .computers
+            .get(computer)
+            .await
+            .expect("gets computer")
+            .expect("computer exists");
+        assert_eq!(
+            row.state,
+            ComputerState::Failed {
+                reason: "crashed 3 times within an hour".to_owned()
+            }
+        );
+        let session_row = env
+            .sessions
+            .get(session)
+            .await
+            .expect("gets session")
+            .expect("session exists");
+        assert_eq!(session_row.status, SessionStatus::Failed);
+        let events = env.events(session).await;
+        assert!(matches!(
+            events.last().expect("session ended").body,
+            EventBody::SessionEnded {
+                status: SessionStatus::Failed,
+                reason: Some(ref reason),
+            } if reason == "crashed 3 times within an hour"
+        ));
+        assert!(rx.try_recv().is_err());
+        cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn resume_refused_by_guest_fails_session_without_new_agent() {
+        let Some(db) = test_db().await else { return };
+        let (org, project, user) = fixtures(&db).await;
+        let env = TestEnv::start(db, Some(org)).await;
+        let dir = TempDir::new("resume-refused");
+        let conversations = dir.path.join("conversations.json");
+        let pid_file = dir.path.join("agent.pid");
+        let Some(host) = session_host_with_env(
+            BTreeMap::from([
+                (
+                    "SF_FAKE_AGENT_SESSIONS_FILE".to_owned(),
+                    conversations.to_string_lossy().into_owned(),
+                ),
+                ("SF_FAKE_AGENT_CAPABILITIES".to_owned(), "none".to_owned()),
+            ]),
+            &pid_file,
+        ) else {
+            return;
+        };
+        let (backend, crash) = crashable_guest_backend(host);
+        let node = env.spawn_node(Arc::clone(&backend));
+        env.wait_node_online().await;
+        let session = env
+            .orchestrator
+            .create(request(org, project, user, Some("hello")))
+            .await
+            .expect("creates session")
+            .id;
+        let computer = env
+            .sessions
+            .get(session)
+            .await
+            .expect("gets session")
+            .expect("session exists")
+            .computer_id
+            .expect("session computer");
+        env.drive_until(|| async {
+            env.status(session).await == SessionStatus::Idle
+                && env
+                    .events(session)
+                    .await
+                    .iter()
+                    .any(|event| matches!(event.body, EventBody::RunCompleted { .. }))
+        })
+        .await;
+
+        crash_computer(&backend, &crash, computer, &pid_file).await;
+        env.drive_until(|| async {
+            env.status(session).await == SessionStatus::Failed
+                && env
+                    .events(session)
+                    .await
+                    .last()
+                    .is_some_and(|event| matches!(event.body, EventBody::SessionEnded { .. }))
+        })
+        .await;
+
+        let events = env.events(session).await;
+        assert_contiguous(&events);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event.body, EventBody::SessionStarted { .. }))
+                .count(),
+            1,
+            "a second agent started: {events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .all(|event| !matches!(event.body, EventBody::SessionResumed { .. })),
+            "refused resume appended session.resumed: {events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .all(|event| !matches!(event.body, EventBody::RunFailed { .. })),
+            "idle crash produced a failed run: {events:?}"
+        );
+        assert_eq!(
+            events.last().expect("session ended").body,
+            EventBody::SessionEnded {
+                status: SessionStatus::Failed,
+                reason: Some(
+                    "cannot resume session: agent advertises neither session/resume nor session/load"
+                        .to_owned()
+                ),
+            }
+        );
+        assert_eq!(conversation_prompts(&conversations), Some(1));
+
+        node.stop().await.expect("node stops");
     }
 }

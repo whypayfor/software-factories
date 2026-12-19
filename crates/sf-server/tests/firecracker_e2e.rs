@@ -3498,3 +3498,162 @@ async fn node_restart_reattaches_running_session_in_microvm() {
     .await
     .expect("test timed out");
 }
+
+#[tokio::test]
+async fn killed_microvm_restarts_and_resumes_session_for_second_prompt() {
+    let Some(harness) = firecracker_harness() else {
+        return;
+    };
+    if harness.config.agent_image_path.is_none() {
+        return;
+    }
+    let Some((_provider, provider_port)) = spawn_fake_provider().await else {
+        return;
+    };
+    let Some(control) = start_control().await else {
+        return;
+    };
+    let FcHarness { state, config } = harness;
+    tokio::time::timeout(Duration::from_secs(300), async move {
+        sqlx::query("UPDATE providers SET base_url = $1 WHERE name = 'test'")
+            .bind(format!("http://127.0.0.1:{provider_port}/v1"))
+            .execute(control.db.pool())
+            .await
+            .expect("points test provider at fake provider");
+        let identity_path = state.path.join("identity.json");
+        let backend =
+            Arc::new(FirecrackerBackend::new(config).expect("create firecracker backend"));
+        let node = spawn_node_with_token(
+            control.node_url.clone(),
+            identity_path,
+            Arc::clone(&backend),
+            &control.join_token,
+        );
+        wait_node_online(&control).await;
+
+        let client = reqwest::Client::new();
+        let response = client
+            .post(format!("{}/v1/projects/web/sessions", control.http_url))
+            .bearer_auth(&control.api_key)
+            .json(&serde_json::json!({
+                "model": "test/model",
+                "prompt": "hello",
+                "resources": {"vcpus": 2, "memory_mib": 512, "disk_gib": 2},
+            }))
+            .send()
+            .await
+            .expect("creates session");
+        assert_eq!(response.status().as_u16(), 201);
+        let created: serde_json::Value = response.json().await.expect("session json");
+        let session_id: SessionId = created["id"]
+            .as_str()
+            .expect("session id")
+            .parse()
+            .expect("session id parses");
+
+        wait_until(
+            || async {
+                let types = session_event_types(&control, session_id).await;
+                session_status(&control, session_id).await == "idle"
+                    && types.iter().any(|kind| kind == "session.started")
+                    && types
+                        .iter()
+                        .filter(|kind| kind.as_str() == "run.completed")
+                        .count()
+                        >= 1
+            },
+            Duration::from_secs(180),
+        )
+        .await;
+
+        let pids = firecracker_processes_using(&state.path);
+        assert_eq!(pids.len(), 1, "expected one firecracker process: {pids:?}");
+        let status = std::process::Command::new("kill")
+            .arg("-9")
+            .arg(pids[0].to_string())
+            .status()
+            .expect("kills firecracker");
+        assert!(status.success(), "kill -9 failed: {status}");
+
+        wait_until(
+            || async {
+                let types = session_event_types(&control, session_id).await;
+                session_status(&control, session_id).await == "idle"
+                    && types.iter().any(|kind| kind == "session.resumed")
+                    && types
+                        .iter()
+                        .filter(|kind| kind.as_str() == "session.started")
+                        .count()
+                        >= 2
+            },
+            Duration::from_secs(180),
+        )
+        .await;
+
+        let response = client
+            .post(format!(
+                "{}/v1/sessions/{session_id}/prompts",
+                control.http_url
+            ))
+            .bearer_auth(&control.api_key)
+            .json(&serde_json::json!({"text": "second"}))
+            .send()
+            .await
+            .expect("sends second prompt");
+        assert_eq!(response.status().as_u16(), 202);
+        wait_until(
+            || async {
+                let types = session_event_types(&control, session_id).await;
+                session_status(&control, session_id).await == "idle"
+                    && types
+                        .iter()
+                        .filter(|kind| kind.as_str() == "run.completed")
+                        .count()
+                        >= 2
+            },
+            Duration::from_secs(180),
+        )
+        .await;
+
+        let seqs: Vec<i64> =
+            sqlx::query_scalar("SELECT seq FROM session_events WHERE session_id = $1 ORDER BY seq")
+                .bind(session_id.as_uuid())
+                .fetch_all(control.db.pool())
+                .await
+                .expect("reads event seqs");
+        assert!(!seqs.is_empty(), "session has no stored events");
+        for (index, seq) in seqs.iter().enumerate() {
+            let expected = i64::try_from(index).expect("index fits i64") + 1;
+            assert_eq!(*seq, expected, "non-contiguous event seqs: {seqs:?}");
+        }
+        let unique: std::collections::BTreeSet<i64> = seqs.iter().copied().collect();
+        assert_eq!(unique.len(), seqs.len(), "duplicate event seqs: {seqs:?}");
+        let types = session_event_types(&control, session_id).await;
+        assert_eq!(
+            types
+                .iter()
+                .filter(|kind| kind.as_str() == "session.resumed")
+                .count(),
+            1
+        );
+        assert_eq!(
+            types
+                .iter()
+                .filter(|kind| kind.as_str() == "run.failed")
+                .count(),
+            0
+        );
+        assert_eq!(
+            types
+                .iter()
+                .filter(|kind| kind.as_str() == "run.completed")
+                .count(),
+            2
+        );
+
+        node.stop().await.expect("node stops");
+        drop(state);
+    })
+    .await
+    .expect("test timed out");
+}
