@@ -325,6 +325,7 @@ impl Computers {
                  END,
                  suspended_at = CASE
                      WHEN $2::text = 'running' THEN NULL
+                     WHEN $2::text = 'suspended' THEN COALESCE(suspended_at, now())
                      ELSE suspended_at
                  END,
                  destroyed_at = CASE

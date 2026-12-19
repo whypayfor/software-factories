@@ -4394,6 +4394,23 @@ mod tests {
                     );
                     break;
                 }
+                LinkOutgoing::Message(ControlMessage::Command {
+                    command_id,
+                    command:
+                        Command::AttachSession {
+                            session_id: attached,
+                            ..
+                        },
+                }) => {
+                    assert_eq!(attached, session);
+                    actions.push("attach_session");
+                    env.hub.complete_command(
+                        node_id,
+                        connection_id,
+                        command_id,
+                        CommandOutcome::Ok,
+                    );
+                }
                 LinkOutgoing::Message(ControlMessage::Command { command, .. }) => {
                     panic!("unexpected command {command:?}")
                 }
@@ -4405,7 +4422,10 @@ mod tests {
             .expect("prompt run task")
             .expect("processes prompt job");
         assert!(handled >= 1);
-        assert_eq!(actions, vec!["set_secrets", "start_computer", "prompt"]);
+        assert_eq!(
+            actions,
+            vec!["set_secrets", "start_computer", "attach_session", "prompt"]
+        );
 
         let resumed: Vec<(String, serde_json::Value)> = sqlx::query_as(
             "SELECT target, detail FROM audit_events

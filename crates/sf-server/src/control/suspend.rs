@@ -272,7 +272,9 @@ impl Suspender {
                 Ok(false)
             }
             Ok(CommandOutcome::Error { code, message }) => {
-                self.clear_retry_after(candidate.computer_id);
+                let backoff =
+                    Duration::from_millis(candidate.idle_suspend_secs.saturating_mul(500));
+                self.set_retry_after(candidate.computer_id, backoff);
                 warn!(
                     computer_id = %candidate.computer_id,
                     node_id = %candidate.node_id,

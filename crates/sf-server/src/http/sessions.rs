@@ -1934,6 +1934,17 @@ mod tests {
                 }
                 crate::nodes::hub::LinkOutgoing::Message(ControlMessage::Command {
                     command_id,
+                    command: Command::AttachSession { .. },
+                }) => {
+                    env.state.hub.complete_command(
+                        node,
+                        connection_id,
+                        command_id,
+                        CommandOutcome::Ok,
+                    );
+                }
+                crate::nodes::hub::LinkOutgoing::Message(ControlMessage::Command {
+                    command_id,
                     command: Command::Prompt { .. },
                 }) => {
                     env.state.hub.complete_command(
