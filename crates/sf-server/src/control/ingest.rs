@@ -611,7 +611,9 @@ impl ControlEvents {
                  SELECT $1, $2, $3, now()
                  WHERE NOT EXISTS (
                      SELECT 1 FROM jobs
-                     WHERE queue = $2 AND payload->>'computer_id' = $4
+                     WHERE queue = $2
+                       AND payload->>'computer_id' = $4
+                       AND (leased_until IS NULL OR leased_until <= now())
                  )",
             )
             .bind(id.as_uuid())
@@ -3460,5 +3462,57 @@ mod tests {
         .await
         .expect("counts restart jobs");
         assert_eq!(queued, 1);
+    }
+
+    #[tokio::test]
+    async fn crash_while_a_restart_is_being_handled_queues_another_restart() {
+        let Some(db) = test_db().await else { return };
+        let env = setup(db, Duration::from_millis(200)).await;
+        let (org, project, user) = fixtures(&env.db).await;
+        let pool = insert_test_pool(&env.db, Some(org)).await;
+        let node = insert_test_node(&env.db, pool).await;
+        let computer = create_computer(&env.db, pool, org, project, user, test_spec()).await;
+        assert!(
+            env.computers
+                .assign_node(computer.id, node)
+                .await
+                .expect("assigns node")
+        );
+        let report = ComputerReport {
+            computer_id: computer.id,
+            state: ComputerState::Crashed {
+                reason: "firecracker exited unexpectedly".to_owned(),
+            },
+        };
+
+        env.events.computer_state(node, report.clone()).await;
+        let claimed: i64 = sqlx::query_scalar(
+            "WITH claimed AS (
+                 UPDATE jobs
+                 SET leased_until = now() + interval '60 seconds'
+                 WHERE queue = 'computer_restart' AND payload->>'computer_id' = $1
+                 RETURNING 1
+             )
+             SELECT count(*) FROM claimed",
+        )
+        .bind(computer.id.to_string())
+        .fetch_one(env.db.pool())
+        .await
+        .expect("leases the restart job");
+        assert_eq!(claimed, 1);
+        env.events.computer_state(node, report.clone()).await;
+        env.events.computer_state(node, report).await;
+
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM jobs
+             WHERE queue = 'computer_restart'
+               AND payload->>'computer_id' = $1
+               AND leased_until IS NULL",
+        )
+        .bind(computer.id.to_string())
+        .fetch_one(env.db.pool())
+        .await
+        .expect("counts waiting restart jobs");
+        assert_eq!(waiting, 1);
     }
 }

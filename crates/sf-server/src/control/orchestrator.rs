@@ -931,6 +931,9 @@ impl SessionOrchestrator {
         if session.status.is_terminal() {
             return Ok(());
         }
+        if session.status == SessionStatus::Starting && self.start_is_queued(session.id).await? {
+            return Ok(());
+        }
         let last_local_seq = self.event_store.last_local_seq(session.id).await?;
         self.sessions.set_resume_pending(session.id, true).await?;
         if !self
@@ -967,6 +970,20 @@ impl SessionOrchestrator {
                 self.end_session_failed(session.id, &message).await
             }
         }
+    }
+
+    async fn start_is_queued(&self, session_id: SessionId) -> StoreResult<bool> {
+        sqlx::query_scalar(
+            "SELECT EXISTS (
+                 SELECT 1 FROM jobs
+                 WHERE queue = $1 AND payload->>'session_id' = $2
+             )",
+        )
+        .bind(SESSION_START_QUEUE)
+        .bind(session_id.to_string())
+        .fetch_one(self.sessions.audit_log().db().pool())
+        .await
+        .map_err(|error| StoreError::Backend(Box::new(error)))
     }
 
     async fn handle_prompt(&self, job: Job) -> StoreResult<()> {
@@ -3555,6 +3572,86 @@ mod tests {
                 .await
                 .expect("counts restart jobs");
         assert_eq!(remaining, 0);
+        cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn restart_leaves_a_session_with_a_queued_start_to_its_start_job() {
+        let Some(db) = test_db().await else { return };
+        let (org, project, user) = fixtures(&db).await;
+        let env = TestEnv::start(db, None).await;
+        let (node_id, computer, session) = idle_session_on_node(&env, org, project, user).await;
+        assert!(
+            env.sessions
+                .set_status(session, SessionStatus::Starting)
+                .await
+                .expect("marks session starting")
+        );
+        env.orchestrator
+            .jobs
+            .enqueue(
+                SESSION_START_QUEUE,
+                serde_json::json!({ "session_id": session }),
+                Some(OffsetDateTime::now_utc() + time::Duration::hours(1)),
+            )
+            .await
+            .expect("queues session start");
+        env.events
+            .computer_state(
+                node_id,
+                ComputerReport {
+                    computer_id: computer,
+                    state: ComputerState::Crashed {
+                        reason: "firecracker exited unexpectedly".to_owned(),
+                    },
+                },
+            )
+            .await;
+
+        let (connection_id, mut rx, cancel) = env.hub.connect(node_id);
+        let orchestrator = Arc::clone(&env.orchestrator);
+        let run = tokio::spawn(async move { orchestrator.run_once().await });
+        let mut started_computer = false;
+        while !run.is_finished() {
+            let outgoing = match tokio::time::timeout(Duration::from_millis(50), rx.recv()).await {
+                Ok(outgoing) => outgoing.expect("node connection open"),
+                Err(_) => continue,
+            };
+            match outgoing {
+                LinkOutgoing::Message(ControlMessage::Command {
+                    command_id,
+                    command: Command::StartComputer { .. },
+                }) => {
+                    started_computer = true;
+                    env.hub.complete_command(
+                        node_id,
+                        connection_id,
+                        command_id,
+                        CommandOutcome::Ok,
+                    );
+                }
+                LinkOutgoing::Message(ControlMessage::Command { command, .. }) => {
+                    panic!("unexpected command {command:?}")
+                }
+                _ => {}
+            }
+        }
+        run.await
+            .expect("restart run task")
+            .expect("processes restart job");
+
+        assert!(started_computer);
+        assert_eq!(env.status(session).await, SessionStatus::Starting);
+        assert!(env.events(session).await.is_empty());
+        let start_jobs: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM jobs
+             WHERE queue = 'session_start' AND payload->>'session_id' = $1",
+        )
+        .bind(session.to_string())
+        .fetch_one(env.db.pool())
+        .await
+        .expect("counts session start jobs");
+        assert_eq!(start_jobs, 1);
         cancel.cancel();
     }
 
