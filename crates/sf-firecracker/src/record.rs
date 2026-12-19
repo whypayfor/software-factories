@@ -21,6 +21,8 @@ pub(crate) enum RecordedState {
     Running,
     /// The computer is paused.
     Paused,
+    /// The computer process exited unexpectedly and its disk was kept.
+    Crashed,
 }
 
 /// Versioned facts about one computer kept on disk for adoption.
@@ -104,10 +106,15 @@ impl ApiAnswer {
 pub(crate) enum Decision {
     /// The recorded process is alive and belongs to this computer.
     Adopt,
-    /// The computer is not alive and can be cleaned up.
-    Dead,
-    /// A live process or API socket belongs to something else.
-    Foreign,
+    /// The computer is not alive and its disk must be kept for a restart.
+    Crashed {
+        /// The adoption check that failed.
+        reason: &'static str,
+    },
+    /// The computer was stopped on purpose; its disk is kept and it stays stopped.
+    Stopped,
+    /// The directory has no readable record and can be removed.
+    Remove,
 }
 
 /// Reads a host boot id from `/proc`.
@@ -210,35 +217,64 @@ pub(crate) fn decide(
     api_answer: Option<&ApiAnswer>,
 ) -> Decision {
     let RecordLookup::Valid(record) = record else {
-        return Decision::Dead;
+        return Decision::Remove;
     };
     if record.computer_id != expected_id {
-        return Decision::Dead;
+        return Decision::Crashed {
+            reason: "record is for another computer",
+        };
     }
-    if record.host_boot_id.as_deref() != Some(host_boot_id) {
-        return Decision::Dead;
+    if record.state == RecordedState::Stopped {
+        return Decision::Stopped;
+    }
+    match record.host_boot_id.as_deref() {
+        None => {
+            return Decision::Crashed {
+                reason: "record has no host boot id",
+            };
+        }
+        Some(recorded) if recorded != host_boot_id => {
+            return Decision::Crashed {
+                reason: "host boot id does not match record",
+            };
+        }
+        Some(_) => {}
     }
     let (Some(_), Some(pid_start_ticks)) = (record.pid, record.pid_start_ticks) else {
-        return Decision::Dead;
+        return Decision::Crashed {
+            reason: "record has no firecracker process",
+        };
     };
     let Some(proc_facts) = proc_facts else {
-        return Decision::Dead;
+        return Decision::Crashed {
+            reason: "firecracker process is not running",
+        };
     };
     if proc_facts.start_ticks != pid_start_ticks {
-        return Decision::Dead;
+        return Decision::Crashed {
+            reason: "firecracker process start time does not match record",
+        };
     }
     if !proc_facts.cmdline_contains_api_sock {
-        return Decision::Foreign;
+        return Decision::Crashed {
+            reason: "process command line does not contain the api socket",
+        };
     }
     let Some(api_answer) = api_answer else {
-        return Decision::Dead;
+        return Decision::Crashed {
+            reason: "firecracker api did not answer",
+        };
     };
     if api_answer.id != expected_id.as_uuid().simple().to_string() {
-        return Decision::Foreign;
+        return Decision::Crashed {
+            reason: "firecracker api reported another computer id",
+        };
     }
     match api_answer.state {
         InstanceState::Running | InstanceState::Paused => Decision::Adopt,
-        InstanceState::NotStarted => Decision::Dead,
+        InstanceState::NotStarted => Decision::Crashed {
+            reason: "firecracker instance is not started",
+        },
     }
 }
 
@@ -282,7 +318,7 @@ mod tests {
     }
 
     #[test]
-    fn adoption_decision_covers_live_foreign_and_dead_cases() {
+    fn adoption_decision_covers_live_crashed_and_unreadable_cases() {
         let id = ComputerId::new();
         let record = sample_record(id, "boot-a");
         let bytes = serde_json::to_vec(&record).expect("record serializes");
@@ -295,6 +331,26 @@ mod tests {
             id: id.as_uuid().simple().to_string(),
             state: InstanceState::Running,
         };
+        let mut stopped = record.clone();
+        stopped.state = RecordedState::Stopped;
+        stopped.pid = None;
+        stopped.pid_start_ticks = None;
+        let stopped = parse_record_bytes(&serde_json::to_vec(&stopped).expect("serializes"));
+        assert_eq!(
+            decide(id, &stopped, "boot-a", None, None),
+            Decision::Stopped
+        );
+        assert_eq!(
+            decide(id, &stopped, "boot-b", None, None),
+            Decision::Stopped
+        );
+        let mut no_process = record.clone();
+        no_process.pid = None;
+        no_process.pid_start_ticks = None;
+        let mut no_boot_id = record.clone();
+        no_boot_id.host_boot_id = None;
+        let mut other_computer = record.clone();
+        other_computer.computer_id = ComputerId::new();
         struct Case {
             name: &'static str,
             record: RecordLookup,
@@ -313,6 +369,27 @@ mod tests {
                 expected: Decision::Adopt,
             },
             Case {
+                name: "paused vm",
+                record: valid.clone(),
+                boot_id: "boot-a",
+                proc_facts: Some(live_facts),
+                api_answer: Some(ApiAnswer {
+                    id: id.as_uuid().simple().to_string(),
+                    state: InstanceState::Paused,
+                }),
+                expected: Decision::Adopt,
+            },
+            Case {
+                name: "process missing",
+                record: valid.clone(),
+                boot_id: "boot-a",
+                proc_facts: None,
+                api_answer: None,
+                expected: Decision::Crashed {
+                    reason: "firecracker process is not running",
+                },
+            },
+            Case {
                 name: "reused pid",
                 record: valid.clone(),
                 boot_id: "boot-a",
@@ -321,7 +398,9 @@ mod tests {
                     cmdline_contains_api_sock: true,
                 }),
                 api_answer: Some(live_answer.clone()),
-                expected: Decision::Dead,
+                expected: Decision::Crashed {
+                    reason: "firecracker process start time does not match record",
+                },
             },
             Case {
                 name: "pid alive without socket path",
@@ -332,7 +411,9 @@ mod tests {
                     cmdline_contains_api_sock: false,
                 }),
                 api_answer: Some(live_answer.clone()),
-                expected: Decision::Foreign,
+                expected: Decision::Crashed {
+                    reason: "process command line does not contain the api socket",
+                },
             },
             Case {
                 name: "different boot id",
@@ -340,7 +421,49 @@ mod tests {
                 boot_id: "boot-b",
                 proc_facts: Some(live_facts),
                 api_answer: Some(live_answer.clone()),
-                expected: Decision::Dead,
+                expected: Decision::Crashed {
+                    reason: "host boot id does not match record",
+                },
+            },
+            Case {
+                name: "missing boot id",
+                record: RecordLookup::Valid(Box::new(no_boot_id)),
+                boot_id: "boot-a",
+                proc_facts: None,
+                api_answer: None,
+                expected: Decision::Crashed {
+                    reason: "record has no host boot id",
+                },
+            },
+            Case {
+                name: "missing process record",
+                record: RecordLookup::Valid(Box::new(no_process)),
+                boot_id: "boot-a",
+                proc_facts: None,
+                api_answer: None,
+                expected: Decision::Crashed {
+                    reason: "record has no firecracker process",
+                },
+            },
+            Case {
+                name: "record names another computer",
+                record: RecordLookup::Valid(Box::new(other_computer)),
+                boot_id: "boot-a",
+                proc_facts: Some(live_facts),
+                api_answer: Some(live_answer.clone()),
+                expected: Decision::Crashed {
+                    reason: "record is for another computer",
+                },
+            },
+            Case {
+                name: "api does not answer",
+                record: valid.clone(),
+                boot_id: "boot-a",
+                proc_facts: Some(live_facts),
+                api_answer: None,
+                expected: Decision::Crashed {
+                    reason: "firecracker api did not answer",
+                },
             },
             Case {
                 name: "api answers another id",
@@ -351,7 +474,22 @@ mod tests {
                     id: ComputerId::new().as_uuid().simple().to_string(),
                     state: InstanceState::Running,
                 }),
-                expected: Decision::Foreign,
+                expected: Decision::Crashed {
+                    reason: "firecracker api reported another computer id",
+                },
+            },
+            Case {
+                name: "api instance not started",
+                record: valid.clone(),
+                boot_id: "boot-a",
+                proc_facts: Some(live_facts),
+                api_answer: Some(ApiAnswer {
+                    id: id.as_uuid().simple().to_string(),
+                    state: InstanceState::NotStarted,
+                }),
+                expected: Decision::Crashed {
+                    reason: "firecracker instance is not started",
+                },
             },
             Case {
                 name: "missing record",
@@ -359,7 +497,7 @@ mod tests {
                 boot_id: "boot-a",
                 proc_facts: None,
                 api_answer: None,
-                expected: Decision::Dead,
+                expected: Decision::Remove,
             },
             Case {
                 name: "newer format",
@@ -373,7 +511,7 @@ mod tests {
                 boot_id: "boot-a",
                 proc_facts: Some(live_facts),
                 api_answer: Some(live_answer.clone()),
-                expected: Decision::Dead,
+                expected: Decision::Remove,
             },
             Case {
                 name: "truncated record",
@@ -381,7 +519,7 @@ mod tests {
                 boot_id: "boot-a",
                 proc_facts: Some(live_facts),
                 api_answer: Some(live_answer),
-                expected: Decision::Dead,
+                expected: Decision::Remove,
             },
         ];
         for case in cases {
