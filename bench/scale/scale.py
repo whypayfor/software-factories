@@ -33,6 +33,9 @@ MODEL = "fake/fake-model"
 SLOW_PROMPT = "slow-response for the scale kill test"
 PROBE_PROMPT = "reply: ok-after-kill"
 PROBE_REPLY = "ok-after-kill"
+CRASHED_RUN_ERROR = (
+    "computer stopped unexpectedly during this turn; changes made in the turn may be incomplete"
+)
 IDLE_COUNT = 20
 MIDTURN_COUNT = 5
 MEMORY_RESOURCES = {"vcpus": 2, "memory_mib": 2048, "disk_gib": 10}
@@ -42,13 +45,14 @@ NODE_VCPUS = 512
 NODE_MEMORY_MIB = 262_144
 NODE_DISK_GIB = 2048
 DEFAULT_TARGETS = [1, 10, 25, 50]
-DEFAULT_SCENARIOS = ["control_plane", "node", "firecracker"]
+DEFAULT_SCENARIOS = ["control_plane", "node", "firecracker_idle", "firecracker_midturn"]
 MAX_START_CONCURRENCY = 2
 MIN_AVAILABLE_GIB = 8.0
 MAX_LOAD_AVERAGE = 4.0
 RAMP_MAX_LOAD_AVERAGE = 6.0
 LOAD_SETTLE_WAIT_SECONDS = 60.0
 MAX_LIVE_MICROVMS = 50
+KILL_MAX_LIVE_MICROVMS = 25
 LOCK_PATH = Path("/tmp/sf-scale-213.lock")
 POLL_INTERVAL = 0.1
 GIB = 1024**3
@@ -955,7 +959,6 @@ class Stack:
             if computer_status != 201:
                 raise RuntimeError(f"create computer failed: {computer_status} {computer}")
             computer_id = computer["id"]
-            self.recorded_computers.add(computer_id)
             while True:
                 poll_status, info = api.request("GET", f"/v1/computers/{computer_id}", timeout=60)
                 if poll_status == 0:
@@ -1024,6 +1027,7 @@ class Stack:
         resources: dict,
         guard,
         env: dict | None = None,
+        max_live_microvms: int = MAX_LIVE_MICROVMS,
     ) -> tuple[list[dict], dict | None]:
         added: list[dict] = []
         inflight: dict[concurrent.futures.Future, tuple[float, dict]] = {}
@@ -1038,13 +1042,13 @@ class Stack:
                     and len(added) + len(inflight) < needed
                 ):
                     live = len(self.recorded_computers) + len(inflight)
-                    actual = len(self.firecracker_pids()) + len(inflight)
-                    if max(live, actual) >= MAX_LIVE_MICROVMS:
+                    actual = len(self.firecracker_pids())
+                    if max(live, actual) >= max_live_microvms:
                         stopped = {
-                            "largest_n_reached": len(self.recorded_computers),
+                            "largest_n_reached": live,
                             "reason": (
                                 f"starting another session would exceed the "
-                                f"{MAX_LIVE_MICROVMS} live microVM cap"
+                                f"{max_live_microvms} live microVM cap"
                             ),
                         }
                         stop_dispatch = True
@@ -1220,6 +1224,9 @@ class Stack:
             else:
                 incomplete_runs[run_id] = types
         ended = [event["payload"] for event in events if event["type"] == "session.ended"]
+        run_failed_errors = [
+            event["payload"].get("error", "") for event in events if event["type"] == "run.failed"
+        ]
         return {
             "event_count": len(events),
             "last_seq": max_seq,
@@ -1236,6 +1243,9 @@ class Stack:
                 for text in assistant_texts
                 if text.startswith("Slow response from the fake provider.")
             ),
+            "session_resumed_count": type_counts.get("session.resumed", 0),
+            "session_started_count": type_counts.get("session.started", 0),
+            "run_failed_errors": run_failed_errors,
             "run_terminals": run_terminals,
             "incomplete_runs": incomplete_runs,
             "duplicate_run_terminals": duplicate_run_terminals,
@@ -1661,7 +1671,12 @@ def wait_kill_sessions_started(
         return True, None, info
 
     sessions, stopped = stack.start_sessions_guarded(
-        prefix, total, KILL_RESOURCES, guard, KILL_SESSION_ENV
+        prefix,
+        total,
+        KILL_RESOURCES,
+        guard,
+        KILL_SESSION_ENV,
+        max_live_microvms=KILL_MAX_LIVE_MICROVMS,
     )
     if stopped is not None or len(sessions) < total:
         raise RuntimeError(
@@ -1728,6 +1743,11 @@ def midturn_run_outcomes(stack: Stack, midturn_ids: list[str], prompt_responses:
             "run_event_types": [event["type"] for event in run_events],
             "terminal_event": terminals[-1] if terminals else None,
             "terminal_types": [event["type"] for event in terminals],
+            "run_failed_errors": [
+                event["payload"].get("error", "")
+                for event in run_events
+                if event["type"] == "run.failed"
+            ],
             "assistant_texts": assistant_texts,
             "slow_response_count": sum(
                 1
@@ -1744,7 +1764,8 @@ def run_kill_scenario(
     short = {
         "control_plane": "k-cp",
         "node": "k-node",
-        "firecracker": "k-fc",
+        "firecracker_idle": "k-fc-idle",
+        "firecracker_midturn": "k-fc-mid",
     }[scenario]
     log(f"starting kill scenario {scenario}")
     stack = Stack(Path(args.run_dir) / short, args.db, args.start_port, paths)
@@ -1761,7 +1782,7 @@ def run_kill_scenario(
             "max_load_average_before_measurement": MAX_LOAD_AVERAGE,
             "max_load_average_before_session_start": RAMP_MAX_LOAD_AVERAGE,
             "load_settle_wait_seconds": LOAD_SETTLE_WAIT_SECONDS,
-            "max_live_microvms": MAX_LIVE_MICROVMS,
+            "max_live_microvms": KILL_MAX_LIVE_MICROVMS,
             "node_capacity": {
                 "vcpus": NODE_VCPUS,
                 "memory_mib": NODE_MEMORY_MIB,
@@ -1873,8 +1894,9 @@ def run_kill_scenario(
                 f"adopted lines {result['adopted_log_lines']}; "
                 f"firecrackers alive {result['firecrackers_after_node_restart']}"
             )
-        elif scenario == "firecracker":
-            target_session = midturn_ids[0]
+        elif scenario in ("firecracker_idle", "firecracker_midturn"):
+            kill_kind = "idle" if scenario == "firecracker_idle" else "mid-turn"
+            target_session = idle_ids[0] if kill_kind == "idle" else midturn_ids[0]
             target_computer = api.get_session(target_session).get("computer_id")
             fc_map = stack.firecracker_pids()
             target_pid = None
@@ -1886,28 +1908,29 @@ def run_kill_scenario(
                 raise RuntimeError(f"no firecracker process for {target_computer}")
             os.kill(target_pid, signal.SIGKILL)
             log(
-                f"killed firecracker pid {target_pid} for session {target_session} "
-                f"computer {target_computer} with SIGKILL"
+                f"killed firecracker pid {target_pid} for {kill_kind} session "
+                f"{target_session} computer {target_computer} with SIGKILL"
             )
+            result["kill_kind"] = kill_kind
             result["killed_pid"] = target_pid
             result["killed_session"] = target_session
             result["killed_computer"] = target_computer
             result["firecrackers_after_kill"] = len(stack.firecracker_pids())
 
-            def target_failed():
-                return api.session_status(target_session) in (
-                    "failed",
-                    "completed",
-                    "cancelled",
-                )
+            def target_resumed():
+                if api.session_status(target_session) != "idle":
+                    return False
+                events = stack.all_events(target_session)
+                types = [event["type"] for event in events]
+                return types.count("session.resumed") >= 1 and types.count("session.started") >= 2
 
-            wait_until(target_failed, 60, 0.1, "killed session failed")
-            result["target_session_failed_seconds_from_kill"] = time.monotonic() - kill_at
+            wait_until(target_resumed, 180, 0.1, "killed session resumed")
+            result["target_session_resumed_seconds_from_kill"] = time.monotonic() - kill_at
             result["target_session_status_after_kill"] = api.session_status(target_session)
             log(
-                f"killed session {target_session} became "
+                f"killed session {target_session} resumed and became "
                 f"{result['target_session_status_after_kill']} at "
-                f"{result['target_session_failed_seconds_from_kill']:.2f}s after kill"
+                f"{result['target_session_resumed_seconds_from_kill']:.2f}s after kill"
             )
         else:
             raise ValueError(f"unknown scenario {scenario}")
@@ -2019,12 +2042,36 @@ def run_kill_scenario(
                 for session_id, item in post_transcripts.items()
                 if item["duplicate_run_terminals"]
             },
+            "resumed": {
+                session_id: item["session_resumed_count"]
+                for session_id, item in post_transcripts.items()
+                if item["session_resumed_count"]
+            },
+            "duplicate_resumed": {
+                session_id: item["session_resumed_count"]
+                for session_id, item in post_transcripts.items()
+                if item["session_resumed_count"] > 1
+            },
+            "failed_runs": {
+                session_id: item["run_failed_errors"]
+                for session_id, item in post_transcripts.items()
+                if item["run_failed_errors"]
+            },
         }
+        killed_session_id = result.get("killed_session")
+        kill_kind = result.get("kill_kind")
         survival = {}
         for session_id in all_ids:
             probe = probes[session_id]
             transcript = post_transcripts[session_id]
-            expected_slow = 1 if session_id in midturn_ids else 0
+            killed_here = session_id == killed_session_id
+            expected_slow = (
+                1
+                if session_id in midturn_ids and not (killed_here and kill_kind == "mid-turn")
+                else 0
+            )
+            expected_resumed = 1 if killed_here else 0
+            expected_run_failed = 1 if killed_here and kill_kind == "mid-turn" else 0
             survived = bool(
                 probe.get("usable")
                 and transcript["contiguous_from_1"]
@@ -2032,10 +2079,45 @@ def run_kill_scenario(
                 and not transcript["duplicate_seqs"]
                 and transcript["probe_reply_count"] == 1
                 and transcript["slow_response_count"] == expected_slow
+                and transcript["session_resumed_count"] == expected_resumed
                 and not transcript["incomplete_runs"]
                 and not transcript["duplicate_run_terminals"]
+                and len(transcript["run_failed_errors"]) == expected_run_failed
+                and (
+                    expected_run_failed == 0
+                    or transcript["run_failed_errors"] == [CRASHED_RUN_ERROR]
+                )
             )
             survival[session_id] = survived
+        if killed_session_id is not None:
+            killed_probe = probes[killed_session_id]
+            killed_transcript = post_transcripts[killed_session_id]
+            killed_run = result["midturn_outcomes"].get(killed_session_id)
+            result["killed_session_result"] = {
+                "session_id": killed_session_id,
+                "computer_id": result["killed_computer"],
+                "kill_kind": kill_kind,
+                "usable": bool(killed_probe.get("usable")),
+                "requested_seconds_from_kill": killed_probe.get("requested_seconds_from_kill"),
+                "usable_completed_seconds_from_kill": killed_probe.get(
+                    "completed_seconds_from_kill"
+                ),
+                "resumed_seconds_from_kill": result["target_session_resumed_seconds_from_kill"],
+                "probe_http_status": killed_probe.get("http_status"),
+                "probe_terminal_event": killed_probe.get("terminal_event"),
+                "contiguous_from_1": killed_transcript["contiguous_from_1"],
+                "missing_seqs": killed_transcript["missing_seqs"],
+                "duplicate_seqs": killed_transcript["duplicate_seqs"],
+                "session_resumed_count": killed_transcript["session_resumed_count"],
+                "session_started_count": killed_transcript["session_started_count"],
+                "run_failed_errors": killed_transcript["run_failed_errors"],
+                "run_terminals": killed_transcript["run_terminals"],
+                "incomplete_runs": killed_transcript["incomplete_runs"],
+                "duplicate_run_terminals": killed_transcript["duplicate_run_terminals"],
+                "slow_response_count": killed_transcript["slow_response_count"],
+                "probe_reply_count": killed_transcript["probe_reply_count"],
+                "midturn_run": killed_run,
+            }
         result["survival"] = {
             "per_session": survival,
             "count": sum(1 for value in survival.values() if value),
