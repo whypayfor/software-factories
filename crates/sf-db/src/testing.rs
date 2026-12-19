@@ -41,7 +41,10 @@ pub async fn test_db() -> Option<Db> {
         url.parse::<PgConnectOptions>(),
         "failed to parse test database url",
     )
-    .options([("search_path", schema.as_str())]);
+    .options([
+        ("search_path", schema.as_str()),
+        ("idle_session_timeout", "5000"),
+    ]);
     let pool = unwrap_or_panic(
         PgPoolOptions::new()
             .max_connections(3)

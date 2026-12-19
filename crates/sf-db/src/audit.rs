@@ -136,6 +136,8 @@ pub enum AuditAction {
     ComputerCreated,
     /// A computer was started.
     ComputerStarted,
+    /// A suspended computer was resumed.
+    ComputerResumed,
     /// A computer was stopped.
     ComputerStopped,
     /// A computer was deleted.
@@ -297,6 +299,7 @@ impl AuditAction {
         Self::AgentToolCall,
         Self::ComputerCreated,
         Self::ComputerStarted,
+        Self::ComputerResumed,
         Self::ComputerStopped,
         Self::ComputerDeleted,
         Self::ComputerFailed,
@@ -395,6 +398,7 @@ impl AuditAction {
             Self::AgentToolCall => "agent.tool_call",
             Self::ComputerCreated => "computer.created",
             Self::ComputerStarted => "computer.started",
+            Self::ComputerResumed => "computer.resumed",
             Self::ComputerStopped => "computer.stopped",
             Self::ComputerDeleted => "computer.deleted",
             Self::ComputerFailed => "computer.failed",

@@ -517,8 +517,13 @@ async fn load_running(
         return Err(ApiError::Forbidden);
     }
     if row.state != ComputerState::Running {
-        return Err(ApiError::Conflict("computer is not running".to_owned()));
+        state
+            .orchestrator
+            .ensure_running(row.id, crate::control::WakeTrigger::Files)
+            .await
+            .map_err(map_wake_error)?;
     }
+    let row = state.computers.get(id).await?.ok_or(ApiError::NotFound)?;
     let node = row
         .node_id
         .ok_or_else(|| ApiError::Conflict("node_offline".to_owned()))?;
@@ -526,6 +531,23 @@ async fn load_running(
         return Err(ApiError::Conflict("node_offline".to_owned()));
     }
     Ok((row, node))
+}
+
+fn map_wake_error(error: crate::control::OrchestratorError) -> ApiError {
+    match error {
+        crate::control::OrchestratorError::ComputerNotRunning => {
+            ApiError::Conflict("computer is not running".to_owned())
+        }
+        crate::control::OrchestratorError::NodeOffline
+        | crate::control::OrchestratorError::Hub(HubError::NotConnected) => {
+            ApiError::Conflict("node_offline".to_owned())
+        }
+        crate::control::OrchestratorError::Hub(HubError::Timeout)
+        | crate::control::OrchestratorError::ResumeTimeout => {
+            ApiError::Conflict("timed out waiting for computer to resume".to_owned())
+        }
+        other => ApiError::Conflict(other.to_string()),
+    }
 }
 
 fn required_path(path: Option<String>) -> Result<String, ApiError> {
@@ -682,7 +704,7 @@ mod tests {
     };
     use futures::{StreamExt, stream};
     use serde_json::{Value, json};
-    use sf_compute::fake::FakeBackend;
+    use sf_compute::{ComputeBackend, fake::FakeBackend};
     use sf_core::{
         compute::ComputerState,
         ids::{ComputerId, NodeId},
@@ -736,6 +758,7 @@ mod tests {
     struct TestNodeEnv {
         env: RouteEnv,
         node: Option<RunningNode>,
+        backend: Arc<FakeBackend>,
         _identity: IdentityFile,
         servers: Vec<JoinHandle<()>>,
         api_addr: SocketAddr,
@@ -799,7 +822,7 @@ mod tests {
                 format!("ws://{node_addr}/v1/node/connect"),
                 &identity,
                 Some(join_token),
-                backend,
+                Arc::clone(&backend),
             );
 
             wait_until(
@@ -829,6 +852,7 @@ mod tests {
             Some(Self {
                 env,
                 node: Some(node),
+                backend,
                 _identity: identity,
                 servers: vec![node_server, api_server],
                 api_addr,
@@ -884,6 +908,21 @@ mod tests {
                 .await
                 .expect("sets running");
             id
+        }
+
+        async fn suspend_computer(&self, id: ComputerId) {
+            self.backend
+                .stop(id, sf_core::compute::StopMode::Suspend)
+                .await
+                .expect("suspends backend computer");
+            assert!(
+                self.env
+                    .state
+                    .computers
+                    .set_state(id, &ComputerState::Suspended)
+                    .await
+                    .expect("sets suspended")
+            );
         }
 
         async fn create_pending_computer(&self) -> ComputerId {
@@ -1497,6 +1536,50 @@ mod tests {
             env.get(&env.env.owner_key, &uri).await.status(),
             StatusCode::CONFLICT
         );
+    }
+
+    #[tokio::test]
+    async fn files_api_on_suspended_computer_wakes_it_and_succeeds() {
+        let Some(env) = TestNodeEnv::start().await else {
+            return;
+        };
+        let id = env.create_running_computer().await;
+        let dir = TempDir::new("wake");
+        let path = dir.join("file.txt");
+        std::fs::write(&path, b"awake file").expect("writes file");
+        let path_text = path.to_string_lossy().into_owned();
+        env.suspend_computer(id).await;
+
+        let response = env
+            .get(&env.env.owner_key, &content_uri(id, &path_text, None))
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.bytes().await.expect("reads body");
+        assert_eq!(&body[..], b"awake file");
+        let row = env
+            .env
+            .state
+            .computers
+            .get(id)
+            .await
+            .expect("gets computer")
+            .expect("computer exists");
+        assert_eq!(row.state, ComputerState::Running);
+        let (status, listed) = env
+            .get_json(
+                &env.env.owner_key,
+                &files_uri(id, dir.display().to_string().as_str()),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "body was {listed}");
+        let resumed: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM audit_events
+             WHERE action = 'computer.resumed' AND detail->>'trigger' = 'files'",
+        )
+        .fetch_one(env.env.db.pool())
+        .await
+        .expect("counts resumed audits");
+        assert_eq!(resumed, 1);
     }
 
     #[tokio::test]

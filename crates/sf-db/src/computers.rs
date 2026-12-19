@@ -353,6 +353,68 @@ impl Computers {
         Ok(updated)
     }
 
+    /// Moves a suspended computer to `creating` to mark a resume in progress.
+    ///
+    /// Returns whether a row was updated, so exactly one caller wins the
+    /// compare-and-set.
+    pub async fn begin_resume(&self, id: ComputerId) -> StoreResult<bool> {
+        let result = sqlx::query(
+            "UPDATE computers
+             SET state = 'creating', state_reason = NULL
+             WHERE id = $1 AND state = 'suspended'",
+        )
+        .bind(id.as_uuid())
+        .execute(self.db.pool())
+        .await
+        .store()?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Returns a computer whose resume could not be started to `suspended`.
+    pub async fn abort_resume(&self, id: ComputerId) -> StoreResult<bool> {
+        let result = sqlx::query(
+            "UPDATE computers
+             SET state = 'suspended', state_reason = NULL
+             WHERE id = $1 AND state = 'creating'",
+        )
+        .bind(id.as_uuid())
+        .execute(self.db.pool())
+        .await
+        .store()?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Moves a crashed computer to `creating` to claim its cold restart.
+    ///
+    /// Returns whether a row was updated, so exactly one caller restarts it.
+    pub async fn begin_restart(&self, id: ComputerId) -> StoreResult<bool> {
+        let result = sqlx::query(
+            "UPDATE computers
+             SET state = 'creating', state_reason = NULL
+             WHERE id = $1 AND state = 'crashed'",
+        )
+        .bind(id.as_uuid())
+        .execute(self.db.pool())
+        .await
+        .store()?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Returns a computer whose restart could not be started to `crashed`.
+    pub async fn abort_restart(&self, id: ComputerId, reason: &str) -> StoreResult<bool> {
+        let result = sqlx::query(
+            "UPDATE computers
+             SET state = 'crashed', state_reason = $2
+             WHERE id = $1 AND state = 'creating'",
+        )
+        .bind(id.as_uuid())
+        .bind(reason)
+        .execute(self.db.pool())
+        .await
+        .store()?;
+        Ok(result.rows_affected() > 0)
+    }
+
     /// Records a restart attempt for `id` at `now` and applies the hourly limit.
     ///
     /// A rolling window of one hour allows at most three restarts. A missing

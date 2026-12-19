@@ -2870,3 +2870,110 @@ async fn pull_request_open_tool_defaults_agent_task_and_board_read_lists_it() {
         format!("{}/acme/tool-repo/pull/1", fake.base_url)
     );
 }
+
+#[tokio::test]
+async fn new_goal_agent_starts_a_suspended_shared_computer() {
+    let Some(env) = test_env().await else { return };
+    let pool = create_pool(&env).await;
+    let goal = create_goal(
+        &env,
+        json!({
+            "name": "Wake shared",
+            "visibility": "private",
+            "orchestrator_model": "test/model",
+            "default_placement": "shared",
+        }),
+    )
+    .await;
+    let (status, _) = post_message(&env, &env.owner_key, goal, "first").await;
+    assert_eq!(status, StatusCode::CREATED);
+    let computer: Uuid = sqlx::query_scalar("SELECT shared_computer_id FROM goals WHERE id = $1")
+        .bind(goal.as_uuid())
+        .fetch_one(env.db.pool())
+        .await
+        .expect("reads shared computer id");
+    let computer = ComputerId::from_uuid(computer);
+    let node = insert_test_node(&env.db, pool).await;
+    assert!(
+        env.state
+            .computers
+            .assign_node(computer, node)
+            .await
+            .expect("assigns node")
+    );
+    env.state
+        .computers
+        .set_state(computer, &ComputerState::Running)
+        .await
+        .expect("sets running");
+    env.state
+        .computers
+        .set_state(computer, &ComputerState::Suspended)
+        .await
+        .expect("sets suspended");
+    let (connection_id, mut rx, _cancel) = env.state.hub.connect(node);
+    let state = env.state.clone();
+    let token = env.owner_key.clone();
+    let path = format!("/v1/goals/{goal}/agents");
+    let request = tokio::spawn(async move {
+        send_json(
+            &state,
+            "POST",
+            &path,
+            Some(&token),
+            Some(&json!({"prompt": "work", "placement": "shared"})),
+        )
+        .await
+    });
+    let mut actions = Vec::new();
+    loop {
+        let outgoing = tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv())
+            .await
+            .expect("node message timeout")
+            .expect("node connection open");
+        match outgoing {
+            LinkOutgoing::Message(ControlMessage::SetComputerSecrets { .. }) => {
+                actions.push("set_secrets");
+            }
+            LinkOutgoing::Message(ControlMessage::Command {
+                command_id,
+                command: Command::StartComputer { computer_id },
+            }) => {
+                assert_eq!(computer_id, computer);
+                actions.push("start_computer");
+                env.state
+                    .hub
+                    .complete_command(node, connection_id, command_id, CommandOutcome::Ok);
+                env.state
+                    .computers
+                    .set_state(computer, &ComputerState::Running)
+                    .await
+                    .expect("sets running");
+                break;
+            }
+            LinkOutgoing::Message(ControlMessage::Command { command, .. }) => {
+                panic!("unexpected command {command:?}")
+            }
+            _ => panic!("unexpected outgoing message"),
+        }
+    }
+    let (status, agent) = request.await.expect("request joins");
+    assert_eq!(status, StatusCode::CREATED, "response was {agent}");
+    assert_eq!(actions, vec!["set_secrets", "start_computer"]);
+    let row = env
+        .state
+        .computers
+        .get(computer)
+        .await
+        .expect("gets computer")
+        .expect("computer exists");
+    assert_eq!(row.state, ComputerState::Running);
+    let resumed: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_events
+         WHERE action = 'computer.resumed' AND detail->>'trigger' = 'goal_agent_start'",
+    )
+    .fetch_one(env.db.pool())
+    .await
+    .expect("counts resumed audits");
+    assert_eq!(resumed, 1);
+}

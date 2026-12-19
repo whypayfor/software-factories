@@ -128,8 +128,23 @@ async fn handle_socket(
         close_with_code(&mut sender, FORBIDDEN_CLOSE).await;
         return;
     }
-    if computer.state != ComputerState::Running {
-        close_unavailable(&mut sender, "computer is not running").await;
+    if computer.state != ComputerState::Running
+        && let Err(error) = state
+            .orchestrator
+            .ensure_running(computer.id, crate::control::WakeTrigger::Tunnel)
+            .await
+    {
+        let reason = match error {
+            crate::control::OrchestratorError::NodeOffline
+            | crate::control::OrchestratorError::Hub(HubError::NotConnected) => {
+                "node is not connected"
+            }
+            crate::control::OrchestratorError::ResumeTimeout => {
+                "timed out waiting for computer to resume"
+            }
+            _ => "computer is not running",
+        };
+        close_unavailable(&mut sender, reason).await;
         return;
     }
     let Some(node) = computer.node_id else {
@@ -427,7 +442,7 @@ async fn close_with_code(sender: &mut SplitSink<WebSocket, Message>, code: u16) 
         .await;
 }
 
-async fn close_unavailable(sender: &mut SplitSink<WebSocket, Message>, reason: &'static str) {
+async fn close_unavailable(sender: &mut SplitSink<WebSocket, Message>, reason: &str) {
     let _ = sender
         .send(Message::Close(Some(CloseFrame {
             code: UNAVAILABLE_CLOSE,
@@ -464,7 +479,7 @@ mod tests {
 
     use axum::http::{StatusCode, header};
     use serde_json::{Value, json};
-    use sf_compute::fake::FakeBackend;
+    use sf_compute::{ComputeBackend, fake::FakeBackend};
     use sf_core::{
         compute::ComputerState,
         ids::{ComputerId, NodeId},
@@ -493,6 +508,7 @@ mod tests {
     struct TestNodeEnv {
         env: RouteEnv,
         node: Option<RunningNode>,
+        backend: Arc<FakeBackend>,
         _identity: IdentityFile,
         servers: Vec<JoinHandle<()>>,
         api_addr: SocketAddr,
@@ -562,7 +578,7 @@ mod tests {
                 format!("ws://{node_addr}/v1/node/connect"),
                 &identity,
                 Some(join_token),
-                backend,
+                Arc::clone(&backend),
             );
 
             wait_until(
@@ -592,6 +608,7 @@ mod tests {
             Some(Self {
                 env,
                 node: Some(node),
+                backend,
                 _identity: identity,
                 servers: vec![node_server, api_server],
                 api_addr,
@@ -679,6 +696,21 @@ mod tests {
                 .expect("websocket connects");
             assert_eq!(response.status(), StatusCode::SWITCHING_PROTOCOLS);
             client
+        }
+
+        async fn suspend_computer(&self, id: ComputerId) {
+            self.backend
+                .stop(id, sf_core::compute::StopMode::Suspend)
+                .await
+                .expect("suspends backend computer");
+            assert!(
+                self.env
+                    .state
+                    .computers
+                    .set_state(id, &ComputerState::Suspended)
+                    .await
+                    .expect("sets suspended")
+            );
         }
 
         async fn stop_node(&mut self) {
@@ -900,6 +932,38 @@ mod tests {
             .expect("id parses");
         let mut unavailable = env.connect(pending, Some(&env.env.owner_key)).await;
         expect_close_code(&mut unavailable, 4409).await;
+    }
+
+    #[tokio::test]
+    async fn exec_on_suspended_computer_wakes_it_and_succeeds() {
+        let Some(env) = TestNodeEnv::start().await else {
+            return;
+        };
+        let id = env.create_running_computer().await;
+        env.suspend_computer(id).await;
+        let mut client = env.connect(id, Some(&env.env.owner_key)).await;
+
+        start_exec(&mut client, &["sh", "-c", "printf awake"]).await;
+        let (output, code) = collect_exec(&mut client).await;
+        assert_eq!(output, b"awake");
+        assert_eq!(code, Some(0));
+        let row = env
+            .env
+            .state
+            .computers
+            .get(id)
+            .await
+            .expect("gets computer")
+            .expect("computer exists");
+        assert_eq!(row.state, ComputerState::Running);
+        let resumed: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM audit_events
+             WHERE action = 'computer.resumed' AND detail->>'trigger' = 'tunnel'",
+        )
+        .fetch_one(env.env.db.pool())
+        .await
+        .expect("counts resumed audits");
+        assert_eq!(resumed, 1);
     }
 
     #[tokio::test]

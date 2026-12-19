@@ -163,6 +163,7 @@ sf audit verify
 | `agent.tool_call` | computer id | `kind` (`execute`, `edit`, `read`, …), `title` (truncated to 2 KiB), `status`, `tool_call_id`, `seq`, `run_id`; for edits also `path`, `added_lines`, `removed_lines` computed from the diff. Never the tool output, file contents or diff text. |
 | `computer.created` | computer id | `image`, `resources` (`vcpus`, `memory_mib`, `disk_gib`), `lifetime`, `egress_default`, `allow_hosts_count`, `deny_hosts_count`, `env_names` (names only, never values), and `requested_by` when it runs as a minion. |
 | `computer.started` | computer id | none. |
+| `computer.resumed` | computer id | `duration_ms`, `trigger` (`prompt`, `tunnel`, `files` or `goal_agent_start`). |
 | `computer.stopped` | computer id | `mode` (`pause`, `suspend`, `shutdown` or `kill`). |
 | `computer.deleted` | computer id | none, or `reason` (`ttl_expired` or `session_ended`) when reaped. |
 | `computer.failed` | computer id | `reason`. |

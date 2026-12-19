@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use serde_json::Value;
 use sf_core::{
     compute::ComputerState,
-    ids::{ComputerId, JobId, NodeId, RunId, SessionId},
+    ids::{ComputerId, NodeId, RunId, SessionId},
     session::{
         Channel, EventBody, NewSessionEvent, Role, Session, SessionEvent, SessionStatus,
         UserMessagePart,
@@ -28,10 +28,7 @@ use time::OffsetDateTime;
 use tracing::warn;
 
 use crate::{
-    control::{
-        COMPUTER_RESTART_QUEUE, CRASHED_RUN_ERROR, SecretDeliverer,
-        orchestrator::SESSION_START_QUEUE,
-    },
+    control::{CRASHED_RUN_ERROR, SecretDeliverer, orchestrator::SESSION_START_QUEUE},
     github::rules::gitconfig_content,
     nodes::{NodeEvents, NodeHub, TunnelEvent},
 };
@@ -583,65 +580,6 @@ impl ControlEvents {
         }
     }
 
-    async fn enqueue_computer_restart(&self, computer_id: ComputerId) {
-        let id = JobId::new();
-        let payload = serde_json::json!({ "computer_id": computer_id });
-        let result = async {
-            let mut tx = self
-                .sessions
-                .audit_log()
-                .db()
-                .pool()
-                .begin()
-                .await
-                .map_err(|error| {
-                    warn!(
-                        computer_id = %computer_id,
-                        error = %error,
-                        "failed to begin computer restart job transaction"
-                    );
-                    error
-                })?;
-            sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
-                .bind(format!("{COMPUTER_RESTART_QUEUE}:{computer_id}"))
-                .execute(&mut *tx)
-                .await?;
-            let inserted = sqlx::query(
-                "INSERT INTO jobs (id, queue, payload, run_at)
-                 SELECT $1, $2, $3, now()
-                 WHERE NOT EXISTS (
-                     SELECT 1 FROM jobs
-                     WHERE queue = $2
-                       AND payload->>'computer_id' = $4
-                       AND (leased_until IS NULL OR leased_until <= now())
-                 )",
-            )
-            .bind(id.as_uuid())
-            .bind(COMPUTER_RESTART_QUEUE)
-            .bind(&payload)
-            .bind(computer_id.to_string())
-            .execute(&mut *tx)
-            .await?;
-            tx.commit().await?;
-            Ok::<_, sqlx::Error>(inserted.rows_affected() > 0)
-        }
-        .await;
-        match result {
-            Ok(true) => {}
-            Ok(false) => {
-                tracing::debug!(
-                    computer_id = %computer_id,
-                    "computer restart job is already queued"
-                );
-            }
-            Err(error) => warn!(
-                computer_id = %computer_id,
-                error = %error,
-                "failed to enqueue computer restart job"
-            ),
-        }
-    }
-
     async fn handle_crashed_computer(&self, computer_id: ComputerId) {
         let sessions = match self.sessions.list_active_on_computer(computer_id).await {
             Ok(sessions) => sessions,
@@ -657,7 +595,8 @@ impl ControlEvents {
         for session in sessions {
             self.fail_open_run(session.id, CRASHED_RUN_ERROR).await;
         }
-        self.enqueue_computer_restart(computer_id).await;
+        let db = self.sessions.audit_log().db();
+        crate::control::enqueue_computer_restart(&db, computer_id).await;
     }
 
     async fn deliver_computer_secrets(&self, computer_id: ComputerId) {

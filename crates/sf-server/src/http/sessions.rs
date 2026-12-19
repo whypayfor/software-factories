@@ -49,10 +49,11 @@ pub(super) struct SessionResponse {
     goal_task_number: Option<i32>,
     #[serde(with = "time::serde::rfc3339")]
     created_at: OffsetDateTime,
+    resuming_computer: bool,
 }
 
 impl SessionResponse {
-    fn from_parts(session: Session, extras: SessionExtras) -> Self {
+    fn from_parts(session: Session, extras: SessionExtras, resuming_computer: bool) -> Self {
         Self {
             id: session.id,
             org_id: session.org_id,
@@ -69,6 +70,7 @@ impl SessionResponse {
             goal_role: extras.goal_role.map(|role| role.as_str()),
             goal_task_number: extras.goal_task_number,
             created_at: session.created_at,
+            resuming_computer,
         }
     }
 }
@@ -233,7 +235,12 @@ pub(super) async fn list(
         if !view_all && !session_owned_by(&session, &extras, &auth) {
             continue;
         }
-        responses.push(SessionResponse::from_parts(session, extras));
+        let resuming_computer = state.sessions.resuming_computer(session.id).await?;
+        responses.push(SessionResponse::from_parts(
+            session,
+            extras,
+            resuming_computer,
+        ));
     }
     Ok(Json(responses))
 }
@@ -245,7 +252,12 @@ pub(super) async fn get(
     Path(raw_id): Path<String>,
 ) -> Result<Json<SessionResponse>, ApiError> {
     let (session, extras) = load_session(&state, &auth, &raw_id).await?;
-    Ok(Json(SessionResponse::from_parts(session, extras)))
+    let resuming_computer = state.sessions.resuming_computer(session.id).await?;
+    Ok(Json(SessionResponse::from_parts(
+        session,
+        extras,
+        resuming_computer,
+    )))
 }
 
 /// Returns the immutable manifest stored for a session.
@@ -332,6 +344,9 @@ fn map_orchestrator_error(error: OrchestratorError) -> ApiError {
         }
         OrchestratorError::NodeOffline => ApiError::Conflict("node_offline".to_owned()),
         OrchestratorError::ComputerBusy => ApiError::Conflict("computer_busy".to_owned()),
+        OrchestratorError::ResumeTimeout => {
+            ApiError::Conflict("timed out waiting for computer to resume".to_owned())
+        }
     }
 }
 
@@ -749,9 +764,14 @@ pub(super) async fn create(
         .await
         .map_err(map_orchestrator_error)?;
     let extras = state.sessions.extras(session.id).await?.unwrap_or_default();
+    let resuming_computer = state.sessions.resuming_computer(session.id).await?;
     Ok((
         StatusCode::CREATED,
-        Json(SessionResponse::from_parts(session, extras)),
+        Json(SessionResponse::from_parts(
+            session,
+            extras,
+            resuming_computer,
+        )),
     ))
 }
 
@@ -880,6 +900,8 @@ pub(super) async fn decide_approval(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use axum::http::StatusCode;
     use serde_json::json;
     use sf_core::{
@@ -891,6 +913,7 @@ mod tests {
     use sf_db::{
         ApiKeys, Computers, ModelPriceRow, ProviderKind, insert_test_node, insert_test_pool,
     };
+    use sf_proto::node::{Command, CommandOutcome, ControlMessage};
     use time::OffsetDateTime;
 
     use crate::{
@@ -1814,6 +1837,145 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn session_api_reports_resuming_computer_while_prompt_waits_then_clears() {
+        let Some(env) = test_env().await else { return };
+        seed_test_models(&env).await;
+        let pool = insert_test_pool(&env.db, Some(env.org)).await;
+        let node = insert_test_node(&env.db, pool).await;
+        let computer = insert_computer(
+            &env.db,
+            pool,
+            env.org,
+            env.project,
+            env.owner_user,
+            test_spec(),
+        )
+        .await
+        .id;
+        assert!(
+            env.state
+                .computers
+                .assign_node(computer, node)
+                .await
+                .expect("assigns node")
+        );
+        env.state
+            .computers
+            .set_state(computer, &ComputerState::Running)
+            .await
+            .expect("sets running");
+        env.state
+            .computers
+            .set_state(computer, &ComputerState::Suspended)
+            .await
+            .expect("sets suspended");
+        let session = env
+            .create_session(env.org, env.project, env.owner_user, "Waiting")
+            .await;
+        assert!(
+            env.state
+                .sessions
+                .attach_computer(session.id, computer)
+                .await
+                .expect("attaches computer")
+        );
+        env.state
+            .sessions
+            .set_status(session.id, SessionStatus::Idle)
+            .await
+            .expect("sets idle");
+        env.state
+            .orchestrator
+            .prompt(session.id, "hello")
+            .await
+            .expect("enqueues prompt");
+
+        let (status, fetched) = send_json(
+            &env.state,
+            "GET",
+            &format!("/v1/sessions/{}", session.id),
+            Some(&env.owner_key),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(fetched["resuming_computer"], true);
+
+        let (connection_id, mut rx, cancel) = env.state.hub.connect(node);
+        let orchestrator = Arc::clone(&env.state.orchestrator);
+        let run = tokio::spawn(async move { orchestrator.run_once().await });
+        loop {
+            let outgoing = tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv())
+                .await
+                .expect("node message timeout")
+                .expect("node connection open");
+            match outgoing {
+                crate::nodes::hub::LinkOutgoing::Message(ControlMessage::SetComputerSecrets {
+                    ..
+                }) => {}
+                crate::nodes::hub::LinkOutgoing::Message(ControlMessage::Command {
+                    command_id,
+                    command: Command::StartComputer { .. },
+                }) => {
+                    env.state.hub.complete_command(
+                        node,
+                        connection_id,
+                        command_id,
+                        CommandOutcome::Ok,
+                    );
+                    env.state
+                        .computers
+                        .set_state(computer, &ComputerState::Running)
+                        .await
+                        .expect("sets running");
+                }
+                crate::nodes::hub::LinkOutgoing::Message(ControlMessage::Command {
+                    command_id,
+                    command: Command::Prompt { .. },
+                }) => {
+                    env.state.hub.complete_command(
+                        node,
+                        connection_id,
+                        command_id,
+                        CommandOutcome::Ok,
+                    );
+                    break;
+                }
+                crate::nodes::hub::LinkOutgoing::Message(ControlMessage::Command {
+                    command,
+                    ..
+                }) => panic!("unexpected command {command:?}"),
+                _ => panic!("unexpected outgoing message"),
+            }
+        }
+        run.await
+            .expect("prompt run joins")
+            .expect("processes prompt job");
+        cancel.cancel();
+
+        let (status, fetched) = send_json(
+            &env.state,
+            "GET",
+            &format!("/v1/sessions/{}", session.id),
+            Some(&env.owner_key),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(fetched["resuming_computer"], false);
+        let (status, listed) = send_json(
+            &env.state,
+            "GET",
+            "/v1/projects/web/sessions",
+            Some(&env.owner_key),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(listed[0]["resuming_computer"], false);
     }
 
     #[tokio::test]

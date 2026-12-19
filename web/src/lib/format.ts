@@ -54,6 +54,14 @@ export function sessionStatusLabel(status: SessionStatus): string {
   return status.replace(/_/g, ' ')
 }
 
+export function sessionDisplayStatusLabel(
+  status: SessionStatus,
+  resumingComputer: boolean,
+): string {
+  if (resumingComputer) return 'Resuming computer'
+  return sessionStatusLabel(status)
+}
+
 export function toolStatusVariant(status: ToolStatus): BadgeVariant {
   switch (status) {
     case 'pending':

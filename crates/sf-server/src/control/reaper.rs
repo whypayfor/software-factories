@@ -500,4 +500,69 @@ mod tests {
             .expect("computer exists");
         assert_eq!(row.state, ComputerState::Destroyed);
     }
+
+    #[tokio::test]
+    async fn reaper_destroys_a_suspended_ephemeral_computer() {
+        let Some(db) = test_db().await else { return };
+        let env = ReaperEnv::start(db).await;
+        let (org, project, user) = fixtures(&env.db).await;
+        let backend = test_backend();
+        let node = env.spawn_node(Arc::clone(&backend));
+        let node_id = env.wait_node_online().await;
+        let mut spec = test_spec();
+        spec.retention = Retention::Ephemeral { ttl_secs: 0 };
+        let computer = create_computer(&env.db, env.pool, org, project, user, spec.clone()).await;
+        assert!(
+            env.computers
+                .assign_node(computer.id, node_id)
+                .await
+                .expect("assigns node")
+        );
+        let outcome = env
+            .hub
+            .send_command(
+                node_id,
+                Command::CreateComputer {
+                    computer_id: computer.id,
+                    spec,
+                },
+                WAIT_TIMEOUT,
+            )
+            .await
+            .expect("create command completes");
+        assert_eq!(outcome, CommandOutcome::Ok);
+        wait_until(
+            || async {
+                env.computers
+                    .get(computer.id)
+                    .await
+                    .expect("gets computer")
+                    .is_some_and(|row| row.state == ComputerState::Running)
+            },
+            WAIT_TIMEOUT,
+        )
+        .await;
+        backend
+            .stop(computer.id, sf_core::compute::StopMode::Suspend)
+            .await
+            .expect("suspends backend computer");
+        assert!(
+            env.computers
+                .set_state(computer.id, &ComputerState::Suspended)
+                .await
+                .expect("sets suspended")
+        );
+
+        assert_eq!(env.reaper().run_once().await.expect("reaps"), 1);
+        let row = env
+            .computers
+            .get(computer.id)
+            .await
+            .expect("gets computer")
+            .expect("computer exists");
+        assert_eq!(row.state, ComputerState::Destroyed);
+        assert!(backend.state(computer.id).await.is_err());
+
+        node.stop().await.expect("node stops");
+    }
 }
