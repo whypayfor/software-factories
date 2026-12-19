@@ -27,7 +27,7 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungsten
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    dispatch::Dispatcher,
+    dispatch::{CpuTimeReader, Dispatcher, NoCpuTimeReader, SuspendConfig},
     environment::NodeEnvironmentSource,
     guest::{GuestConnections, GuestUpdate},
     identity::Identity,
@@ -153,17 +153,41 @@ pub async fn run_with_environment(
     ca_pem: Option<String>,
     environment: NodeEnvironmentSource,
 ) -> Result<(), LinkError> {
+    run_with_suspend(
+        config,
+        backend,
+        shutdown,
+        ca_pem,
+        environment,
+        SuspendConfig::default(),
+        Arc::new(NoCpuTimeReader),
+    )
+    .await
+}
+
+/// Runs the node link with suspend checking settings and host CPU readings.
+pub async fn run_with_suspend(
+    config: LinkConfig,
+    backend: Arc<dyn ComputeBackend>,
+    shutdown: CancellationToken,
+    ca_pem: Option<String>,
+    environment: NodeEnvironmentSource,
+    suspend: SuspendConfig,
+    cpu_time: Arc<dyn CpuTimeReader>,
+) -> Result<(), LinkError> {
     let mut identity = Identity::load(&config.identity_path)?;
     let (updates_tx, mut updates_rx) = mpsc::channel::<GuestUpdate>(OUTGOING_CHANNEL_CAPACITY);
     let guests = Arc::new(GuestConnections::new(Arc::clone(&backend), updates_tx));
     if let Some(ca_pem) = ca_pem {
         guests.set_ca(ca_pem);
     }
-    let dispatcher = Arc::new(Dispatcher::with_capacity_and_inventory(
+    let dispatcher = Arc::new(Dispatcher::with_capacity_inventory_and_suspend(
         Arc::clone(&backend),
         Arc::clone(&guests),
         config.capacity,
         Some(config.identity_path.with_file_name("computers.json")),
+        suspend,
+        cpu_time,
     ));
     let mut backend_events = backend.events();
     let mut events_open = true;
@@ -788,7 +812,7 @@ mod tests {
     use sf_core::{
         compute::{
             BootSource, ComputerSpec, ComputerState, EgressPolicy, IsolationLevel, Resources,
-            Retention,
+            Retention, StopMode,
         },
         ids::{ComputerId, NodeId, RunId, SessionId},
     };
@@ -2751,6 +2775,98 @@ mod tests {
                     .matching_rule(computer_id, "late.test")
                     .is_none()
             );
+            shutdown.cancel();
+            wait_run_ok(node).await;
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    async fn wait_command_and_state(
+        control: &mut ControlHandle,
+        command_id: u64,
+        computer_id: ComputerId,
+    ) -> (CommandOutcome, Option<ComputerState>) {
+        let mut result = None;
+        let mut state = None;
+        while result.is_none() || state.is_none() {
+            match control.next_message().await {
+                NodeMessage::CommandResult {
+                    command_id: id,
+                    result: outcome,
+                } if id == command_id => {
+                    result = Some(outcome);
+                    state = None;
+                }
+                NodeMessage::ComputerState(report)
+                    if result.is_some() && report.computer_id == computer_id =>
+                {
+                    state = Some(report.state);
+                }
+                _ => {}
+            }
+        }
+        (result.expect("result"), state)
+    }
+
+    #[tokio::test]
+    async fn suspend_drops_secrets_and_accepts_rules_while_suspended() {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let backend = serving_backend();
+            let computer_id = ComputerId::new();
+            let (server, mut control) = start_control_plane().await;
+            let (shutdown, node) = spawn_node(&server, backend, "secrets-suspend");
+            assert!(matches!(
+                control.next_message().await,
+                NodeMessage::Hello { .. }
+            ));
+            create_computer_via_control(&mut control, 10, computer_id).await;
+            control.send(ControlMessage::SetComputerSecrets {
+                computer_id,
+                rules: vec![test_secret_rule("before", "bound.test", "bound-value")],
+            });
+            wait_for_secret_rule(computer_id, "bound.test", true).await;
+
+            control.send(ControlMessage::Command {
+                command_id: 11,
+                command: Command::StopComputer {
+                    computer_id,
+                    mode: StopMode::Suspend,
+                },
+            });
+            let (result, state) = wait_command_and_state(&mut control, 11, computer_id).await;
+            assert_eq!(result, CommandOutcome::Ok);
+            assert_eq!(state, Some(ComputerState::Suspended));
+            wait_for_secret_rule(computer_id, "bound.test", false).await;
+            assert!(!crate::secrets::default_secret_store().contains(computer_id));
+            assert!(
+                crate::egress::default_egress_policies()
+                    .get(computer_id)
+                    .is_some()
+            );
+
+            control.send(ControlMessage::SetComputerSecrets {
+                computer_id,
+                rules: vec![test_secret_rule(
+                    "while-suspended",
+                    "later.test",
+                    "later-value",
+                )],
+            });
+            wait_for_secret_rule(computer_id, "later.test", true).await;
+            control.send(ControlMessage::Command {
+                command_id: 12,
+                command: Command::StartComputer { computer_id },
+            });
+            let (result, state) = wait_command_and_state(&mut control, 12, computer_id).await;
+            assert_eq!(result, CommandOutcome::Ok);
+            assert_eq!(state, Some(ComputerState::Running));
+            assert!(
+                crate::secrets::default_secret_store()
+                    .matching_rule(computer_id, "later.test")
+                    .is_some()
+            );
+
             shutdown.cancel();
             wait_run_ok(node).await;
         })
