@@ -2323,6 +2323,53 @@ mod tests {
                     ),
                 )
             }
+            AuditAction::ComputerResumed => {
+                let id = env.create_running_real_computer().await;
+                let outcome = env
+                    .env
+                    .state
+                    .hub
+                    .send_command(
+                        env.real_node_id,
+                        Command::StopComputer {
+                            computer_id: id,
+                            mode: StopMode::Suspend,
+                        },
+                        WAIT_TIMEOUT,
+                    )
+                    .await
+                    .expect("suspend command completes");
+                assert_eq!(outcome, CommandOutcome::Ok);
+                wait_until(
+                    || async {
+                        env.env
+                            .state
+                            .computers
+                            .get(id)
+                            .await
+                            .expect("gets computer")
+                            .is_some_and(|row| row.state == ComputerState::Suspended)
+                    },
+                    WAIT_TIMEOUT,
+                )
+                .await;
+                env.env
+                    .state
+                    .orchestrator
+                    .ensure_running(id, crate::control::WakeTrigger::GoalAgentStart)
+                    .await
+                    .expect("wakes computer");
+                (
+                    db,
+                    expected(
+                        AuditActor::System,
+                        id.to_string(),
+                        vec!["duration_ms", "trigger"],
+                        None,
+                        Some(org),
+                    ),
+                )
+            }
             AuditAction::ComputerStopped => {
                 let id = env.create_running_real_computer().await;
                 let (status, body) = send_json(

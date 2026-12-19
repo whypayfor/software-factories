@@ -463,22 +463,25 @@ pub(crate) mod test_support {
             audit.clone(),
         ));
         control_events.set_secret_delivery(Arc::clone(&secret_delivery));
-        let orchestrator = Arc::new(SessionOrchestrator::new(
-            Sessions::new(db.clone()),
-            Computers::new(db.clone()),
-            providers.clone(),
-            pools.clone(),
-            hub.clone(),
-            jobs,
-            Arc::clone(&events),
-            Arc::clone(&bus),
-            signer,
-            OrchestratorConfig {
-                gateway_url: "http://gateway.test".to_owned(),
-                workspace_dir: std::env::temp_dir().to_string_lossy().into_owned(),
-                default_egress: EgressDefault::Deny,
-            },
-        ));
+        let orchestrator = Arc::new(
+            SessionOrchestrator::new(
+                Sessions::new(db.clone()),
+                Computers::new(db.clone()),
+                providers.clone(),
+                pools.clone(),
+                hub.clone(),
+                jobs,
+                Arc::clone(&events),
+                Arc::clone(&bus),
+                signer,
+                OrchestratorConfig {
+                    gateway_url: "http://gateway.test".to_owned(),
+                    workspace_dir: std::env::temp_dir().to_string_lossy().into_owned(),
+                    default_egress: EgressDefault::Deny,
+                },
+            )
+            .with_secret_delivery(Arc::clone(&secret_delivery)),
+        );
         AppState {
             authenticator,
             db,

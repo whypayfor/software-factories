@@ -335,7 +335,7 @@ fn shared_cwd(session_id: SessionId) -> String {
     format!("/workspace/agents/{short}")
 }
 
-/// Starts the goal's shared computer when it is stopped.
+/// Starts or resumes the goal's shared computer when it is stopped or suspended.
 pub(crate) async fn ensure_shared_computer_running(
     state: &AppState,
     org: OrgId,
@@ -343,9 +343,18 @@ pub(crate) async fn ensure_shared_computer_running(
     actor: AuditActor,
     context: &AuditContext,
 ) -> Result<(), GoalStartError> {
-    if let Some(computer) = state.computers.get(computer_id).await?
-        && computer.state == ComputerState::Stopped
-    {
+    let Some(computer) = state.computers.get(computer_id).await? else {
+        return Ok(());
+    };
+    if computer.state == ComputerState::Suspended {
+        state
+            .orchestrator
+            .ensure_running(computer_id, crate::control::WakeTrigger::GoalAgentStart)
+            .await
+            .map_err(|error| GoalStartError::Conflict(error.to_string()))?;
+        return Ok(());
+    }
+    if computer.state == ComputerState::Stopped {
         let node = computer
             .node_id
             .ok_or_else(|| GoalStartError::Conflict("computer has no node".to_owned()))?;

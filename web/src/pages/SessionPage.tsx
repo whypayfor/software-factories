@@ -18,7 +18,7 @@ import { Button } from '../components/ui/button'
 import { useChatSession } from '../hooks/useChatSession'
 import type { ActivityTarget } from '../lib/activity'
 import { buildChangeList } from '../lib/changes'
-import { sessionStatusLabel } from '../lib/format'
+import { sessionDisplayStatusLabel } from '../lib/format'
 import { formatCost } from '../lib/money'
 
 const PANEL_STORAGE_KEY = 'sf.chat.panelOpen'
@@ -216,7 +216,10 @@ function SessionView({ slug, sessionId }: { slug: string; sessionId: string }) {
                     className="size-2.5 shrink-0 animate-pulse rounded-full"
                   />
                 ) : null}
-                {sessionStatusLabel(status)}
+                {sessionDisplayStatusLabel(
+                  status,
+                  session?.resuming_computer === true,
+                )}
               </span>
             ) : null}
             {session?.model ? (

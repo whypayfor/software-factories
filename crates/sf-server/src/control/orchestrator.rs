@@ -2,6 +2,8 @@
 
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
+use tokio::time::Instant;
+
 use serde::Deserialize;
 use sf_core::{
     authz::Principal,
@@ -21,7 +23,7 @@ use sf_db::{
 use sf_gateway::token::{SESSION_TOKEN_TTL, TokenSigner};
 use sf_proto::{
     GatewayApi,
-    node::{Command, CommandOutcome},
+    node::{Command, CommandOutcome, ErrorCode},
 };
 use time::OffsetDateTime;
 use tokio_util::sync::CancellationToken;
@@ -32,7 +34,10 @@ use crate::{
     pg::PgNodeRegistry,
 };
 
-use super::{COMPUTER_RESTART_QUEUE, RESTART_LIMIT_REASON, SecretDeliverer};
+use super::{
+    COMPUTER_RESTART_QUEUE, RESTART_LIMIT_REASON, SecretDeliverer,
+    wake::{WAKE_POLL_INTERVAL, WAKE_TIMEOUT, WakeTrigger},
+};
 
 pub(crate) const SESSION_START_QUEUE: &str = "session_start";
 const SESSION_PROMPT_QUEUE: &str = "session_prompt";
@@ -127,6 +132,17 @@ pub enum OrchestratorError {
     /// The computer already hosts an active session.
     #[error("computer_busy")]
     ComputerBusy,
+    /// The computer did not reach `running` before the wake timeout.
+    #[error("timed out waiting for computer to resume")]
+    ResumeTimeout,
+}
+
+enum RestartOutcome {
+    Restarted,
+    AlreadyRunning,
+    InProgress,
+    Skipped,
+    Retry(String),
 }
 
 #[derive(Debug, Deserialize)]
@@ -199,6 +215,182 @@ impl SessionOrchestrator {
     pub fn with_secret_delivery(mut self, delivery: Arc<SecretDeliverer>) -> Self {
         self.secret_delivery = Some(delivery);
         self
+    }
+
+    /// Wakes a suspended computer, waits for `running`, and records the resume.
+    ///
+    /// One caller wins the database compare-and-set and sends `SetComputerSecrets`
+    /// before `StartComputer`; other callers wait for the node to report `running`.
+    pub(crate) async fn ensure_running(
+        &self,
+        computer_id: ComputerId,
+        trigger: WakeTrigger,
+    ) -> Result<(), OrchestratorError> {
+        let deadline = Instant::now() + WAKE_TIMEOUT;
+        let mut started_at: Option<Instant> = None;
+        loop {
+            let Some(computer) = self.computers.get(computer_id).await? else {
+                return Err(OrchestratorError::ComputerNotRunning);
+            };
+            match &computer.state {
+                ComputerState::Running => {
+                    if let Some(started) = started_at {
+                        let duration_ms =
+                            u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                        let context = AuditContext {
+                            computer_id: Some(computer_id),
+                            ..AuditContext::default()
+                        };
+                        crate::audit::record_now(
+                            &self.computers.audit_log(),
+                            Some(computer.org_id),
+                            AuditActor::System,
+                            AuditAction::ComputerResumed,
+                            &computer_id.to_string(),
+                            serde_json::json!({
+                                "duration_ms": duration_ms,
+                                "trigger": trigger.as_str(),
+                            }),
+                            &context,
+                        )
+                        .await?;
+                        tracing::info!(
+                            computer_id = %computer_id,
+                            trigger = trigger.as_str(),
+                            duration_ms,
+                            "computer resumed"
+                        );
+                    }
+                    return Ok(());
+                }
+                ComputerState::Suspended => {
+                    if self.computers.begin_resume(computer_id).await? {
+                        started_at = Some(Instant::now());
+                        self.start_resumed_computer(&computer).await?;
+                    }
+                }
+                ComputerState::Creating => {}
+                ComputerState::Crashed { .. } => match self.restart_computer(computer_id).await? {
+                    RestartOutcome::Retry(message) => {
+                        let db = self.sessions.audit_log().db();
+                        crate::control::enqueue_computer_restart(&db, computer_id).await;
+                        return Err(OrchestratorError::Command(message));
+                    }
+                    RestartOutcome::Restarted
+                    | RestartOutcome::AlreadyRunning
+                    | RestartOutcome::InProgress
+                    | RestartOutcome::Skipped => {}
+                },
+                ComputerState::Pending
+                | ComputerState::Paused
+                | ComputerState::Stopped
+                | ComputerState::Destroyed
+                | ComputerState::Failed { .. } => {
+                    return Err(OrchestratorError::ComputerNotRunning);
+                }
+            }
+            if Instant::now() >= deadline {
+                return Err(OrchestratorError::ResumeTimeout);
+            }
+            tokio::time::sleep(WAKE_POLL_INTERVAL).await;
+        }
+    }
+
+    async fn start_resumed_computer(
+        &self,
+        computer: &sf_db::ComputerRow,
+    ) -> Result<(), OrchestratorError> {
+        let computer_id = computer.id;
+        let Some(node_id) = computer.node_id else {
+            self.computers.abort_resume(computer_id).await?;
+            return Err(OrchestratorError::NodeOffline);
+        };
+        if !self.hub.is_connected(node_id) {
+            self.computers.abort_resume(computer_id).await?;
+            return Err(OrchestratorError::NodeOffline);
+        }
+        if let Some(delivery) = &self.secret_delivery
+            && let Err(error) = delivery.deliver_computer(computer_id).await
+        {
+            self.computers.abort_resume(computer_id).await?;
+            return Err(error.into());
+        }
+        match self
+            .hub
+            .send_command(
+                node_id,
+                Command::StartComputer { computer_id },
+                START_TIMEOUT,
+            )
+            .await
+        {
+            Ok(CommandOutcome::Ok) => Ok(()),
+            Ok(CommandOutcome::Error {
+                code: ErrorCode::InvalidState,
+                message,
+            }) => {
+                let Some(fresh) = self.computers.get(computer_id).await? else {
+                    return Err(OrchestratorError::ComputerNotRunning);
+                };
+                match fresh.state {
+                    ComputerState::Running => Ok(()),
+                    ComputerState::Creating => {
+                        if self
+                            .computers
+                            .set_state(computer_id, &ComputerState::Running)
+                            .await?
+                        {
+                            Ok(())
+                        } else {
+                            Err(OrchestratorError::ComputerNotRunning)
+                        }
+                    }
+                    ComputerState::Crashed { .. } => Ok(()),
+                    ComputerState::Destroyed | ComputerState::Failed { .. } => {
+                        Err(OrchestratorError::ComputerNotRunning)
+                    }
+                    _ => Err(OrchestratorError::Command(message)),
+                }
+            }
+            Ok(CommandOutcome::Error {
+                code: ErrorCode::IncompatibleSnapshot,
+                message,
+            }) => {
+                self.computers
+                    .set_state(
+                        computer_id,
+                        &ComputerState::Crashed {
+                            reason: message.clone(),
+                        },
+                    )
+                    .await?;
+                match self.restart_computer(computer_id).await? {
+                    RestartOutcome::Retry(error) => {
+                        let db = self.sessions.audit_log().db();
+                        crate::control::enqueue_computer_restart(&db, computer_id).await;
+                        Err(OrchestratorError::Command(error))
+                    }
+                    RestartOutcome::Restarted
+                    | RestartOutcome::AlreadyRunning
+                    | RestartOutcome::InProgress
+                    | RestartOutcome::Skipped => Ok(()),
+                }
+            }
+            Ok(CommandOutcome::Error { message, .. }) => {
+                self.computers.abort_resume(computer_id).await?;
+                Err(OrchestratorError::Command(message))
+            }
+            Ok(CommandOutcome::Snapshot(_)) => {
+                self.computers.abort_resume(computer_id).await?;
+                Err(OrchestratorError::Command(
+                    "unexpected snapshot outcome from start computer".to_owned(),
+                ))
+            }
+            Err(error) => {
+                self.computers.abort_resume(computer_id).await?;
+                Err(map_hub_error(error))
+            }
+        }
     }
 
     /// Creates a session, attaching to an existing computer when asked, and
@@ -828,16 +1020,37 @@ impl SessionOrchestrator {
                 return self.jobs.complete(job.id).await;
             }
         };
-        let computer_id = payload.computer_id;
+        match self.restart_computer(payload.computer_id).await? {
+            RestartOutcome::Retry(message) => {
+                warn!(
+                    computer_id = %payload.computer_id,
+                    error = %message,
+                    "failed to start crashed computer; retrying"
+                );
+                self.jobs.fail(job.id, &message, 2).await
+            }
+            RestartOutcome::Restarted
+            | RestartOutcome::AlreadyRunning
+            | RestartOutcome::InProgress
+            | RestartOutcome::Skipped => self.jobs.complete(job.id).await,
+        }
+    }
+
+    async fn restart_computer(&self, computer_id: ComputerId) -> StoreResult<RestartOutcome> {
         let Some(computer) = self.computers.get(computer_id).await? else {
             debug!(computer_id = %computer_id, "computer_restart for unknown computer");
-            return self.jobs.complete(job.id).await;
+            return Ok(RestartOutcome::Skipped);
         };
-        if matches!(
-            computer.state,
-            ComputerState::Destroyed | ComputerState::Failed { .. }
-        ) {
-            return self.jobs.complete(job.id).await;
+        let crash_reason = match &computer.state {
+            ComputerState::Running => return Ok(RestartOutcome::AlreadyRunning),
+            ComputerState::Destroyed | ComputerState::Failed { .. } => {
+                return Ok(RestartOutcome::Skipped);
+            }
+            ComputerState::Crashed { reason } => reason.clone(),
+            _ => return Ok(RestartOutcome::InProgress),
+        };
+        if !self.computers.begin_restart(computer_id).await? {
+            return Ok(RestartOutcome::InProgress);
         }
         let decision = self
             .computers
@@ -869,10 +1082,13 @@ impl SessionOrchestrator {
                 self.end_session_failed(session.id, RESTART_LIMIT_REASON)
                     .await?;
             }
-            return self.jobs.complete(job.id).await;
+            return Ok(RestartOutcome::Skipped);
         }
         let Some(node_id) = computer.node_id else {
-            return self.jobs.fail(job.id, "computer has no node", 2).await;
+            self.computers
+                .abort_restart(computer_id, &crash_reason)
+                .await?;
+            return Ok(RestartOutcome::Retry("computer has no node".to_owned()));
         };
         match self
             .hub
@@ -885,26 +1101,24 @@ impl SessionOrchestrator {
         {
             Ok(CommandOutcome::Ok) => {}
             Ok(CommandOutcome::Error { message, .. }) => {
-                warn!(
-                    computer_id = %computer_id,
-                    error = %message,
-                    "failed to start crashed computer; retrying"
-                );
-                return self.jobs.fail(job.id, &message, 2).await;
+                self.computers
+                    .abort_restart(computer_id, &crash_reason)
+                    .await?;
+                return Ok(RestartOutcome::Retry(message));
             }
             Ok(CommandOutcome::Snapshot(_)) => {
-                return self
-                    .jobs
-                    .fail(job.id, "unexpected snapshot outcome from start computer", 2)
-                    .await;
+                self.computers
+                    .abort_restart(computer_id, &crash_reason)
+                    .await?;
+                return Ok(RestartOutcome::Retry(
+                    "unexpected snapshot outcome from start computer".to_owned(),
+                ));
             }
             Err(error) => {
-                warn!(
-                    computer_id = %computer_id,
-                    error = %error,
-                    "failed to send start command for crashed computer; retrying"
-                );
-                return self.jobs.fail(job.id, &error.to_string(), 2).await;
+                self.computers
+                    .abort_restart(computer_id, &crash_reason)
+                    .await?;
+                return Ok(RestartOutcome::Retry(error.to_string()));
             }
         }
         if let Some(delivery) = &self.secret_delivery
@@ -919,7 +1133,7 @@ impl SessionOrchestrator {
         for session in self.sessions.list_active_on_computer(computer_id).await? {
             self.resume_session(&session, computer_id, node_id).await?;
         }
-        self.jobs.complete(job.id).await
+        Ok(RestartOutcome::Restarted)
     }
 
     async fn resume_session(
@@ -1009,6 +1223,45 @@ impl SessionOrchestrator {
             );
             return self.jobs.fail(job.id, "session is not idle", 1).await;
         }
+        let Some(computer_id) = session.computer_id else {
+            return self
+                .retry_or_fail_prompt(&job, &payload, "session has no node", None, false)
+                .await;
+        };
+        let computer_node = self
+            .computers
+            .get(computer_id)
+            .await?
+            .and_then(|computer| computer.node_id);
+        if let Err(error) = self.ensure_running(computer_id, WakeTrigger::Prompt).await {
+            let not_connected = matches!(
+                error,
+                OrchestratorError::NodeOffline | OrchestratorError::Hub(HubError::NotConnected)
+            );
+            return self
+                .retry_or_fail_prompt(
+                    &job,
+                    &payload,
+                    &error.to_string(),
+                    computer_node,
+                    not_connected,
+                )
+                .await;
+        }
+        let Some(session) = self.sessions.get(payload.session_id).await? else {
+            return self.jobs.complete(job.id).await;
+        };
+        if session.status.is_terminal() {
+            return self.jobs.complete(job.id).await;
+        }
+        if session.status != SessionStatus::Idle {
+            debug!(
+                session_id = %session.id,
+                status = ?session.status,
+                "session not idle after waking computer; retrying prompt"
+            );
+            return self.jobs.fail(job.id, "session is not idle", 1).await;
+        }
         let Some(node_id) = self.node_for_session(&session).await? else {
             return self
                 .retry_or_fail_prompt(&job, &payload, "session has no node", None, false)
@@ -1026,12 +1279,14 @@ impl SessionOrchestrator {
                 });
             }
         }
-        if !self
-            .sessions
-            .set_status(session.id, SessionStatus::Running)
-            .await?
-        {
-            return self.jobs.complete(job.id).await;
+        if !self.sessions.begin_run(session.id).await? {
+            let Some(current) = self.sessions.get(session.id).await? else {
+                return self.jobs.complete(job.id).await;
+            };
+            if current.status.is_terminal() {
+                return self.jobs.complete(job.id).await;
+            }
+            return self.jobs.fail(job.id, "session is not idle", 1).await;
         }
         let command = Command::Prompt {
             session_id: session.id,
@@ -1190,12 +1445,20 @@ mod tests {
         time::Duration,
     };
 
+    use async_trait::async_trait;
     use axum::serve;
-    use sf_compute::{BackendEvent, ComputeBackend, fake::FakeBackend};
+    use futures::stream::BoxStream;
+    use sf_compute::{
+        BackendError, BackendEvent, BackendResult, ComputeBackend, GuestDial, GuestStream,
+        fake::FakeBackend,
+    };
     use sf_core::{
         authz::Principal,
-        compute::{ComputerState, EgressDefault, IsolationLevel, Resources, Retention},
-        ids::{ApprovalId, ComputerId, NodeId, OrgId, ProjectId, SessionId, UserId},
+        compute::{
+            BackendCapabilities, ComputerSpec, ComputerState, EgressDefault, IsolationLevel,
+            Resources, Retention, SnapshotInfo, StopMode,
+        },
+        ids::{ApprovalId, ComputerId, NodeId, OrgId, ProjectId, SessionId, SnapshotId, UserId},
         memory::MemoryEventBus,
         policy::Policy,
         session::{Channel, EventBody, Role, SessionEvent, SessionStatus, StopReason},
@@ -1212,7 +1475,9 @@ mod tests {
         GatewayApi, PROTOCOL_VERSION,
         codec::{GuestSide, Incoming},
         guest::{GuestRequest, GuestResponse},
-        node::{Command, CommandOutcome, ComputerReport, ControlMessage, SecretInjection},
+        node::{
+            Command, CommandOutcome, ComputerReport, ControlMessage, ErrorCode, SecretInjection,
+        },
     };
     use time::OffsetDateTime;
     use tokio::{net::TcpListener, sync::mpsc, task::JoinHandle, time::Instant as TokioInstant};
@@ -1224,12 +1489,12 @@ mod tests {
     };
     use crate::{
         control::{
-            Reaper, SecretDeliverer,
+            Reaper, SecretDeliverer, WakeTrigger,
             ingest::ControlEvents,
             scheduler::Scheduler,
             test_support::{
                 IdentityFile, RunningNode, create_computer, create_session, fixtures, spawn_node,
-                test_backend, test_spec, wait_until,
+                spawn_node_with_backend, test_backend, test_spec, wait_until,
             },
         },
         nodes::{HubConfig, NodeEvents, NodeHub, NodeRegistry, hub::LinkOutgoing, router},
@@ -1650,13 +1915,7 @@ mod tests {
         )
     }
 
-    async fn crash_computer(
-        backend: &FakeBackend,
-        control: &GuestCrashControl,
-        computer_id: ComputerId,
-        pid_file: &Path,
-    ) {
-        control.cancel_computer(computer_id);
+    async fn kill_agent_process(pid_file: &Path) {
         let raw = std::fs::read_to_string(pid_file).expect("reads paused agent pid");
         let pid: u32 = raw.trim().parse().expect("agent pid parses");
         let status = std::process::Command::new("kill")
@@ -1670,12 +1929,98 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    async fn crash_computer(
+        backend: &FakeBackend,
+        control: &GuestCrashControl,
+        computer_id: ComputerId,
+        pid_file: &Path,
+    ) {
+        control.cancel_computer(computer_id);
+        kill_agent_process(pid_file).await;
         backend.inject_event(BackendEvent::StateChanged {
             id: computer_id,
             state: ComputerState::Crashed {
                 reason: "firecracker exited unexpectedly".to_owned(),
             },
         });
+    }
+
+    struct IncompatibleResumeBackend {
+        inner: Arc<FakeBackend>,
+        fail_next_resume: std::sync::atomic::AtomicBool,
+    }
+
+    impl IncompatibleResumeBackend {
+        fn new(inner: Arc<FakeBackend>) -> Self {
+            Self {
+                inner,
+                fail_next_resume: std::sync::atomic::AtomicBool::new(true),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl ComputeBackend for IncompatibleResumeBackend {
+        fn capabilities(&self) -> &BackendCapabilities {
+            self.inner.capabilities()
+        }
+
+        async fn create(&self, id: ComputerId, spec: ComputerSpec) -> BackendResult<()> {
+            self.inner.create(id, spec).await
+        }
+
+        async fn start(&self, id: ComputerId) -> BackendResult<()> {
+            if self.inner.state(id).await? == ComputerState::Suspended
+                && self
+                    .fail_next_resume
+                    .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                self.inner.crash(id, "snapshot image digest changed");
+                return Err(BackendError::IncompatibleSnapshot(
+                    "snapshot image digest changed".to_owned(),
+                ));
+            }
+            self.inner.start(id).await
+        }
+
+        async fn stop(&self, id: ComputerId, mode: StopMode) -> BackendResult<()> {
+            self.inner.stop(id, mode).await
+        }
+
+        async fn destroy(&self, id: ComputerId) -> BackendResult<()> {
+            self.inner.destroy(id).await
+        }
+
+        async fn state(&self, id: ComputerId) -> BackendResult<ComputerState> {
+            self.inner.state(id).await
+        }
+
+        async fn snapshot(
+            &self,
+            id: ComputerId,
+            snapshot: SnapshotId,
+            include_memory: bool,
+        ) -> BackendResult<SnapshotInfo> {
+            self.inner.snapshot(id, snapshot, include_memory).await
+        }
+
+        async fn delete_snapshot(&self, snapshot: SnapshotId) -> BackendResult<()> {
+            self.inner.delete_snapshot(snapshot).await
+        }
+
+        async fn connect_guest(&self, id: ComputerId) -> BackendResult<Box<dyn GuestStream>> {
+            self.inner.connect_guest(id).await
+        }
+
+        fn events(&self) -> BoxStream<'static, BackendEvent> {
+            self.inner.events()
+        }
+
+        fn guest_dials(&self) -> BoxStream<'static, GuestDial> {
+            self.inner.guest_dials()
+        }
     }
 
     async fn idle_session_on_node(
@@ -3897,6 +4242,534 @@ mod tests {
             }
         );
         assert_eq!(conversation_prompts(&conversations), Some(1));
+
+        node.stop().await.expect("node stops");
+    }
+
+    #[tokio::test]
+    async fn prompt_on_suspended_computer_sets_secrets_then_starts_then_prompts_and_audits_once() {
+        let Some(db) = test_db().await else { return };
+        let (org, project, user) = fixtures(&db).await;
+        let env = TestEnv::start(db, None).await;
+        let (node_id, computer, session) = idle_session_on_node(&env, org, project, user).await;
+        env.secrets
+            .create_audited(
+                org,
+                SecretOwner::Org(org),
+                "API_TOKEN",
+                vec!["api.example.com".to_owned()],
+                SecretInjection::Header {
+                    header: "authorization".to_owned(),
+                    prefix: "Bearer ".to_owned(),
+                },
+                "wake-secret-value",
+                AuditActor::User(user),
+                &AuditContext::default(),
+            )
+            .await
+            .expect("creates secret");
+        assert!(
+            env.computers
+                .set_state(computer, &ComputerState::Running)
+                .await
+                .expect("sets running")
+        );
+        assert!(
+            env.computers
+                .set_state(computer, &ComputerState::Suspended)
+                .await
+                .expect("sets suspended")
+        );
+        env.orchestrator
+            .prompt(session, "hello")
+            .await
+            .expect("enqueues prompt");
+
+        let (connection_id, mut rx, cancel) = env.hub.connect(node_id);
+        let orchestrator = Arc::clone(&env.orchestrator);
+        let run = tokio::spawn(async move { orchestrator.run_once().await });
+        let mut actions = Vec::new();
+        loop {
+            let outgoing = tokio::time::timeout(WAIT_TIMEOUT, rx.recv())
+                .await
+                .expect("node command timeout")
+                .expect("node connection open");
+            match outgoing {
+                LinkOutgoing::Message(ControlMessage::SetComputerSecrets {
+                    computer_id,
+                    rules,
+                }) => {
+                    assert_eq!(computer_id, computer);
+                    assert_eq!(rules.len(), 1);
+                    assert_eq!(rules[0].name, "API_TOKEN");
+                    assert_eq!(rules[0].value, "wake-secret-value");
+                    actions.push("set_secrets");
+                }
+                LinkOutgoing::Message(ControlMessage::Command {
+                    command_id,
+                    command: Command::StartComputer { computer_id },
+                }) => {
+                    assert_eq!(computer_id, computer);
+                    actions.push("start_computer");
+                    env.hub.complete_command(
+                        node_id,
+                        connection_id,
+                        command_id,
+                        CommandOutcome::Ok,
+                    );
+                    env.events
+                        .computer_state(
+                            node_id,
+                            ComputerReport {
+                                computer_id: computer,
+                                state: ComputerState::Running,
+                            },
+                        )
+                        .await;
+                }
+                LinkOutgoing::Message(ControlMessage::Command {
+                    command_id,
+                    command:
+                        Command::Prompt {
+                            session_id: prompted,
+                            text,
+                            ..
+                        },
+                }) => {
+                    assert_eq!(prompted, session);
+                    assert_eq!(text, "hello");
+                    actions.push("prompt");
+                    env.hub.complete_command(
+                        node_id,
+                        connection_id,
+                        command_id,
+                        CommandOutcome::Ok,
+                    );
+                    break;
+                }
+                LinkOutgoing::Message(ControlMessage::Command { command, .. }) => {
+                    panic!("unexpected command {command:?}")
+                }
+                _ => panic!("unexpected outgoing message"),
+            }
+        }
+        let handled = run
+            .await
+            .expect("prompt run task")
+            .expect("processes prompt job");
+        assert!(handled >= 1);
+        assert_eq!(actions, vec!["set_secrets", "start_computer", "prompt"]);
+
+        let resumed: Vec<(String, serde_json::Value)> = sqlx::query_as(
+            "SELECT target, detail FROM audit_events
+             WHERE action = 'computer.resumed'
+             ORDER BY id ASC",
+        )
+        .fetch_all(env.db.pool())
+        .await
+        .expect("reads resumed audits");
+        assert_eq!(resumed.len(), 1);
+        assert_eq!(resumed[0].0, computer.to_string());
+        assert_eq!(resumed[0].1["trigger"], "prompt");
+        assert!(resumed[0].1["duration_ms"].is_u64());
+        cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn two_prompts_and_terminal_attach_on_suspended_computer_start_it_once() {
+        let Some(db) = test_db().await else { return };
+        let (org, project, user) = fixtures(&db).await;
+        let env = TestEnv::start(db, None).await;
+        let (node_id, computer, _session) = idle_session_on_node(&env, org, project, user).await;
+        assert!(
+            env.computers
+                .set_state(computer, &ComputerState::Running)
+                .await
+                .expect("sets running")
+        );
+        assert!(
+            env.computers
+                .set_state(computer, &ComputerState::Suspended)
+                .await
+                .expect("sets suspended")
+        );
+        let (connection_id, mut rx, cancel) = env.hub.connect(node_id);
+        let first = {
+            let orchestrator = Arc::clone(&env.orchestrator);
+            tokio::spawn(async move {
+                orchestrator
+                    .ensure_running(computer, WakeTrigger::Prompt)
+                    .await
+            })
+        };
+        let second = {
+            let orchestrator = Arc::clone(&env.orchestrator);
+            tokio::spawn(async move {
+                orchestrator
+                    .ensure_running(computer, WakeTrigger::Prompt)
+                    .await
+            })
+        };
+        let third = {
+            let orchestrator = Arc::clone(&env.orchestrator);
+            tokio::spawn(async move {
+                orchestrator
+                    .ensure_running(computer, WakeTrigger::Tunnel)
+                    .await
+            })
+        };
+        let mut starts = 0;
+        let mut secrets = 0;
+        loop {
+            let outgoing = tokio::time::timeout(WAIT_TIMEOUT, rx.recv())
+                .await
+                .expect("node command timeout")
+                .expect("node connection open");
+            match outgoing {
+                LinkOutgoing::Message(ControlMessage::SetComputerSecrets { .. }) => {
+                    secrets += 1;
+                }
+                LinkOutgoing::Message(ControlMessage::Command {
+                    command_id,
+                    command: Command::StartComputer { computer_id },
+                }) => {
+                    assert_eq!(computer_id, computer);
+                    starts += 1;
+                    env.hub.complete_command(
+                        node_id,
+                        connection_id,
+                        command_id,
+                        CommandOutcome::Ok,
+                    );
+                    env.events
+                        .computer_state(
+                            node_id,
+                            ComputerReport {
+                                computer_id: computer,
+                                state: ComputerState::Running,
+                            },
+                        )
+                        .await;
+                    break;
+                }
+                LinkOutgoing::Message(ControlMessage::Command { command, .. }) => {
+                    panic!("unexpected command {command:?}")
+                }
+                _ => panic!("unexpected outgoing message"),
+            }
+        }
+        for task in [first, second, third] {
+            task.await
+                .expect("ensure task joins")
+                .expect("computer is running");
+        }
+        assert_eq!(starts, 1);
+        assert_eq!(secrets, 1);
+        while let Ok(outgoing) = rx.try_recv() {
+            if let LinkOutgoing::Message(ControlMessage::Command {
+                command: Command::StartComputer { .. },
+                ..
+            }) = outgoing
+            {
+                starts += 1;
+            }
+        }
+        assert_eq!(starts, 1);
+        let resumed: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM audit_events WHERE action = 'computer.resumed'",
+        )
+        .fetch_one(env.db.pool())
+        .await
+        .expect("counts resumed audits");
+        assert_eq!(resumed, 1);
+        cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn invalid_state_from_start_on_a_running_computer_counts_as_success() {
+        let Some(db) = test_db().await else { return };
+        let (org, project, user) = fixtures(&db).await;
+        let env = TestEnv::start(db, None).await;
+        let pool = insert_test_pool(&env.db, Some(org)).await;
+        let node_id = insert_test_node(&env.db, pool).await;
+        let computer = create_computer(&env.db, pool, org, project, user, test_spec()).await;
+        assert!(
+            env.computers
+                .assign_node(computer.id, node_id)
+                .await
+                .expect("assigns node")
+        );
+        assert!(
+            env.computers
+                .set_state(computer.id, &ComputerState::Running)
+                .await
+                .expect("sets running")
+        );
+        assert!(
+            env.computers
+                .set_state(computer.id, &ComputerState::Suspended)
+                .await
+                .expect("sets suspended")
+        );
+        let (connection_id, mut rx, cancel) = env.hub.connect(node_id);
+        let orchestrator = Arc::clone(&env.orchestrator);
+        let wake = tokio::spawn(async move {
+            orchestrator
+                .ensure_running(computer.id, WakeTrigger::Files)
+                .await
+        });
+        loop {
+            let outgoing = tokio::time::timeout(WAIT_TIMEOUT, rx.recv())
+                .await
+                .expect("node message timeout")
+                .expect("node connection open");
+            match outgoing {
+                LinkOutgoing::Message(ControlMessage::SetComputerSecrets { .. }) => {}
+                LinkOutgoing::Message(ControlMessage::Command {
+                    command_id,
+                    command: Command::StartComputer { computer_id },
+                }) => {
+                    assert_eq!(computer_id, computer.id);
+                    env.hub.complete_command(
+                        node_id,
+                        connection_id,
+                        command_id,
+                        CommandOutcome::Error {
+                            code: ErrorCode::InvalidState,
+                            message: "already running".to_owned(),
+                        },
+                    );
+                    break;
+                }
+                _ => panic!("unexpected outgoing message"),
+            }
+        }
+        wake.await
+            .expect("wake task joins")
+            .expect("already running counts as success");
+        let row = env
+            .computers
+            .get(computer.id)
+            .await
+            .expect("gets computer")
+            .expect("computer exists");
+        assert_eq!(row.state, ComputerState::Running);
+        let resumed: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM audit_events
+             WHERE action = 'computer.resumed' AND detail->>'trigger' = 'files'",
+        )
+        .fetch_one(env.db.pool())
+        .await
+        .expect("counts resumed audits");
+        assert_eq!(resumed, 1);
+        cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn prompt_on_suspended_computer_resumes_and_completes_run() {
+        let Some(db) = test_db().await else { return };
+        let Some(host) = session_host() else { return };
+        let (org, project, user) = fixtures(&db).await;
+        let env = TestEnv::start(db, Some(org)).await;
+        let backend = real_guest_backend(host);
+        let node = env.spawn_node(Arc::clone(&backend));
+        let _node_id = env.wait_node_online().await;
+        let session = ready_session(&env, org, project, user).await;
+        let computer = env
+            .sessions
+            .get(session)
+            .await
+            .expect("gets session")
+            .expect("session exists")
+            .computer_id
+            .expect("session computer");
+        backend
+            .stop(computer, StopMode::Suspend)
+            .await
+            .expect("suspends backend");
+        assert!(
+            env.computers
+                .set_state(computer, &ComputerState::Suspended)
+                .await
+                .expect("sets suspended")
+        );
+
+        env.orchestrator
+            .prompt(session, "count")
+            .await
+            .expect("enqueues prompt");
+        env.drive_until(|| async {
+            env.status(session).await == SessionStatus::Idle
+                && env.events(session).await.iter().any(|event| {
+                    matches!(
+                        &event.body,
+                        EventBody::MessageCompleted {
+                            role: Role::Assistant,
+                            channel: Channel::Text,
+                            text,
+                        } if text == "prompts: 1"
+                    )
+                })
+        })
+        .await;
+        let resumed: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM audit_events
+             WHERE action = 'computer.resumed' AND detail->>'trigger' = 'prompt'",
+        )
+        .fetch_one(env.db.pool())
+        .await
+        .expect("counts resumed audits");
+        assert_eq!(resumed, 1);
+
+        node.stop().await.expect("node stops");
+    }
+
+    #[tokio::test]
+    async fn incompatible_snapshot_resumes_prompt_once_through_crash_restart() {
+        let Some(db) = test_db().await else { return };
+        let (org, project, user) = fixtures(&db).await;
+        let env = TestEnv::start(db, Some(org)).await;
+        let dir = TempDir::new("incompatible-resume");
+        let conversations = dir.path.join("conversations.json");
+        let pid_file = dir.path.join("agent.pid");
+        let Some(host) = session_host_with_env(
+            BTreeMap::from([
+                (
+                    "SF_FAKE_AGENT_SESSIONS_FILE".to_owned(),
+                    conversations.to_string_lossy().into_owned(),
+                ),
+                (
+                    "SF_FAKE_AGENT_CAPABILITIES".to_owned(),
+                    "resume,load".to_owned(),
+                ),
+            ]),
+            &pid_file,
+        ) else {
+            return;
+        };
+        let (inner, crash) = crashable_guest_backend(host);
+        let backend = Arc::new(IncompatibleResumeBackend::new(Arc::clone(&inner)));
+        let backend_dyn: Arc<dyn ComputeBackend> = backend;
+        let node = spawn_node_with_backend(
+            env.url.clone(),
+            &env.identity,
+            env.join_token.clone(),
+            backend_dyn,
+        );
+        let _node_id = env.wait_node_online().await;
+        let session = env
+            .orchestrator
+            .create(request(org, project, user, Some("hello")))
+            .await
+            .expect("creates session")
+            .id;
+        let computer = env
+            .sessions
+            .get(session)
+            .await
+            .expect("gets session")
+            .expect("session exists")
+            .computer_id
+            .expect("session computer");
+        env.drive_until(|| async {
+            env.status(session).await == SessionStatus::Idle
+                && env
+                    .events(session)
+                    .await
+                    .iter()
+                    .any(|event| matches!(event.body, EventBody::RunCompleted { .. }))
+        })
+        .await;
+
+        inner
+            .stop(computer, StopMode::Suspend)
+            .await
+            .expect("suspends backend computer");
+        assert!(
+            env.computers
+                .set_state(computer, &ComputerState::Suspended)
+                .await
+                .expect("sets suspended")
+        );
+        crash.cancel_computer(computer);
+        kill_agent_process(&pid_file).await;
+
+        env.orchestrator
+            .prompt(session, "count")
+            .await
+            .expect("enqueues prompt");
+        env.drive_until(|| async {
+            env.status(session).await == SessionStatus::Idle
+                && env.events(session).await.iter().any(|event| {
+                    matches!(
+                        &event.body,
+                        EventBody::MessageCompleted {
+                            role: Role::Assistant,
+                            channel: Channel::Text,
+                            text,
+                        } if text == "prompts: 2"
+                    )
+                })
+        })
+        .await;
+
+        let events = env.events(session).await;
+        assert_contiguous(&events);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event.body, EventBody::SessionResumed { .. }))
+                .count(),
+            1
+        );
+        let resumed_index = events
+            .iter()
+            .position(|event| matches!(event.body, EventBody::SessionResumed { .. }))
+            .expect("session.resumed present");
+        let count_index = events
+            .iter()
+            .position(|event| {
+                matches!(
+                    &event.body,
+                    EventBody::MessageCompleted {
+                        role: Role::Assistant,
+                        channel: Channel::Text,
+                        text,
+                    } if text == "prompts: 2"
+                )
+            })
+            .expect("prompt answer present");
+        assert!(resumed_index < count_index);
+        assert_eq!(conversation_prompts(&conversations), Some(2));
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| {
+                    matches!(
+                        &event.body,
+                        EventBody::MessageCompleted {
+                            role: Role::User,
+                            channel: Channel::Text,
+                            text,
+                        } if text == "count"
+                    )
+                })
+                .count(),
+            1
+        );
+        let restarts: i32 = sqlx::query_scalar("SELECT restart_count FROM computers WHERE id = $1")
+            .bind(computer.as_uuid())
+            .fetch_one(env.db.pool())
+            .await
+            .expect("reads restart count");
+        assert_eq!(restarts, 1);
+        let resumed: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM audit_events WHERE action = 'computer.resumed'",
+        )
+        .fetch_one(env.db.pool())
+        .await
+        .expect("counts resumed audits");
+        assert_eq!(resumed, 1);
 
         node.stop().await.expect("node stops");
     }

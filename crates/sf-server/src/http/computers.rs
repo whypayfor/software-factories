@@ -1930,6 +1930,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn delete_destroys_a_suspended_computer() {
+        let Some(env) = test_env().await else { return };
+        let node_env = NodeEnv::start(env).await;
+        let env = &node_env.env;
+        let id = create_computer(env, &create_body(Some("sleeping"), Some(true))).await;
+        let scheduler = Scheduler::new(
+            Computers::new(env.db.clone()),
+            Arc::clone(&env.state.pools) as Arc<dyn NodeRegistry>,
+            env.state.hub.clone(),
+        );
+        assert_eq!(scheduler.run_once().await.expect("runs scheduler"), 1);
+        wait_until(
+            || async {
+                env.state
+                    .computers
+                    .get(id)
+                    .await
+                    .expect("gets computer")
+                    .is_some_and(|row| row.state == ComputerState::Running)
+            },
+            WAIT_TIMEOUT,
+        )
+        .await;
+        node_env
+            .backend
+            .stop(id, sf_core::compute::StopMode::Suspend)
+            .await
+            .expect("suspends backend computer");
+        env.state
+            .computers
+            .set_state(id, &ComputerState::Suspended)
+            .await
+            .expect("sets suspended");
+        let response = request(
+            &env.state,
+            "DELETE",
+            &format!("/v1/computers/{id}"),
+            Some(&env.owner_key),
+            None,
+            &[],
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        assert!(
+            node_env.backend.state(id).await.is_err(),
+            "destroy command removes the suspended computer from the node"
+        );
+        let stored = env
+            .state
+            .computers
+            .get(id)
+            .await
+            .expect("gets destroyed")
+            .expect("destroyed exists");
+        assert_eq!(stored.state, ComputerState::Destroyed);
+
+        node_env.node.stop().await.expect("node stops");
+    }
+
+    #[tokio::test]
     async fn stop_start_and_delete_round_trip_through_real_node() {
         let Some(env) = test_env().await else { return };
         let node_env = NodeEnv::start(env).await;

@@ -553,6 +553,20 @@ impl Sessions {
         self.set_status_inner(id, status, reason).await
     }
 
+    /// Moves an idle session to `running` for one prompt, returning whether it won.
+    pub async fn begin_run(&self, id: SessionId) -> StoreResult<bool> {
+        let result = sqlx::query(
+            "UPDATE sessions
+             SET status = 'running', idle_since = NULL
+             WHERE id = $1 AND status = 'idle'",
+        )
+        .bind(id.as_uuid())
+        .execute(self.db.pool())
+        .await
+        .store()?;
+        Ok(result.rows_affected() > 0)
+    }
+
     /// Marks whether the session is waiting for its resumed agent to start.
     pub async fn set_resume_pending(&self, id: SessionId, pending: bool) -> StoreResult<bool> {
         let result = sqlx::query(
@@ -804,6 +818,35 @@ impl Sessions {
                 .await
                 .store()?;
         Ok(value.unwrap_or(false))
+    }
+
+    /// Returns whether `session` has a queued prompt waiting for its computer to resume.
+    pub async fn resuming_computer(&self, session: SessionId) -> StoreResult<bool> {
+        let resuming: bool = sqlx::query_scalar(
+            "SELECT EXISTS(
+                 SELECT 1
+                 FROM sessions s
+                 JOIN computers c ON c.id = s.computer_id
+                 WHERE s.id = $1
+                   AND (
+                       c.state = 'suspended'
+                       OR (c.state = 'creating' AND c.started_at IS NOT NULL)
+                       OR c.state = 'crashed'
+                   )
+                   AND EXISTS (
+                       SELECT 1
+                       FROM jobs j
+                       WHERE j.queue = 'session_prompt'
+                         AND j.payload->>'session_id' = $2
+                   )
+             )",
+        )
+        .bind(session.as_uuid())
+        .bind(session.to_string())
+        .fetch_one(self.db.pool())
+        .await
+        .store()?;
+        Ok(resuming)
     }
 
     /// Returns whether a prompt job is waiting for `session`.

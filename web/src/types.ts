@@ -117,6 +117,7 @@ export interface SessionResponse {
   goal_role?: GoalRole | null
   goal_task_number?: number | null
   created_at: string
+  resuming_computer?: boolean
 }
 
 export type InboxKind = 'approval' | 'failed' | 'done'

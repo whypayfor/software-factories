@@ -8,6 +8,7 @@ pub mod reaper;
 pub mod scheduler;
 pub mod sealer;
 pub mod secrets;
+pub mod wake;
 
 use std::{
     collections::HashMap,
@@ -15,8 +16,10 @@ use std::{
     time::Duration,
 };
 
-use sf_core::ids::NodeId;
+use sf_core::ids::{ComputerId, JobId, NodeId};
+use sf_db::Db;
 use tokio::time::Instant;
+use tracing::warn;
 
 pub(crate) const COMPUTER_RESTART_QUEUE: &str = "computer_restart";
 pub(crate) const CRASHED_RUN_ERROR: &str =
@@ -54,6 +57,59 @@ pub(crate) fn node_within_loss_grace(node: NodeId) -> bool {
         .is_some_and(|deadline| *deadline > Instant::now())
 }
 
+/// Queues at most one waiting restart job for `computer_id`.
+pub(crate) async fn enqueue_computer_restart(db: &Db, computer_id: ComputerId) {
+    let id = JobId::new();
+    let payload = serde_json::json!({ "computer_id": computer_id });
+    let result = async {
+        let mut tx = db.pool().begin().await.map_err(|error| {
+            warn!(
+                computer_id = %computer_id,
+                error = %error,
+                "failed to begin computer restart job transaction"
+            );
+            error
+        })?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+            .bind(format!("{COMPUTER_RESTART_QUEUE}:{computer_id}"))
+            .execute(&mut *tx)
+            .await?;
+        let inserted = sqlx::query(
+            "INSERT INTO jobs (id, queue, payload, run_at)
+             SELECT $1, $2, $3, now()
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM jobs
+                 WHERE queue = $2
+                   AND payload->>'computer_id' = $4
+                   AND (leased_until IS NULL OR leased_until <= now())
+             )",
+        )
+        .bind(id.as_uuid())
+        .bind(COMPUTER_RESTART_QUEUE)
+        .bind(&payload)
+        .bind(computer_id.to_string())
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok::<_, sqlx::Error>(inserted.rows_affected() > 0)
+    }
+    .await;
+    match result {
+        Ok(true) => {}
+        Ok(false) => {
+            tracing::debug!(
+                computer_id = %computer_id,
+                "computer restart job is already queued"
+            );
+        }
+        Err(error) => warn!(
+            computer_id = %computer_id,
+            error = %error,
+            "failed to enqueue computer restart job"
+        ),
+    }
+}
+
 pub use goal_file_gc::GoalFileGc;
 pub use orchestrator::{
     NewSessionRequest, OrchestratorConfig, OrchestratorError, SessionOrchestrator,
@@ -61,6 +117,7 @@ pub use orchestrator::{
 pub use reaper::Reaper;
 pub use sealer::AuditSealer;
 pub use secrets::SecretDeliverer;
+pub use wake::WakeTrigger;
 
 #[cfg(test)]
 pub(crate) mod test_support {
@@ -276,6 +333,16 @@ pub(crate) mod test_support {
         join_token: Option<String>,
         backend: Arc<FakeBackend>,
     ) -> RunningNode {
+        let backend: Arc<dyn ComputeBackend> = backend;
+        spawn_node_with_backend(url, identity, join_token, backend)
+    }
+
+    pub(crate) fn spawn_node_with_backend(
+        url: String,
+        identity: &IdentityFile,
+        join_token: Option<String>,
+        backend: Arc<dyn ComputeBackend>,
+    ) -> RunningNode {
         let config = LinkConfig {
             url,
             join_token,
@@ -285,7 +352,6 @@ pub(crate) mod test_support {
         };
         let shutdown = CancellationToken::new();
         let task_shutdown = shutdown.clone();
-        let backend: Arc<dyn ComputeBackend> = backend;
         let task = tokio::spawn(async move { run(config, backend, task_shutdown).await });
         RunningNode {
             shutdown,

@@ -86,7 +86,7 @@ impl SecretDeliverer {
         };
         if matches!(
             computer.state,
-            ComputerState::Destroyed | ComputerState::Failed { .. }
+            ComputerState::Destroyed | ComputerState::Failed { .. } | ComputerState::Suspended
         ) {
             return Ok(false);
         }
@@ -1064,5 +1064,79 @@ mod tests {
                 .cached(INSTALLATION_ID)
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn periodic_secret_delivery_skips_suspended_computers() {
+        let Some(env) = test_env().await else {
+            return;
+        };
+        let pool = insert_test_pool(&env.db, Some(env.org)).await;
+        let node = insert_test_node(&env.db, pool).await;
+        let (_, mut rx, _cancel) = env.state.hub.connect(node);
+        let computers = Computers::new(env.db.clone());
+        let computer = computers
+            .create(NewComputer {
+                org_id: env.org,
+                project_id: env.project,
+                pool_id: pool,
+                name: Some("sleeping".to_owned()),
+                spec: test_spec(),
+                created_by: Principal::User(env.owner_user),
+                requested_by: None,
+            })
+            .await
+            .expect("creates computer");
+        assert!(
+            computers
+                .assign_node(computer.id, node)
+                .await
+                .expect("assigns node")
+        );
+        assert!(
+            computers
+                .set_state(computer.id, &ComputerState::Running)
+                .await
+                .expect("sets running")
+        );
+        assert!(
+            computers
+                .set_state(computer.id, &ComputerState::Suspended)
+                .await
+                .expect("sets suspended")
+        );
+        env.state
+            .secrets
+            .create_audited(
+                env.org,
+                SecretOwner::Org(env.org),
+                "API_TOKEN",
+                vec!["api.example.com".to_owned()],
+                SecretInjection::Header {
+                    header: "authorization".to_owned(),
+                    prefix: "Bearer ".to_owned(),
+                },
+                "suspended-secret-value",
+                AuditActor::User(env.owner_user),
+                &AuditContext::default(),
+            )
+            .await
+            .expect("creates secret");
+        let deliverer = Arc::clone(&env.state.secret_delivery);
+        assert!(
+            !deliverer
+                .deliver_computer(computer.id)
+                .await
+                .expect("delivery skips suspended computer")
+        );
+        deliverer
+            .deliver_secret_change(env.org, SecretOwner::Org(env.org))
+            .await
+            .expect("secret change delivery completes");
+        deliverer
+            .deliver_node(node)
+            .await
+            .expect("node delivery completes");
+        assert_no_message(&mut rx);
     }
 }
