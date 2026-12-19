@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use serde_json::Value;
 use sf_core::{
     compute::ComputerState,
-    ids::{ComputerId, NodeId, RunId, SessionId},
+    ids::{ComputerId, JobId, NodeId, RunId, SessionId},
     session::{
         Channel, EventBody, NewSessionEvent, Role, Session, SessionEvent, SessionStatus,
         UserMessagePart,
@@ -28,7 +28,10 @@ use time::OffsetDateTime;
 use tracing::warn;
 
 use crate::{
-    control::{SecretDeliverer, orchestrator::SESSION_START_QUEUE},
+    control::{
+        COMPUTER_RESTART_QUEUE, CRASHED_RUN_ERROR, SecretDeliverer,
+        orchestrator::SESSION_START_QUEUE,
+    },
     github::rules::gitconfig_content,
     nodes::{NodeEvents, NodeHub, TunnelEvent},
 };
@@ -104,12 +107,6 @@ fn end_reason(state: &sf_core::compute::ComputerState) -> Option<String> {
             Some("computer failed".to_owned())
         }
         sf_core::compute::ComputerState::Failed { reason } => {
-            Some(format!("computer failed: {reason}"))
-        }
-        sf_core::compute::ComputerState::Crashed { reason } if reason.is_empty() => {
-            Some("computer failed".to_owned())
-        }
-        sf_core::compute::ComputerState::Crashed { reason } => {
             Some(format!("computer failed: {reason}"))
         }
         sf_core::compute::ComputerState::Destroyed => Some("computer destroyed".to_owned()),
@@ -523,6 +520,16 @@ impl ControlEvents {
 
     async fn fail_current_run(&self, session: SessionId, message: &str) {
         let run_id = self.active_run_id(session).await;
+        self.record_run_failed(session, run_id, message).await;
+    }
+
+    async fn fail_open_run(&self, session: SessionId, message: &str) {
+        if let Some(run_id) = self.active_run_id(session).await {
+            self.record_run_failed(session, Some(run_id), message).await;
+        }
+    }
+
+    async fn record_run_failed(&self, session: SessionId, run_id: Option<RunId>, message: &str) {
         let event = NewSessionEvent {
             run_id,
             ts: OffsetDateTime::now_utc(),
@@ -576,6 +583,96 @@ impl ControlEvents {
         }
     }
 
+    async fn enqueue_computer_restart(&self, computer_id: ComputerId) {
+        let id = JobId::new();
+        let payload = serde_json::json!({ "computer_id": computer_id });
+        let result = async {
+            let mut tx = self
+                .sessions
+                .audit_log()
+                .db()
+                .pool()
+                .begin()
+                .await
+                .map_err(|error| {
+                    warn!(
+                        computer_id = %computer_id,
+                        error = %error,
+                        "failed to begin computer restart job transaction"
+                    );
+                    error
+                })?;
+            sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+                .bind(format!("{COMPUTER_RESTART_QUEUE}:{computer_id}"))
+                .execute(&mut *tx)
+                .await?;
+            let inserted = sqlx::query(
+                "INSERT INTO jobs (id, queue, payload, run_at)
+                 SELECT $1, $2, $3, now()
+                 WHERE NOT EXISTS (
+                     SELECT 1 FROM jobs
+                     WHERE queue = $2
+                       AND payload->>'computer_id' = $4
+                       AND (leased_until IS NULL OR leased_until <= now())
+                 )",
+            )
+            .bind(id.as_uuid())
+            .bind(COMPUTER_RESTART_QUEUE)
+            .bind(&payload)
+            .bind(computer_id.to_string())
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            Ok::<_, sqlx::Error>(inserted.rows_affected() > 0)
+        }
+        .await;
+        match result {
+            Ok(true) => {}
+            Ok(false) => {
+                tracing::debug!(
+                    computer_id = %computer_id,
+                    "computer restart job is already queued"
+                );
+            }
+            Err(error) => warn!(
+                computer_id = %computer_id,
+                error = %error,
+                "failed to enqueue computer restart job"
+            ),
+        }
+    }
+
+    async fn handle_crashed_computer(&self, computer_id: ComputerId) {
+        let sessions = match self.sessions.list_active_on_computer(computer_id).await {
+            Ok(sessions) => sessions,
+            Err(error) => {
+                warn!(
+                    computer_id = %computer_id,
+                    error = %error,
+                    "failed to list active sessions on crashed computer"
+                );
+                Vec::new()
+            }
+        };
+        for session in sessions {
+            self.fail_open_run(session.id, CRASHED_RUN_ERROR).await;
+        }
+        self.enqueue_computer_restart(computer_id).await;
+    }
+
+    async fn deliver_computer_secrets(&self, computer_id: ComputerId) {
+        let delivery = { lock(&self.secret_delivery).clone() };
+        if let Some(delivery) = delivery
+            && let Err(error) = delivery.deliver_computer(computer_id).await
+        {
+            warn!(
+                computer_id = %computer_id,
+                error = %error,
+                "failed to deliver computer secrets"
+            );
+        }
+    }
+
     async fn apply_computer_state(&self, node: NodeId, report: ComputerReport) {
         let computer_id = report.computer_id;
         let Some(computer) = self.computer_on_node(node, computer_id).await else {
@@ -595,12 +692,23 @@ impl ControlEvents {
             );
             return;
         }
+        if matches!(report.state, ComputerState::Crashed { .. }) {
+            self.handle_crashed_computer(computer_id).await;
+        }
         if let Some(reason) = end_reason(&report.state) {
             self.end_sessions_on_computer(computer_id, &reason).await;
         }
-        if report.state == sf_core::compute::ComputerState::Running && computer.goal_id.is_some() {
-            self.mount_goal_files(node, computer_id);
-            self.write_gitconfig(node, computer_id);
+        if report.state == sf_core::compute::ComputerState::Running {
+            if !matches!(
+                computer.state,
+                ComputerState::Pending | ComputerState::Creating | ComputerState::Running
+            ) {
+                self.deliver_computer_secrets(computer_id).await;
+            }
+            if computer.goal_id.is_some() {
+                self.mount_goal_files(node, computer_id);
+                self.write_gitconfig(node, computer_id);
+            }
         }
     }
 
@@ -944,6 +1052,81 @@ impl ControlEvents {
                 .await;
         }
     }
+
+    async fn maybe_append_session_resumed(
+        &self,
+        session: SessionId,
+        first_local_seq: u64,
+        event_count: usize,
+    ) {
+        if event_count == 0 {
+            return;
+        }
+        let last_local = match self.event_store.last_local_seq(session).await {
+            Ok(last_local) => last_local,
+            Err(error) => {
+                warn!(session_id = %session, error = %error, "failed to read last local seq");
+                return;
+            }
+        };
+        let last_incoming = first_local_seq.saturating_add(
+            u64::try_from(event_count)
+                .unwrap_or(u64::MAX)
+                .saturating_sub(1),
+        );
+        if last_incoming <= last_local {
+            return;
+        }
+        let pending = match self.sessions.take_resume_pending(session).await {
+            Ok(pending) => pending,
+            Err(error) => {
+                warn!(session_id = %session, error = %error, "failed to read resume flag");
+                return;
+            }
+        };
+        if !pending {
+            return;
+        }
+        let computer_id = match self.sessions.get(session).await {
+            Ok(Some(row)) => row.computer_id,
+            Ok(None) => None,
+            Err(error) => {
+                warn!(session_id = %session, error = %error, "failed to load session for resume");
+                None
+            }
+        };
+        let Some(computer_id) = computer_id else {
+            return;
+        };
+        let event = NewSessionEvent {
+            run_id: None,
+            ts: OffsetDateTime::now_utc(),
+            body: EventBody::SessionResumed { computer_id },
+        };
+        match self.event_store.append(session, vec![event]).await {
+            Ok(stored) => {
+                if let Some(last) = stored.last() {
+                    self.remember_last_seq(session, last.seq);
+                    if let Err(error) = self
+                        .event_bus
+                        .publish(session, BusMessage::Appended { last_seq: last.seq })
+                        .await
+                    {
+                        warn!(
+                            session_id = %session,
+                            error = %error,
+                            "failed to publish session resumed"
+                        );
+                    }
+                }
+            }
+            Err(error) => warn!(
+                session_id = %session,
+                error = %error,
+                "failed to append session.resumed event"
+            ),
+        }
+    }
 }
 
 #[async_trait]
@@ -1034,6 +1217,13 @@ impl NodeEvents for ControlEvents {
                     "failed to load goal prompt authors"
                 ),
             }
+        }
+        if events
+            .iter()
+            .any(|event| matches!(event.body, EventBody::SessionStarted { .. }))
+        {
+            self.maybe_append_session_resumed(session, first_local_seq, events.len())
+                .await;
         }
         let append_result = self
             .event_store
@@ -1247,6 +1437,9 @@ impl NodeEvents for ControlEvents {
         };
         if row.status.is_terminal() {
             return;
+        }
+        if let Err(error) = self.sessions.take_resume_pending(session).await {
+            warn!(session_id = %session, error = %error, "failed to clear resume flag");
         }
         if row.status == SessionStatus::Starting {
             self.end_session_failed(session, &message).await;
@@ -3164,5 +3357,162 @@ mod tests {
         assert_eq!(row.state, failed);
 
         node.stop().await.expect("node stops");
+    }
+
+    #[tokio::test]
+    async fn crashed_report_fails_open_run_and_queues_one_restart() {
+        let Some(db) = test_db().await else { return };
+        let env = setup(db, Duration::from_millis(200)).await;
+        let (org, project, user) = fixtures(&env.db).await;
+        let pool = insert_test_pool(&env.db, Some(org)).await;
+        let node = insert_test_node(&env.db, pool).await;
+        let computer = create_computer(&env.db, pool, org, project, user, test_spec()).await;
+        assert!(
+            env.computers
+                .assign_node(computer.id, node)
+                .await
+                .expect("assigns node")
+        );
+        let running = create_session(&env.db, org, project, user).await;
+        let idle = create_session(&env.db, org, project, user).await;
+        assert!(
+            env.sessions
+                .attach_computer(running.id, computer.id)
+                .await
+                .expect("attaches running session")
+        );
+        assert!(
+            env.sessions
+                .attach_computer(idle.id, computer.id)
+                .await
+                .expect("attaches idle session")
+        );
+        env.sessions
+            .set_status(running.id, SessionStatus::Running)
+            .await
+            .expect("sets running");
+        env.sessions
+            .set_status(idle.id, SessionStatus::Idle)
+            .await
+            .expect("sets idle");
+        let run_id = sf_core::ids::RunId::new();
+        env.store
+            .append(
+                running.id,
+                vec![NewSessionEvent {
+                    run_id: Some(run_id),
+                    ts: OffsetDateTime::UNIX_EPOCH,
+                    body: EventBody::RunStarted,
+                }],
+            )
+            .await
+            .expect("appends run started");
+        let report = ComputerReport {
+            computer_id: computer.id,
+            state: ComputerState::Crashed {
+                reason: "firecracker exited unexpectedly".to_owned(),
+            },
+        };
+
+        env.events.computer_state(node, report.clone()).await;
+        env.events.computer_state(node, report).await;
+
+        let row = env
+            .computers
+            .get(computer.id)
+            .await
+            .expect("gets computer")
+            .expect("computer exists");
+        assert_eq!(
+            row.state,
+            ComputerState::Crashed {
+                reason: "firecracker exited unexpectedly".to_owned()
+            }
+        );
+        let stored = env.store.read(running.id, 0, 10).await.expect("reads");
+        assert_eq!(stored.len(), 2, "events were {stored:?}");
+        assert_eq!(stored[1].run_id, Some(run_id));
+        assert_eq!(
+            stored[1].body,
+            EventBody::RunFailed {
+                error: "computer stopped unexpectedly during this turn; changes made in the turn may be incomplete"
+                    .to_owned()
+            }
+        );
+        let running_row = env
+            .sessions
+            .get(running.id)
+            .await
+            .expect("gets running session")
+            .expect("running session exists");
+        assert_eq!(running_row.status, SessionStatus::Idle);
+        assert!(
+            env.store
+                .read(idle.id, 0, 10)
+                .await
+                .expect("reads idle")
+                .is_empty()
+        );
+        let queued: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM jobs
+             WHERE queue = 'computer_restart' AND payload->>'computer_id' = $1",
+        )
+        .bind(computer.id.to_string())
+        .fetch_one(env.db.pool())
+        .await
+        .expect("counts restart jobs");
+        assert_eq!(queued, 1);
+    }
+
+    #[tokio::test]
+    async fn crash_while_a_restart_is_being_handled_queues_another_restart() {
+        let Some(db) = test_db().await else { return };
+        let env = setup(db, Duration::from_millis(200)).await;
+        let (org, project, user) = fixtures(&env.db).await;
+        let pool = insert_test_pool(&env.db, Some(org)).await;
+        let node = insert_test_node(&env.db, pool).await;
+        let computer = create_computer(&env.db, pool, org, project, user, test_spec()).await;
+        assert!(
+            env.computers
+                .assign_node(computer.id, node)
+                .await
+                .expect("assigns node")
+        );
+        let report = ComputerReport {
+            computer_id: computer.id,
+            state: ComputerState::Crashed {
+                reason: "firecracker exited unexpectedly".to_owned(),
+            },
+        };
+
+        env.events.computer_state(node, report.clone()).await;
+        let claimed: i64 = sqlx::query_scalar(
+            "WITH claimed AS (
+                 UPDATE jobs
+                 SET leased_until = now() + interval '60 seconds'
+                 WHERE queue = 'computer_restart' AND payload->>'computer_id' = $1
+                 RETURNING 1
+             )
+             SELECT count(*) FROM claimed",
+        )
+        .bind(computer.id.to_string())
+        .fetch_one(env.db.pool())
+        .await
+        .expect("leases the restart job");
+        assert_eq!(claimed, 1);
+        env.events.computer_state(node, report.clone()).await;
+        env.events.computer_state(node, report).await;
+
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM jobs
+             WHERE queue = 'computer_restart'
+               AND payload->>'computer_id' = $1
+               AND leased_until IS NULL",
+        )
+        .bind(computer.id.to_string())
+        .fetch_one(env.db.pool())
+        .await
+        .expect("counts waiting restart jobs");
+        assert_eq!(waiting, 1);
     }
 }
