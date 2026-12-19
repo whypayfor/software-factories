@@ -3,6 +3,7 @@
 use std::{io::Write, path::Path};
 
 use serde::{Deserialize, Serialize};
+use sf_compute::BackendError;
 use sf_core::{compute::ComputerSpec, ids::ComputerId};
 
 use crate::api::{InstanceInfo, InstanceState};
@@ -21,8 +22,19 @@ pub(crate) enum RecordedState {
     Running,
     /// The computer is paused.
     Paused,
+    /// The computer's memory and state were written to snapshot files.
+    Suspended,
     /// The computer process exited unexpectedly and its disk was kept.
     Crashed,
+}
+
+/// File names of one recorded snapshot in a computer directory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct RecordedSnapshot {
+    /// File name of the microVM state file.
+    pub(crate) vmstate_file: String,
+    /// File name of the guest memory file.
+    pub(crate) mem_file: String,
 }
 
 /// Versioned facts about one computer kept on disk for adoption.
@@ -37,6 +49,9 @@ pub(crate) struct ComputerRecord {
     /// Resolved digest of the OCI image it booted from, when known.
     #[serde(default)]
     pub(crate) resolved_digest: Option<String>,
+    /// SHA-256 of the agent image linked into the computer directory, when known.
+    #[serde(default)]
+    pub(crate) agent_image_digest: Option<String>,
     /// Firecracker binary that started the process.
     pub(crate) firecracker_bin: String,
     /// Firecracker version reported by the process.
@@ -51,6 +66,12 @@ pub(crate) struct ComputerRecord {
     /// Host boot id when the process was started.
     #[serde(default)]
     pub(crate) host_boot_id: Option<String>,
+    /// Snapshot files written by the last suspend.
+    #[serde(default)]
+    pub(crate) snapshot: Option<RecordedSnapshot>,
+    /// Memory file currently mapped by a resumed microVM.
+    #[serde(default)]
+    pub(crate) mapped_mem_file: Option<String>,
     /// Last recorded lifecycle state.
     pub(crate) state: RecordedState,
 }
@@ -113,6 +134,8 @@ pub(crate) enum Decision {
     },
     /// The computer was stopped on purpose; its disk is kept and it stays stopped.
     Stopped,
+    /// The computer was suspended and its snapshot can be resumed.
+    Suspended,
     /// The directory has no readable record and can be removed.
     Remove,
 }
@@ -240,6 +263,15 @@ pub(crate) fn decide(
         }
         Some(_) => {}
     }
+    if record.state == RecordedState::Suspended {
+        return if record.snapshot.is_some() {
+            Decision::Suspended
+        } else {
+            Decision::Crashed {
+                reason: "record has no snapshot",
+            }
+        };
+    }
     let (Some(_), Some(pid_start_ticks)) = (record.pid, record.pid_start_ticks) else {
         return Decision::Crashed {
             reason: "record has no firecracker process",
@@ -278,6 +310,89 @@ pub(crate) fn decide(
     }
 }
 
+/// Returns the snapshot state and memory file names for a snapshot number.
+pub(crate) fn snapshot_file_names(number: u32) -> (String, String) {
+    (
+        format!("snap-{number}.vmstate"),
+        format!("snap-{number}.mem"),
+    )
+}
+
+/// Returns the consumed marker file name for a snapshot state file.
+pub(crate) fn consumed_vmstate_name(vmstate_file: &str) -> String {
+    format!("{vmstate_file}.consumed")
+}
+
+fn snapshot_number_from_name(name: &str) -> Option<u32> {
+    let rest = name.strip_prefix("snap-")?;
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    if digits.is_empty() {
+        return None;
+    }
+    if !matches!(rest[digits.len()..].chars().next(), Some('.')) {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+/// Chooses a snapshot number whose files have not been used and are not mapped.
+pub(crate) fn next_snapshot_number(
+    existing_names: impl IntoIterator<Item = String>,
+    mapped_mem_file: Option<&str>,
+) -> u32 {
+    let mut highest = 0_u32;
+    for name in existing_names {
+        if let Some(number) = snapshot_number_from_name(&name) {
+            highest = highest.max(number);
+        }
+    }
+    if let Some(number) = mapped_mem_file.and_then(snapshot_number_from_name) {
+        highest = highest.max(number);
+    }
+    highest.saturating_add(1).max(1)
+}
+
+/// Selects the recorded snapshot only when its files are present and unconsumed.
+pub(crate) fn loadable_snapshot<'a>(
+    record: &'a ComputerRecord,
+    files: &[String],
+) -> Option<&'a RecordedSnapshot> {
+    let snapshot = record.snapshot.as_ref()?;
+    let consumed = consumed_vmstate_name(&snapshot.vmstate_file);
+    let has_vmstate = files.iter().any(|name| name == &snapshot.vmstate_file);
+    let has_memory = files.iter().any(|name| name == &snapshot.mem_file);
+    let is_consumed = files.iter().any(|name| name == &consumed);
+    (has_vmstate && has_memory && !is_consumed).then_some(snapshot)
+}
+
+/// Checks that the available Firecracker and agent image match the snapshot.
+pub(crate) fn check_resume_compatible(
+    record: &ComputerRecord,
+    available_version: &str,
+    available_digest: Option<&str>,
+) -> Result<(), BackendError> {
+    let recorded_version = record.firecracker_version.as_deref();
+    if recorded_version != Some(available_version) {
+        return Err(BackendError::IncompatibleSnapshot(format!(
+            "snapshot firecracker version {} does not match available {}",
+            recorded_version.unwrap_or("unknown"),
+            available_version
+        )));
+    }
+    match (record.agent_image_digest.as_deref(), available_digest) {
+        (Some(recorded), Some(available)) if recorded == available => Ok(()),
+        (Some(recorded), Some(available)) => Err(BackendError::IncompatibleSnapshot(format!(
+            "snapshot agent image digest {recorded} does not match available {available}"
+        ))),
+        (Some(recorded), None) => Err(BackendError::IncompatibleSnapshot(format!(
+            "snapshot requires agent image {recorded} but none is configured"
+        ))),
+        (None, _) => Err(BackendError::IncompatibleSnapshot(
+            "snapshot has no recorded agent image digest".to_owned(),
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -308,11 +423,14 @@ mod tests {
                 node_selector: std::collections::BTreeMap::new(),
             },
             resolved_digest: Some("sha256:abc".to_owned()),
+            agent_image_digest: Some("a".repeat(64)),
             firecracker_bin: "/bin/firecracker".to_owned(),
             firecracker_version: Some("1.18.0".to_owned()),
             pid: Some(4242),
             pid_start_ticks: Some(111),
             host_boot_id: Some(host_boot_id.to_owned()),
+            snapshot: None,
+            mapped_mem_file: None,
             state: RecordedState::Running,
         }
     }
@@ -532,6 +650,138 @@ mod tests {
             );
             assert_eq!(actual, case.expected, "case: {}", case.name);
         }
+    }
+
+    #[test]
+    fn record_round_trip_preserves_snapshot_and_image_fields() {
+        let id = ComputerId::new();
+        let mut record = sample_record(id, "boot-a");
+        record.state = RecordedState::Suspended;
+        record.pid = None;
+        record.pid_start_ticks = None;
+        record.snapshot = Some(RecordedSnapshot {
+            vmstate_file: "snap-2.vmstate".to_owned(),
+            mem_file: "snap-2.mem".to_owned(),
+        });
+        record.mapped_mem_file = Some("snap-1.mem".to_owned());
+        let bytes = serde_json::to_vec(&record).expect("record serializes");
+        let parsed = parse_record_bytes(&bytes);
+        assert_eq!(parsed, RecordLookup::Valid(Box::new(record.clone())));
+        let json: serde_json::Value = serde_json::from_slice(&bytes).expect("record is json");
+        assert_eq!(json["state"], "suspended");
+        assert_eq!(json["snapshot"]["vmstate_file"], "snap-2.vmstate");
+        assert_eq!(json["snapshot"]["mem_file"], "snap-2.mem");
+        assert_eq!(json["agent_image_digest"], "a".repeat(64));
+        assert_eq!(json["mapped_mem_file"], "snap-1.mem");
+    }
+
+    #[test]
+    fn old_record_without_new_fields_loads() {
+        let id = ComputerId::new();
+        let record = sample_record(id, "boot-a");
+        let mut json = serde_json::to_value(&record).expect("record serializes");
+        let object = json.as_object_mut().expect("record is an object");
+        object.remove("agent_image_digest");
+        object.remove("snapshot");
+        object.remove("mapped_mem_file");
+        let bytes = serde_json::to_vec(&json).expect("old record serializes");
+        let parsed = parse_record_bytes(&bytes);
+        let RecordLookup::Valid(loaded) = parsed else {
+            panic!("old record should load, got {parsed:?}");
+        };
+        assert_eq!(loaded.computer_id, id);
+        assert_eq!(loaded.firecracker_version.as_deref(), Some("1.18.0"));
+        assert_eq!(loaded.agent_image_digest, None);
+        assert_eq!(loaded.snapshot, None);
+        assert_eq!(loaded.mapped_mem_file, None);
+    }
+
+    #[test]
+    fn snapshot_names_advance_and_never_reuse_a_mapped_memory_file() {
+        let names = vec![
+            "disk.ext4".to_owned(),
+            "snap-1.vmstate".to_owned(),
+            "snap-1.mem".to_owned(),
+        ];
+        let second = next_snapshot_number(names.clone(), Some("snap-1.mem"));
+        assert_eq!(second, 2);
+        let (vmstate, mem) = snapshot_file_names(second);
+        assert_eq!(vmstate, "snap-2.vmstate");
+        assert_eq!(mem, "snap-2.mem");
+        assert_ne!(mem, "snap-1.mem");
+        let mut names = names;
+        names.push(consumed_vmstate_name("snap-1.vmstate"));
+        names.push(vmstate);
+        names.push(mem);
+        let third = next_snapshot_number(names, Some("snap-2.mem"));
+        assert_eq!(third, 3);
+        assert_eq!(
+            snapshot_file_names(third),
+            ("snap-3.vmstate".to_owned(), "snap-3.mem".to_owned())
+        );
+        assert_eq!(next_snapshot_number(Vec::new(), None), 1);
+        assert_ne!(snapshot_file_names(2).1, "snap-1.mem");
+    }
+
+    #[test]
+    fn consumed_snapshot_is_not_selected_for_loading() {
+        let id = ComputerId::new();
+        let mut record = sample_record(id, "boot-a");
+        record.state = RecordedState::Suspended;
+        record.pid = None;
+        record.pid_start_ticks = None;
+        record.snapshot = Some(RecordedSnapshot {
+            vmstate_file: "snap-1.vmstate".to_owned(),
+            mem_file: "snap-1.mem".to_owned(),
+        });
+        let active = vec!["snap-1.vmstate".to_owned(), "snap-1.mem".to_owned()];
+        assert_eq!(
+            loadable_snapshot(&record, &active),
+            record.snapshot.as_ref()
+        );
+        let consumed = vec![
+            "snap-1.vmstate.consumed".to_owned(),
+            "snap-1.mem".to_owned(),
+        ];
+        assert_eq!(loadable_snapshot(&record, &consumed), None);
+        let both = vec![
+            "snap-1.vmstate".to_owned(),
+            "snap-1.vmstate.consumed".to_owned(),
+            "snap-1.mem".to_owned(),
+        ];
+        assert_eq!(loadable_snapshot(&record, &both), None);
+    }
+
+    #[test]
+    fn resume_compatibility_reports_incompatible_snapshot_and_keeps_record_suspended() {
+        let id = ComputerId::new();
+        let mut record = sample_record(id, "boot-a");
+        record.state = RecordedState::Suspended;
+        record.pid = None;
+        record.pid_start_ticks = None;
+        record.snapshot = Some(RecordedSnapshot {
+            vmstate_file: "snap-1.vmstate".to_owned(),
+            mem_file: "snap-1.mem".to_owned(),
+        });
+        let digest = record
+            .agent_image_digest
+            .clone()
+            .expect("sample has digest");
+        assert!(check_resume_compatible(&record, "1.18.0", Some(&digest)).is_ok());
+        let other_digest = "b".repeat(64);
+        let digest_error =
+            check_resume_compatible(&record, "1.18.0", Some(&other_digest)).expect_err("mismatch");
+        assert!(
+            matches!(digest_error, BackendError::IncompatibleSnapshot(_)),
+            "expected incompatible snapshot, got {digest_error:?}"
+        );
+        let version_error =
+            check_resume_compatible(&record, "1.17.0", Some(&digest)).expect_err("mismatch");
+        assert!(
+            matches!(version_error, BackendError::IncompatibleSnapshot(_)),
+            "expected incompatible snapshot, got {version_error:?}"
+        );
+        assert_eq!(record.state, RecordedState::Suspended);
     }
 
     #[test]

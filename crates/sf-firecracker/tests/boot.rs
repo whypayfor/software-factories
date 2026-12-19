@@ -2,9 +2,10 @@
 
 use std::{
     collections::BTreeMap,
+    os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use bytes::Bytes;
@@ -27,6 +28,8 @@ use sf_proto::{
 const TEST_TIMEOUT: Duration = Duration::from_secs(60);
 const OCI_TIMEOUT: Duration = Duration::from_secs(300);
 const AGENT_TIMEOUT: Duration = Duration::from_secs(120);
+const SUSPEND_TIMEOUT: Duration = Duration::from_secs(180);
+const CLOCK_TIMEOUT: Duration = Duration::from_secs(180);
 
 struct TempState {
     path: PathBuf,
@@ -283,6 +286,55 @@ fn find_firecracker_pid(api_sock: &Path) -> Option<u32> {
 
 fn api_sock(state_dir: &Path, id: ComputerId) -> PathBuf {
     state_dir.join(id.to_string()).join("api.sock")
+}
+
+fn snapshot_files(computer_dir: &Path) -> (PathBuf, PathBuf) {
+    let record: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(computer_dir.join("computer.json")).expect("read computer record"),
+    )
+    .expect("record is json");
+    let vmstate = record["snapshot"]["vmstate_file"]
+        .as_str()
+        .expect("record names vmstate file");
+    let mem = record["snapshot"]["mem_file"]
+        .as_str()
+        .expect("record names memory file");
+    (computer_dir.join(vmstate), computer_dir.join(mem))
+}
+
+fn assert_file_mode_0600(path: &Path) {
+    let mode = std::fs::metadata(path)
+        .expect("snapshot file metadata")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600, "{} mode is {mode:o}", path.display());
+}
+
+fn file_sizes(path: &Path) -> (u64, u64) {
+    let metadata = std::fs::metadata(path).expect("snapshot file metadata");
+    (metadata.len(), metadata.blocks() * 512)
+}
+
+async fn guest_sleep_pid(backend: &FirecrackerBackend, id: ComputerId) -> u32 {
+    let mut link = connect(backend, id).await;
+    let (stdout, stderr, code) = exec(
+        &mut link,
+        2,
+        &["sh", "-c", "sleep 3600 >/dev/null 2>&1 & echo $!"],
+    )
+    .await;
+    assert_eq!(
+        code,
+        0,
+        "starting sleep failed: {}",
+        String::from_utf8_lossy(&stderr)
+    );
+    String::from_utf8(stdout)
+        .expect("sleep pid is utf-8")
+        .trim()
+        .parse::<u32>()
+        .expect("sleep pid is a number")
 }
 
 #[tokio::test]
@@ -890,10 +942,10 @@ async fn unsupported_operations_and_duplicate_create_are_rejected() {
         let suspend = backend
             .stop(id, StopMode::Suspend)
             .await
-            .expect_err("suspend unsupported");
+            .expect_err("suspend from stopped is invalid");
         match suspend {
-            BackendError::Unsupported(message) => assert_eq!(message, "suspend"),
-            other => panic!("expected unsupported suspend, got {other:?}"),
+            BackendError::InvalidState(_) => {}
+            other => panic!("expected invalid state for suspend, got {other:?}"),
         }
 
         let mut snapshot_spec = spec();
@@ -1485,6 +1537,13 @@ async fn crashed_vm_after_backend_restart_reports_crashed_and_boots_again() {
             .status()
             .expect("run kill");
         assert!(status.success(), "kill -9 failed with {status}");
+        let gone = Instant::now() + Duration::from_secs(10);
+        while std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .is_ok_and(|stat| !stat.contains(") Z "))
+        {
+            assert!(Instant::now() < gone, "firecracker {pid} did not exit");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
 
         let second = FirecrackerBackend::new(config).expect("create second backend");
         assert!(second.take_recovered().is_empty());
@@ -1534,6 +1593,418 @@ async fn crashed_vm_after_backend_restart_reports_crashed_and_boots_again() {
             !computer_dir.exists(),
             "destroy should remove the directory"
         );
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test]
+async fn suspend_and_resume_keep_processes_and_memory() {
+    let Some(harness) = harness() else { return };
+    let config = harness.config.clone();
+    let state_dir = harness.state.path.clone();
+    let _state = harness.state;
+    tokio::time::timeout(SUSPEND_TIMEOUT, async move {
+        let backend = FirecrackerBackend::new(config).expect("create backend");
+        let id = ComputerId::new();
+        backend.create(id, spec()).await.expect("create");
+        backend.start(id).await.expect("start");
+        let sleep_pid = guest_sleep_pid(&backend, id).await;
+        let contents = b"kept across suspend\n";
+        write_file(&backend, id, "/tmp/sf-suspend-memory.txt", contents).await;
+        assert_eq!(
+            read_file(&backend, id, "/tmp/sf-suspend-memory.txt")
+                .await
+                .expect("read temp file before suspend"),
+            contents
+        );
+
+        let suspend_started = Instant::now();
+        backend
+            .stop(id, StopMode::Suspend)
+            .await
+            .expect("suspend");
+        let suspend_elapsed = suspend_started.elapsed();
+        assert_eq!(
+            backend.state(id).await.expect("state"),
+            ComputerState::Suspended
+        );
+        let sock = api_sock(&state_dir, id);
+        assert!(
+            find_firecracker_pid(&sock).is_none(),
+            "firecracker process should be gone after suspend"
+        );
+        let computer_dir = state_dir.join(id.to_string());
+        let (vmstate, mem) = snapshot_files(&computer_dir);
+        assert!(vmstate.exists(), "vmstate file missing at {}", vmstate.display());
+        assert!(mem.exists(), "memory file missing at {}", mem.display());
+        assert_file_mode_0600(&vmstate);
+        assert_file_mode_0600(&mem);
+        let (vmstate_apparent, vmstate_allocated) = file_sizes(&vmstate);
+        let (mem_apparent, mem_allocated) = file_sizes(&mem);
+
+        let resume_started = Instant::now();
+        backend.start(id).await.expect("resume");
+        let resume_backend_elapsed = resume_started.elapsed();
+        assert_eq!(
+            backend.state(id).await.expect("state"),
+            ComputerState::Running
+        );
+        let mut link = connect(&backend, id).await;
+        let resume_guest_link_elapsed = resume_started.elapsed();
+        let check = format!("kill -0 {sleep_pid}");
+        let (_, stderr, code) = exec(&mut link, 2, &["sh", "-c", &check]).await;
+        assert_eq!(
+            code,
+            0,
+            "sleep process {sleep_pid} is not alive after resume: {}",
+            String::from_utf8_lossy(&stderr)
+        );
+        let (stdout, stderr, code) = exec(&mut link, 4, &["sh", "-c", "echo resumed"]).await;
+        assert_eq!(
+            code,
+            0,
+            "exec after resume failed: {}",
+            String::from_utf8_lossy(&stderr)
+        );
+        assert_eq!(stdout, b"resumed\n");
+        assert_eq!(
+            read_file(&backend, id, "/tmp/sf-suspend-memory.txt")
+                .await
+                .expect("read temp file after resume"),
+            contents
+        );
+        eprintln!(
+            "suspend={suspend_elapsed:?} resume={resume_guest_link_elapsed:?} resume_backend={resume_backend_elapsed:?} mem_apparent={mem_apparent} mem_allocated={mem_allocated} vmstate_apparent={vmstate_apparent} vmstate_allocated={vmstate_allocated}"
+        );
+        backend.shutdown().await;
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test]
+async fn clock_after_suspend_is_within_one_second_of_host() {
+    let Some(harness) = harness() else { return };
+    let config = harness.config.clone();
+    let _state = harness.state;
+    tokio::time::timeout(CLOCK_TIMEOUT, async move {
+        let backend = FirecrackerBackend::new(config).expect("create backend");
+        let id = ComputerId::new();
+        backend.create(id, spec()).await.expect("create");
+        backend.start(id).await.expect("start");
+
+        let suspend_started = Instant::now();
+        backend
+            .stop(id, StopMode::Suspend)
+            .await
+            .expect("suspend");
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        let suspended_for = suspend_started.elapsed();
+        assert!(
+            suspended_for >= Duration::from_secs(60),
+            "suspension lasted only {suspended_for:?}"
+        );
+        let resume_started = Instant::now();
+        backend.start(id).await.expect("resume");
+        let mut link = connect(&backend, id).await;
+        let resume_elapsed = resume_started.elapsed();
+        let (stdout, stderr, code) = exec(&mut link, 2, &["date", "+%s"]).await;
+        assert_eq!(
+            code,
+            0,
+            "date failed in guest: {}",
+            String::from_utf8_lossy(&stderr)
+        );
+        let guest_epoch: u64 = String::from_utf8(stdout)
+            .expect("date output is utf-8")
+            .trim()
+            .parse()
+            .expect("date prints epoch seconds");
+        let host_epoch = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("host clock after unix epoch")
+            .as_secs();
+        let difference = guest_epoch.abs_diff(host_epoch);
+        eprintln!(
+            "clock_difference_secs={difference} guest_epoch={guest_epoch} host_epoch={host_epoch} suspended={suspended_for:?} resume={resume_elapsed:?}"
+        );
+        assert!(
+            difference <= 1,
+            "guest epoch {guest_epoch} differs from host epoch {host_epoch} by {difference}s"
+        );
+        backend.shutdown().await;
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test]
+async fn resumed_snapshot_is_not_loaded_again_after_crash() {
+    let Some(harness) = harness() else { return };
+    let config = harness.config.clone();
+    let state_dir = harness.state.path.clone();
+    let _state = harness.state;
+    tokio::time::timeout(SUSPEND_TIMEOUT, async move {
+        let backend = FirecrackerBackend::new(config).expect("create backend");
+        let id = ComputerId::new();
+        backend.create(id, spec()).await.expect("create");
+        backend.start(id).await.expect("start");
+        let contents = b"only in the snapshot\n";
+        write_file(&backend, id, "/tmp/sf-restore-once.txt", contents).await;
+
+        backend.stop(id, StopMode::Suspend).await.expect("suspend");
+        let computer_dir = state_dir.join(id.to_string());
+        let (vmstate, mem) = snapshot_files(&computer_dir);
+        assert!(vmstate.exists());
+        assert!(mem.exists());
+        backend.start(id).await.expect("resume");
+        assert_eq!(
+            read_file(&backend, id, "/tmp/sf-restore-once.txt")
+                .await
+                .expect("read temp file after resume"),
+            contents
+        );
+
+        let mut events = backend.events();
+        let sock = api_sock(&state_dir, id);
+        let pid = find_firecracker_pid(&sock).expect("firecracker process should be running");
+        let status = std::process::Command::new("kill")
+            .arg("-9")
+            .arg(pid.to_string())
+            .status()
+            .expect("run kill");
+        assert!(status.success(), "kill -9 failed with {status}");
+        let event = tokio::time::timeout(Duration::from_secs(10), events.next())
+            .await
+            .expect("event timed out")
+            .expect("event stream ended");
+        let expected = ComputerState::Crashed {
+            reason: "firecracker exited unexpectedly".to_owned(),
+        };
+        assert_eq!(
+            event,
+            BackendEvent::StateChanged {
+                id,
+                state: expected.clone(),
+            }
+        );
+        assert_eq!(backend.state(id).await.expect("state"), expected);
+
+        backend.start(id).await.expect("start crashed computer");
+        assert_eq!(
+            backend.state(id).await.expect("state"),
+            ComputerState::Running
+        );
+        assert!(
+            read_file(&backend, id, "/tmp/sf-restore-once.txt")
+                .await
+                .is_err(),
+            "cold boot should not see the snapshot's /tmp file"
+        );
+        let mut link = connect(&backend, id).await;
+        let (stdout, _, code) = exec(&mut link, 2, &["sh", "-c", "echo cold"]).await;
+        assert_eq!(stdout, b"cold\n");
+        assert_eq!(code, 0);
+        backend.shutdown().await;
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test]
+async fn suspend_and_resume_can_repeat_and_removes_previous_memory_file() {
+    let Some(harness) = harness() else { return };
+    let config = harness.config.clone();
+    let state_dir = harness.state.path.clone();
+    let _state = harness.state;
+    tokio::time::timeout(SUSPEND_TIMEOUT, async move {
+        let backend = FirecrackerBackend::new(config).expect("create backend");
+        let id = ComputerId::new();
+        backend.create(id, spec()).await.expect("create");
+        backend.start(id).await.expect("start");
+        let contents = b"survives two suspends\n";
+        write_file(&backend, id, "/tmp/sf-repeat.txt", contents).await;
+
+        backend
+            .stop(id, StopMode::Suspend)
+            .await
+            .expect("first suspend");
+        let computer_dir = state_dir.join(id.to_string());
+        let (first_vmstate, first_mem) = snapshot_files(&computer_dir);
+        assert!(first_vmstate.exists());
+        assert!(first_mem.exists());
+        assert_file_mode_0600(&first_vmstate);
+        assert_file_mode_0600(&first_mem);
+
+        backend.start(id).await.expect("first resume");
+        assert_eq!(
+            backend.state(id).await.expect("state"),
+            ComputerState::Running
+        );
+        assert!(
+            first_mem.exists(),
+            "mapped memory file should remain after resume"
+        );
+
+        backend
+            .stop(id, StopMode::Suspend)
+            .await
+            .expect("second suspend");
+        assert!(
+            !first_mem.exists(),
+            "first memory file should be removed after the second suspend"
+        );
+        let (second_vmstate, second_mem) = snapshot_files(&computer_dir);
+        assert!(second_vmstate.exists());
+        assert!(second_mem.exists());
+        assert_ne!(first_vmstate, second_vmstate);
+        assert_ne!(first_mem, second_mem);
+        assert_file_mode_0600(&second_vmstate);
+        assert_file_mode_0600(&second_mem);
+
+        backend.start(id).await.expect("second resume");
+        assert_eq!(
+            backend.state(id).await.expect("state"),
+            ComputerState::Running
+        );
+        assert_eq!(
+            read_file(&backend, id, "/tmp/sf-repeat.txt")
+                .await
+                .expect("read temp file after second resume"),
+            contents
+        );
+        let mut link = connect(&backend, id).await;
+        let (stdout, _, code) = exec(&mut link, 2, &["sh", "-c", "echo twice"]).await;
+        assert_eq!(stdout, b"twice\n");
+        assert_eq!(code, 0);
+        backend.shutdown().await;
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test]
+async fn suspended_computer_survives_backend_restart_and_resumes() {
+    let Some(harness) = harness() else { return };
+    let config = harness.config.clone();
+    let state_dir = harness.state.path.clone();
+    let _state = harness.state;
+    tokio::time::timeout(SUSPEND_TIMEOUT, async move {
+        let backend = FirecrackerBackend::new(config.clone()).expect("create first backend");
+        let id = ComputerId::new();
+        backend.create(id, spec()).await.expect("create");
+        backend.start(id).await.expect("start");
+        let contents = b"resumed after backend restart\n";
+        write_file(&backend, id, "/tmp/sf-restart-suspended.txt", contents).await;
+        backend.stop(id, StopMode::Suspend).await.expect("suspend");
+        let computer_dir = state_dir.join(id.to_string());
+        let (vmstate, mem) = snapshot_files(&computer_dir);
+        assert!(vmstate.exists());
+        assert!(mem.exists());
+
+        backend.detach().await;
+        drop(backend);
+
+        let second = FirecrackerBackend::new(config).expect("create second backend");
+        assert!(second.take_recovered().is_empty());
+        assert_eq!(
+            second.state(id).await.expect("state"),
+            ComputerState::Suspended
+        );
+        second.start(id).await.expect("resume");
+        assert_eq!(
+            second.state(id).await.expect("state"),
+            ComputerState::Running
+        );
+        assert_eq!(
+            read_file(&second, id, "/tmp/sf-restart-suspended.txt")
+                .await
+                .expect("read temp file after resumed backend restart"),
+            contents
+        );
+        second.shutdown().await;
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test]
+async fn destroy_removes_suspended_computer_directory() {
+    let Some(harness) = harness() else { return };
+    let config = harness.config.clone();
+    let state_dir = harness.state.path.clone();
+    let _state = harness.state;
+    tokio::time::timeout(SUSPEND_TIMEOUT, async move {
+        let backend = FirecrackerBackend::new(config).expect("create backend");
+        let id = ComputerId::new();
+        backend.create(id, spec()).await.expect("create");
+        backend.start(id).await.expect("start");
+        backend.stop(id, StopMode::Suspend).await.expect("suspend");
+        let computer_dir = state_dir.join(id.to_string());
+        let (vmstate, mem) = snapshot_files(&computer_dir);
+        assert!(vmstate.exists());
+        assert!(mem.exists());
+        backend.destroy(id).await.expect("destroy");
+        assert!(
+            !computer_dir.exists(),
+            "destroy should remove the suspended computer directory"
+        );
+        assert!(matches!(
+            backend.state(id).await,
+            Err(BackendError::NotFound)
+        ));
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test]
+async fn shutdown_suspended_deletes_snapshots_and_leaves_stopped() {
+    let Some(harness) = harness() else { return };
+    let config = harness.config.clone();
+    let state_dir = harness.state.path.clone();
+    let _state = harness.state;
+    tokio::time::timeout(SUSPEND_TIMEOUT, async move {
+        let backend = FirecrackerBackend::new(config).expect("create backend");
+        let id = ComputerId::new();
+        backend.create(id, spec()).await.expect("create");
+        backend.start(id).await.expect("start");
+        write_file(
+            &backend,
+            id,
+            "/tmp/sf-shutdown-suspended.txt",
+            b"memory only\n",
+        )
+        .await;
+        backend.stop(id, StopMode::Suspend).await.expect("suspend");
+        let computer_dir = state_dir.join(id.to_string());
+        let (vmstate, mem) = snapshot_files(&computer_dir);
+        assert!(vmstate.exists());
+        assert!(mem.exists());
+        backend
+            .stop(id, StopMode::Shutdown)
+            .await
+            .expect("shutdown suspended");
+        assert_eq!(
+            backend.state(id).await.expect("state"),
+            ComputerState::Stopped
+        );
+        assert!(!vmstate.exists(), "vmstate file should be deleted");
+        assert!(!mem.exists(), "memory file should be deleted");
+        assert!(computer_dir.exists(), "disk should remain after shutdown");
+        backend.start(id).await.expect("cold boot after shutdown");
+        assert_eq!(
+            backend.state(id).await.expect("state"),
+            ComputerState::Running
+        );
+        assert!(
+            read_file(&backend, id, "/tmp/sf-shutdown-suspended.txt")
+                .await
+                .is_err(),
+            "shutdown should discard memory state"
+        );
+        backend.shutdown().await;
     })
     .await
     .expect("test timed out");
