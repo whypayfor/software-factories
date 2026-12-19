@@ -1,6 +1,7 @@
 //! Node agent library: identity, command dispatch, guest links, tunnels and the control plane link.
 
 pub mod ca;
+pub mod cpu_time;
 pub mod dispatch;
 pub mod egress;
 pub mod environment;

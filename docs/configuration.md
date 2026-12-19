@@ -284,6 +284,8 @@ Runs computers for a control plane. The node dials out to the control plane; it 
 | `--vcpus <VCPUS>` | `SF_NODE_VCPUS` | host CPU count | Total vCPUs advertised to the scheduler. |
 | `--memory-mib <MEMORY_MIB>` | `SF_NODE_MEMORY_MIB` | 75% of `MemTotal` | Total memory in MiB advertised to the scheduler. |
 | `--disk-gib <DISK_GIB>` | `SF_NODE_DISK_GIB` | `50` | Total disk in GiB advertised to the scheduler. |
+| `--suspend-busy-window-secs <SECS>` | `SF_NODE_SUSPEND_BUSY_WINDOW_SECS` | `60` | Seconds to observe the Firecracker process's CPU time before suspending; `0` skips the check. |
+| `--suspend-busy-cpu-millis <MILLIS>` | `SF_NODE_SUSPEND_BUSY_CPU_MILLIS` | `3000` | Maximum Firecracker CPU milliseconds allowed over the busy window before a suspend is refused as `computer busy`. |
 | `--stop-computers-on-exit` | `SF_NODE_STOP_COMPUTERS_ON_EXIT` | off | Stop every computer when the node exits on Ctrl-C or `SIGTERM` instead of leaving its microVMs running for the next node process to adopt. Development and test stacks pass it; services use the default. |
 
 `RUST_LOG` controls the tracing filter and defaults to `info`. `sf-node` stops cleanly on Ctrl-C or `SIGTERM`. With `--stop-computers-on-exit` set, it stops every microVM before exiting. Without it, it flushes pending secret use counts, writes its inventory, detaches from its computers and exits, leaving the Firecracker microVMs running so the next `sf-node` process on the same state directory adopts them. A service uses the default; a development or test stack passes `--stop-computers-on-exit`.

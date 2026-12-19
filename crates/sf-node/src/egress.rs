@@ -2184,12 +2184,21 @@ mod tests {
     };
 
     use sf_compute::{ComputeBackend, fake::FakeBackend};
+    use sf_core::compute::{
+        BootSource, ComputerSpec, IsolationLevel, Resources, Retention, StopMode,
+    };
+    use sf_proto::node::{Capacity, Command, CommandOutcome};
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpListener,
+        sync::mpsc,
     };
 
     use super::*;
+    use crate::{
+        dispatch::{Dispatcher, NoCpuTimeReader, SuspendConfig},
+        guest::GuestConnections,
+    };
 
     fn test_ca(name: &str) -> Arc<CertificateAuthority> {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -5210,6 +5219,220 @@ mod tests {
             assert!(
                 !captured.contains(marker),
                 "logs contained the secret: {captured}"
+            );
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[tokio::test]
+    async fn request_for_suspended_computer_carries_no_secret() {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let pki = TestPki::new();
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind upstream");
+            let port = listener.local_addr().expect("addr").port();
+            let acceptor = TlsAcceptor::from(pki.server_config("suspended.test"));
+            let heads = Arc::new(Mutex::new(Vec::new()));
+            let server_heads = Arc::clone(&heads);
+            let server = tokio::spawn(async move {
+                for _ in 0..2 {
+                    let (socket, _) = listener.accept().await.expect("accept upstream");
+                    let tls = acceptor
+                        .accept(socket)
+                        .await
+                        .expect("upstream sees client handshake");
+                    let mut conn = HttpConn::new(tls);
+                    let head = conn.read_head().await.expect("request head");
+                    server_heads
+                        .lock()
+                        .expect("heads mutex")
+                        .push(String::from_utf8_lossy(&head).into_owned());
+                    conn.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await
+                    .expect("write response");
+                    let _ = conn.flush().await;
+                    let _ = conn.shutdown().await;
+                }
+            });
+            let backend = Arc::new(backend());
+            let backend_trait: Arc<dyn ComputeBackend> = backend.clone();
+            let (updates_tx, mut updates_rx) = mpsc::channel(16);
+            tokio::spawn(async move { while updates_rx.recv().await.is_some() {} });
+            let guests = Arc::new(GuestConnections::new(
+                Arc::clone(&backend_trait),
+                updates_tx,
+            ));
+            let capacity = Capacity {
+                vcpus_total: 4,
+                vcpus_free: 4,
+                memory_mib_total: 8192,
+                memory_mib_free: 8192,
+                disk_gib_total: 10,
+                disk_gib_free: 10,
+            };
+            let dispatcher = Dispatcher::with_capacity_inventory_and_suspend(
+                Arc::clone(&backend_trait),
+                guests,
+                capacity,
+                None,
+                SuspendConfig::default(),
+                Arc::new(NoCpuTimeReader),
+            );
+            let computer = ComputerId::new();
+            let spec = ComputerSpec {
+                boot: BootSource::Oci {
+                    reference: "ghcr.io/acme/dev".to_owned(),
+                    digest: "sha256:abc".to_owned(),
+                },
+                resources: Resources {
+                    vcpus: 1,
+                    memory_mib: 512,
+                    disk_gib: 1,
+                },
+                retention: Retention::Ephemeral { ttl_secs: 60 },
+                egress: allow_policy("suspended.test"),
+                env: std::collections::BTreeMap::new(),
+                min_isolation: IsolationLevel::Container,
+                arch: None,
+                node_selector: std::collections::BTreeMap::new(),
+            };
+            assert_eq!(
+                dispatcher
+                    .handle(
+                        1,
+                        Command::CreateComputer {
+                            computer_id: computer,
+                            spec,
+                        },
+                    )
+                    .await,
+                CommandOutcome::Ok
+            );
+            let marker = "suspended-secret-marker";
+            default_secret_store().set_rules(
+                computer,
+                vec![secret_rule(
+                    "token",
+                    "suspended.test",
+                    SecretInjection::Header {
+                        header: "authorization".to_owned(),
+                        prefix: "Bearer ".to_owned(),
+                    },
+                    marker,
+                )],
+            );
+            let ca = test_ca("suspended");
+            let proxy = EgressProxy {
+                policies: default_egress_policies(),
+                secrets: default_secret_store(),
+                resolver: resolver_for("suspended.test", port),
+                ca: Arc::clone(&ca),
+                upstream_connector: pki.connector(),
+                timeouts: TunnelTimeouts::default(),
+                goal_files: None,
+            };
+            let shutdown = CancellationToken::new();
+            let task = tokio::spawn(run_egress_with(
+                backend.guest_dials(),
+                EgressTarget::Tcp {
+                    host: "127.0.0.1".to_owned(),
+                    port: 1,
+                },
+                proxy,
+                shutdown.clone(),
+            ));
+            let mut first_guest = backend.inject_dial(computer, EGRESS_VSOCK_PORT);
+            let head = connect_tunnel(&mut first_guest, "suspended.test", 443).await;
+            assert_eq!(head, b"HTTP/1.1 200 Connection Established\r\n\r\n");
+            let mut first_client = connector_trusting_ca(&ca)
+                .connect(
+                    ServerName::try_from("suspended.test".to_owned()).expect("server name"),
+                    &mut first_guest,
+                )
+                .await
+                .expect("mitm client tls");
+            first_client
+                .write_all(b"GET / HTTP/1.1\r\nHost: suspended.test\r\nConnection: close\r\n\r\n")
+                .await
+                .expect("write request");
+            let mut first_response = Vec::new();
+            first_client
+                .read_to_end(&mut first_response)
+                .await
+                .expect("read response");
+            assert!(first_response.ends_with(b"\r\n\r\nok"));
+
+            assert_eq!(
+                dispatcher
+                    .handle(
+                        2,
+                        Command::StopComputer {
+                            computer_id: computer,
+                            mode: StopMode::Suspend,
+                        },
+                    )
+                    .await,
+                CommandOutcome::Ok
+            );
+            assert!(
+                default_secret_store()
+                    .matching_rule(computer, "suspended.test")
+                    .is_none()
+            );
+
+            let mut second_guest = backend.inject_dial(computer, EGRESS_VSOCK_PORT);
+            let head = connect_tunnel(&mut second_guest, "suspended.test", 443).await;
+            assert_eq!(head, b"HTTP/1.1 200 Connection Established\r\n\r\n");
+            let mut second_client = pki
+                .connector()
+                .connect(
+                    ServerName::try_from("suspended.test".to_owned()).expect("server name"),
+                    &mut second_guest,
+                )
+                .await
+                .expect("tunnelled client tls");
+            second_client
+                .write_all(b"GET / HTTP/1.1\r\nHost: suspended.test\r\nConnection: close\r\n\r\n")
+                .await
+                .expect("write request");
+            let mut second_response = Vec::new();
+            second_client
+                .read_to_end(&mut second_response)
+                .await
+                .expect("read response");
+            assert!(second_response.ends_with(b"\r\n\r\nok"));
+
+            let heads = heads.lock().expect("heads mutex").clone();
+            assert_eq!(heads.len(), 2);
+            assert!(
+                heads[0].contains(&format!("authorization: Bearer {marker}\r\n")),
+                "first head was {:?}",
+                heads[0]
+            );
+            assert!(
+                !heads[1].to_ascii_lowercase().contains("authorization"),
+                "second head was {:?}",
+                heads[1]
+            );
+            assert!(!heads[1].contains(marker));
+
+            shutdown.cancel();
+            task.await.expect("egress task");
+            server.await.expect("server task");
+            assert_eq!(
+                dispatcher
+                    .handle(
+                        3,
+                        Command::DestroyComputer {
+                            computer_id: computer
+                        }
+                    )
+                    .await,
+                CommandOutcome::Ok
             );
         })
         .await

@@ -4,6 +4,7 @@ use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 
 use anyhow::{Context, anyhow, bail};
@@ -12,10 +13,12 @@ use sf_compute::{ComputeBackend, fake::FakeBackend};
 use sf_firecracker::{FirecrackerBackend, FirecrackerConfig, ImageTools};
 use sf_node::{
     ca::CertificateAuthority,
+    cpu_time::FirecrackerCpuTime,
+    dispatch::{CpuTimeReader, NoCpuTimeReader, SuspendConfig},
     egress::{EgressTarget, run_egress_with_goal_files},
     environment::NodeEnvironmentSource,
     goal_files::{DEFAULT_GOAL_CACHE_BYTES, GoalFileRelay, GoalFileRelayConfig},
-    link::{LinkConfig, run_with_environment},
+    link::{LinkConfig, run_with_suspend},
 };
 use sf_proto::node::Capacity;
 use tokio_util::sync::CancellationToken;
@@ -83,6 +86,12 @@ struct Args {
     /// Total disk in GiB advertised to the scheduler.
     #[arg(long, env = "SF_NODE_DISK_GIB", default_value_t = 50)]
     disk_gib: u64,
+    /// Seconds to observe Firecracker CPU time before allowing a suspend.
+    #[arg(long, env = "SF_NODE_SUSPEND_BUSY_WINDOW_SECS", default_value_t = 60)]
+    suspend_busy_window_secs: u64,
+    /// Maximum Firecracker CPU milliseconds allowed over the busy window.
+    #[arg(long, env = "SF_NODE_SUSPEND_BUSY_CPU_MILLIS", default_value_t = 3000)]
+    suspend_busy_cpu_millis: u64,
     /// Maximum bytes kept in the goal file chunk cache.
     #[arg(
         long,
@@ -253,13 +262,23 @@ async fn main() -> anyhow::Result<()> {
         shutdown.clone(),
         Some(goal_files),
     ));
+    let suspend = SuspendConfig {
+        busy_window: Duration::from_secs(args.suspend_busy_window_secs),
+        busy_cpu_millis: args.suspend_busy_cpu_millis,
+    };
+    let cpu_time: Arc<dyn CpuTimeReader> = match args.backend {
+        BackendKind::Firecracker => Arc::new(FirecrackerCpuTime::new(args.state_dir.join("vms"))),
+        BackendKind::Fake => Arc::new(NoCpuTimeReader),
+    };
     let link_shutdown = shutdown.clone();
-    let link_result = run_with_environment(
+    let link_result = run_with_suspend(
         config,
         backend,
         link_shutdown,
         Some(ca_pem),
         environment_source,
+        suspend,
+        cpu_time,
     )
     .await;
     shutdown.cancel();
