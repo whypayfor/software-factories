@@ -1235,13 +1235,74 @@ test.describe('web UI end to end', () => {
     ).toBeVisible()
     await expect(panel.getByText('Written (no diff available)')).toHaveCount(1)
 
-    const group = page.getByRole('button', { name: /Edited 1 file/ })
-    await expect(group).toHaveAttribute('aria-expanded', 'false')
+    const stepGroup = page.getByRole('button', {
+      name: /Worked for .* · 2 steps/,
+    })
+    await expect(stepGroup).toHaveAttribute('aria-expanded', 'false')
     await panel.getByRole('button', { name: 'Show in chat' }).first().click()
+    await expect(stepGroup).toHaveAttribute('aria-expanded', 'true')
+    const group = page.getByRole('button', { name: /Edited 1 file/ })
     await expect(group).toHaveAttribute('aria-expanded', 'true')
     await expect(
       page.getByRole('button', { name: 'write notes.txt', exact: true }),
     ).toBeVisible()
+  })
+
+  test('a session with several steps collapses into one group and URLs in answers are links', async ({
+    page,
+    request,
+  }) => {
+    const cfg = stack()
+    await ensureProvider(request)
+    await signInWithApiKey(page)
+    await createSessionFromComposer(page, 'edit-file: change beta to BETA')
+    await expect(
+      page.getByText('The file was edited.', { exact: true }),
+    ).toBeVisible()
+
+    const stepGroup = page.getByRole('button', {
+      name: /Worked for .* · 2 steps/,
+    })
+    await expect(stepGroup).toHaveCount(1)
+    await expect(stepGroup).toHaveAttribute('aria-expanded', 'false')
+    await expect(
+      page.getByRole('button', { name: /Edited 1 file/ }),
+    ).toHaveCount(0)
+
+    await stepGroup.click()
+    await expect(stepGroup).toHaveAttribute('aria-expanded', 'true')
+    const stepRow = page.getByRole('button', { name: /Edited 1 file/ })
+    await expect(stepRow).toBeVisible()
+    await expect(stepRow).toHaveAttribute('aria-expanded', 'false')
+    await expect(
+      page.getByRole('main').getByText('notes.txt', { exact: true }).first(),
+    ).toBeVisible()
+    await stepRow.click()
+    await expect(
+      page.getByRole('button', { name: 'write notes.txt', exact: true }),
+    ).toBeVisible()
+
+    const url =
+      'https://github.com/whypayfor/software-factories/compare/main...docs/contributing?expand=1'
+    const urlSession = await apiSession(request, {
+      model: cfg.model,
+      prompt: `reply: ${url}`,
+      title: `Link answer ${Date.now()}`,
+    })
+    try {
+      await waitForRunCompleted(request, urlSession.id)
+      await page.goto(`${cfg.baseURL}/p/default/sessions/${urlSession.id}`)
+      const link = page
+        .getByRole('main')
+        .getByRole('link', { name: url })
+        .last()
+      await expect(link).toBeVisible()
+      await expect(link).toHaveAttribute('href', url)
+      await expect(link).toHaveAttribute('target', '_blank')
+      await expect(link).toHaveAttribute('rel', 'noopener noreferrer')
+    } finally {
+      await destroySessionComputer(request, urlSession.id)
+    }
   })
 
   test('expanding a tool group while a slow run streams keeps it expanded', async ({

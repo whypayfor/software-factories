@@ -1,5 +1,8 @@
 import type { Principal } from '../types'
-import type { ChatEntry } from '../lib/chatTranscript'
+import {
+  groupTranscriptSteps,
+  type ChatEntry,
+} from '../lib/chatTranscript'
 import type { ToolCallItem } from '../lib/transcript'
 import { toolCallPath } from '../lib/changes'
 import { formatCost } from '../lib/money'
@@ -181,107 +184,47 @@ export function ChatTranscript({
     )
   }
 
-  return (
-    <div className="space-y-3">
-      {entries.map((entry) => {
-        switch (entry.kind) {
-          case 'message':
-            if (entry.role === 'user') {
-              return (
-                <div key={entry.id} className="flex flex-col items-end gap-1">
-                  {entry.author ? (
-                    <span className="font-mono text-[10px] text-mut">
-                      {entry.author}
-                    </span>
-                  ) : null}
-                  <div className="max-w-[85%] rounded-[6px] bg-panel2 px-3 py-2 text-[13px] whitespace-pre-wrap break-words">
-                    {entry.text}
-                  </div>
-                </div>
-              )
-            }
-            return (
-              <div key={entry.id} className="max-w-full text-[13px]">
+  const renderEntry = (entry: ChatEntry) => {
+    switch (entry.kind) {
+      case 'message':
+        if (entry.role === 'user') {
+          return (
+            <div key={entry.id} className="flex flex-col items-end gap-1">
+              {entry.author ? (
+                <span className="font-mono text-[10px] text-mut">
+                  {entry.author}
+                </span>
+              ) : null}
+              <div className="max-w-[85%] rounded-[6px] bg-panel2 px-3 py-2 text-[13px] break-words">
                 <MarkdownContent text={entry.text} />
               </div>
-            )
-          case 'thinking':
+            </div>
+          )
+        }
+        return (
+          <div key={entry.id} className="max-w-full text-[13px]">
+            <MarkdownContent text={entry.text} />
+          </div>
+        )
+      case 'thinking':
+        return (
+          <div
+            key={entry.id}
+            className="border-l-2 border-line pl-3 text-[12px] text-mut italic whitespace-pre-wrap break-words"
+          >
+            {entry.text}
+          </div>
+        )
+      case 'tool_group': {
+        if (compactToolLabel) {
+          const labels = entry.calls.map((call) => compactToolLabel(call))
+          if (labels.some((label) => label !== null)) {
             return (
-              <div
-                key={entry.id}
-                className="border-l-2 border-line pl-3 text-[12px] text-mut italic whitespace-pre-wrap break-words"
-              >
-                {entry.text}
-              </div>
-            )
-          case 'tool_group': {
-            if (compactToolLabel) {
-              const labels = entry.calls.map((call) => compactToolLabel(call))
-              if (labels.some((label) => label !== null)) {
-                return (
-                  <div key={entry.id} data-group-id={entry.id} className="space-y-1">
-                    {entry.calls.map((call, index) => {
-                      const label = labels[index]
-                      if (label === null || label === undefined) {
-                        return (
-                          <ToolCallRow
-                            key={call.toolCallId}
-                            call={call}
-                            expanded={expandedCalls[call.toolCallId] === true}
-                            onToggle={() => onToggleCall(call.toolCallId)}
-                            onOpenFile={onOpenFile}
-                          />
-                        )
-                      }
-                      return (
-                        <div
-                          key={call.toolCallId}
-                          data-tool-call-id={call.toolCallId}
-                          className="flex min-w-0 items-center gap-2 rounded-[4px] border border-line bg-panel px-2.5 py-1 font-mono text-[11px]"
-                        >
-                          <span className={cn('shrink-0', statusClass(call.status))}>
-                            {statusMark(call.status)}
-                          </span>
-                          <span className="min-w-0 flex-1 truncate">
-                            {label}
-                          </span>
-                        </div>
-                      )
-                    })}
-                  </div>
-                )
-              }
-            }
-            const expanded = expandedGroups[entry.id] === true
-            return (
-              <div
-                key={entry.id}
-                data-group-id={entry.id}
-                className="space-y-1"
-              >
-                <button
-                  type="button"
-                  aria-expanded={expanded}
-                  onClick={() => onToggleGroup(entry.id)}
-                  className="flex w-full items-center gap-2 text-left font-mono text-[11px] text-mut transition-colors outline-none hover:text-fg focus-visible:ring-1 focus-visible:ring-acc"
-                >
-                  <span aria-hidden="true" className="w-3 shrink-0 text-[10px]">
-                    {expanded ? '▾' : '▸'}
-                  </span>
-                  {entry.running ? (
-                    <Dither
-                      kind="dot"
-                      value={0.65}
-                      className="size-2.5 shrink-0 rounded-full"
-                    />
-                  ) : null}
-                  <span className="min-w-0 flex-1 break-words">
-                    {entry.label}
-                  </span>
-                </button>
-                {expanded ? (
-                  <div className="ml-1.5 space-y-1 border-l border-line pl-3">
-                    {entry.calls.map((call) => (
+              <div key={entry.id} data-group-id={entry.id} className="space-y-1">
+                {entry.calls.map((call, index) => {
+                  const label = labels[index]
+                  if (label === null || label === undefined) {
+                    return (
                       <ToolCallRow
                         key={call.toolCallId}
                         call={call}
@@ -289,141 +232,255 @@ export function ChatTranscript({
                         onToggle={() => onToggleCall(call.toolCallId)}
                         onOpenFile={onOpenFile}
                       />
-                    ))}
-                  </div>
-                ) : null}
+                    )
+                  }
+                  return (
+                    <div
+                      key={call.toolCallId}
+                      data-tool-call-id={call.toolCallId}
+                      className="flex min-w-0 items-center gap-2 rounded-[4px] border border-line bg-panel px-2.5 py-1 font-mono text-[11px]"
+                    >
+                      <span className={cn('shrink-0', statusClass(call.status))}>
+                        {statusMark(call.status)}
+                      </span>
+                      <span className="min-w-0 flex-1 truncate">{label}</span>
+                    </div>
+                  )
+                })}
               </div>
             )
           }
-          case 'edit':
-            return (
-              <div key={entry.id} data-tool-call-id={entry.toolCallId}>
-                <DiffView
-                  diff={entry.diff}
-                  path={entry.path ?? entry.title}
-                  onOpenPath={
-                    entry.path ? () => onOpenFile(entry.path as string) : undefined
-                  }
+        }
+        const expanded = expandedGroups[entry.id] === true
+        return (
+          <div key={entry.id} data-group-id={entry.id} className="space-y-1">
+            <button
+              type="button"
+              aria-expanded={expanded}
+              onClick={() => onToggleGroup(entry.id)}
+              className="flex w-full items-center gap-2 text-left font-mono text-[11px] text-mut transition-colors outline-none hover:text-fg focus-visible:ring-1 focus-visible:ring-acc"
+            >
+              <span aria-hidden="true" className="w-3 shrink-0 text-[10px]">
+                {expanded ? '▾' : '▸'}
+              </span>
+              {entry.running ? (
+                <Dither
+                  kind="dot"
+                  value={0.65}
+                  className="size-2.5 shrink-0 rounded-full"
                 />
+              ) : null}
+              <span className="min-w-0 flex-1 break-words">{entry.label}</span>
+            </button>
+            {expanded ? (
+              <div className="ml-1.5 space-y-1 border-l border-line pl-3">
+                {entry.calls.map((call) => (
+                  <ToolCallRow
+                    key={call.toolCallId}
+                    call={call}
+                    expanded={expandedCalls[call.toolCallId] === true}
+                    onToggle={() => onToggleCall(call.toolCallId)}
+                    onOpenFile={onOpenFile}
+                  />
+                ))}
               </div>
-            )
-          case 'plan':
-            return (
-              <div
-                key={entry.id}
-                className="rounded-[4px] border border-line bg-panel p-3"
-              >
-                <div className="label-mono mb-2">Plan</div>
-                <ul className="space-y-1 text-[12px]">
-                  {entry.entries.map((planEntry, index) => (
-                    <li
-                      key={`${entry.id}-${index}`}
-                      className="flex items-start gap-2"
-                    >
-                      <Badge
-                        variant={
-                          planEntry.status === 'completed'
-                            ? 'success'
-                            : planEntry.status === 'in_progress'
-                              ? 'warning'
-                              : 'outline'
-                        }
-                      >
-                        {planEntry.status.replace(/_/g, ' ')}
-                      </Badge>
-                      <span
-                        className={cn(
-                          planEntry.status === 'completed' &&
-                            'text-mut line-through',
-                        )}
-                      >
-                        {planEntry.content}
-                      </span>
-                    </li>
-                  ))}
-                </ul>
-              </div>
-            )
-          case 'approval': {
-            const decided = decidedApprovals[entry.approvalId]
-            if (entry.resolved) {
-              return (
-                <div
-                  key={entry.id}
-                  className="flex items-center gap-2 text-[11px] text-mut"
+            ) : null}
+          </div>
+        )
+      }
+      case 'edit':
+        return (
+          <div key={entry.id} data-tool-call-id={entry.toolCallId}>
+            <DiffView
+              diff={entry.diff}
+              path={entry.path ?? entry.title}
+              onOpenPath={
+                entry.path ? () => onOpenFile(entry.path as string) : undefined
+              }
+            />
+          </div>
+        )
+      case 'plan':
+        return (
+          <div
+            key={entry.id}
+            className="rounded-[4px] border border-line bg-panel p-3"
+          >
+            <div className="label-mono mb-2">Plan</div>
+            <ul className="space-y-1 text-[12px]">
+              {entry.entries.map((planEntry, index) => (
+                <li
+                  key={`${entry.id}-${index}`}
+                  className="flex items-start gap-2"
                 >
-                  <span
-                    className={
-                      entry.resolved.allowed ? 'text-ok' : 'text-bad'
+                  <Badge
+                    variant={
+                      planEntry.status === 'completed'
+                        ? 'success'
+                        : planEntry.status === 'in_progress'
+                          ? 'warning'
+                          : 'outline'
                     }
                   >
-                    {entry.resolved.allowed ? 'Approved' : 'Denied'}
+                    {planEntry.status.replace(/_/g, ' ')}
+                  </Badge>
+                  <span
+                    className={cn(
+                      planEntry.status === 'completed' &&
+                        'text-mut line-through',
+                    )}
+                  >
+                    {planEntry.content}
                   </span>
-                  <span>by {principalLabel(entry.resolved.decidedBy)}</span>
-                </div>
-              )
-            }
-            if (decided !== undefined) {
-              return (
-                <p key={entry.id} className="text-[11px] text-mut">
-                  {decided ? 'Approved' : 'Denied'} · waiting for the agent
-                </p>
-              )
-            }
-            return (
-              <div
-                key={entry.id}
-                className="space-y-2 rounded-[4px] border border-line bg-panel p-3"
-              >
-                <div className="label-mono">Approval requested</div>
-                <p className="text-[13px] font-medium break-words">
-                  {entry.summary}
-                </p>
-                <div className="flex flex-wrap gap-2">
-                  <Button
-                    size="sm"
-                    disabled={decidingApproval === entry.approvalId}
-                    onClick={() => onDecide(entry.approvalId, true)}
-                  >
-                    Approve
-                  </Button>
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    disabled={decidingApproval === entry.approvalId}
-                    onClick={() => onDecide(entry.approvalId, false)}
-                  >
-                    Deny
-                  </Button>
-                </div>
-              </div>
-            )
-          }
-          case 'notice':
-            return (
-              <div
-                key={entry.id}
-                role={entry.tone === 'error' ? 'alert' : 'status'}
-                className={cn(
-                  'rounded-[4px] border px-3 py-2 text-[12px]',
-                  entry.tone === 'error' &&
-                    'border-bad/30 bg-bad/10 text-bad',
-                  entry.tone === 'warning' &&
-                    'border-warn/30 bg-warn/10 text-warn',
-                  entry.tone === 'info' &&
-                    'border-line bg-panel2/40 text-mut',
-                )}
-              >
-                {entry.text}
-              </div>
-            )
-          case 'usage':
-            return (
-              <p key={entry.id} className="font-mono text-[10.5px] text-mut">
-                {`Model ${entry.model} · ${entry.usage.input_tokens} in (${entry.usage.cached_input_tokens} cached) / ${entry.usage.output_tokens} out · ${formatCost(entry.usage.cost_micros)}`}
-              </p>
-            )
+                </li>
+              ))}
+            </ul>
+          </div>
+        )
+      case 'approval': {
+        const decided = decidedApprovals[entry.approvalId]
+        if (entry.resolved) {
+          return (
+            <div
+              key={entry.id}
+              className="flex items-center gap-2 text-[11px] text-mut"
+            >
+              <span className={entry.resolved.allowed ? 'text-ok' : 'text-bad'}>
+                {entry.resolved.allowed ? 'Approved' : 'Denied'}
+              </span>
+              <span>by {principalLabel(entry.resolved.decidedBy)}</span>
+            </div>
+          )
         }
+        if (decided !== undefined) {
+          return (
+            <p key={entry.id} className="text-[11px] text-mut">
+              {decided ? 'Approved' : 'Denied'} · waiting for the agent
+            </p>
+          )
+        }
+        return (
+          <div
+            key={entry.id}
+            className="space-y-2 rounded-[4px] border border-line bg-panel p-3"
+          >
+            <div className="label-mono">Approval requested</div>
+            <p className="text-[13px] font-medium break-words">
+              {entry.summary}
+            </p>
+            <div className="flex flex-wrap gap-2">
+              <Button
+                size="sm"
+                disabled={decidingApproval === entry.approvalId}
+                onClick={() => onDecide(entry.approvalId, true)}
+              >
+                Approve
+              </Button>
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={decidingApproval === entry.approvalId}
+                onClick={() => onDecide(entry.approvalId, false)}
+              >
+                Deny
+              </Button>
+            </div>
+          </div>
+        )
+      }
+      case 'notice':
+        return (
+          <div
+            key={entry.id}
+            role={entry.tone === 'error' ? 'alert' : 'status'}
+            className={cn(
+              'rounded-[4px] border px-3 py-2 text-[12px]',
+              entry.tone === 'error' && 'border-bad/30 bg-bad/10 text-bad',
+              entry.tone === 'warning' &&
+                'border-warn/30 bg-warn/10 text-warn',
+              entry.tone === 'info' && 'border-line bg-panel2/40 text-mut',
+            )}
+          >
+            <MarkdownContent text={entry.text} />
+          </div>
+        )
+      case 'usage':
+        return (
+          <p key={entry.id} className="font-mono text-[10.5px] text-mut">
+            {`Model ${entry.model} · ${entry.usage.input_tokens} in (${entry.usage.cached_input_tokens} cached) / ${entry.usage.output_tokens} out · ${formatCost(entry.usage.cost_micros)}`}
+          </p>
+        )
+    }
+  }
+
+  const rows = groupTranscriptSteps(entries)
+
+  return (
+    <div className="space-y-3">
+      {rows.map((row) => {
+        if (row.kind !== 'step_group') return renderEntry(row)
+        const hasStoredState = Object.prototype.hasOwnProperty.call(
+          expandedGroups,
+          row.id,
+        )
+        const innerOpen = row.steps.some(
+          (step) => expandedGroups[step.id] === true,
+        )
+        const expanded = hasStoredState
+          ? expandedGroups[row.id] === true
+          : innerOpen
+        return (
+          <div key={row.id} data-step-group-id={row.id} className="space-y-1">
+            <button
+              type="button"
+              aria-expanded={expanded}
+              onClick={() => {
+                if (!hasStoredState && innerOpen) {
+                  onToggleGroup(row.id)
+                  onToggleGroup(row.id)
+                } else {
+                  onToggleGroup(row.id)
+                }
+              }}
+              className="flex w-full items-center gap-2 text-left font-mono text-[11px] text-mut transition-colors outline-none hover:text-fg focus-visible:ring-1 focus-visible:ring-acc"
+            >
+              <span aria-hidden="true" className="w-3 shrink-0 text-[10px]">
+                {expanded ? '▾' : '▸'}
+              </span>
+              {row.running ? (
+                <Dither
+                  kind="dot"
+                  value={0.65}
+                  className="size-2.5 shrink-0 rounded-full"
+                />
+              ) : null}
+              {row.failed ? (
+                <span
+                  className="shrink-0 text-bad"
+                  title="A step failed"
+                  aria-label="A step failed"
+                >
+                  ✗
+                </span>
+              ) : null}
+              {row.needsApproval ? (
+                <span
+                  className="shrink-0 text-warn"
+                  title="A step needs approval"
+                  aria-label="A step needs approval"
+                >
+                  ●
+                </span>
+              ) : null}
+              <span className="min-w-0 flex-1 break-words">{row.label}</span>
+            </button>
+            {expanded ? (
+              <div className="ml-1.5 space-y-1 border-l border-line pl-3">
+                {row.steps.map((step) => renderEntry(step))}
+              </div>
+            ) : null}
+          </div>
+        )
       })}
     </div>
   )

@@ -11,9 +11,14 @@ import type {
 } from '../types'
 import {
   chatReducer,
+  groupTranscriptSteps,
   initialChatState,
+  type ChatEntry,
+  type ChatMessageEntry,
+  type ChatToolGroupEntry,
   type ChatViewState,
 } from './chatTranscript'
+import type { ToolCallItem } from './transcript'
 
 function base(seq: number, ts: string, runId: string | null = 'run_1') {
   return {
@@ -601,6 +606,246 @@ describe('chat transcript grouping reducer', () => {
       kind: 'tool_group',
       id: 'group-call_2',
       summary: 'Edited 1 file',
+    })
+  })
+})
+
+function textEntry(id: string, role: Role = 'assistant', text = 'Result'): ChatMessageEntry {
+  return {
+    kind: 'message',
+    id,
+    role,
+    channel: 'text',
+    text,
+    streaming: false,
+  }
+}
+
+function stepEntry(
+  id: string,
+  startedAt: string,
+  updatedAt: string,
+  options: {
+    status?: ToolStatus
+    summary?: string
+    title?: string
+  } = {},
+): ChatToolGroupEntry {
+  const status = options.status ?? 'completed'
+  const summary = options.summary ?? 'Ran 1 command'
+  const title = options.title ?? 'Run command'
+  const call: ToolCallItem = {
+    kind: 'tool_call',
+    id: `tool-${id}`,
+    toolCallId: id,
+    title,
+    toolKind: 'execute',
+    status,
+    output: null,
+    outputBlob: null,
+    runId: 'run_1',
+    startedAt,
+    updatedAt,
+  }
+  return {
+    kind: 'tool_group',
+    id: `group-${id}`,
+    calls: [call],
+    summary,
+    label: `${summary} · 1s`,
+    running: status === 'pending' || status === 'in_progress' ? call : null,
+    durationMs: 1000,
+  }
+}
+
+describe('chat transcript step groups', () => {
+  it('groups consecutive step rows between text into one summary', () => {
+    const first = stepEntry(
+      'call_1',
+      '2026-01-01T00:00:00Z',
+      '2026-01-01T00:00:01Z',
+    )
+    const second = stepEntry(
+      'call_2',
+      '2026-01-01T00:00:03Z',
+      '2026-01-01T00:00:05Z',
+      { summary: 'Made 1 tool call' },
+    )
+    const before = textEntry('message-1', 'user', 'Fix it')
+    const after = textEntry('message-2', 'assistant', 'Done')
+    const rows = groupTranscriptSteps([before, first, second, after])
+
+    expect(rows[0]).toBe(before)
+    expect(rows[2]).toBe(after)
+    expect(rows[1]).toMatchObject({
+      kind: 'step_group',
+      id: 'steps-group-call_1',
+      steps: [first, second],
+      label: 'Worked for 5s · 2 steps',
+      durationMs: 5000,
+      running: false,
+      failed: false,
+      needsApproval: false,
+    })
+  })
+
+  it('leaves a single step row unwrapped', () => {
+    const only = stepEntry(
+      'call_1',
+      '2026-01-01T00:00:00Z',
+      '2026-01-01T00:00:01Z',
+    )
+    const rows = groupTranscriptSteps([
+      textEntry('message-1', 'user', 'Fix it'),
+      only,
+      textEntry('message-2'),
+    ])
+    expect(rows).toEqual([
+      expect.objectContaining({ id: 'message-1' }),
+      only,
+      expect.objectContaining({ id: 'message-2' }),
+    ])
+    expect(rows[1]).toBe(only)
+  })
+
+  it('splits groups around text and approval rows', () => {
+    const first = stepEntry(
+      'call_1',
+      '2026-01-01T00:00:00Z',
+      '2026-01-01T00:00:01Z',
+    )
+    const second = stepEntry(
+      'call_2',
+      '2026-01-01T00:00:01Z',
+      '2026-01-01T00:00:02Z',
+    )
+    const third = stepEntry(
+      'call_3',
+      '2026-01-01T00:00:04Z',
+      '2026-01-01T00:00:05Z',
+    )
+    const fourth = stepEntry(
+      'call_4',
+      '2026-01-01T00:00:05Z',
+      '2026-01-01T00:00:06Z',
+    )
+    const text = textEntry('message-3', 'assistant', 'Between')
+    const approval: ChatEntry = {
+      kind: 'approval',
+      id: 'approval-apr_1',
+      approvalId: 'apr_1',
+      summary: 'Push branch',
+      resolved: null,
+    }
+    const rows = groupTranscriptSteps([
+      first,
+      second,
+      text,
+      third,
+      approval,
+      fourth,
+    ])
+
+    expect(
+      rows.map((row) => ({ kind: row.kind, id: row.id })),
+    ).toEqual([
+      { kind: 'step_group', id: 'steps-group-call_1' },
+      { kind: 'message', id: 'message-3' },
+      { kind: 'tool_group', id: 'group-call_3' },
+      { kind: 'approval', id: 'approval-apr_1' },
+      { kind: 'tool_group', id: 'group-call_4' },
+    ])
+  })
+
+  it('marks a group containing a failed step', () => {
+    const first = stepEntry(
+      'call_1',
+      '2026-01-01T00:00:00Z',
+      '2026-01-01T00:00:01Z',
+    )
+    const failed = stepEntry(
+      'call_2',
+      '2026-01-01T00:00:01Z',
+      '2026-01-01T00:00:02Z',
+      { status: 'failed' },
+    )
+    const rows = groupTranscriptSteps([first, failed])
+
+    expect(rows[0]).toMatchObject({
+      kind: 'step_group',
+      failed: true,
+      needsApproval: false,
+    })
+  })
+
+  it('marks a group with a step waiting for approval', () => {
+    const first = stepEntry(
+      'call_1',
+      '2026-01-01T00:00:00Z',
+      '2026-01-01T00:00:01Z',
+    )
+    const pending = stepEntry(
+      'call_2',
+      '2026-01-01T00:00:01Z',
+      '2026-01-01T00:00:02Z',
+      { status: 'pending' },
+    )
+    const rows = groupTranscriptSteps([first, pending])
+
+    expect(rows[0]).toMatchObject({
+      kind: 'step_group',
+      needsApproval: true,
+      failed: false,
+    })
+  })
+
+  it('shows the latest step live while the turn is running', () => {
+    const first = stepEntry(
+      'call_1',
+      '2026-01-01T00:00:00Z',
+      '2026-01-01T00:00:01Z',
+    )
+    const running = stepEntry(
+      'call_2',
+      '2026-01-01T00:00:01Z',
+      '2026-01-01T00:00:02Z',
+      { status: 'in_progress', summary: 'Made 1 tool call' },
+    )
+    const rows = groupTranscriptSteps([first, running])
+
+    expect(rows[0]).toMatchObject({
+      kind: 'step_group',
+      label: 'Running · 2 steps · Made 1 tool call',
+      running: true,
+    })
+  })
+
+  it('groups edit rows with tool step rows', () => {
+    const first = stepEntry(
+      'call_1',
+      '2026-01-01T00:00:00Z',
+      '2026-01-01T00:00:01Z',
+    )
+    const edit: ChatEntry = {
+      kind: 'edit',
+      id: 'edit-call_2',
+      toolCallId: 'call_2',
+      title: 'write notes.txt',
+      status: 'completed',
+      path: 'notes.txt',
+      diff: { path: 'notes.txt', lines: [], additions: 1, deletions: 0 },
+      startedAt: '2026-01-01T00:00:02Z',
+      updatedAt: '2026-01-01T00:00:04Z',
+    }
+    const rows = groupTranscriptSteps([first, edit])
+
+    expect(rows).toHaveLength(1)
+    expect(rows[0]).toMatchObject({
+      kind: 'step_group',
+      id: 'steps-group-call_1',
+      steps: [first, edit],
+      label: 'Worked for 4s · 2 steps',
+      durationMs: 4000,
     })
   })
 })
