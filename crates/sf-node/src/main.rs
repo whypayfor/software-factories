@@ -86,7 +86,7 @@ struct Args {
     /// Total disk in GiB advertised to the scheduler.
     #[arg(long, env = "SF_NODE_DISK_GIB", default_value_t = 50)]
     disk_gib: u64,
-    /// Seconds to observe Firecracker CPU time before allowing a suspend.
+    /// Seconds of Firecracker CPU samples to cover before allowing a suspend.
     #[arg(long, env = "SF_NODE_SUSPEND_BUSY_WINDOW_SECS", default_value_t = 60)]
     suspend_busy_window_secs: u64,
     /// Maximum Firecracker CPU milliseconds allowed over the busy window.

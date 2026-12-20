@@ -51,3 +51,4 @@ hex.workspace = true
 [dev-dependencies]
 axum.workspace = true
 sf-guest = { path = "../sf-guest" }
+tokio = { workspace = true, features = ["test-util"] }
