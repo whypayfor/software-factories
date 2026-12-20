@@ -32,6 +32,7 @@ const FORBIDDEN_CLOSE: u16 = 4403;
 const NOT_FOUND_CLOSE: u16 = 4404;
 const UNAVAILABLE_CLOSE: u16 = 4409;
 const INTERNAL_CLOSE: u16 = 1011;
+const MAX_CLOSE_REASON_BYTES: usize = 123;
 
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -227,6 +228,7 @@ async fn handle_socket(
     let handle = tunnel.handle();
     let send_timeout = state.hub.client_send_timeout();
     let mut delivered: u64 = 0;
+    let mut close_reason: Option<String> = None;
 
     loop {
         tokio::select! {
@@ -247,6 +249,13 @@ async fn handle_socket(
                             Ok(Err(_)) => break,
                             Err(_) => {
                                 handle.fail("client is not reading").await;
+                                let _ = tokio::time::timeout(
+                                    send_timeout,
+                                    send_error(&mut sender, "client is not reading"),
+                                )
+                                .await;
+                                close_reason = Some("client is not reading".to_owned());
+                                break;
                             }
                         }
                     }
@@ -266,6 +275,7 @@ async fn handle_socket(
                                     send_error(&mut sender, &message),
                                 )
                                 .await;
+                                close_reason = Some(message);
                             }
                             None => {
                                 let _ = tokio::time::timeout(
@@ -283,6 +293,7 @@ async fn handle_socket(
                             send_error(&mut sender, "tunnel closed"),
                         )
                         .await;
+                        close_reason = Some("tunnel closed".to_owned());
                         break;
                     }
                 }
@@ -291,7 +302,9 @@ async fn handle_socket(
                 match message {
                     Some(Ok(Message::Binary(bytes))) => {
                         if let Err(error) = handle.send(bytes.to_vec()).await {
-                            send_error(&mut sender, &error.to_string()).await;
+                            let message = error.to_string();
+                            send_error(&mut sender, &message).await;
+                            close_reason = Some(message);
                             break;
                         }
                     }
@@ -301,16 +314,20 @@ async fn handle_socket(
                                 if is_terminal
                                     && let Err(error) = handle.resize(cols, rows).await
                                 {
-                                    send_error(&mut sender, &error.to_string()).await;
+                                    let message = error.to_string();
+                                    send_error(&mut sender, &message).await;
+                                    close_reason = Some(message);
                                     break;
                                 }
                             }
                             Ok(_) => {
                                 send_error(&mut sender, "expected resize message").await;
+                                close_reason = Some("expected resize message".to_owned());
                                 break;
                             }
                             Err(_) => {
                                 send_error(&mut sender, "invalid message").await;
+                                close_reason = Some("invalid message".to_owned());
                                 break;
                             }
                         }
@@ -330,7 +347,12 @@ async fn handle_socket(
             "failed to record exec tunnel close activity"
         );
     }
-    let _ = tokio::time::timeout(send_timeout, sender.send(Message::Close(None))).await;
+    if let Some(reason) = close_reason {
+        let _ =
+            tokio::time::timeout(send_timeout, send_close_with_reason(&mut sender, &reason)).await;
+    } else {
+        let _ = tokio::time::timeout(send_timeout, sender.send(Message::Close(None))).await;
+    }
 }
 
 async fn authenticate(
@@ -445,6 +467,24 @@ async fn send_error(sender: &mut SplitSink<WebSocket, Message>, message: &str) {
 
 async fn close_socket(sender: &mut SplitSink<WebSocket, Message>) {
     let _ = sender.send(Message::Close(None)).await;
+}
+
+async fn send_close_with_reason(sender: &mut SplitSink<WebSocket, Message>, reason: &str) {
+    let reason = truncate_close_reason(reason);
+    let _ = sender
+        .send(Message::Close(Some(CloseFrame {
+            code: INTERNAL_CLOSE,
+            reason: reason.into(),
+        })))
+        .await;
+}
+
+fn truncate_close_reason(reason: &str) -> String {
+    let mut end = reason.len().min(MAX_CLOSE_REASON_BYTES);
+    while !reason.is_char_boundary(end) {
+        end -= 1;
+    }
+    reason[..end].to_owned()
 }
 
 async fn close_with_code(sender: &mut SplitSink<WebSocket, Message>, code: u16) {
@@ -830,6 +870,31 @@ mod tests {
         }
     }
 
+    async fn recv_error_and_close(client: &mut Client) -> (Option<String>, u16, String) {
+        let mut error = None;
+        loop {
+            match recv_ws(client).await {
+                WsMessage::Text(text) => {
+                    let value: Value =
+                        serde_json::from_str(text.as_str()).expect("server text is json");
+                    if value["type"] == "error" {
+                        let message = value["message"]
+                            .as_str()
+                            .expect("error message is string")
+                            .to_owned();
+                        error.get_or_insert(message);
+                    }
+                }
+                WsMessage::Binary(_) => continue,
+                WsMessage::Close(Some(frame)) => {
+                    return (error, u16::from(frame.code), frame.reason.to_string());
+                }
+                WsMessage::Close(None) => panic!("closed without a close frame reason"),
+                other => panic!("unexpected websocket message: {other:?}"),
+            }
+        }
+    }
+
     #[tokio::test]
     async fn exec_returns_output_and_exit_code_over_websocket() {
         let Some(env) = TestNodeEnv::start().await else {
@@ -1085,8 +1150,12 @@ mod tests {
             "control plane buffered too much for a stalled client"
         );
         tokio::time::sleep(Duration::from_millis(400)).await;
-        let message = recv_error(&mut client).await;
-        assert_eq!(message, "client is not reading");
+        let (error, code, reason) = recv_error_and_close(&mut client).await;
+        assert_eq!(code, INTERNAL_CLOSE);
+        assert_eq!(reason, "client is not reading");
+        if let Some(message) = error {
+            assert_eq!(message, "client is not reading");
+        }
         assert!(env.env.state.hub.buffered_tunnel_bytes() < 4 * 1024 * 1024);
     }
 }
