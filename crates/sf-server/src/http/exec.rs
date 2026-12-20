@@ -199,6 +199,13 @@ async fn handle_socket(
             return;
         }
     };
+    if let Err(error) = state.computers.touch_activity(computer.id).await {
+        tracing::warn!(
+            computer_id = %computer.id,
+            error = %error,
+            "failed to record exec tunnel activity"
+        );
+    }
     let action = if is_terminal {
         AuditAction::ComputerTerminalOpened
     } else {
@@ -316,6 +323,13 @@ async fn handle_socket(
     }
 
     handle.close().await;
+    if let Err(error) = state.computers.touch_activity(computer.id).await {
+        tracing::warn!(
+            computer_id = %computer.id,
+            error = %error,
+            "failed to record exec tunnel close activity"
+        );
+    }
     let _ = tokio::time::timeout(send_timeout, sender.send(Message::Close(None))).await;
 }
 
@@ -956,6 +970,7 @@ mod tests {
             .expect("gets computer")
             .expect("computer exists");
         assert_eq!(row.state, ComputerState::Running);
+        assert!(row.last_activity_at.is_some());
         let resumed: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM audit_events
              WHERE action = 'computer.resumed' AND detail->>'trigger' = 'tunnel'",

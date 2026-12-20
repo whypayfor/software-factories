@@ -354,6 +354,7 @@ struct Connection {
 }
 
 struct TunnelEntry {
+    computer_id: ComputerId,
     shared: Arc<TunnelShared>,
 }
 
@@ -458,6 +459,16 @@ impl NodeHub {
         lock(&self.connections).contains_key(&node)
     }
 
+    /// Returns the number of tunnels open to `computer_id`.
+    pub fn open_tunnel_count(&self, computer_id: ComputerId) -> usize {
+        let connections = lock(&self.connections);
+        connections
+            .values()
+            .flat_map(|connection| connection.tunnels.values())
+            .filter(|entry| entry.computer_id == computer_id)
+            .count()
+    }
+
     pub(crate) fn registry(&self) -> Arc<dyn NodeRegistry> {
         Arc::clone(&self.registry)
     }
@@ -485,6 +496,7 @@ impl NodeHub {
             connection.tunnels.insert(
                 tunnel_id,
                 TunnelEntry {
+                    computer_id,
                     shared: Arc::clone(&shared),
                 },
             );

@@ -6,8 +6,9 @@ import {
 } from './format'
 
 describe('computer state label', () => {
-  it('labels crashed as Restarting and keeps other states', () => {
+  it('labels crashed as Restarting, suspended as Suspended and keeps other states', () => {
     expect(computerStateLabel('crashed')).toBe('Restarting')
+    expect(computerStateLabel('suspended')).toBe('Suspended')
     expect(computerStateLabel('failed')).toBe('failed')
     expect(computerStateLabel('running')).toBe('running')
   })

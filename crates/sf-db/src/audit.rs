@@ -138,6 +138,8 @@ pub enum AuditAction {
     ComputerStarted,
     /// A suspended computer was resumed.
     ComputerResumed,
+    /// An idle persistent computer was suspended to a memory snapshot.
+    ComputerSuspended,
     /// A computer was stopped.
     ComputerStopped,
     /// A computer was deleted.
@@ -300,6 +302,7 @@ impl AuditAction {
         Self::ComputerCreated,
         Self::ComputerStarted,
         Self::ComputerResumed,
+        Self::ComputerSuspended,
         Self::ComputerStopped,
         Self::ComputerDeleted,
         Self::ComputerFailed,
@@ -399,6 +402,7 @@ impl AuditAction {
             Self::ComputerCreated => "computer.created",
             Self::ComputerStarted => "computer.started",
             Self::ComputerResumed => "computer.resumed",
+            Self::ComputerSuspended => "computer.suspended",
             Self::ComputerStopped => "computer.stopped",
             Self::ComputerDeleted => "computer.deleted",
             Self::ComputerFailed => "computer.failed",

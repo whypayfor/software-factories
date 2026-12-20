@@ -1,5 +1,7 @@
 //! File browsing, transfer and deletion endpoints for computers.
 
+use std::sync::Arc;
+
 use axum::{
     Json,
     body::{Body, Bytes},
@@ -14,7 +16,7 @@ use sf_core::{
     compute::ComputerState,
     ids::{ComputerId, NodeId},
 };
-use sf_db::{AuditAction, AuditActor, ComputerRow};
+use sf_db::{AuditAction, AuditActor, ComputerRow, Computers};
 use sf_proto::{
     files::{
         FileEntry, FileError, FileErrorCode, FileKind, FileRange, FileSessionRequest,
@@ -80,6 +82,8 @@ struct FileSession {
     tunnel: Tunnel,
     handle: TunnelHandle,
     buffer: Vec<u8>,
+    computers: Arc<Computers>,
+    computer_id: ComputerId,
 }
 
 impl FileSession {
@@ -94,10 +98,13 @@ impl FileSession {
             .await
             .map_err(map_hub_error)?;
         let handle = tunnel.handle();
+        state.computers.touch_activity(computer_id).await?;
         Ok(Self {
             tunnel,
             handle,
             buffer: Vec::new(),
+            computers: Arc::clone(&state.computers),
+            computer_id,
         })
     }
 
@@ -146,6 +153,13 @@ impl FileSession {
 
     async fn close(&self) {
         self.handle.close().await;
+        if let Err(error) = self.computers.touch_activity(self.computer_id).await {
+            tracing::warn!(
+                computer_id = %self.computer_id,
+                error = %error,
+                "failed to record files tunnel close activity"
+            );
+        }
     }
 }
 
@@ -285,6 +299,8 @@ pub(super) async fn content(
             format!("bytes {offset}-{last}/{size}"),
         );
     }
+    let computers = Arc::clone(&session.computers);
+    let computer_id = session.computer_id;
     let FileSession {
         mut tunnel, handle, ..
     } = session;
@@ -300,6 +316,13 @@ pub(super) async fn content(
             delivered = delivered.saturating_add(take as u64);
             if tx.send(Ok(chunk)).await.is_err() {
                 handle.close().await;
+                if let Err(error) = computers.touch_activity(computer_id).await {
+                    tracing::warn!(
+                        computer_id = %computer_id,
+                        error = %error,
+                        "failed to record files stream close activity"
+                    );
+                }
                 return;
             }
             let _ = handle.ack(delivered).await;
@@ -347,6 +370,13 @@ pub(super) async fn content(
             }
         }
         handle.close().await;
+        if let Err(error) = computers.touch_activity(computer_id).await {
+            tracing::warn!(
+                computer_id = %computer_id,
+                error = %error,
+                "failed to record files stream close activity"
+            );
+        }
     });
     let stream = futures::stream::unfold(rx, |mut rx| async move {
         rx.recv().await.map(|item| (item, rx))
@@ -1565,6 +1595,7 @@ mod tests {
             .expect("gets computer")
             .expect("computer exists");
         assert_eq!(row.state, ComputerState::Running);
+        assert!(row.last_activity_at.is_some());
         let (status, listed) = env
             .get_json(
                 &env.env.owner_key,

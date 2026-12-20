@@ -164,6 +164,7 @@ sf audit verify
 | `computer.created` | computer id | `image`, `resources` (`vcpus`, `memory_mib`, `disk_gib`), `lifetime`, `egress_default`, `allow_hosts_count`, `deny_hosts_count`, `env_names` (names only, never values), and `requested_by` when it runs as a minion. |
 | `computer.started` | computer id | none. |
 | `computer.resumed` | computer id | `duration_ms`, `trigger` (`prompt`, `tunnel`, `files` or `goal_agent_start`). |
+| `computer.suspended` | computer id | `idle_secs`, `duration_ms`. |
 | `computer.stopped` | computer id | `mode` (`pause`, `suspend`, `shutdown` or `kill`). |
 | `computer.deleted` | computer id | none, or `reason` (`ttl_expired` or `session_ended`) when reaped. |
 | `computer.failed` | computer id | `reason`. |

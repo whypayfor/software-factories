@@ -235,6 +235,7 @@ impl SessionOrchestrator {
             match &computer.state {
                 ComputerState::Running => {
                     if let Some(started) = started_at {
+                        self.computers.touch_activity(computer_id).await?;
                         let duration_ms =
                             u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
                         let context = AuditContext {
@@ -324,7 +325,12 @@ impl SessionOrchestrator {
             )
             .await
         {
-            Ok(CommandOutcome::Ok) => Ok(()),
+            Ok(CommandOutcome::Ok) => {
+                if computer.suspended_at.is_some() {
+                    self.reattach_resumed_sessions(node_id, computer_id).await?;
+                }
+                Ok(())
+            }
             Ok(CommandOutcome::Error {
                 code: ErrorCode::InvalidState,
                 message,
@@ -391,6 +397,47 @@ impl SessionOrchestrator {
                 Err(map_hub_error(error))
             }
         }
+    }
+
+    async fn reattach_resumed_sessions(
+        &self,
+        node_id: NodeId,
+        computer_id: ComputerId,
+    ) -> StoreResult<()> {
+        for session in self.sessions.list_active_on_computer(computer_id).await? {
+            match self
+                .hub
+                .send_command(
+                    node_id,
+                    Command::AttachSession {
+                        computer_id,
+                        session_id: session.id,
+                    },
+                    COMMAND_TIMEOUT,
+                )
+                .await
+            {
+                Ok(CommandOutcome::Ok) => {}
+                Ok(CommandOutcome::Error { message, .. }) => debug!(
+                    computer_id = %computer_id,
+                    session_id = %session.id,
+                    error = %message,
+                    "could not reattach session after resume"
+                ),
+                Ok(CommandOutcome::Snapshot(_)) => warn!(
+                    computer_id = %computer_id,
+                    session_id = %session.id,
+                    "unexpected snapshot outcome from attach session"
+                ),
+                Err(error) => warn!(
+                    computer_id = %computer_id,
+                    session_id = %session.id,
+                    error = %error,
+                    "failed to send attach session after resume"
+                ),
+            }
+        }
+        Ok(())
     }
 
     /// Creates a session, attaching to an existing computer when asked, and
@@ -4347,6 +4394,23 @@ mod tests {
                     );
                     break;
                 }
+                LinkOutgoing::Message(ControlMessage::Command {
+                    command_id,
+                    command:
+                        Command::AttachSession {
+                            session_id: attached,
+                            ..
+                        },
+                }) => {
+                    assert_eq!(attached, session);
+                    actions.push("attach_session");
+                    env.hub.complete_command(
+                        node_id,
+                        connection_id,
+                        command_id,
+                        CommandOutcome::Ok,
+                    );
+                }
                 LinkOutgoing::Message(ControlMessage::Command { command, .. }) => {
                     panic!("unexpected command {command:?}")
                 }
@@ -4358,7 +4422,10 @@ mod tests {
             .expect("prompt run task")
             .expect("processes prompt job");
         assert!(handled >= 1);
-        assert_eq!(actions, vec!["set_secrets", "start_computer", "prompt"]);
+        assert_eq!(
+            actions,
+            vec!["set_secrets", "start_computer", "attach_session", "prompt"]
+        );
 
         let resumed: Vec<(String, serde_json::Value)> = sqlx::query_as(
             "SELECT target, detail FROM audit_events

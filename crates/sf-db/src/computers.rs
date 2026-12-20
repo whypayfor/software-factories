@@ -65,8 +65,12 @@ pub struct ComputerRow {
     pub created_at: OffsetDateTime,
     /// When the computer first reached `running`.
     pub started_at: Option<OffsetDateTime>,
+    /// When the computer was last suspended to a memory snapshot.
+    pub suspended_at: Option<OffsetDateTime>,
     /// When the computer was destroyed.
     pub destroyed_at: Option<OffsetDateTime>,
+    /// When a tunnel or Files API call last touched the computer.
+    pub last_activity_at: Option<OffsetDateTime>,
 }
 
 /// Fields needed to create a computer.
@@ -171,7 +175,7 @@ impl Computers {
              VALUES ($1, $2, $3, $4, $5, $6, $7, 'pending', $8, $9, $10)
              RETURNING id, org_id, project_id, pool_id, node_id, name, spec, persistent,
                        state, state_reason, created_by_user_id, created_by_service_account_id,
-                       requested_by_user_id, goal_id, created_at, started_at, destroyed_at",
+                       requested_by_user_id, goal_id, created_at, started_at, suspended_at, destroyed_at, last_activity_at",
         )
         .bind(id.as_uuid())
         .bind(new.org_id.as_uuid())
@@ -208,7 +212,7 @@ impl Computers {
         let row = sqlx::query(
             "SELECT id, org_id, project_id, pool_id, node_id, name, spec, persistent,
                     state, state_reason, created_by_user_id, created_by_service_account_id,
-                    requested_by_user_id, goal_id, created_at, started_at, destroyed_at
+                    requested_by_user_id, goal_id, created_at, started_at, suspended_at, destroyed_at, last_activity_at
              FROM computers
              WHERE id = $1",
         )
@@ -240,7 +244,7 @@ impl Computers {
         let rows = sqlx::query(
             "SELECT id, org_id, project_id, pool_id, node_id, name, spec, persistent,
                     state, state_reason, created_by_user_id, created_by_service_account_id,
-                    requested_by_user_id, goal_id, created_at, started_at, destroyed_at
+                    requested_by_user_id, goal_id, created_at, started_at, suspended_at, destroyed_at, last_activity_at
              FROM computers
              WHERE project_id = $1 AND state <> 'destroyed'
              ORDER BY created_at DESC, id DESC
@@ -259,7 +263,7 @@ impl Computers {
         let rows = sqlx::query(
             "SELECT id, org_id, project_id, pool_id, node_id, name, spec, persistent,
                     state, state_reason, created_by_user_id, created_by_service_account_id,
-                    requested_by_user_id, goal_id, created_at, started_at, destroyed_at
+                    requested_by_user_id, goal_id, created_at, started_at, suspended_at, destroyed_at, last_activity_at
              FROM computers
              WHERE state = 'pending'
              ORDER BY created_at ASC, id ASC
@@ -318,6 +322,11 @@ impl Computers {
                  started_at = CASE
                      WHEN $2::text = 'running' THEN COALESCE(started_at, now())
                      ELSE started_at
+                 END,
+                 suspended_at = CASE
+                     WHEN $2::text = 'running' THEN NULL
+                     WHEN $2::text = 'suspended' THEN COALESCE(suspended_at, now())
+                     ELSE suspended_at
                  END,
                  destroyed_at = CASE
                      WHEN $2::text = 'destroyed' THEN now()
@@ -485,7 +494,7 @@ impl Computers {
         let rows = sqlx::query(
             "SELECT id, org_id, project_id, pool_id, node_id, name, spec, persistent,
                     state, state_reason, created_by_user_id, created_by_service_account_id,
-                    requested_by_user_id, goal_id, created_at, started_at, destroyed_at
+                    requested_by_user_id, goal_id, created_at, started_at, suspended_at, destroyed_at, last_activity_at
              FROM computers
              WHERE persistent = false AND state NOT IN ('destroyed', 'failed')
              ORDER BY created_at ASC, id ASC",
@@ -501,7 +510,7 @@ impl Computers {
         let rows = sqlx::query(
             "SELECT id, org_id, project_id, pool_id, node_id, name, spec, persistent,
                     state, state_reason, created_by_user_id, created_by_service_account_id,
-                    requested_by_user_id, goal_id, created_at, started_at, destroyed_at
+                    requested_by_user_id, goal_id, created_at, started_at, suspended_at, destroyed_at, last_activity_at
              FROM computers
              WHERE node_id = $1 AND state = 'running'
              ORDER BY created_at ASC, id ASC",
@@ -518,7 +527,7 @@ impl Computers {
         let rows = sqlx::query(
             "SELECT id, org_id, project_id, pool_id, node_id, name, spec, persistent,
                     state, state_reason, created_by_user_id, created_by_service_account_id,
-                    requested_by_user_id, goal_id, created_at, started_at, destroyed_at
+                    requested_by_user_id, goal_id, created_at, started_at, suspended_at, destroyed_at, last_activity_at
              FROM computers
              WHERE org_id = $1 AND state = 'running'
              ORDER BY created_at ASC, id ASC",
@@ -530,12 +539,98 @@ impl Computers {
         rows.iter().map(computer_from_row).collect()
     }
 
+    /// Lists running persistent computers, oldest first.
+    pub async fn list_running_persistent(&self) -> StoreResult<Vec<ComputerRow>> {
+        let rows = sqlx::query(
+            "SELECT id, org_id, project_id, pool_id, node_id, name, spec, persistent,
+                    state, state_reason, created_by_user_id, created_by_service_account_id,
+                    requested_by_user_id, goal_id, created_at, started_at, suspended_at,
+                    destroyed_at, last_activity_at
+             FROM computers
+             WHERE persistent = true AND state = 'running'
+             ORDER BY created_at ASC, id ASC",
+        )
+        .fetch_all(self.db.pool())
+        .await
+        .store()?;
+        rows.iter().map(computer_from_row).collect()
+    }
+
+    /// Records activity on a live computer at the current time.
+    pub async fn touch_activity(&self, id: ComputerId) -> StoreResult<bool> {
+        let result = sqlx::query(
+            "UPDATE computers
+             SET last_activity_at = now()
+             WHERE id = $1 AND state <> 'destroyed'",
+        )
+        .bind(id.as_uuid())
+        .execute(self.db.pool())
+        .await
+        .store()?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Marks a running computer suspended, sets `suspended_at` and audits it.
+    ///
+    /// Returns whether the state changed and the audit event was written.
+    pub async fn set_suspended(
+        &self,
+        id: ComputerId,
+        detail: serde_json::Value,
+    ) -> StoreResult<bool> {
+        let mut tx = self.db.pool().begin().await.store()?;
+        let row = sqlx::query(
+            "SELECT org_id FROM computers
+             WHERE id = $1 FOR UPDATE",
+        )
+        .bind(id.as_uuid())
+        .fetch_optional(&mut *tx)
+        .await
+        .store()?;
+        let Some(row) = row else {
+            return Ok(false);
+        };
+        let org = OrgId::from_uuid(row.try_get::<Uuid, _>("org_id").store()?);
+        let updated = sqlx::query(
+            "UPDATE computers
+             SET state = 'suspended',
+                 state_reason = NULL,
+                 suspended_at = now()
+             WHERE id = $1 AND state IN ('running', 'suspended')",
+        )
+        .bind(id.as_uuid())
+        .execute(&mut *tx)
+        .await
+        .store()?;
+        if updated.rows_affected() == 0 {
+            tx.rollback().await.store()?;
+            return Ok(false);
+        }
+        let context = AuditContext {
+            computer_id: Some(id),
+            ..AuditContext::default()
+        };
+        AuditLog::new(self.db.clone())
+            .record(
+                &mut tx,
+                Some(org),
+                AuditActor::System,
+                AuditAction::ComputerSuspended,
+                &id.to_string(),
+                detail,
+                &context,
+            )
+            .await?;
+        tx.commit().await.store()?;
+        Ok(true)
+    }
+
     /// Lists computers on `node` that are neither destroyed nor failed.
     pub async fn list_live_on_node(&self, node: NodeId) -> StoreResult<Vec<ComputerRow>> {
         let rows = sqlx::query(
             "SELECT id, org_id, project_id, pool_id, node_id, name, spec, persistent,
                     state, state_reason, created_by_user_id, created_by_service_account_id,
-                    requested_by_user_id, goal_id, created_at, started_at, destroyed_at
+                    requested_by_user_id, goal_id, created_at, started_at, suspended_at, destroyed_at, last_activity_at
              FROM computers
              WHERE node_id = $1 AND state NOT IN ('destroyed', 'failed')
              ORDER BY created_at ASC, id ASC",
@@ -791,7 +886,9 @@ fn computer_from_row(row: &PgRow) -> StoreResult<ComputerRow> {
             .map(GoalId::from_uuid),
         created_at: row.try_get("created_at").store()?,
         started_at: row.try_get("started_at").store()?,
+        suspended_at: row.try_get("suspended_at").store()?,
         destroyed_at: row.try_get("destroyed_at").store()?,
+        last_activity_at: row.try_get("last_activity_at").store()?,
     })
 }
 

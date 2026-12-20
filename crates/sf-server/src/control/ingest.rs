@@ -622,6 +622,11 @@ impl ControlEvents {
             );
             return;
         };
+        if matches!(computer.state, ComputerState::Failed { .. })
+            && report.state == ComputerState::Destroyed
+        {
+            return;
+        }
         if let Err(error) = self.computers.set_state(computer_id, &report.state).await {
             warn!(
                 node_id = %node,
