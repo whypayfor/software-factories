@@ -7,8 +7,9 @@ use sf_core::{
     session::SessionStatus,
 };
 use sf_db::{
-    AuditActor, GoalError, GoalRecord, GoalRole, NewGoalTask, TaskStatus, UpdateGoalTask,
-    WakeupKind,
+    AuditActor, GoalError, GoalRecord, GoalRole, GoalScheduleRecord, GoalScheduleRunRecord,
+    GoalScheduleStore, NewGoalSchedule, NewGoalTask, ScheduleCreatedVia, ScheduleId, TaskStatus,
+    UpdateGoalSchedule, UpdateGoalTask, WakeupKind,
 };
 
 use super::start::{GoalRunIdentity, GoalStartError, GoalStartRequest, start_goal_agent};
@@ -159,6 +160,56 @@ fn orchestrator_tools() -> Vec<Value> {
                     "agent": {"type": "string"},
                 },
                 "required": ["agent"],
+                "additionalProperties": false,
+            },
+        }),
+        json!({
+            "name": "schedule_create",
+            "description": "Create a saved schedule on the goal from a five-field UTC cron expression.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string"},
+                    "cron": {"type": "string"},
+                    "prompt": {"type": "string"},
+                },
+                "required": ["title", "cron", "prompt"],
+                "additionalProperties": false,
+            },
+        }),
+        json!({
+            "name": "schedule_list",
+            "description": "List the goal's schedules with their last run.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+            },
+        }),
+        json!({
+            "name": "schedule_update",
+            "description": "Update a schedule's title, cron, prompt or enabled state.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string"},
+                    "title": {"type": "string"},
+                    "cron": {"type": "string"},
+                    "prompt": {"type": "string"},
+                    "enabled": {"type": "boolean"},
+                },
+                "required": ["id"],
+                "additionalProperties": false,
+            },
+        }),
+        json!({
+            "name": "schedule_delete",
+            "description": "Delete a schedule from the goal.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string"},
+                },
+                "required": ["id"],
                 "additionalProperties": false,
             },
         }),
@@ -329,6 +380,10 @@ async fn board_read(state: &AppState, caller: &ToolCaller) -> Result<String, Too
         .list_for_goal(caller.org, caller.goal.id)
         .await
         .map_err(map_goal_error)?;
+    let schedules = GoalScheduleStore::new(state.db.clone())
+        .list_for_goal(caller.org, caller.goal.id)
+        .await
+        .map_err(map_goal_error)?;
     let tasks_json: Vec<Value> = tasks
         .into_iter()
         .map(|task| {
@@ -379,6 +434,18 @@ async fn board_read(state: &AppState, caller: &ToolCaller) -> Result<String, Too
                     "review": pull.review.as_str(),
                     "task": pull.task_number,
                     "url": pull.url,
+                })
+            })
+            .collect::<Vec<_>>(),
+        "schedules": schedules
+            .into_iter()
+            .map(|schedule| {
+                json!({
+                    "id": schedule.id.to_string(),
+                    "title": schedule.title,
+                    "cron": schedule.cron,
+                    "enabled": schedule.enabled,
+                    "next_run_at": schedule.next_run_at.and_then(rfc3339),
                 })
             })
             .collect::<Vec<_>>(),
@@ -812,6 +879,152 @@ async fn pull_request_open(
     Ok(text)
 }
 
+fn rfc3339(at: time::OffsetDateTime) -> Option<String> {
+    at.format(&time::format_description::well_known::Rfc3339)
+        .ok()
+}
+
+fn schedule_json(record: &GoalScheduleRecord, last_run: Option<&GoalScheduleRunRecord>) -> Value {
+    json!({
+        "id": record.id.to_string(),
+        "goal_id": record.goal_id.to_string(),
+        "title": record.title,
+        "prompt": record.prompt,
+        "cron": record.cron,
+        "enabled": record.enabled,
+        "disabled_reason": record.disabled_reason.map(|reason| reason.as_str()),
+        "created_by": record.created_by.to_string(),
+        "created_via": record.created_via.as_str(),
+        "next_run_at": record.next_run_at.and_then(rfc3339),
+        "consecutive_misses": record.consecutive_misses,
+        "created_at": rfc3339(record.created_at),
+        "updated_at": rfc3339(record.updated_at),
+        "last_run": last_run.map(run_json),
+    })
+}
+
+fn run_json(run: &GoalScheduleRunRecord) -> Value {
+    json!({
+        "id": run.id,
+        "schedule_id": run.schedule_id.to_string(),
+        "fired_at": rfc3339(run.fired_at),
+        "trigger": run.trigger.as_str(),
+        "outcome": run.outcome.as_str(),
+        "wakeup_id": run.wakeup_id,
+        "detail": run.detail,
+    })
+}
+
+async fn schedule_create(
+    state: &AppState,
+    caller: &ToolCaller,
+    args: &Map<String, Value>,
+) -> Result<String, ToolError> {
+    ensure_role(caller, GoalRole::Orchestrator, "schedule_create")?;
+    let title = required_string(args, "title")?;
+    let cron = required_string(args, "cron")?;
+    let prompt = required_string(args, "prompt")?;
+    let created_by = caller.requested_by.unwrap_or(caller.goal.created_by);
+    let record = GoalScheduleStore::new(state.db.clone())
+        .create_audited(
+            caller.org,
+            AuditActor::Agent(caller.session_id),
+            caller.goal.id,
+            created_by,
+            ScheduleCreatedVia::Orchestrator,
+            NewGoalSchedule {
+                title,
+                cron,
+                prompt,
+            },
+            &context_for(caller),
+        )
+        .await
+        .map_err(map_goal_error)?;
+    serde_json::to_string_pretty(&schedule_json(&record, None))
+        .map_err(|error| ToolError::Failed(format!("could not encode the schedule: {error}")))
+}
+
+async fn schedule_list(state: &AppState, caller: &ToolCaller) -> Result<String, ToolError> {
+    ensure_role(caller, GoalRole::Orchestrator, "schedule_list")?;
+    let store = GoalScheduleStore::new(state.db.clone());
+    let schedules = store
+        .list_for_goal(caller.org, caller.goal.id)
+        .await
+        .map_err(map_goal_error)?;
+    let mut items = Vec::with_capacity(schedules.len());
+    for schedule in schedules {
+        let last_run = store
+            .list_runs(schedule.id, 1)
+            .await
+            .map_err(map_goal_error)?
+            .into_iter()
+            .next();
+        items.push(schedule_json(&schedule, last_run.as_ref()));
+    }
+    serde_json::to_string_pretty(&json!({"schedules": items}))
+        .map_err(|error| ToolError::Failed(format!("could not encode the schedules: {error}")))
+}
+
+async fn schedule_update(
+    state: &AppState,
+    caller: &ToolCaller,
+    args: &Map<String, Value>,
+) -> Result<String, ToolError> {
+    ensure_role(caller, GoalRole::Orchestrator, "schedule_update")?;
+    let raw_id = required_string(args, "id")?;
+    let schedule_id: ScheduleId = raw_id
+        .parse()
+        .map_err(|_| ToolError::Failed("id must be a schedule id".to_owned()))?;
+    let record = GoalScheduleStore::new(state.db.clone())
+        .update_audited(
+            caller.org,
+            AuditActor::Agent(caller.session_id),
+            caller.goal.id,
+            schedule_id,
+            UpdateGoalSchedule {
+                title: optional_string(args, "title")?,
+                cron: optional_string(args, "cron")?,
+                prompt: optional_string(args, "prompt")?,
+                enabled: optional_bool(args, "enabled")?,
+            },
+            &context_for(caller),
+        )
+        .await
+        .map_err(map_goal_error)?;
+    let last_run = GoalScheduleStore::new(state.db.clone())
+        .list_runs(record.id, 1)
+        .await
+        .map_err(map_goal_error)?
+        .into_iter()
+        .next();
+    serde_json::to_string_pretty(&schedule_json(&record, last_run.as_ref()))
+        .map_err(|error| ToolError::Failed(format!("could not encode the schedule: {error}")))
+}
+
+async fn schedule_delete(
+    state: &AppState,
+    caller: &ToolCaller,
+    args: &Map<String, Value>,
+) -> Result<String, ToolError> {
+    ensure_role(caller, GoalRole::Orchestrator, "schedule_delete")?;
+    let raw_id = required_string(args, "id")?;
+    let schedule_id: ScheduleId = raw_id
+        .parse()
+        .map_err(|_| ToolError::Failed("id must be a schedule id".to_owned()))?;
+    GoalScheduleStore::new(state.db.clone())
+        .delete_audited(
+            caller.org,
+            AuditActor::Agent(caller.session_id),
+            caller.goal.id,
+            schedule_id,
+            &context_for(caller),
+        )
+        .await
+        .map_err(map_goal_error)?;
+    Ok(format!("deleted schedule {schedule_id}"))
+}
+
 /// Runs one goal board tool and returns its text result.
 pub(crate) async fn call(
     state: &AppState,
@@ -828,6 +1041,10 @@ pub(crate) async fn call(
         "agent_start" => agent_start(state, caller, &args).await,
         "agent_message" => agent_message(state, caller, &args).await,
         "agent_stop" => agent_stop(state, caller, &args).await,
+        "schedule_create" => schedule_create(state, caller, &args).await,
+        "schedule_list" => schedule_list(state, caller).await,
+        "schedule_update" => schedule_update(state, caller, &args).await,
+        "schedule_delete" => schedule_delete(state, caller, &args).await,
         "task_report" => task_report(state, caller, &args).await,
         "ask_orchestrator" => ask_orchestrator(state, caller, &args).await,
         other => Err(ToolError::Unknown(other.to_owned())),

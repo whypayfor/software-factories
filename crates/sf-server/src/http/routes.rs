@@ -204,6 +204,18 @@ pub(super) fn router(state: AppState) -> Router {
         .route("/v1/goals/{id}/thread", get(goals::get_thread))
         .route("/v1/goals/{id}/thread/cancel", post(goals::cancel_thread))
         .route(
+            "/v1/goals/{id}/schedules",
+            get(goals::list_schedules).post(goals::create_schedule),
+        )
+        .route(
+            "/v1/goals/{id}/schedules/{schedule_id}",
+            axum::routing::patch(goals::update_schedule).delete(goals::delete_schedule),
+        )
+        .route(
+            "/v1/goals/{id}/schedules/{schedule_id}/run",
+            post(goals::run_schedule),
+        )
+        .route(
             "/v1/projects/{project}/sessions",
             get(sessions::list).post(sessions::create),
         )

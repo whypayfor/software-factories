@@ -270,6 +270,8 @@ pub enum WakeupKind {
     Message,
     /// A pull request tracked on the goal changed.
     PullRequestChanged,
+    /// A goal schedule fired.
+    Schedule,
 }
 
 impl WakeupKind {
@@ -285,6 +287,7 @@ impl WakeupKind {
             Self::GoalChanged => "goal_changed",
             Self::Message => "message",
             Self::PullRequestChanged => "pull_request_changed",
+            Self::Schedule => "schedule",
         }
     }
 
@@ -299,6 +302,7 @@ impl WakeupKind {
             "goal_changed" => Ok(Self::GoalChanged),
             "message" => Ok(Self::Message),
             "pull_request_changed" => Ok(Self::PullRequestChanged),
+            "schedule" => Ok(Self::Schedule),
             other => Err(unknown("wake-up kind", other)),
         }
     }
@@ -622,17 +626,52 @@ pub struct GoalThreadSession {
     pub ended_at: Option<OffsetDateTime>,
 }
 
-/// A message posted to a goal thread.
+/// What kind of entry a goal thread row is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GoalMessageKind {
+    /// A message written by a person.
+    Message,
+    /// A scheduled firing delivered to the thread.
+    Schedule,
+}
+
+impl GoalMessageKind {
+    /// Stored string form.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Message => "message",
+            Self::Schedule => "schedule",
+        }
+    }
+
+    /// Parses a stored string.
+    pub fn from_db(value: &str) -> Result<Self, GoalError> {
+        match value {
+            "message" => Ok(Self::Message),
+            "schedule" => Ok(Self::Schedule),
+            other => Err(unknown("goal message kind", other)),
+        }
+    }
+}
+
+/// A message or scheduled firing in a goal thread.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GoalMessageRecord {
     /// Wake-up row id.
     pub id: i64,
+    /// Entry kind.
+    pub kind: GoalMessageKind,
     /// Author user id, when it came from a person.
     pub author: Option<UserId>,
-    /// Author display name.
+    /// Author display name, or the schedule title for a scheduled firing.
     pub author_name: String,
     /// Message text.
     pub text: String,
+    /// Schedule that fired this entry, when it came from a schedule.
+    pub schedule_id: Option<crate::goal_schedules::ScheduleId>,
+    /// Schedule title, when it came from a schedule.
+    pub schedule_title: Option<String>,
     /// When the message was posted.
     pub created_at: OffsetDateTime,
 }
@@ -1059,6 +1098,12 @@ impl GoalStore {
                 context,
             )
             .await?;
+        if new_status == GoalStatus::Archived && existing.status != GoalStatus::Archived {
+            crate::goal_schedules::disable_schedules_on_archive(
+                &mut tx, &self.db, org, id, actor, context,
+            )
+            .await?;
+        }
         tx.commit().await.store()?;
         self.get(org, id).await?.ok_or(GoalError::NotFound)
     }
@@ -1955,165 +2000,20 @@ impl GoalStore {
                 "max_cost_micros limit reached".to_owned(),
             ));
         }
-        let live_orchestrator: Option<Uuid> = sqlx::query_scalar(
-            "SELECT id
-             FROM sessions
-             WHERE goal_id = $1
-               AND goal_role = 'orchestrator'
-               AND status NOT IN ('completed', 'cancelled', 'failed')
-             ORDER BY created_at DESC, id DESC
-             LIMIT 1",
-        )
-        .bind(goal_id.as_uuid())
-        .fetch_optional(&mut *tx)
-        .await
-        .store()?;
-        let mut started = None;
-        let mut start_context = context.clone();
-        if live_orchestrator.is_none() {
-            let request = orchestrator.ok_or_else(|| {
-                GoalError::Conflict(
-                    "no model could be resolved for the orchestrator; set one on the goal"
-                        .to_owned(),
-                )
-            })?;
-            let mut policy = request.policy.clone();
-            if let Some(limit) = max_cost_micros {
-                let remaining = limit - cost_micros;
-                let remaining = u64::try_from(remaining).unwrap_or(0);
-                policy.max_session_cost_micros = Some(match policy.max_session_cost_micros {
-                    Some(current) => current.min(remaining),
-                    None => remaining,
-                });
-            }
-            let (computer_id, existing_computer) = ensure_shared_computer(
+        let started = self
+            .ensure_orchestrator_tx(
                 &mut tx,
-                &self.db,
                 org,
-                project_id,
                 goal_id,
+                project_id,
+                cost_micros,
+                max_cost_micros,
                 shared_computer_id,
-                &request,
+                actor,
+                orchestrator,
                 context,
             )
             .await?;
-            let session_id = SessionId::new();
-            let policy_value = serde_json::to_value(&policy)
-                .map_err(|error| StoreError::Backend(Box::new(error)))?;
-            let (user_id, service_account_id) = principal_columns(request.created_by);
-            let row = sqlx::query(
-                "INSERT INTO sessions
-                 (id, org_id, project_id, computer_id, created_by_user_id,
-                  created_by_service_account_id, requested_by_user_id, instructions,
-                  agent, model, status, policy, title, end_when_idle,
-                  goal_id, goal_role, goal_task_id)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'starting', $11, $12,
-                         false, $13, 'orchestrator', NULL)
-                 RETURNING created_at",
-            )
-            .bind(session_id.as_uuid())
-            .bind(org.as_uuid())
-            .bind(project_id.as_uuid())
-            .bind(computer_id.as_uuid())
-            .bind(user_id)
-            .bind(service_account_id)
-            .bind(request.requested_by.map(|value| value.as_uuid()))
-            .bind(&request.instructions)
-            .bind(&request.agent)
-            .bind(&request.model)
-            .bind(policy_value)
-            .bind(&request.title)
-            .bind(goal_id.as_uuid())
-            .fetch_one(&mut *tx)
-            .await
-            .store()?;
-            let created_at: OffsetDateTime = row.try_get("created_at").store()?;
-            let spec_value: Value = sqlx::query_scalar("SELECT spec FROM computers WHERE id = $1")
-                .bind(computer_id.as_uuid())
-                .fetch_one(&mut *tx)
-                .await
-                .store()?;
-            let spec: ComputerSpec = serde_json::from_value(spec_value)
-                .map_err(|error| StoreError::Backend(Box::new(error)))?;
-            let manifest_new = crate::sessions::NewSession {
-                org_id: org,
-                project_id,
-                created_by: request.created_by,
-                requested_by: request.requested_by,
-                instructions: request.instructions.clone(),
-                agent: request.agent.clone(),
-                model: request.model.clone(),
-                policy: policy.clone(),
-                title: request.title.clone(),
-            };
-            let manifest_sha = crate::sessions::insert_requested_manifest_tx(
-                &mut tx,
-                session_id,
-                &manifest_new,
-                Some(&spec),
-                Some(crate::sessions::ManifestGoalInfo {
-                    goal_id: Some(goal_id),
-                    goal_role: Some(GoalRole::Orchestrator),
-                    goal_task_id: None,
-                    goal_task_number: None,
-                }),
-            )
-            .await?;
-            start_context.session_id = Some(session_id);
-            start_context.computer_id = Some(computer_id);
-            let mut session_detail = json!({
-                "model": request.model,
-                "computer_id": computer_id.to_string(),
-                "spend_cap_micros": policy.max_session_cost_micros,
-                "existing_computer": existing_computer,
-                "manifest_requested_sha256": manifest_sha,
-            });
-            if let Some(user) = request.requested_by {
-                session_detail["requested_by"] = json!(user.to_string());
-            }
-            AuditLog::new(self.db.clone())
-                .record(
-                    &mut tx,
-                    Some(org),
-                    AuditActor::from_principal(request.created_by),
-                    AuditAction::SessionCreated,
-                    &session_id.to_string(),
-                    session_detail,
-                    &start_context,
-                )
-                .await?;
-            AuditLog::new(self.db.clone())
-                .record(
-                    &mut tx,
-                    Some(org),
-                    actor,
-                    AuditAction::GoalOrchestratorStarted,
-                    &goal_id.to_string(),
-                    json!({
-                        "session_id": session_id.to_string(),
-                        "model": request.model,
-                    }),
-                    &start_context,
-                )
-                .await?;
-            started = Some(StartedOrchestrator {
-                session: Session {
-                    id: session_id,
-                    org_id: org,
-                    project_id,
-                    created_by: request.created_by,
-                    computer_id: Some(computer_id),
-                    agent: request.agent,
-                    model: request.model,
-                    status: SessionStatus::Starting,
-                    policy,
-                    title: request.title,
-                    created_at,
-                },
-                computer_id,
-                existing_computer,
-            });
-        }
         let row = sqlx::query(
             "INSERT INTO goal_wakeups (goal_id, kind, author_user_id, text)
              VALUES ($1, 'message', $2, $3)
@@ -2149,13 +2049,191 @@ impl GoalStore {
         Ok(PostedGoalMessage {
             message: GoalMessageRecord {
                 id,
+                kind: GoalMessageKind::Message,
                 author,
                 author_name,
                 text: text.to_owned(),
+                schedule_id: None,
+                schedule_title: None,
                 created_at,
             },
             orchestrator: started,
         })
+    }
+
+    /// Creates a goal orchestrator session inside `tx` when none is live.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn ensure_orchestrator_tx(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        org: OrgId,
+        goal_id: GoalId,
+        project_id: ProjectId,
+        cost_micros: i64,
+        max_cost_micros: Option<i64>,
+        shared_computer_id: Option<ComputerId>,
+        actor: AuditActor,
+        orchestrator: Option<StartGoalAgent>,
+        context: &AuditContext,
+    ) -> Result<Option<StartedOrchestrator>, GoalError> {
+        let live_orchestrator: Option<Uuid> = sqlx::query_scalar(
+            "SELECT id
+             FROM sessions
+             WHERE goal_id = $1
+               AND goal_role = 'orchestrator'
+               AND status NOT IN ('completed', 'cancelled', 'failed')
+             ORDER BY created_at DESC, id DESC
+             LIMIT 1",
+        )
+        .bind(goal_id.as_uuid())
+        .fetch_optional(&mut **tx)
+        .await
+        .store()?;
+        if live_orchestrator.is_some() {
+            return Ok(None);
+        }
+        let request = orchestrator.ok_or_else(|| {
+            GoalError::Conflict(
+                "no model could be resolved for the orchestrator; set one on the goal".to_owned(),
+            )
+        })?;
+        let mut policy = request.policy.clone();
+        if let Some(limit) = max_cost_micros {
+            let remaining = limit - cost_micros;
+            let remaining = u64::try_from(remaining).unwrap_or(0);
+            policy.max_session_cost_micros = Some(match policy.max_session_cost_micros {
+                Some(current) => current.min(remaining),
+                None => remaining,
+            });
+        }
+        let (computer_id, existing_computer) = ensure_shared_computer(
+            tx,
+            &self.db,
+            org,
+            project_id,
+            goal_id,
+            shared_computer_id,
+            &request,
+            context,
+        )
+        .await?;
+        let session_id = SessionId::new();
+        let policy_value =
+            serde_json::to_value(&policy).map_err(|error| StoreError::Backend(Box::new(error)))?;
+        let (user_id, service_account_id) = principal_columns(request.created_by);
+        let row = sqlx::query(
+            "INSERT INTO sessions
+             (id, org_id, project_id, computer_id, created_by_user_id,
+              created_by_service_account_id, requested_by_user_id, instructions,
+              agent, model, status, policy, title, end_when_idle,
+              goal_id, goal_role, goal_task_id)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'starting', $11, $12,
+                     false, $13, 'orchestrator', NULL)
+             RETURNING created_at",
+        )
+        .bind(session_id.as_uuid())
+        .bind(org.as_uuid())
+        .bind(project_id.as_uuid())
+        .bind(computer_id.as_uuid())
+        .bind(user_id)
+        .bind(service_account_id)
+        .bind(request.requested_by.map(|value| value.as_uuid()))
+        .bind(&request.instructions)
+        .bind(&request.agent)
+        .bind(&request.model)
+        .bind(policy_value)
+        .bind(&request.title)
+        .bind(goal_id.as_uuid())
+        .fetch_one(&mut **tx)
+        .await
+        .store()?;
+        let created_at: OffsetDateTime = row.try_get("created_at").store()?;
+        let spec_value: Value = sqlx::query_scalar("SELECT spec FROM computers WHERE id = $1")
+            .bind(computer_id.as_uuid())
+            .fetch_one(&mut **tx)
+            .await
+            .store()?;
+        let spec: ComputerSpec = serde_json::from_value(spec_value)
+            .map_err(|error| StoreError::Backend(Box::new(error)))?;
+        let manifest_new = crate::sessions::NewSession {
+            org_id: org,
+            project_id,
+            created_by: request.created_by,
+            requested_by: request.requested_by,
+            instructions: request.instructions.clone(),
+            agent: request.agent.clone(),
+            model: request.model.clone(),
+            policy: policy.clone(),
+            title: request.title.clone(),
+        };
+        let manifest_sha = crate::sessions::insert_requested_manifest_tx(
+            tx,
+            session_id,
+            &manifest_new,
+            Some(&spec),
+            Some(crate::sessions::ManifestGoalInfo {
+                goal_id: Some(goal_id),
+                goal_role: Some(GoalRole::Orchestrator),
+                goal_task_id: None,
+                goal_task_number: None,
+            }),
+        )
+        .await?;
+        let mut start_context = context.clone();
+        start_context.session_id = Some(session_id);
+        start_context.computer_id = Some(computer_id);
+        let mut session_detail = json!({
+            "model": request.model,
+            "computer_id": computer_id.to_string(),
+            "spend_cap_micros": policy.max_session_cost_micros,
+            "existing_computer": existing_computer,
+            "manifest_requested_sha256": manifest_sha,
+        });
+        if let Some(user) = request.requested_by {
+            session_detail["requested_by"] = json!(user.to_string());
+        }
+        AuditLog::new(self.db.clone())
+            .record(
+                tx,
+                Some(org),
+                AuditActor::from_principal(request.created_by),
+                AuditAction::SessionCreated,
+                &session_id.to_string(),
+                session_detail,
+                &start_context,
+            )
+            .await?;
+        AuditLog::new(self.db.clone())
+            .record(
+                tx,
+                Some(org),
+                actor,
+                AuditAction::GoalOrchestratorStarted,
+                &goal_id.to_string(),
+                json!({
+                    "session_id": session_id.to_string(),
+                    "model": request.model,
+                }),
+                &start_context,
+            )
+            .await?;
+        Ok(Some(StartedOrchestrator {
+            session: Session {
+                id: session_id,
+                org_id: org,
+                project_id,
+                created_by: request.created_by,
+                computer_id: Some(computer_id),
+                agent: request.agent,
+                model: request.model,
+                status: SessionStatus::Starting,
+                policy,
+                title: request.title,
+                created_at,
+            },
+            computer_id,
+            existing_computer,
+        }))
     }
 
     /// Returns the id of the goal's live orchestrator, when one exists.
@@ -2214,21 +2292,26 @@ impl GoalStore {
         Ok(sessions)
     }
 
-    /// Lists undelivered messages of a goal thread, oldest first.
+    /// Lists undelivered messages and scheduled entries of a goal thread, oldest first.
     pub async fn list_pending_messages(
         &self,
         org: OrgId,
         goal_id: GoalId,
     ) -> Result<Vec<GoalMessageRecord>, GoalError> {
         let rows = sqlx::query(
-            "SELECT w.id, w.author_user_id, w.text, w.created_at,
-                    COALESCE(NULLIF(u.display_name, ''), NULLIF(u.email, ''),
-                             u.id::text, 'Someone') AS author_name
+            "SELECT w.id, w.kind, w.author_user_id, w.text, w.created_at,
+                    w.schedule_id, s.title AS schedule_title,
+                    CASE WHEN w.kind = 'schedule'
+                         THEN COALESCE(s.title, 'Schedule')
+                         ELSE COALESCE(NULLIF(u.display_name, ''), NULLIF(u.email, ''),
+                                       u.id::text, 'Someone')
+                    END AS author_name
              FROM goal_wakeups w
              JOIN goals g ON g.id = w.goal_id
              LEFT JOIN users u ON u.id = w.author_user_id
+             LEFT JOIN goal_schedules s ON s.id = w.schedule_id
              WHERE w.goal_id = $1 AND g.org_id = $2
-               AND w.kind = 'message' AND w.delivered_at IS NULL
+               AND w.kind IN ('message', 'schedule') AND w.delivered_at IS NULL
              ORDER BY w.created_at ASC, w.id ASC",
         )
         .bind(goal_id.as_uuid())
@@ -2238,14 +2321,21 @@ impl GoalStore {
         .store()?;
         let mut messages = Vec::with_capacity(rows.len());
         for row in &rows {
+            let kind_name: String = row.try_get("kind").store()?;
             messages.push(GoalMessageRecord {
                 id: row.try_get("id").store()?,
+                kind: GoalMessageKind::from_db(&kind_name)?,
                 author: row
                     .try_get::<Option<Uuid>, _>("author_user_id")
                     .store()?
                     .map(UserId::from_uuid),
                 author_name: row.try_get("author_name").store()?,
                 text: row.try_get("text").store()?,
+                schedule_id: row
+                    .try_get::<Option<Uuid>, _>("schedule_id")
+                    .store()?
+                    .map(crate::goal_schedules::ScheduleId::from_uuid),
+                schedule_title: row.try_get("schedule_title").store()?,
                 created_at: row.try_get("created_at").store()?,
             });
         }
@@ -2556,6 +2646,9 @@ impl GoalStore {
                     author: Some(author_name),
                     text,
                 });
+            } else if kind == WakeupKind::Schedule.as_str() {
+                message_lines.push(text.clone());
+                parts.push(GoalPromptPart { author: None, text });
             } else {
                 if matches!(kind.as_str(), "agent_idle" | "agent_ended" | "task_report")
                     && let Some(task_id) = task_id

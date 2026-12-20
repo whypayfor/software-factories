@@ -225,11 +225,17 @@ sf audit verify
 | `github.link_refused` | org id, or `github` when no org is known | `reason`, `org_id`, `installation_id`. Never user tokens or installation tokens. |
 | `goal.message_posted` | goal id | `author`, `length`. Never the message text. |
 | `goal.orchestrator_started` | goal id | `session_id`, `model`. |
+| `goal.schedule_created` | goal id | `schedule_id`, `title`, `cron`, `created_via` (`person` or `orchestrator`). Never the prompt text. |
+| `goal.schedule_updated` | goal id | `schedule_id`, `changed` (changed field names among `title`, `cron`, `prompt`, `enabled`). Never the prompt text. |
+| `goal.schedule_deleted` | goal id | `schedule_id`. |
+| `goal.schedule_disabled` | goal id | `schedule_id`, `reason` (`user`, `goal_archived`, `repeated_failures` or `owner_inactive`). |
 | `github.token_issued` | installation id | `installation_id`, `permissions`, `expires_at`, and `repositories` for a repository-scoped pull request token. Never the token. |
 | `pull_request.opened` | goal id | `pull_request_id`, `repository`, `number`, `head`, `base`, `task`, `url`, `existing`. Never the token or body. |
 | `pull_request.open_refused` | goal id | `reason` (a refusal code, or GitHub's refusal message), `repository`, `head`, `task`; when a GitHub call refused after recording, also `pull_request_id`. Never the token. |
 | `pull_request.outcome_unknown` | goal id | `pull_request_id`, `request_id`, `repository`, `head`, `task`, `error`. Never the token or body. |
 | `pull_request.reconciled` | goal id | `pull_request_id`, `request_id`, `repository`, `task`, `outcome` (`found` or `not_found`), plus `number` when found and `reason` when not found. |
+
+Schedule firings are recorded in `goal_schedule_runs` rather than the audit log; only schedule creation, updates, deletion and disabling appear in `audit_events`.
 
 Agent audit events use actor kind `agent`, actor id set to the session id, `on_behalf_of` set to the principal the session runs as, and target set to the computer. `agent.tool_call` is written once per tool call id when its status first becomes terminal (`completed` or `failed`), in the same transaction as the event append. `agent.model_call` is not recorded per call because usage is already in the usage ledger and summarised on `agent.run_ended`. Earlier transcript events are not backfilled.
 

@@ -28,7 +28,7 @@ use crate::{
         Suspender, ingest::ControlEvents, scheduler::Scheduler,
     },
     github::pull_requests::PullRequestPoller,
-    goals::{GoalMcpState, WakeupDeliverer, router as goal_router},
+    goals::{GoalMcpState, ScheduleRunner, WakeupDeliverer, router as goal_router},
     http::{
         AppState,
         auth::Authenticator,
@@ -131,6 +131,7 @@ pub struct Server {
     reaper: Reaper,
     suspender: Suspender,
     wakeup_deliverer: WakeupDeliverer,
+    schedule_runner: ScheduleRunner,
     goal_file_gc: GoalFileGc,
     secret_delivery: Arc<SecretDeliverer>,
     pull_request_poller: PullRequestPoller,
@@ -181,6 +182,11 @@ impl Server {
         let wakeups_task = tokio::spawn(async move {
             wakeups.run(wakeups_shutdown).await;
         });
+        let schedules_shutdown = shutdown.clone();
+        let schedule_runner = self.schedule_runner;
+        let schedules_task = tokio::spawn(async move {
+            schedule_runner.run(schedules_shutdown).await;
+        });
         let gc_shutdown = shutdown.clone();
         let goal_file_gc = self.goal_file_gc;
         let gc_task = tokio::spawn(async move {
@@ -217,6 +223,7 @@ impl Server {
         let _ = reaper_task.await;
         let _ = suspender_task.await;
         let _ = wakeups_task.await;
+        let _ = schedules_task.await;
         let _ = gc_task.await;
         let _ = refresh_task.await;
         let _ = poller_task.await;
@@ -460,6 +467,7 @@ pub async fn build(config: ServerConfig) -> Result<Server, AppError> {
         GoalPullRequestStore::new(state.db.clone()),
         state.audit.clone(),
     );
+    let schedule_runner = ScheduleRunner::new(state.clone());
     let goal_state = GoalMcpState::new(state.clone(), signer);
     let router = api_router(state).merge(node_router(hub)).nest(
         "/gateway",
@@ -482,6 +490,7 @@ pub async fn build(config: ServerConfig) -> Result<Server, AppError> {
         reaper,
         suspender,
         wakeup_deliverer,
+        schedule_runner,
         goal_file_gc,
         secret_delivery,
         pull_request_poller,

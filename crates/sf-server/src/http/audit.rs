@@ -4276,6 +4276,141 @@ mod tests {
                     ),
                 )
             }
+            AuditAction::GoalScheduleCreated => {
+                let goal_id = env.create_private_goal("Audit created schedule").await;
+                let (status, body) = send_json(
+                    &env.env.state,
+                    "POST",
+                    &format!("/v1/goals/{goal_id}/schedules"),
+                    Some(&env.env.owner_key),
+                    Some(&json!({
+                        "title": "Audit schedule",
+                        "cron": "0 9 * * 1-5",
+                        "prompt": "Check CI",
+                    })),
+                )
+                .await;
+                assert_eq!(status, StatusCode::CREATED, "response was {body}");
+                (
+                    db,
+                    expected(
+                        AuditActor::User(owner),
+                        goal_id,
+                        vec!["schedule_id", "title", "cron", "created_via"],
+                        Some("api_key"),
+                        Some(org),
+                    ),
+                )
+            }
+            AuditAction::GoalScheduleUpdated => {
+                let goal_id = env.create_private_goal("Audit updated schedule").await;
+                let (status, created) = send_json(
+                    &env.env.state,
+                    "POST",
+                    &format!("/v1/goals/{goal_id}/schedules"),
+                    Some(&env.env.owner_key),
+                    Some(&json!({
+                        "title": "Audit schedule",
+                        "cron": "0 9 * * 1-5",
+                        "prompt": "Check CI",
+                    })),
+                )
+                .await;
+                assert_eq!(status, StatusCode::CREATED, "response was {created}");
+                let schedule_id = created["id"].as_str().expect("schedule id");
+                let (status, body) = send_json(
+                    &env.env.state,
+                    "PATCH",
+                    &format!("/v1/goals/{goal_id}/schedules/{schedule_id}"),
+                    Some(&env.env.owner_key),
+                    Some(&json!({"title": "Updated audit schedule"})),
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK, "response was {body}");
+                (
+                    db,
+                    expected(
+                        AuditActor::User(owner),
+                        goal_id,
+                        vec!["schedule_id", "changed"],
+                        Some("api_key"),
+                        Some(org),
+                    ),
+                )
+            }
+            AuditAction::GoalScheduleDeleted => {
+                let goal_id = env.create_private_goal("Audit deleted schedule").await;
+                let (status, created) = send_json(
+                    &env.env.state,
+                    "POST",
+                    &format!("/v1/goals/{goal_id}/schedules"),
+                    Some(&env.env.owner_key),
+                    Some(&json!({
+                        "title": "Audit schedule",
+                        "cron": "0 9 * * 1-5",
+                        "prompt": "Check CI",
+                    })),
+                )
+                .await;
+                assert_eq!(status, StatusCode::CREATED, "response was {created}");
+                let schedule_id = created["id"].as_str().expect("schedule id");
+                let response = request(
+                    &env.env.state,
+                    "DELETE",
+                    &format!("/v1/goals/{goal_id}/schedules/{schedule_id}"),
+                    Some(&env.env.owner_key),
+                    None,
+                    &[],
+                )
+                .await;
+                assert_eq!(response.status(), StatusCode::NO_CONTENT);
+                (
+                    db,
+                    expected(
+                        AuditActor::User(owner),
+                        goal_id,
+                        vec!["schedule_id"],
+                        Some("api_key"),
+                        Some(org),
+                    ),
+                )
+            }
+            AuditAction::GoalScheduleDisabled => {
+                let goal_id = env.create_private_goal("Audit disabled schedule").await;
+                let (status, created) = send_json(
+                    &env.env.state,
+                    "POST",
+                    &format!("/v1/goals/{goal_id}/schedules"),
+                    Some(&env.env.owner_key),
+                    Some(&json!({
+                        "title": "Audit schedule",
+                        "cron": "0 9 * * 1-5",
+                        "prompt": "Check CI",
+                    })),
+                )
+                .await;
+                assert_eq!(status, StatusCode::CREATED, "response was {created}");
+                let schedule_id = created["id"].as_str().expect("schedule id");
+                let (status, body) = send_json(
+                    &env.env.state,
+                    "PATCH",
+                    &format!("/v1/goals/{goal_id}/schedules/{schedule_id}"),
+                    Some(&env.env.owner_key),
+                    Some(&json!({"enabled": false})),
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK, "response was {body}");
+                (
+                    db,
+                    expected(
+                        AuditActor::User(owner),
+                        goal_id,
+                        vec!["schedule_id", "reason"],
+                        Some("api_key"),
+                        Some(org),
+                    ),
+                )
+            }
         }
     }
 

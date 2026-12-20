@@ -16,6 +16,8 @@ pub mod event_store;
 pub mod github;
 /// Postgres-backed goal file names, objects, uploads and quotas.
 pub mod goal_files;
+/// Postgres-backed goal schedules and their firing records.
+pub mod goal_schedules;
 /// Postgres-backed goals, members, tasks and goal agents.
 pub mod goals;
 /// Inbox queries and dismissal storage.
@@ -69,12 +71,19 @@ pub use goal_files::{
     GoalFileStore, GoalFileUploadRecord, GoalFileUsage, MAX_GOAL_FILE_BYTES, MAX_LIST_LIMIT,
     NewGoalUpload, PRESIGN_TTL, StartedUpload, goal_file_object_key, validate_goal_file_path,
 };
+pub use goal_schedules::{
+    DueSchedule, GoalScheduleRecord, GoalScheduleRunRecord, GoalScheduleStore,
+    GoalScheduleStore as ScheduleStore, MAX_GOAL_SCHEDULES, MAX_SCHEDULE_PROMPT_CHARS,
+    MAX_SCHEDULE_RUNS, MAX_SCHEDULE_TITLE_CHARS, NewGoalSchedule, ScheduleCreatedVia,
+    ScheduleDisabledReason, ScheduleFireResult, ScheduleId, ScheduleOutcome, ScheduleTrigger,
+    UpdateGoalSchedule, next_schedule_occurrence, validate_schedule_cron,
+};
 pub use goals::{
-    GoalAgentRecord, GoalCounts, GoalError, GoalId, GoalMemberRecord, GoalMessageRecord,
-    GoalPromptPart, GoalRecord, GoalRole, GoalStatus, GoalStore, GoalTaskId, GoalTaskRecord,
-    GoalThreadSession, GoalVisibility, NewGoal, NewGoalTask, Placement, PostedGoalMessage,
-    StartGoalAgent, StartedAgent, StartedOrchestrator, TaskAgentRecord, TaskCounts, TaskStatus,
-    UpdateGoal, UpdateGoalTask, WakeupKind, truncate_wakeup_result,
+    GoalAgentRecord, GoalCounts, GoalError, GoalId, GoalMemberRecord, GoalMessageKind,
+    GoalMessageRecord, GoalPromptPart, GoalRecord, GoalRole, GoalStatus, GoalStore, GoalTaskId,
+    GoalTaskRecord, GoalThreadSession, GoalVisibility, NewGoal, NewGoalTask, Placement,
+    PostedGoalMessage, StartGoalAgent, StartedAgent, StartedOrchestrator, TaskAgentRecord,
+    TaskCounts, TaskStatus, UpdateGoal, UpdateGoalTask, WakeupKind, truncate_wakeup_result,
 };
 pub use inbox::{InboxItem, InboxKind, InboxListing};
 pub use job_queue::PgJobQueue;
