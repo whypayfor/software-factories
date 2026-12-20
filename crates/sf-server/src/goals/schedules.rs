@@ -5,7 +5,7 @@ use std::time::Duration;
 use sf_core::ids::{GoalId, OrgId};
 use sf_db::{
     AuditActor, AuditContext, Db, GoalError, GoalScheduleRunRecord, GoalScheduleStore, GoalStatus,
-    ScheduleId, ScheduleTrigger,
+    ScheduleId, ScheduleTrigger, goal_schedules::ScheduleFireAttempt,
 };
 use time::OffsetDateTime;
 use tokio_util::sync::CancellationToken;
@@ -65,18 +65,34 @@ impl ScheduleRunner {
         goal_id: GoalId,
         schedule_id: ScheduleId,
         trigger: ScheduleTrigger,
+        webhook_payload: Option<&[u8]>,
         now: OffsetDateTime,
-    ) -> Result<Option<GoalScheduleRunRecord>, GoalError> {
+    ) -> Result<ScheduleFireAttempt, GoalError> {
         let Some(schedule) = self.store().get(org, goal_id, schedule_id).await? else {
-            if trigger == ScheduleTrigger::Manual {
-                return Err(GoalError::NotFound);
-            }
-            return Ok(None);
+            return Ok(match trigger {
+                ScheduleTrigger::Schedule => ScheduleFireAttempt::NotDue,
+                ScheduleTrigger::Manual | ScheduleTrigger::Webhook => ScheduleFireAttempt::NotFound,
+            });
         };
         if trigger == ScheduleTrigger::Schedule
             && (!schedule.enabled || schedule.next_run_at.is_none_or(|at| at > now))
         {
-            return Ok(None);
+            return Ok(ScheduleFireAttempt::NotDue);
+        }
+        if trigger == ScheduleTrigger::Webhook {
+            if !schedule.webhook_enabled {
+                return Ok(ScheduleFireAttempt::NotFound);
+            }
+            if !schedule.enabled {
+                return Ok(ScheduleFireAttempt::Disabled);
+            }
+            if let Some(retry_after_seconds) =
+                self.store().webhook_retry_after(schedule_id, now).await?
+            {
+                return Ok(ScheduleFireAttempt::RateLimited {
+                    retry_after_seconds,
+                });
+            }
         }
         let actor = AuditActor::User(schedule.created_by);
         let context = AuditContext::default();
@@ -110,20 +126,21 @@ impl ScheduleRunner {
         } else {
             (None, None)
         };
-        let result = self
+        let attempt = self
             .store()
             .fire_at(
                 org,
                 goal_id,
                 schedule_id,
                 trigger,
+                webhook_payload,
                 now,
                 orchestrator_start,
                 start_error,
             )
             .await?;
-        let Some(mut fire) = result else {
-            return Ok(None);
+        let ScheduleFireAttempt::Fired(mut fire) = attempt else {
+            return Ok(attempt);
         };
         if let Some(started) = fire.orchestrator.take() {
             let launch = match &self.state {
@@ -142,7 +159,7 @@ impl ScheduleRunner {
                     .await?;
             }
         }
-        Ok(Some(fire.run))
+        Ok(ScheduleFireAttempt::Fired(fire))
     }
 
     /// Fires due schedules using the current time and returns how many fired.
@@ -161,12 +178,19 @@ impl ScheduleRunner {
                     entry.goal_id,
                     entry.schedule_id,
                     ScheduleTrigger::Schedule,
+                    None,
                     now,
                 )
                 .await
             {
-                Ok(Some(_)) => fired += 1,
-                Ok(None) | Err(GoalError::NotFound) => {}
+                Ok(ScheduleFireAttempt::Fired(_)) => fired += 1,
+                Ok(
+                    ScheduleFireAttempt::NotDue
+                    | ScheduleFireAttempt::NotFound
+                    | ScheduleFireAttempt::Disabled
+                    | ScheduleFireAttempt::RateLimited { .. },
+                )
+                | Err(GoalError::NotFound) => {}
                 Err(error) => warn!(
                     schedule_id = %entry.schedule_id,
                     goal_id = %entry.goal_id,
@@ -185,15 +209,42 @@ impl ScheduleRunner {
         goal_id: GoalId,
         schedule_id: ScheduleId,
     ) -> Result<GoalScheduleRunRecord, GoalError> {
+        match self
+            .fire_one(
+                org,
+                goal_id,
+                schedule_id,
+                ScheduleTrigger::Manual,
+                None,
+                OffsetDateTime::now_utc(),
+            )
+            .await?
+        {
+            ScheduleFireAttempt::Fired(fire) => Ok(fire.run),
+            ScheduleFireAttempt::NotDue
+            | ScheduleFireAttempt::NotFound
+            | ScheduleFireAttempt::Disabled
+            | ScheduleFireAttempt::RateLimited { .. } => Err(GoalError::NotFound),
+        }
+    }
+
+    /// Fires one schedule from its webhook token.
+    pub async fn run_webhook(
+        &self,
+        org: OrgId,
+        goal_id: GoalId,
+        schedule_id: ScheduleId,
+        payload: &[u8],
+    ) -> Result<ScheduleFireAttempt, GoalError> {
         self.fire_one(
             org,
             goal_id,
             schedule_id,
-            ScheduleTrigger::Manual,
+            ScheduleTrigger::Webhook,
+            Some(payload),
             OffsetDateTime::now_utc(),
         )
-        .await?
-        .ok_or(GoalError::NotFound)
+        .await
     }
 
     /// Fires due schedules every 15 seconds until `shutdown` is cancelled.
