@@ -16,6 +16,8 @@ pub mod event_store;
 pub mod github;
 /// Postgres-backed goal file names, objects, uploads and quotas.
 pub mod goal_files;
+/// Postgres-backed GitHub issues and comments created by goal agents.
+pub mod goal_github_issues;
 /// Postgres-backed goal schedules and their firing records.
 pub mod goal_schedules;
 /// Postgres-backed goals, members, tasks and goal agents.
@@ -70,6 +72,9 @@ pub use goal_files::{
     GoalFileAuthor, GoalFileEntry, GoalFileError, GoalFileGcStats, GoalFileKind, GoalFilePage,
     GoalFileStore, GoalFileUploadRecord, GoalFileUsage, MAX_GOAL_FILE_BYTES, MAX_LIST_LIMIT,
     NewGoalUpload, PRESIGN_TTL, StartedUpload, goal_file_object_key, validate_goal_file_path,
+};
+pub use goal_github_issues::{
+    GoalGithubIssueKind, GoalGithubIssueRecord, GoalGithubIssueStore, NewGoalGithubIssue,
 };
 pub use goal_schedules::{
     DueSchedule, GoalScheduleRecord, GoalScheduleRunRecord, GoalScheduleStore,
