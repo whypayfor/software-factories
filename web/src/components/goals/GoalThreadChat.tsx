@@ -27,6 +27,7 @@ import type {
   SessionEvent,
 } from '../../types'
 import { ChatTranscript } from '../ChatTranscript'
+import { DictationButton } from '../DictationButton'
 import { MarkdownContent } from '../MarkdownContent'
 import { Button } from '../ui/button'
 import { Textarea } from '../ui/textarea'
@@ -120,8 +121,10 @@ export function GoalThreadChat({
 }: GoalThreadChatProps) {
   const queryClient = useQueryClient()
   const scrollRef = useRef<HTMLDivElement | null>(null)
+  const composerRef = useRef<HTMLTextAreaElement | null>(null)
   const [text, setText] = useState('')
   const [postError, setPostError] = useState<string | null>(null)
+  const [dictationError, setDictationError] = useState<string | null>(null)
   const sessions = thread?.sessions ?? []
   const pendingMessages = thread?.pending_messages ?? []
   const closed = goal.status === 'done' || goal.status === 'archived'
@@ -309,6 +312,7 @@ export function GoalThreadChat({
       >
         <div className="mx-auto w-full max-w-[720px] space-y-2">
           <Textarea
+            ref={composerRef}
             value={text}
             onChange={(event) => {
               setText(event.target.value)
@@ -326,21 +330,33 @@ export function GoalThreadChat({
           />
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="min-w-0 text-[11px] text-mut">
-              {postError ? (
+              {postError ?? dictationError ? (
                 <span className="text-bad" role="alert">
-                  {postError}
+                  {postError ?? dictationError}
                 </span>
               ) : (
                 'Enter sends · Shift+Enter adds a new line'
               )}
             </div>
-            <Button
-              type="submit"
-              size="sm"
-              disabled={closed || !text.trim() || postMutation.isPending}
-            >
-              {postMutation.isPending ? 'Sending...' : 'Send'}
-            </Button>
+            <div className="flex items-center gap-2">
+              <DictationButton
+                value={text}
+                onChange={(next) => {
+                  setText(next)
+                  setPostError(null)
+                }}
+                textareaRef={composerRef}
+                disabled={closed || postMutation.isPending}
+                onError={setDictationError}
+              />
+              <Button
+                type="submit"
+                size="sm"
+                disabled={closed || !text.trim() || postMutation.isPending}
+              >
+                {postMutation.isPending ? 'Sending...' : 'Send'}
+              </Button>
+            </div>
           </div>
         </div>
       </form>
