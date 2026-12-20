@@ -1,0 +1,1457 @@
+//! Postgres-backed scheduled wake-ups on goals.
+
+use std::{cmp::Ordering, fmt, str::FromStr};
+
+use croner::{
+    Cron, CronError,
+    time::{CivilDate, CivilDateTime, CivilTime, CronDateTime, Resolution, Weekday},
+};
+use serde_json::json;
+use sf_core::{
+    ids::{GoalId, OrgId, UserId},
+    store::{StoreError, StoreResult},
+};
+use sqlx::{Postgres, Row, Transaction, postgres::PgRow};
+use time::{Month, OffsetDateTime, SignedDuration, Time, UtcOffset};
+use uuid::Uuid;
+
+use crate::{
+    audit::{AuditAction, AuditActor, AuditContext, AuditLog},
+    goals::{GoalError, GoalStatus, GoalStore, StartGoalAgent, StartedOrchestrator},
+    pool::{Db, store_error},
+};
+
+/// Maximum number of schedules a goal may have.
+pub const MAX_GOAL_SCHEDULES: i64 = 10;
+/// Maximum schedule title length in characters.
+pub const MAX_SCHEDULE_TITLE_CHARS: usize = 100;
+/// Maximum schedule prompt length in characters.
+pub const MAX_SCHEDULE_PROMPT_CHARS: usize = 4000;
+/// Newest run rows kept per schedule.
+pub const MAX_SCHEDULE_RUNS: i64 = 200;
+const MIN_SCHEDULE_INTERVAL_SECONDS: i64 = 5 * 60;
+const VALIDATED_OCCURRENCES: usize = 20;
+
+trait StoreExt<T> {
+    fn store(self) -> StoreResult<T>;
+}
+
+impl<T> StoreExt<T> for Result<T, sqlx::Error> {
+    fn store(self) -> StoreResult<T> {
+        self.map_err(store_error)
+    }
+}
+
+/// A goal schedule identifier with the `gsch_` string prefix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ScheduleId(Uuid);
+
+impl ScheduleId {
+    /// Prefix used in the string form.
+    pub const PREFIX: &'static str = "gsch";
+
+    /// Generates a new time-ordered schedule id.
+    #[must_use]
+    pub fn new() -> Self {
+        Self(Uuid::now_v7())
+    }
+
+    /// Wraps a raw UUID read from the database.
+    #[must_use]
+    pub const fn from_uuid(uuid: Uuid) -> Self {
+        Self(uuid)
+    }
+
+    /// Returns the raw UUID.
+    #[must_use]
+    pub const fn as_uuid(&self) -> Uuid {
+        self.0
+    }
+}
+
+impl Default for ScheduleId {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl fmt::Display for ScheduleId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}_{}", Self::PREFIX, self.0.simple())
+    }
+}
+
+impl FromStr for ScheduleId {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let rest = value
+            .strip_prefix("gsch_")
+            .ok_or_else(|| format!("invalid schedule id: {value}"))?;
+        Uuid::try_parse(rest)
+            .map(Self)
+            .map_err(|_| format!("invalid schedule id: {value}"))
+    }
+}
+
+/// What triggered a schedule run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ScheduleTrigger {
+    /// The due-time runner fired the schedule.
+    Schedule,
+    /// A person or orchestrator ran it now.
+    Manual,
+}
+
+impl ScheduleTrigger {
+    /// Stored string form.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Schedule => "schedule",
+            Self::Manual => "manual",
+        }
+    }
+
+    /// Parses a stored string.
+    pub fn from_db(value: &str) -> Result<Self, GoalError> {
+        match value {
+            "schedule" => Ok(Self::Schedule),
+            "manual" => Ok(Self::Manual),
+            other => Err(unknown("schedule trigger", other)),
+        }
+    }
+}
+
+/// The outcome of one schedule firing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ScheduleOutcome {
+    /// A wake-up was queued for the orchestrator.
+    Delivered,
+    /// The previous firing's wake-up was still undelivered.
+    SkippedPending,
+    /// The goal's spend limit had been reached.
+    SkippedBudget,
+    /// The goal was not active.
+    SkippedGoalInactive,
+    /// Delivering the firing failed.
+    Failed,
+}
+
+impl ScheduleOutcome {
+    /// Stored string form.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Delivered => "delivered",
+            Self::SkippedPending => "skipped_pending",
+            Self::SkippedBudget => "skipped_budget",
+            Self::SkippedGoalInactive => "skipped_goal_inactive",
+            Self::Failed => "failed",
+        }
+    }
+
+    /// Parses a stored string.
+    pub fn from_db(value: &str) -> Result<Self, GoalError> {
+        match value {
+            "delivered" => Ok(Self::Delivered),
+            "skipped_pending" => Ok(Self::SkippedPending),
+            "skipped_budget" => Ok(Self::SkippedBudget),
+            "skipped_goal_inactive" => Ok(Self::SkippedGoalInactive),
+            "failed" => Ok(Self::Failed),
+            other => Err(unknown("schedule outcome", other)),
+        }
+    }
+}
+
+/// Why a schedule stopped being enabled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ScheduleDisabledReason {
+    /// A person disabled it.
+    User,
+    /// The goal was archived.
+    GoalArchived,
+    /// Five consecutive firings were not delivered.
+    RepeatedFailures,
+    /// The creator can no longer act in the organisation.
+    OwnerInactive,
+}
+
+impl ScheduleDisabledReason {
+    /// Stored string form.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::GoalArchived => "goal_archived",
+            Self::RepeatedFailures => "repeated_failures",
+            Self::OwnerInactive => "owner_inactive",
+        }
+    }
+
+    /// Parses a stored string.
+    pub fn from_db(value: &str) -> Result<Self, GoalError> {
+        match value {
+            "user" => Ok(Self::User),
+            "goal_archived" => Ok(Self::GoalArchived),
+            "repeated_failures" => Ok(Self::RepeatedFailures),
+            "owner_inactive" => Ok(Self::OwnerInactive),
+            other => Err(unknown("schedule disabled reason", other)),
+        }
+    }
+}
+
+/// How a schedule was created.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ScheduleCreatedVia {
+    /// A person created it through the HTTP API.
+    Person,
+    /// The orchestrator created it through a tool.
+    Orchestrator,
+}
+
+impl ScheduleCreatedVia {
+    /// Stored string form.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Person => "person",
+            Self::Orchestrator => "orchestrator",
+        }
+    }
+
+    /// Parses a stored string.
+    pub fn from_db(value: &str) -> Result<Self, GoalError> {
+        match value {
+            "person" => Ok(Self::Person),
+            "orchestrator" => Ok(Self::Orchestrator),
+            other => Err(unknown("schedule created via", other)),
+        }
+    }
+}
+
+/// Fields needed to create a schedule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewGoalSchedule {
+    /// Short title shown in the thread and board.
+    pub title: String,
+    /// Five-field UTC cron expression.
+    pub cron: String,
+    /// Prompt delivered to the orchestrator.
+    pub prompt: String,
+}
+
+/// Fields to change on a schedule. Omitted fields stay unchanged.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UpdateGoalSchedule {
+    /// New title.
+    pub title: Option<String>,
+    /// New five-field UTC cron expression.
+    pub cron: Option<String>,
+    /// New prompt.
+    pub prompt: Option<String>,
+    /// Whether the schedule is enabled.
+    pub enabled: Option<bool>,
+}
+
+/// A saved schedule on a goal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GoalScheduleRecord {
+    /// Schedule id.
+    pub id: ScheduleId,
+    /// Goal the schedule belongs to.
+    pub goal_id: GoalId,
+    /// Short title.
+    pub title: String,
+    /// Prompt delivered to the orchestrator.
+    pub prompt: String,
+    /// Five-field UTC cron expression.
+    pub cron: String,
+    /// Whether the schedule fires.
+    pub enabled: bool,
+    /// Why the schedule is disabled, when it is.
+    pub disabled_reason: Option<ScheduleDisabledReason>,
+    /// User the schedule acts as.
+    pub created_by: UserId,
+    /// Whether a person or the orchestrator created it.
+    pub created_via: ScheduleCreatedVia,
+    /// Next due firing time, or `None` when disabled.
+    pub next_run_at: Option<OffsetDateTime>,
+    /// Consecutive firings that were not delivered.
+    pub consecutive_misses: i32,
+    /// Creation time.
+    pub created_at: OffsetDateTime,
+    /// Last update time.
+    pub updated_at: OffsetDateTime,
+}
+
+/// One recorded firing of a schedule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GoalScheduleRunRecord {
+    /// Run row id.
+    pub id: i64,
+    /// Schedule that fired.
+    pub schedule_id: ScheduleId,
+    /// Time the firing was recorded.
+    pub fired_at: OffsetDateTime,
+    /// What triggered the firing.
+    pub trigger: ScheduleTrigger,
+    /// What happened.
+    pub outcome: ScheduleOutcome,
+    /// Queued wake-up id, when one was created.
+    pub wakeup_id: Option<i64>,
+    /// Failure or skip reason.
+    pub detail: Option<String>,
+}
+
+/// A schedule that is due to fire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DueSchedule {
+    /// Owning organisation.
+    pub org_id: OrgId,
+    /// Owning goal.
+    pub goal_id: GoalId,
+    /// Due schedule id.
+    pub schedule_id: ScheduleId,
+}
+
+/// Result of one firing performed in the database.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScheduleFireResult {
+    /// Recorded run.
+    pub run: GoalScheduleRunRecord,
+    /// Orchestrator created for the firing, when none was live.
+    pub orchestrator: Option<StartedOrchestrator>,
+}
+
+/// Parses a stored cron string and finds its next UTC occurrence after a time.
+pub fn next_schedule_occurrence(
+    cron: &str,
+    after: OffsetDateTime,
+) -> Result<OffsetDateTime, GoalError> {
+    let parsed = parse_cron(cron)?;
+    parsed
+        .find_next_occurrence(&CronInstant(after.to_offset(UtcOffset::UTC)), false)
+        .map_err(cron_error)
+        .map(|instant| instant.0)
+}
+
+/// Validates a five-field UTC cron expression and its minimum interval.
+pub fn validate_schedule_cron(cron: &str, now: OffsetDateTime) -> Result<(), GoalError> {
+    let parsed = parse_cron(cron)?;
+    let now = CronInstant(now.to_offset(UtcOffset::UTC));
+    let mut previous = parsed
+        .find_next_occurrence(&now, false)
+        .map_err(cron_error)?;
+    for _ in 1..VALIDATED_OCCURRENCES {
+        let next = parsed
+            .find_next_occurrence(&previous, false)
+            .map_err(cron_error)?;
+        if next.0 - previous.0 < SignedDuration::seconds(MIN_SCHEDULE_INTERVAL_SECONDS) {
+            return Err(GoalError::BadRequest(
+                "schedules must fire at least 5 minutes apart".to_owned(),
+            ));
+        }
+        previous = next;
+    }
+    Ok(())
+}
+
+fn parse_cron(cron: &str) -> Result<Cron, GoalError> {
+    let trimmed = cron.trim();
+    if trimmed.split_whitespace().count() != 5 {
+        return Err(GoalError::BadRequest(
+            "cron must be a five-field expression".to_owned(),
+        ));
+    }
+    Cron::from_str(trimmed).map_err(cron_error)
+}
+
+fn cron_error(error: CronError) -> GoalError {
+    GoalError::BadRequest(format!("invalid cron expression: {error}"))
+}
+
+fn validate_schedule_title(title: &str) -> Result<String, GoalError> {
+    let trimmed = title.trim();
+    let chars = trimmed.chars().count();
+    if chars == 0 || chars > MAX_SCHEDULE_TITLE_CHARS {
+        return Err(GoalError::BadRequest(format!(
+            "title must be between 1 and {MAX_SCHEDULE_TITLE_CHARS} characters"
+        )));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn validate_schedule_prompt(prompt: &str) -> Result<String, GoalError> {
+    let chars = prompt.chars().count();
+    if prompt.trim().is_empty() || chars > MAX_SCHEDULE_PROMPT_CHARS {
+        return Err(GoalError::BadRequest(format!(
+            "prompt must be between 1 and {MAX_SCHEDULE_PROMPT_CHARS} characters"
+        )));
+    }
+    Ok(prompt.to_owned())
+}
+
+fn validate_schedule_cron_text(cron: &str) -> Result<String, GoalError> {
+    let trimmed = cron.trim();
+    if trimmed.split_whitespace().count() != 5 {
+        return Err(GoalError::BadRequest(
+            "cron must be a five-field expression".to_owned(),
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn unknown(kind: &'static str, value: &str) -> GoalError {
+    GoalError::Store(StoreError::Backend(Box::new(UnknownScheduleValue {
+        kind,
+        value: value.to_owned(),
+    })))
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("unknown {kind}: {value}")]
+struct UnknownScheduleValue {
+    kind: &'static str,
+    value: String,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CronInstant(OffsetDateTime);
+
+impl CronDateTime for CronInstant {
+    fn to_civil(&self) -> CivilDateTime {
+        let utc = self.0.to_offset(UtcOffset::UTC);
+        let date = utc.date();
+        let time = utc.time();
+        let (year, month, day) = date.to_calendar_date();
+        CivilDateTime::new(
+            CivilDate::from_parts_unchecked(year, u32::from(u8::from(month)), u32::from(day)),
+            CivilTime::from_parts_unchecked(
+                u32::from(time.hour()),
+                u32::from(time.minute()),
+                u32::from(time.second()),
+            ),
+        )
+    }
+
+    fn civil_weekday(&self) -> Weekday {
+        let days = self
+            .0
+            .to_offset(UtcOffset::UTC)
+            .date()
+            .weekday()
+            .number_days_from_sunday();
+        Weekday::from_days_from_sunday(u32::from(days))
+    }
+
+    fn resolve_civil(&self, civil: CivilDateTime) -> Result<Resolution<Self>, CronError> {
+        let month = u8::try_from(civil.month())
+            .ok()
+            .and_then(|value| Month::try_from(value).ok())
+            .ok_or(CronError::InvalidDate)?;
+        let day = u8::try_from(civil.day()).map_err(|_| CronError::InvalidDate)?;
+        let date = time::Date::from_calendar_date(civil.year(), month, day)
+            .map_err(|_| CronError::InvalidDate)?;
+        let time = Time::from_hms(
+            u8::try_from(civil.hour()).map_err(|_| CronError::InvalidTime)?,
+            u8::try_from(civil.minute()).map_err(|_| CronError::InvalidTime)?,
+            u8::try_from(civil.second()).map_err(|_| CronError::InvalidTime)?,
+        )
+        .map_err(|_| CronError::InvalidTime)?;
+        Ok(Resolution::Single(CronInstant(OffsetDateTime::new_utc(
+            date, time,
+        ))))
+    }
+
+    fn checked_add_seconds(&self, seconds: i64) -> Option<Self> {
+        self.0
+            .checked_add(SignedDuration::seconds(seconds))
+            .map(CronInstant)
+    }
+
+    fn cmp_instant(&self, other: &Self) -> Ordering {
+        self.0.cmp(&other.0)
+    }
+}
+
+/// Postgres-backed goal schedules and their firing records.
+#[derive(Clone)]
+pub struct GoalScheduleStore {
+    db: Db,
+}
+
+impl GoalScheduleStore {
+    /// Creates a schedule repository backed by `db`.
+    #[must_use]
+    pub fn new(db: Db) -> Self {
+        Self { db }
+    }
+
+    /// Lists schedules of a goal, oldest first.
+    pub async fn list_for_goal(
+        &self,
+        org: OrgId,
+        goal_id: GoalId,
+    ) -> Result<Vec<GoalScheduleRecord>, GoalError> {
+        let rows = sqlx::query(
+            "SELECT s.id, s.goal_id, s.title, s.prompt, s.cron, s.enabled,
+                    s.disabled_reason, s.created_by, s.created_via, s.next_run_at,
+                    s.consecutive_misses, s.created_at, s.updated_at
+             FROM goal_schedules s
+             JOIN goals g ON g.id = s.goal_id
+             WHERE s.goal_id = $1 AND g.org_id = $2
+             ORDER BY s.created_at ASC, s.id ASC",
+        )
+        .bind(goal_id.as_uuid())
+        .bind(org.as_uuid())
+        .fetch_all(self.db.pool())
+        .await
+        .store()?;
+        rows.iter().map(schedule_from_row).collect()
+    }
+
+    /// Returns one schedule visible in `org`, if it belongs to `goal`.
+    pub async fn get(
+        &self,
+        org: OrgId,
+        goal_id: GoalId,
+        schedule_id: ScheduleId,
+    ) -> Result<Option<GoalScheduleRecord>, GoalError> {
+        let row = sqlx::query(
+            "SELECT s.id, s.goal_id, s.title, s.prompt, s.cron, s.enabled,
+                    s.disabled_reason, s.created_by, s.created_via, s.next_run_at,
+                    s.consecutive_misses, s.created_at, s.updated_at
+             FROM goal_schedules s
+             JOIN goals g ON g.id = s.goal_id
+             WHERE s.id = $1 AND s.goal_id = $2 AND g.org_id = $3",
+        )
+        .bind(schedule_id.as_uuid())
+        .bind(goal_id.as_uuid())
+        .bind(org.as_uuid())
+        .fetch_optional(self.db.pool())
+        .await
+        .store()?;
+        row.as_ref().map(schedule_from_row).transpose()
+    }
+
+    /// Lists newest runs of a schedule, newest first.
+    pub async fn list_runs(
+        &self,
+        schedule_id: ScheduleId,
+        limit: i64,
+    ) -> Result<Vec<GoalScheduleRunRecord>, GoalError> {
+        let limit = limit.clamp(1, MAX_SCHEDULE_RUNS);
+        let rows = sqlx::query(
+            "SELECT id, schedule_id, fired_at, trigger, outcome, wakeup_id, detail
+             FROM goal_schedule_runs
+             WHERE schedule_id = $1
+             ORDER BY id DESC
+             LIMIT $2",
+        )
+        .bind(schedule_id.as_uuid())
+        .bind(limit)
+        .fetch_all(self.db.pool())
+        .await
+        .store()?;
+        rows.iter().map(run_from_row).collect()
+    }
+
+    /// Creates a schedule, its next run and the audit event.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_audited(
+        &self,
+        org: OrgId,
+        actor: AuditActor,
+        goal_id: GoalId,
+        created_by: UserId,
+        created_via: ScheduleCreatedVia,
+        new: NewGoalSchedule,
+        context: &AuditContext,
+    ) -> Result<GoalScheduleRecord, GoalError> {
+        let title = validate_schedule_title(&new.title)?;
+        let cron = validate_schedule_cron_text(&new.cron)?;
+        let prompt = validate_schedule_prompt(&new.prompt)?;
+        let now = OffsetDateTime::now_utc();
+        validate_schedule_cron(&cron, now)?;
+        let next_run_at = next_schedule_occurrence(&cron, now)?;
+        let mut tx = self.db.pool().begin().await.store()?;
+        let goal_row = sqlx::query(
+            "SELECT status
+             FROM goals
+             WHERE id = $1 AND org_id = $2
+             FOR UPDATE",
+        )
+        .bind(goal_id.as_uuid())
+        .bind(org.as_uuid())
+        .fetch_optional(&mut *tx)
+        .await
+        .store()?
+        .ok_or(GoalError::NotFound)?;
+        let status_name: String = goal_row.try_get("status").store()?;
+        if GoalStatus::from_db(&status_name)? == GoalStatus::Archived {
+            return Err(GoalError::Conflict("goal is archived".to_owned()));
+        }
+        let count: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM goal_schedules WHERE goal_id = $1")
+                .bind(goal_id.as_uuid())
+                .fetch_one(&mut *tx)
+                .await
+                .store()?;
+        if count >= MAX_GOAL_SCHEDULES {
+            return Err(GoalError::Conflict(format!(
+                "a goal can have at most {MAX_GOAL_SCHEDULES} schedules"
+            )));
+        }
+        let id = ScheduleId::new();
+        let row = sqlx::query(
+            "INSERT INTO goal_schedules
+             (id, goal_id, title, prompt, cron, enabled, created_by, created_via,
+              next_run_at)
+             VALUES ($1, $2, $3, $4, $5, true, $6, $7, $8)
+             RETURNING id, goal_id, title, prompt, cron, enabled, disabled_reason,
+                       created_by, created_via, next_run_at, consecutive_misses,
+                       created_at, updated_at",
+        )
+        .bind(id.as_uuid())
+        .bind(goal_id.as_uuid())
+        .bind(&title)
+        .bind(&prompt)
+        .bind(&cron)
+        .bind(created_by.as_uuid())
+        .bind(created_via.as_str())
+        .bind(next_run_at)
+        .fetch_one(&mut *tx)
+        .await
+        .store()?;
+        let record = schedule_from_row(&row)?;
+        AuditLog::new(self.db.clone())
+            .record(
+                &mut tx,
+                Some(org),
+                actor,
+                AuditAction::GoalScheduleCreated,
+                &goal_id.to_string(),
+                json!({
+                    "schedule_id": id.to_string(),
+                    "title": title,
+                    "cron": cron,
+                    "created_via": created_via.as_str(),
+                }),
+                context,
+            )
+            .await?;
+        tx.commit().await.store()?;
+        Ok(record)
+    }
+
+    /// Updates one schedule and records changed fields and disable events.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_audited(
+        &self,
+        org: OrgId,
+        actor: AuditActor,
+        goal_id: GoalId,
+        schedule_id: ScheduleId,
+        update: UpdateGoalSchedule,
+        context: &AuditContext,
+    ) -> Result<GoalScheduleRecord, GoalError> {
+        let new_title = update
+            .title
+            .as_deref()
+            .map(validate_schedule_title)
+            .transpose()?;
+        let new_cron = update
+            .cron
+            .as_deref()
+            .map(validate_schedule_cron_text)
+            .transpose()?;
+        if let Some(cron) = &new_cron {
+            validate_schedule_cron(cron, OffsetDateTime::now_utc())?;
+        }
+        let new_prompt = update
+            .prompt
+            .as_deref()
+            .map(validate_schedule_prompt)
+            .transpose()?;
+        let mut tx = self.db.pool().begin().await.store()?;
+        let goal_row = sqlx::query(
+            "SELECT status
+             FROM goals
+             WHERE id = $1 AND org_id = $2
+             FOR UPDATE",
+        )
+        .bind(goal_id.as_uuid())
+        .bind(org.as_uuid())
+        .fetch_optional(&mut *tx)
+        .await
+        .store()?
+        .ok_or(GoalError::NotFound)?;
+        let status_name: String = goal_row.try_get("status").store()?;
+        if GoalStatus::from_db(&status_name)? == GoalStatus::Archived {
+            return Err(GoalError::Conflict("goal is archived".to_owned()));
+        }
+        let row = sqlx::query(
+            "SELECT id, goal_id, title, prompt, cron, enabled, disabled_reason,
+                    created_by, created_via, next_run_at, consecutive_misses,
+                    created_at, updated_at
+             FROM goal_schedules
+             WHERE id = $1 AND goal_id = $2
+             FOR UPDATE",
+        )
+        .bind(schedule_id.as_uuid())
+        .bind(goal_id.as_uuid())
+        .fetch_optional(&mut *tx)
+        .await
+        .store()?
+        .ok_or(GoalError::NotFound)?;
+        let existing = schedule_from_row(&row)?;
+        let mut changed = Vec::new();
+        let title = match new_title {
+            Some(value) if value != existing.title => {
+                changed.push("title");
+                value
+            }
+            _ => existing.title.clone(),
+        };
+        let cron = match new_cron {
+            Some(value) if value != existing.cron => {
+                changed.push("cron");
+                value
+            }
+            _ => existing.cron.clone(),
+        };
+        let prompt = match new_prompt {
+            Some(value) if value != existing.prompt => {
+                changed.push("prompt");
+                value
+            }
+            _ => existing.prompt.clone(),
+        };
+        let cron_changed = cron != existing.cron;
+        let mut enabled = existing.enabled;
+        let mut disabled_reason = existing.disabled_reason;
+        let mut consecutive_misses = existing.consecutive_misses;
+        let mut next_run_at = existing.next_run_at;
+        let mut disable_for_user = false;
+        let now = OffsetDateTime::now_utc();
+        match update.enabled {
+            Some(true) => {
+                let enabling = !existing.enabled
+                    || existing.disabled_reason.is_some()
+                    || existing.consecutive_misses != 0;
+                if enabling {
+                    changed.push("enabled");
+                }
+                enabled = true;
+                disabled_reason = None;
+                consecutive_misses = 0;
+                next_run_at = Some(next_schedule_occurrence(&cron, now)?);
+                if existing.enabled && !enabling && !cron_changed {
+                    next_run_at = existing.next_run_at;
+                }
+            }
+            Some(false) => {
+                disable_for_user = existing.enabled
+                    || existing.disabled_reason != Some(ScheduleDisabledReason::User);
+                enabled = false;
+                disabled_reason = Some(ScheduleDisabledReason::User);
+                next_run_at = None;
+            }
+            None => {
+                if existing.enabled {
+                    if cron_changed {
+                        next_run_at = Some(next_schedule_occurrence(&cron, now)?);
+                    }
+                } else {
+                    enabled = false;
+                    next_run_at = None;
+                    disabled_reason = existing.disabled_reason;
+                }
+            }
+        }
+        if changed.is_empty() && !disable_for_user && next_run_at == existing.next_run_at {
+            tx.commit().await.store()?;
+            return Ok(existing);
+        }
+        let row = sqlx::query(
+            "UPDATE goal_schedules
+             SET title = $2,
+                 prompt = $3,
+                 cron = $4,
+                 enabled = $5,
+                 disabled_reason = $6,
+                 next_run_at = $7,
+                 consecutive_misses = $8,
+                 updated_at = now()
+             WHERE id = $1
+             RETURNING id, goal_id, title, prompt, cron, enabled, disabled_reason,
+                       created_by, created_via, next_run_at, consecutive_misses,
+                       created_at, updated_at",
+        )
+        .bind(schedule_id.as_uuid())
+        .bind(&title)
+        .bind(&prompt)
+        .bind(&cron)
+        .bind(enabled)
+        .bind(disabled_reason.map(ScheduleDisabledReason::as_str))
+        .bind(next_run_at)
+        .bind(consecutive_misses)
+        .fetch_one(&mut *tx)
+        .await
+        .store()?;
+        let record = schedule_from_row(&row)?;
+        if !changed.is_empty() {
+            AuditLog::new(self.db.clone())
+                .record(
+                    &mut tx,
+                    Some(org),
+                    actor,
+                    AuditAction::GoalScheduleUpdated,
+                    &goal_id.to_string(),
+                    json!({
+                        "schedule_id": schedule_id.to_string(),
+                        "changed": changed,
+                    }),
+                    context,
+                )
+                .await?;
+        }
+        if disable_for_user {
+            AuditLog::new(self.db.clone())
+                .record(
+                    &mut tx,
+                    Some(org),
+                    actor,
+                    AuditAction::GoalScheduleDisabled,
+                    &goal_id.to_string(),
+                    json!({
+                        "schedule_id": schedule_id.to_string(),
+                        "reason": ScheduleDisabledReason::User.as_str(),
+                    }),
+                    context,
+                )
+                .await?;
+        }
+        tx.commit().await.store()?;
+        Ok(record)
+    }
+
+    /// Deletes one schedule and records the event.
+    pub async fn delete_audited(
+        &self,
+        org: OrgId,
+        actor: AuditActor,
+        goal_id: GoalId,
+        schedule_id: ScheduleId,
+        context: &AuditContext,
+    ) -> Result<(), GoalError> {
+        let mut tx = self.db.pool().begin().await.store()?;
+        let row = sqlx::query(
+            "DELETE FROM goal_schedules s
+             USING goals g
+             WHERE s.id = $1 AND s.goal_id = $2 AND g.id = s.goal_id AND g.org_id = $3
+             RETURNING s.id",
+        )
+        .bind(schedule_id.as_uuid())
+        .bind(goal_id.as_uuid())
+        .bind(org.as_uuid())
+        .fetch_optional(&mut *tx)
+        .await
+        .store()?;
+        if row.is_none() {
+            return Err(GoalError::NotFound);
+        }
+        AuditLog::new(self.db.clone())
+            .record(
+                &mut tx,
+                Some(org),
+                actor,
+                AuditAction::GoalScheduleDeleted,
+                &goal_id.to_string(),
+                json!({"schedule_id": schedule_id.to_string()}),
+                context,
+            )
+            .await?;
+        tx.commit().await.store()?;
+        Ok(())
+    }
+
+    /// Lists schedules whose next run is at or before `now`.
+    pub async fn due_schedules(&self, now: OffsetDateTime) -> Result<Vec<DueSchedule>, GoalError> {
+        let rows = sqlx::query(
+            "SELECT g.org_id, s.goal_id, s.id
+             FROM goal_schedules s
+             JOIN goals g ON g.id = s.goal_id
+             WHERE s.enabled AND s.next_run_at IS NOT NULL AND s.next_run_at <= $1
+             ORDER BY s.next_run_at ASC, s.id ASC",
+        )
+        .bind(now)
+        .fetch_all(self.db.pool())
+        .await
+        .store()?;
+        let mut due = Vec::with_capacity(rows.len());
+        for row in &rows {
+            due.push(DueSchedule {
+                org_id: OrgId::from_uuid(row.try_get::<Uuid, _>("org_id").store()?),
+                goal_id: GoalId::from_uuid(row.try_get::<Uuid, _>("goal_id").store()?),
+                schedule_id: ScheduleId::from_uuid(row.try_get::<Uuid, _>("id").store()?),
+            });
+        }
+        Ok(due)
+    }
+
+    /// Fires one schedule, recording the run and rewriting its next run.
+    ///
+    /// Returns `None` when a scheduled trigger is no longer due.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn fire_at(
+        &self,
+        org: OrgId,
+        goal_id: GoalId,
+        schedule_id: ScheduleId,
+        trigger: ScheduleTrigger,
+        now: OffsetDateTime,
+        orchestrator_start: Option<StartGoalAgent>,
+        start_error: Option<String>,
+    ) -> Result<Option<ScheduleFireResult>, GoalError> {
+        let mut tx = self.db.pool().begin().await.store()?;
+        let goal_row = sqlx::query(
+            "SELECT project_id, status, max_cost_micros, shared_computer_id
+             FROM goals
+             WHERE id = $1 AND org_id = $2
+             FOR UPDATE",
+        )
+        .bind(goal_id.as_uuid())
+        .bind(org.as_uuid())
+        .fetch_optional(&mut *tx)
+        .await
+        .store()?
+        .ok_or(GoalError::NotFound)?;
+        let project_id =
+            sf_core::ids::ProjectId::from_uuid(goal_row.try_get::<Uuid, _>("project_id").store()?);
+        let status_name: String = goal_row.try_get("status").store()?;
+        let goal_status = GoalStatus::from_db(&status_name)?;
+        let max_cost_micros: Option<i64> = goal_row.try_get("max_cost_micros").store()?;
+        let shared_computer_id = goal_row
+            .try_get::<Option<Uuid>, _>("shared_computer_id")
+            .store()?
+            .map(sf_core::ids::ComputerId::from_uuid);
+        let lock_sql = match trigger {
+            ScheduleTrigger::Schedule => {
+                "SELECT id, goal_id, title, prompt, cron, enabled, disabled_reason,
+                        created_by, created_via, next_run_at, consecutive_misses,
+                        created_at, updated_at
+                 FROM goal_schedules
+                 WHERE id = $1 AND goal_id = $2
+                 FOR UPDATE SKIP LOCKED"
+            }
+            ScheduleTrigger::Manual => {
+                "SELECT id, goal_id, title, prompt, cron, enabled, disabled_reason,
+                        created_by, created_via, next_run_at, consecutive_misses,
+                        created_at, updated_at
+                 FROM goal_schedules
+                 WHERE id = $1 AND goal_id = $2
+                 FOR UPDATE"
+            }
+        };
+        let schedule_row = sqlx::query(lock_sql)
+            .bind(schedule_id.as_uuid())
+            .bind(goal_id.as_uuid())
+            .fetch_optional(&mut *tx)
+            .await
+            .store()?;
+        let Some(schedule_row) = schedule_row else {
+            if trigger == ScheduleTrigger::Manual {
+                return Err(GoalError::NotFound);
+            }
+            return Ok(None);
+        };
+        let schedule = schedule_from_row(&schedule_row)?;
+        if trigger == ScheduleTrigger::Schedule
+            && (!schedule.enabled || schedule.next_run_at.is_none_or(|at| at > now))
+        {
+            return Ok(None);
+        }
+        let next_scheduled = if trigger == ScheduleTrigger::Schedule && !schedule.cron.is_empty() {
+            Some(next_schedule_occurrence(&schedule.cron, now)?)
+        } else {
+            None
+        };
+        let creator_active: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                 SELECT 1
+                 FROM role_bindings rb
+                 WHERE rb.org_id = $1
+                   AND (rb.user_id = $2
+                        OR rb.team_id IN (
+                            SELECT tm.team_id
+                            FROM team_members tm
+                            WHERE tm.user_id = $2
+                        ))
+             )
+             OR EXISTS (
+                 SELECT 1
+                 FROM team_members tm
+                 JOIN teams t ON t.id = tm.team_id
+                 WHERE t.org_id = $1 AND tm.user_id = $2
+             )",
+        )
+        .bind(org.as_uuid())
+        .bind(schedule.created_by.as_uuid())
+        .fetch_one(&mut *tx)
+        .await
+        .store()?;
+        let cost_micros: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(sum(cost_micros), 0)::bigint
+             FROM sessions
+             WHERE goal_id = $1",
+        )
+        .bind(goal_id.as_uuid())
+        .fetch_one(&mut *tx)
+        .await
+        .store()?;
+        let pending: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                 SELECT 1
+                 FROM goal_wakeups
+                 WHERE schedule_id = $1 AND delivered_at IS NULL
+             )",
+        )
+        .bind(schedule_id.as_uuid())
+        .fetch_one(&mut *tx)
+        .await
+        .store()?;
+        let outcome;
+        let mut detail = None;
+        let mut wakeup_id = None;
+        let mut started = None;
+        let mut owner_inactive = false;
+        if !creator_active {
+            outcome = ScheduleOutcome::Failed;
+            detail = Some("creator can no longer act in the organisation".to_owned());
+            owner_inactive = true;
+        } else if goal_status != GoalStatus::Active {
+            outcome = ScheduleOutcome::SkippedGoalInactive;
+            detail = Some(
+                match goal_status {
+                    GoalStatus::Paused => "goal is paused",
+                    GoalStatus::Done => "goal is done",
+                    GoalStatus::Archived => "goal is archived",
+                    GoalStatus::Active => "goal is active",
+                }
+                .to_owned(),
+            );
+        } else if pending {
+            outcome = ScheduleOutcome::SkippedPending;
+            detail =
+                Some("previous firing has not been delivered to the orchestrator yet".to_owned());
+        } else if max_cost_micros.is_some_and(|limit| cost_micros >= limit) {
+            outcome = ScheduleOutcome::SkippedBudget;
+            detail = Some("max_cost_micros limit reached".to_owned());
+        } else {
+            let live: Option<Uuid> = sqlx::query_scalar(
+                "SELECT id
+                 FROM sessions
+                 WHERE goal_id = $1
+                   AND goal_role = 'orchestrator'
+                   AND status NOT IN ('completed', 'cancelled', 'failed')
+                 ORDER BY created_at DESC, id DESC
+                 LIMIT 1",
+            )
+            .bind(goal_id.as_uuid())
+            .fetch_optional(&mut *tx)
+            .await
+            .store()?;
+            let mut start_failure = None;
+            if live.is_none() {
+                match orchestrator_start {
+                    Some(request) => {
+                        let store = GoalStore::new(self.db.clone());
+                        match store
+                            .ensure_orchestrator_tx(
+                                &mut tx,
+                                org,
+                                goal_id,
+                                project_id,
+                                cost_micros,
+                                max_cost_micros,
+                                shared_computer_id,
+                                AuditActor::User(schedule.created_by),
+                                Some(request),
+                                &AuditContext::default(),
+                            )
+                            .await
+                        {
+                            Ok(Some(created)) => started = Some(created),
+                            Ok(None) => {
+                                start_failure = Some("no orchestrator is running".to_owned());
+                            }
+                            Err(GoalError::Conflict(message))
+                            | Err(GoalError::BadRequest(message)) => {
+                                start_failure = Some(message);
+                            }
+                            Err(error) => return Err(error),
+                        }
+                    }
+                    None => {
+                        start_failure = Some(start_error.unwrap_or_else(|| {
+                            "no model could be resolved for the orchestrator; set one on the goal"
+                                .to_owned()
+                        }));
+                    }
+                }
+            }
+            if let Some(failure) = start_failure {
+                outcome = ScheduleOutcome::Failed;
+                detail = Some(failure);
+            } else {
+                let text = format!("[schedule \"{}\"] {}", schedule.title, schedule.prompt);
+                let row = sqlx::query(
+                    "INSERT INTO goal_wakeups (goal_id, kind, schedule_id, text)
+                     VALUES ($1, 'schedule', $2, $3)
+                     RETURNING id",
+                )
+                .bind(goal_id.as_uuid())
+                .bind(schedule_id.as_uuid())
+                .bind(&text)
+                .fetch_one(&mut *tx)
+                .await
+                .store()?;
+                wakeup_id = Some(row.try_get::<i64, _>("id").store()?);
+                outcome = ScheduleOutcome::Delivered;
+            }
+        }
+        let run_row = sqlx::query(
+            "INSERT INTO goal_schedule_runs
+             (schedule_id, fired_at, trigger, outcome, wakeup_id, detail)
+             VALUES ($1, $2, $3, $4, $5, $6)
+             RETURNING id, schedule_id, fired_at, trigger, outcome, wakeup_id, detail",
+        )
+        .bind(schedule_id.as_uuid())
+        .bind(now)
+        .bind(trigger.as_str())
+        .bind(outcome.as_str())
+        .bind(wakeup_id)
+        .bind(detail.as_deref())
+        .fetch_one(&mut *tx)
+        .await
+        .store()?;
+        let run = run_from_row(&run_row)?;
+        sqlx::query(
+            "DELETE FROM goal_schedule_runs
+             WHERE schedule_id = $1
+               AND id < COALESCE((
+                   SELECT id
+                   FROM goal_schedule_runs
+                   WHERE schedule_id = $1
+                   ORDER BY id DESC
+                   OFFSET $2
+                   LIMIT 1
+               ), 0)",
+        )
+        .bind(schedule_id.as_uuid())
+        .bind(MAX_SCHEDULE_RUNS - 1)
+        .execute(&mut *tx)
+        .await
+        .store()?;
+        self.apply_fire_outcome(
+            &mut tx,
+            org,
+            goal_id,
+            &schedule,
+            trigger,
+            outcome,
+            next_scheduled,
+            owner_inactive,
+            now,
+        )
+        .await?;
+        tx.commit().await.store()?;
+        Ok(Some(ScheduleFireResult {
+            run,
+            orchestrator: started,
+        }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn apply_fire_outcome(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        org: OrgId,
+        goal_id: GoalId,
+        schedule: &GoalScheduleRecord,
+        trigger: ScheduleTrigger,
+        outcome: ScheduleOutcome,
+        next_scheduled: Option<OffsetDateTime>,
+        owner_inactive: bool,
+        now: OffsetDateTime,
+    ) -> Result<(), GoalError> {
+        if owner_inactive {
+            let misses = schedule.consecutive_misses.saturating_add(1);
+            sqlx::query(
+                "UPDATE goal_schedules
+                 SET enabled = false,
+                     disabled_reason = $2,
+                     next_run_at = NULL,
+                     consecutive_misses = $3,
+                     updated_at = $4
+                 WHERE id = $1",
+            )
+            .bind(schedule.id.as_uuid())
+            .bind(ScheduleDisabledReason::OwnerInactive.as_str())
+            .bind(misses)
+            .bind(now)
+            .execute(&mut **tx)
+            .await
+            .store()?;
+            self.record_disabled(
+                tx,
+                org,
+                goal_id,
+                schedule.id,
+                ScheduleDisabledReason::OwnerInactive,
+            )
+            .await?;
+            return Ok(());
+        }
+        if !schedule.enabled && trigger == ScheduleTrigger::Manual {
+            if outcome == ScheduleOutcome::Delivered && schedule.consecutive_misses != 0 {
+                sqlx::query(
+                    "UPDATE goal_schedules
+                     SET consecutive_misses = 0, updated_at = $2
+                     WHERE id = $1",
+                )
+                .bind(schedule.id.as_uuid())
+                .bind(now)
+                .execute(&mut **tx)
+                .await
+                .store()?;
+            }
+            return Ok(());
+        }
+        if !schedule.enabled {
+            return Ok(());
+        }
+        let misses = match outcome {
+            ScheduleOutcome::Delivered => 0,
+            ScheduleOutcome::SkippedGoalInactive => schedule.consecutive_misses,
+            ScheduleOutcome::SkippedPending
+            | ScheduleOutcome::SkippedBudget
+            | ScheduleOutcome::Failed => schedule.consecutive_misses.saturating_add(1),
+        };
+        if !matches!(
+            outcome,
+            ScheduleOutcome::Delivered | ScheduleOutcome::SkippedGoalInactive
+        ) && misses >= 5
+        {
+            sqlx::query(
+                "UPDATE goal_schedules
+                 SET enabled = false,
+                     disabled_reason = $2,
+                     next_run_at = NULL,
+                     consecutive_misses = $3,
+                     updated_at = $4
+                 WHERE id = $1",
+            )
+            .bind(schedule.id.as_uuid())
+            .bind(ScheduleDisabledReason::RepeatedFailures.as_str())
+            .bind(misses)
+            .bind(now)
+            .execute(&mut **tx)
+            .await
+            .store()?;
+            self.record_disabled(
+                tx,
+                org,
+                goal_id,
+                schedule.id,
+                ScheduleDisabledReason::RepeatedFailures,
+            )
+            .await?;
+            return Ok(());
+        }
+        let next_run_at = match trigger {
+            ScheduleTrigger::Schedule => next_scheduled,
+            ScheduleTrigger::Manual => schedule.next_run_at,
+        };
+        sqlx::query(
+            "UPDATE goal_schedules
+             SET disabled_reason = NULL,
+                 next_run_at = $2,
+                 consecutive_misses = $3,
+                 updated_at = $4
+             WHERE id = $1",
+        )
+        .bind(schedule.id.as_uuid())
+        .bind(next_run_at)
+        .bind(misses)
+        .bind(now)
+        .execute(&mut **tx)
+        .await
+        .store()?;
+        Ok(())
+    }
+
+    async fn record_disabled(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        org: OrgId,
+        goal_id: GoalId,
+        schedule_id: ScheduleId,
+        reason: ScheduleDisabledReason,
+    ) -> Result<(), GoalError> {
+        AuditLog::new(self.db.clone())
+            .record(
+                tx,
+                Some(org),
+                AuditActor::System,
+                AuditAction::GoalScheduleDisabled,
+                &goal_id.to_string(),
+                json!({
+                    "schedule_id": schedule_id.to_string(),
+                    "reason": reason.as_str(),
+                }),
+                &AuditContext::default(),
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Marks a run failed when launching its orchestrator failed after commit.
+    pub async fn fail_run(
+        &self,
+        run_id: i64,
+        detail: &str,
+        wakeup_id: Option<i64>,
+    ) -> Result<GoalScheduleRunRecord, GoalError> {
+        let mut tx = self.db.pool().begin().await.store()?;
+        if let Some(wakeup_id) = wakeup_id {
+            sqlx::query("DELETE FROM goal_wakeups WHERE id = $1 AND delivered_at IS NULL")
+                .bind(wakeup_id)
+                .execute(&mut *tx)
+                .await
+                .store()?;
+        }
+        let row = sqlx::query(
+            "UPDATE goal_schedule_runs
+             SET outcome = 'failed', detail = $2
+             WHERE id = $1
+             RETURNING id, schedule_id, fired_at, trigger, outcome, wakeup_id, detail",
+        )
+        .bind(run_id)
+        .bind(detail)
+        .fetch_optional(&mut *tx)
+        .await
+        .store()?
+        .ok_or(GoalError::NotFound)?;
+        let run = run_from_row(&row)?;
+        tx.commit().await.store()?;
+        Ok(run)
+    }
+}
+
+pub(crate) async fn disable_schedules_on_archive(
+    tx: &mut Transaction<'_, Postgres>,
+    db: &Db,
+    org: OrgId,
+    goal_id: GoalId,
+    actor: AuditActor,
+    context: &AuditContext,
+) -> Result<(), GoalError> {
+    let rows = sqlx::query(
+        "UPDATE goal_schedules
+         SET enabled = false,
+             disabled_reason = 'goal_archived',
+             next_run_at = NULL,
+             updated_at = now()
+         WHERE goal_id = $1 AND enabled = true
+         RETURNING id",
+    )
+    .bind(goal_id.as_uuid())
+    .fetch_all(&mut **tx)
+    .await
+    .store()?;
+    for row in &rows {
+        let id = ScheduleId::from_uuid(row.try_get::<Uuid, _>("id").store()?);
+        AuditLog::new(db.clone())
+            .record(
+                tx,
+                Some(org),
+                actor,
+                AuditAction::GoalScheduleDisabled,
+                &goal_id.to_string(),
+                json!({
+                    "schedule_id": id.to_string(),
+                    "reason": ScheduleDisabledReason::GoalArchived.as_str(),
+                }),
+                context,
+            )
+            .await?;
+    }
+    Ok(())
+}
+
+fn schedule_from_row(row: &PgRow) -> Result<GoalScheduleRecord, GoalError> {
+    let disabled_reason = row
+        .try_get::<Option<String>, _>("disabled_reason")
+        .store()?
+        .map(|value| ScheduleDisabledReason::from_db(&value))
+        .transpose()?;
+    let created_via_name: String = row.try_get("created_via").store()?;
+    Ok(GoalScheduleRecord {
+        id: ScheduleId::from_uuid(row.try_get::<Uuid, _>("id").store()?),
+        goal_id: GoalId::from_uuid(row.try_get::<Uuid, _>("goal_id").store()?),
+        title: row.try_get("title").store()?,
+        prompt: row.try_get("prompt").store()?,
+        cron: row.try_get("cron").store()?,
+        enabled: row.try_get("enabled").store()?,
+        disabled_reason,
+        created_by: UserId::from_uuid(row.try_get::<Uuid, _>("created_by").store()?),
+        created_via: ScheduleCreatedVia::from_db(&created_via_name)?,
+        next_run_at: row.try_get("next_run_at").store()?,
+        consecutive_misses: row.try_get("consecutive_misses").store()?,
+        created_at: row.try_get("created_at").store()?,
+        updated_at: row.try_get("updated_at").store()?,
+    })
+}
+
+fn run_from_row(row: &PgRow) -> Result<GoalScheduleRunRecord, GoalError> {
+    let trigger_name: String = row.try_get("trigger").store()?;
+    let outcome_name: String = row.try_get("outcome").store()?;
+    Ok(GoalScheduleRunRecord {
+        id: row.try_get("id").store()?,
+        schedule_id: ScheduleId::from_uuid(row.try_get::<Uuid, _>("schedule_id").store()?),
+        fired_at: row.try_get("fired_at").store()?,
+        trigger: ScheduleTrigger::from_db(&trigger_name)?,
+        outcome: ScheduleOutcome::from_db(&outcome_name)?,
+        wakeup_id: row.try_get("wakeup_id").store()?,
+        detail: row.try_get("detail").store()?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cron_validation_enforces_five_fields_and_five_minute_gap() {
+        let now = time::macros::datetime!(2026-12-20 08:00:00 UTC);
+        assert!(validate_schedule_cron("*/1 * * * *", now).is_err());
+        assert!(validate_schedule_cron("0,3 * * * *", now).is_err());
+        assert!(validate_schedule_cron("0 9 * * 1-5", now).is_ok());
+        assert!(validate_schedule_cron("0 9 1 * * 0", now).is_err());
+        assert!(validate_schedule_cron("not a cron", now).is_err());
+        assert!(validate_schedule_cron("*/5 * * * *", now).is_ok());
+    }
+
+    #[test]
+    fn next_occurrence_uses_utc_weekdays() {
+        let after = time::macros::datetime!(2026-12-20 08:00:00 UTC);
+        let next = next_schedule_occurrence("0 9 * * 1-5", after).expect("valid cron");
+        assert_eq!(next, time::macros::datetime!(2026-12-21 09:00:00 UTC));
+        let friday = time::macros::datetime!(2026-12-18 10:00:00 UTC);
+        let next = next_schedule_occurrence("0 9 * * 1-5", friday).expect("valid cron");
+        assert_eq!(next, time::macros::datetime!(2026-12-21 09:00:00 UTC));
+    }
+}

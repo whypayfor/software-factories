@@ -15,16 +15,17 @@ use sf_core::{
 };
 use sf_db::{
     AuditAction, AuditActor, GoalAgentRecord, GoalError, GoalPullRequestRecord,
-    GoalPullRequestStore, GoalRecord, GoalRole, GoalStatus, GoalTaskRecord, GoalVisibility,
-    MinionId, MinionRecord, NewGoal, NewGoalTask, Placement, TaskStatus, UpdateGoal,
-    UpdateGoalTask, WakeupKind,
+    GoalPullRequestStore, GoalRecord, GoalRole, GoalScheduleRecord, GoalScheduleRunRecord,
+    GoalScheduleStore, GoalStatus, GoalTaskRecord, GoalVisibility, MinionId, MinionRecord, NewGoal,
+    NewGoalSchedule, NewGoalTask, Placement, ScheduleCreatedVia, ScheduleId, TaskStatus,
+    UpdateGoal, UpdateGoalSchedule, UpdateGoalTask, WakeupKind,
 };
 use time::OffsetDateTime;
 
 use super::{AppState, auth::Auth, error::ApiError, minions};
 use crate::goals::{
-    GoalRunIdentity, GoalStartRequest, actor_display_name, cancel_turn, models, post_message,
-    start_goal_agent,
+    GoalRunIdentity, GoalStartRequest, ScheduleRunner, actor_display_name, cancel_turn, models,
+    post_message, start_goal_agent,
 };
 
 impl From<GoalError> for ApiError {
@@ -378,22 +379,35 @@ pub(super) struct GoalMessageRequest {
 #[derive(Serialize)]
 pub(super) struct GoalMessageResponse {
     id: i64,
+    kind: &'static str,
     author: Option<UserId>,
     author_name: String,
     text: String,
     state: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    schedule_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    schedule_title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    title: Option<String>,
     #[serde(with = "time::serde::rfc3339")]
     created_at: OffsetDateTime,
 }
 
 impl GoalMessageResponse {
     fn from_record(record: sf_db::GoalMessageRecord) -> Self {
+        let schedule_id = record.schedule_id.map(|id| id.to_string());
+        let schedule_title = record.schedule_title;
         Self {
             id: record.id,
+            kind: record.kind.as_str(),
             author: record.author,
             author_name: record.author_name,
             text: record.text,
             state: "pending",
+            schedule_id,
+            title: schedule_title.clone(),
+            schedule_title,
             created_at: record.created_at,
         }
     }
@@ -413,6 +427,101 @@ pub(super) struct ThreadSessionResponse {
 pub(super) struct GoalThreadResponse {
     sessions: Vec<ThreadSessionResponse>,
     pending_messages: Vec<GoalMessageResponse>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct CreateScheduleRequest {
+    title: String,
+    cron: String,
+    prompt: String,
+}
+
+#[derive(Deserialize, Default)]
+pub(super) struct UpdateScheduleRequest {
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    cron: Option<String>,
+    #[serde(default)]
+    prompt: Option<String>,
+    #[serde(default)]
+    enabled: Option<bool>,
+}
+
+#[derive(Serialize)]
+pub(super) struct ScheduleRunResponse {
+    id: i64,
+    schedule_id: String,
+    #[serde(with = "time::serde::rfc3339")]
+    fired_at: OffsetDateTime,
+    trigger: &'static str,
+    outcome: &'static str,
+    wakeup_id: Option<i64>,
+    detail: Option<String>,
+}
+
+impl ScheduleRunResponse {
+    fn from_record(record: GoalScheduleRunRecord) -> Self {
+        Self {
+            id: record.id,
+            schedule_id: record.schedule_id.to_string(),
+            fired_at: record.fired_at,
+            trigger: record.trigger.as_str(),
+            outcome: record.outcome.as_str(),
+            wakeup_id: record.wakeup_id,
+            detail: record.detail,
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub(super) struct ScheduleResponse {
+    id: String,
+    goal_id: GoalId,
+    title: String,
+    prompt: String,
+    cron: String,
+    enabled: bool,
+    disabled_reason: Option<&'static str>,
+    created_by: UserId,
+    created_via: &'static str,
+    #[serde(with = "time::serde::rfc3339::option")]
+    next_run_at: Option<OffsetDateTime>,
+    consecutive_misses: i32,
+    #[serde(with = "time::serde::rfc3339")]
+    created_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339")]
+    updated_at: OffsetDateTime,
+    runs: Vec<ScheduleRunResponse>,
+}
+
+impl ScheduleResponse {
+    fn from_record(record: GoalScheduleRecord, runs: Vec<GoalScheduleRunRecord>) -> Self {
+        Self {
+            id: record.id.to_string(),
+            goal_id: record.goal_id,
+            title: record.title,
+            prompt: record.prompt,
+            cron: record.cron,
+            enabled: record.enabled,
+            disabled_reason: record.disabled_reason.map(|reason| reason.as_str()),
+            created_by: record.created_by,
+            created_via: record.created_via.as_str(),
+            next_run_at: record.next_run_at,
+            consecutive_misses: record.consecutive_misses,
+            created_at: record.created_at,
+            updated_at: record.updated_at,
+            runs: runs
+                .into_iter()
+                .map(ScheduleRunResponse::from_record)
+                .collect(),
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub(super) struct SchedulesResponse {
+    schedules: Vec<ScheduleResponse>,
 }
 
 #[derive(Deserialize)]
@@ -1336,6 +1445,151 @@ pub(super) async fn cancel_thread(
         .await
         .map_err(ApiError::from)?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Lists schedules of a goal with their ten newest runs.
+pub(super) async fn list_schedules(
+    State(state): State<AppState>,
+    auth: Auth,
+    Path(raw_id): Path<String>,
+) -> Result<Json<SchedulesResponse>, ApiError> {
+    let (org, goal) = load_goal(&state, &auth, &raw_id).await?;
+    let store = GoalScheduleStore::new(state.db.clone());
+    let mut schedules = Vec::new();
+    for schedule in store.list_for_goal(org, goal.id).await? {
+        let runs = store.list_runs(schedule.id, 10).await?;
+        schedules.push(ScheduleResponse::from_record(schedule, runs));
+    }
+    Ok(Json(SchedulesResponse { schedules }))
+}
+
+/// Creates a schedule on a goal.
+pub(super) async fn create_schedule(
+    State(state): State<AppState>,
+    auth: Auth,
+    Path(raw_id): Path<String>,
+    payload: Result<Json<CreateScheduleRequest>, JsonRejection>,
+) -> Result<(StatusCode, Json<ScheduleResponse>), ApiError> {
+    let (org, goal) = load_goal(&state, &auth, &raw_id).await?;
+    if !can_change_goal(&goal, &auth) {
+        return Err(ApiError::Forbidden);
+    }
+    let Json(request) =
+        payload.map_err(|_| ApiError::BadRequest("invalid request body".to_owned()))?;
+    let Principal::User(created_by) = auth.0.principal else {
+        return Err(ApiError::Forbidden);
+    };
+    let record = GoalScheduleStore::new(state.db.clone())
+        .create_audited(
+            org,
+            AuditActor::from_principal(auth.0.principal),
+            goal.id,
+            created_by,
+            ScheduleCreatedVia::Person,
+            NewGoalSchedule {
+                title: request.title,
+                cron: request.cron,
+                prompt: request.prompt,
+            },
+            &auth.audit_context(None, None),
+        )
+        .await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(ScheduleResponse::from_record(record, Vec::new())),
+    ))
+}
+
+/// Updates one schedule on a goal.
+pub(super) async fn update_schedule(
+    State(state): State<AppState>,
+    auth: Auth,
+    Path((raw_id, raw_schedule)): Path<(String, String)>,
+    payload: Result<Json<UpdateScheduleRequest>, JsonRejection>,
+) -> Result<Json<ScheduleResponse>, ApiError> {
+    let (org, goal) = load_goal(&state, &auth, &raw_id).await?;
+    if !can_change_goal(&goal, &auth) {
+        return Err(ApiError::Forbidden);
+    }
+    let Json(request) =
+        payload.map_err(|_| ApiError::BadRequest("invalid request body".to_owned()))?;
+    if request.title.is_none()
+        && request.cron.is_none()
+        && request.prompt.is_none()
+        && request.enabled.is_none()
+    {
+        return Err(ApiError::BadRequest(
+            "at least one field is required".to_owned(),
+        ));
+    }
+    let schedule_id: ScheduleId = raw_schedule
+        .parse()
+        .map_err(|_| ApiError::BadRequest("invalid schedule id".to_owned()))?;
+    let store = GoalScheduleStore::new(state.db.clone());
+    let record = store
+        .update_audited(
+            org,
+            AuditActor::from_principal(auth.0.principal),
+            goal.id,
+            schedule_id,
+            UpdateGoalSchedule {
+                title: request.title,
+                cron: request.cron,
+                prompt: request.prompt,
+                enabled: request.enabled,
+            },
+            &auth.audit_context(None, None),
+        )
+        .await?;
+    let runs = store.list_runs(record.id, 10).await?;
+    Ok(Json(ScheduleResponse::from_record(record, runs)))
+}
+
+/// Deletes one schedule from a goal.
+pub(super) async fn delete_schedule(
+    State(state): State<AppState>,
+    auth: Auth,
+    Path((raw_id, raw_schedule)): Path<(String, String)>,
+) -> Result<StatusCode, ApiError> {
+    let (org, goal) = load_goal(&state, &auth, &raw_id).await?;
+    if !can_change_goal(&goal, &auth) {
+        return Err(ApiError::Forbidden);
+    }
+    let schedule_id: ScheduleId = raw_schedule
+        .parse()
+        .map_err(|_| ApiError::BadRequest("invalid schedule id".to_owned()))?;
+    GoalScheduleStore::new(state.db.clone())
+        .delete_audited(
+            org,
+            AuditActor::from_principal(auth.0.principal),
+            goal.id,
+            schedule_id,
+            &auth.audit_context(None, None),
+        )
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Runs one schedule immediately and returns its recorded run.
+pub(super) async fn run_schedule(
+    State(state): State<AppState>,
+    auth: Auth,
+    Path((raw_id, raw_schedule)): Path<(String, String)>,
+) -> Result<(StatusCode, Json<ScheduleRunResponse>), ApiError> {
+    let (org, goal) = load_goal(&state, &auth, &raw_id).await?;
+    if !can_change_goal(&goal, &auth) {
+        return Err(ApiError::Forbidden);
+    }
+    let schedule_id: ScheduleId = raw_schedule
+        .parse()
+        .map_err(|_| ApiError::BadRequest("invalid schedule id".to_owned()))?;
+    let run = ScheduleRunner::new(state.clone())
+        .run_now(org, goal.id, schedule_id)
+        .await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(ScheduleRunResponse::from_record(run)),
+    ))
 }
 
 /// Lists the pull requests tracked on a goal board.

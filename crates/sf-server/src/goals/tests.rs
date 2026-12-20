@@ -17,8 +17,9 @@ use sf_core::{
 };
 use sf_db::{
     ApiKeys, AuditActor, AuditContext, Computers, GithubAccountKind, GoalPromptPart,
-    GoalPullRequestStore, GoalStore, MinionId, ModelPriceRow, NewGithubApp, NewGithubInstallation,
-    ProviderKind, Sessions, WakeupKind, insert_test_node, insert_test_pool,
+    GoalPullRequestStore, GoalScheduleStore, GoalStore, MinionId, ModelPriceRow, NewGithubApp,
+    NewGithubInstallation, ProviderKind, ScheduleDisabledReason, ScheduleId, ScheduleOutcome,
+    Sessions, WakeupKind, insert_test_node, insert_test_pool,
 };
 use sf_gateway::token::{SESSION_TOKEN_TTL, TokenSigner};
 use sf_proto::node::{Command, CommandOutcome, ControlMessage};
@@ -28,7 +29,8 @@ use tower::ServiceExt;
 use uuid::Uuid;
 
 use super::{
-    GoalMcpState, WakeupDeliverer, orchestrator::ORCHESTRATOR_BRIEF, router, start::AGENT_BRIEF,
+    GoalMcpState, ScheduleRunner, WakeupDeliverer, orchestrator::ORCHESTRATOR_BRIEF, router,
+    start::AGENT_BRIEF,
 };
 use crate::{
     control::{
@@ -399,6 +401,10 @@ async fn endpoint_refuses_bad_tokens_and_lists_role_tools_after_initialize() {
             "agent_start",
             "agent_message",
             "agent_stop",
+            "schedule_create",
+            "schedule_list",
+            "schedule_update",
+            "schedule_delete",
         ]
     );
 
@@ -2976,4 +2982,912 @@ async fn new_goal_agent_starts_a_suspended_shared_computer() {
     .await
     .expect("counts resumed audits");
     assert_eq!(resumed, 1);
+}
+
+async fn create_schedule_http(
+    env: &RouteEnv,
+    token: &str,
+    goal: GoalId,
+    body: Value,
+) -> (StatusCode, Value) {
+    send_json(
+        &env.state,
+        "POST",
+        &format!("/v1/goals/{goal}/schedules"),
+        Some(token),
+        Some(&body),
+    )
+    .await
+}
+
+async fn set_next_run_at(env: &RouteEnv, id: ScheduleId, at: OffsetDateTime) {
+    sqlx::query("UPDATE goal_schedules SET next_run_at = $2 WHERE id = $1")
+        .bind(id.as_uuid())
+        .bind(at)
+        .execute(env.db.pool())
+        .await
+        .expect("updates next run");
+}
+
+#[tokio::test]
+async fn due_schedule_fires_once_records_run_and_shows_in_thread() {
+    let Some(env) = test_env().await else { return };
+    create_pool(&env).await;
+    let goal = create_goal(
+        &env,
+        json!({
+            "name": "Scheduled goal",
+            "visibility": "private",
+            "orchestrator_model": "test/model",
+        }),
+    )
+    .await;
+    let (status, created) = create_schedule_http(
+        &env,
+        &env.owner_key,
+        goal,
+        json!({
+            "title": "Daily CI",
+            "cron": "0 9 * * 1-5",
+            "prompt": "Check the CI board",
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "response was {created}");
+    assert_eq!(created["enabled"], true);
+    assert_eq!(created["disabled_reason"], Value::Null);
+    assert_eq!(created["consecutive_misses"], 0);
+    assert!(created["next_run_at"].is_string());
+    let schedule_id: ScheduleId = created["id"]
+        .as_str()
+        .expect("schedule id")
+        .parse()
+        .expect("schedule id parses");
+    let now = time::macros::datetime!(2026-12-21 09:00:01 UTC);
+    set_next_run_at(&env, schedule_id, now - Duration::minutes(1)).await;
+    let runner = ScheduleRunner::new(env.state.clone());
+    assert_eq!(runner.run_once_at(now).await.expect("fires"), 1);
+    assert_eq!(
+        runner.run_once_at(now).await.expect("does not fire again"),
+        0
+    );
+    assert_eq!(
+        wakeup_texts(&env, goal, "schedule").await,
+        vec!["[schedule \"Daily CI\"] Check the CI board".to_owned()]
+    );
+    let store = GoalScheduleStore::new(env.db.clone());
+    let runs = store.list_runs(schedule_id, 10).await.expect("lists runs");
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].outcome, ScheduleOutcome::Delivered);
+    assert_eq!(runs[0].trigger.as_str(), "schedule");
+    assert!(runs[0].wakeup_id.is_some());
+    assert_eq!(
+        store
+            .get(env.org, goal, schedule_id)
+            .await
+            .expect("gets schedule")
+            .expect("schedule exists")
+            .next_run_at,
+        Some(time::macros::datetime!(2026-12-22 09:00:00 UTC))
+    );
+    let (status, body) = thread(&env, &env.owner_key, goal).await;
+    assert_eq!(status, StatusCode::OK, "response was {body}");
+    let pending = body["pending_messages"].as_array().expect("pending");
+    assert_eq!(pending.len(), 1);
+    let entry = &pending[0];
+    assert_eq!(entry["kind"], "schedule");
+    assert_eq!(entry["schedule_id"], schedule_id.to_string());
+    assert_eq!(entry["schedule_title"], "Daily CI");
+    assert_eq!(entry["title"], "Daily CI");
+    assert_eq!(entry["author"], Value::Null);
+    assert_eq!(entry["text"], "[schedule \"Daily CI\"] Check the CI board");
+    assert_eq!(entry["state"], "pending");
+}
+
+#[tokio::test]
+async fn firing_without_live_orchestrator_starts_one_as_schedule_creator() {
+    let Some(env) = test_env().await else { return };
+    create_pool(&env).await;
+    let (minion, service_account) = create_minion(
+        &env,
+        json!({"name": "schedule-minion", "default_model": "test/model"}),
+    )
+    .await;
+    let goal = create_goal(
+        &env,
+        json!({
+            "name": "Shared scheduled goal",
+            "visibility": "shared",
+            "minion": minion.to_string(),
+        }),
+    )
+    .await;
+    assert_eq!(
+        add_member(&env, goal, env.member_user).await,
+        StatusCode::CREATED
+    );
+    let (status, created) = create_schedule_http(
+        &env,
+        &env.member_key,
+        goal,
+        json!({
+            "title": "Morning",
+            "cron": "0 9 * * 1-5",
+            "prompt": "Run the morning check",
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "response was {created}");
+    assert_eq!(created["created_by"], env.member_user.to_string());
+    assert_eq!(created["created_via"], "person");
+    let schedule_id: ScheduleId = created["id"]
+        .as_str()
+        .expect("schedule id")
+        .parse()
+        .expect("schedule id parses");
+    let now = time::macros::datetime!(2026-12-21 09:00:01 UTC);
+    set_next_run_at(&env, schedule_id, now - Duration::seconds(5)).await;
+    let runner = ScheduleRunner::new(env.state.clone());
+    assert_eq!(runner.run_once_at(now).await.expect("fires"), 1);
+    let orchestrator = orchestrator_for_goal(&env, goal).await;
+    let row = sqlx::query(
+        "SELECT created_by_user_id, created_by_service_account_id, requested_by_user_id
+         FROM sessions WHERE id = $1",
+    )
+    .bind(orchestrator.as_uuid())
+    .fetch_one(env.db.pool())
+    .await
+    .expect("reads orchestrator");
+    assert_eq!(
+        row.try_get::<Option<Uuid>, _>("created_by_user_id")
+            .expect("created_by_user_id"),
+        None
+    );
+    assert_eq!(
+        row.try_get::<Option<Uuid>, _>("created_by_service_account_id")
+            .expect("created_by_service_account_id"),
+        Some(service_account.as_uuid())
+    );
+    assert_eq!(
+        row.try_get::<Option<Uuid>, _>("requested_by_user_id")
+            .expect("requested_by_user_id"),
+        Some(env.member_user.as_uuid())
+    );
+    let cwd: String = sqlx::query_scalar(
+        "SELECT payload->>'cwd' FROM jobs
+         WHERE queue = 'session_start' AND payload->>'session_id' = $1",
+    )
+    .bind(orchestrator.to_string())
+    .fetch_one(env.db.pool())
+    .await
+    .expect("reads start job");
+    assert_eq!(cwd, "/workspace/orchestrator");
+}
+
+#[tokio::test]
+async fn second_firing_while_wakeup_undelivered_is_skipped_pending() {
+    let Some(env) = test_env().await else { return };
+    create_pool(&env).await;
+    let goal = create_goal(
+        &env,
+        json!({
+            "name": "Overlap goal",
+            "visibility": "private",
+            "orchestrator_model": "test/model",
+        }),
+    )
+    .await;
+    let (_, created) = create_schedule_http(
+        &env,
+        &env.owner_key,
+        goal,
+        json!({"title": "Hourly", "cron": "0 * * * *", "prompt": "Check state"}),
+    )
+    .await;
+    let schedule_id: ScheduleId = created["id"]
+        .as_str()
+        .expect("schedule id")
+        .parse()
+        .expect("parses");
+    let first = time::macros::datetime!(2026-12-21 09:00:01 UTC);
+    set_next_run_at(&env, schedule_id, first - Duration::seconds(1)).await;
+    let runner = ScheduleRunner::new(env.state.clone());
+    assert_eq!(runner.run_once_at(first).await.expect("first"), 1);
+    assert_eq!(wakeup_texts(&env, goal, "schedule").await.len(), 1);
+    let second = time::macros::datetime!(2026-12-21 10:00:01 UTC);
+    set_next_run_at(&env, schedule_id, second - Duration::seconds(1)).await;
+    assert_eq!(runner.run_once_at(second).await.expect("second"), 1);
+    assert_eq!(wakeup_texts(&env, goal, "schedule").await.len(), 1);
+    let runs = GoalScheduleStore::new(env.db.clone())
+        .list_runs(schedule_id, 10)
+        .await
+        .expect("lists runs");
+    assert_eq!(runs.len(), 2);
+    assert_eq!(runs[0].outcome, ScheduleOutcome::SkippedPending);
+    assert!(runs[0].wakeup_id.is_none());
+    assert_eq!(runs[1].outcome, ScheduleOutcome::Delivered);
+}
+
+#[tokio::test]
+async fn budget_paused_and_archive_follow_goal_rules() {
+    let Some(env) = test_env().await else { return };
+    create_pool(&env).await;
+    let now = time::macros::datetime!(2026-12-21 09:00:01 UTC);
+    let runner = ScheduleRunner::new(env.state.clone());
+    let budget_goal = create_goal(
+        &env,
+        json!({
+            "name": "Budget goal",
+            "visibility": "private",
+            "orchestrator_model": "test/model",
+            "max_cost_micros": 0,
+        }),
+    )
+    .await;
+    let (_, budget_schedule) = create_schedule_http(
+        &env,
+        &env.owner_key,
+        budget_goal,
+        json!({"title": "Budget", "cron": "0 9 * * *", "prompt": "Work"}),
+    )
+    .await;
+    let budget_id: ScheduleId = budget_schedule["id"]
+        .as_str()
+        .expect("id")
+        .parse()
+        .expect("parses");
+    set_next_run_at(&env, budget_id, now - Duration::seconds(1)).await;
+    assert_eq!(runner.run_once_at(now).await.expect("budget fire"), 1);
+    let store = GoalScheduleStore::new(env.db.clone());
+    let budget_runs = store.list_runs(budget_id, 10).await.expect("runs");
+    assert_eq!(budget_runs[0].outcome, ScheduleOutcome::SkippedBudget);
+    assert!(wakeup_texts(&env, budget_goal, "schedule").await.is_empty());
+
+    let paused_goal = create_goal(
+        &env,
+        json!({
+            "name": "Paused goal",
+            "visibility": "private",
+            "orchestrator_model": "test/model",
+        }),
+    )
+    .await;
+    let (status, _) = send_json(
+        &env.state,
+        "PATCH",
+        &format!("/v1/goals/{paused_goal}"),
+        Some(&env.owner_key),
+        Some(&json!({"status": "paused"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, paused_schedule) = create_schedule_http(
+        &env,
+        &env.owner_key,
+        paused_goal,
+        json!({"title": "Paused", "cron": "0 9 * * *", "prompt": "Work"}),
+    )
+    .await;
+    let paused_id: ScheduleId = paused_schedule["id"]
+        .as_str()
+        .expect("id")
+        .parse()
+        .expect("parses");
+    set_next_run_at(&env, paused_id, now - Duration::seconds(1)).await;
+    assert_eq!(runner.run_once_at(now).await.expect("paused fire"), 1);
+    let paused_runs = store.list_runs(paused_id, 10).await.expect("runs");
+    assert_eq!(paused_runs[0].outcome, ScheduleOutcome::SkippedGoalInactive);
+    assert!(wakeup_texts(&env, paused_goal, "schedule").await.is_empty());
+    for index in 1..6 {
+        let at = now + Duration::minutes(index);
+        set_next_run_at(&env, paused_id, at - Duration::seconds(1)).await;
+        assert_eq!(runner.run_once_at(at).await.expect("paused fire"), 1);
+    }
+    let paused_record = store
+        .get(env.org, paused_goal, paused_id)
+        .await
+        .expect("gets")
+        .expect("exists");
+    assert!(paused_record.enabled);
+    assert_eq!(paused_record.consecutive_misses, 0);
+    assert!(paused_record.next_run_at.is_some());
+
+    let archived_goal = create_goal(
+        &env,
+        json!({"name": "Archived goal", "visibility": "private"}),
+    )
+    .await;
+    let (_, archived_schedule) = create_schedule_http(
+        &env,
+        &env.owner_key,
+        archived_goal,
+        json!({"title": "Archived", "cron": "0 9 * * *", "prompt": "Work"}),
+    )
+    .await;
+    let archived_id: ScheduleId = archived_schedule["id"]
+        .as_str()
+        .expect("id")
+        .parse()
+        .expect("parses");
+    let (status, _) = send_json(
+        &env.state,
+        "PATCH",
+        &format!("/v1/goals/{archived_goal}"),
+        Some(&env.owner_key),
+        Some(&json!({"status": "archived"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let archived = store
+        .get(env.org, archived_goal, archived_id)
+        .await
+        .expect("gets")
+        .expect("exists");
+    assert!(!archived.enabled);
+    assert_eq!(
+        archived.disabled_reason,
+        Some(ScheduleDisabledReason::GoalArchived)
+    );
+    assert!(archived.next_run_at.is_none());
+    let reason: String = sqlx::query_scalar(
+        "SELECT detail->>'reason' FROM audit_events
+         WHERE action = 'goal.schedule_disabled' AND target = $1
+         ORDER BY id DESC LIMIT 1",
+    )
+    .bind(archived_goal.to_string())
+    .fetch_one(env.db.pool())
+    .await
+    .expect("reads audit");
+    assert_eq!(reason, "goal_archived");
+}
+
+#[tokio::test]
+async fn five_misses_disable_repeated_failures_and_enabling_clears_state() {
+    let Some(env) = test_env().await else { return };
+    create_pool(&env).await;
+    let goal = create_goal(
+        &env,
+        json!({
+            "name": "Miss goal",
+            "visibility": "private",
+            "orchestrator_model": "test/model",
+        }),
+    )
+    .await;
+    let (_, created) = create_schedule_http(
+        &env,
+        &env.owner_key,
+        goal,
+        json!({"title": "Checks", "cron": "0 9 * * *", "prompt": "Check"}),
+    )
+    .await;
+    let schedule_id: ScheduleId = created["id"].as_str().expect("id").parse().expect("parses");
+    let store = GoalScheduleStore::new(env.db.clone());
+    let runner = ScheduleRunner::new(env.state.clone());
+    let base = time::macros::datetime!(2026-12-21 09:00:01 UTC);
+    let (status, _) = send_json(
+        &env.state,
+        "PATCH",
+        &format!("/v1/goals/{goal}"),
+        Some(&env.owner_key),
+        Some(&json!({"max_cost_micros": 0})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    for index in 0..2 {
+        let at = base + Duration::minutes(index);
+        set_next_run_at(&env, schedule_id, at - Duration::seconds(1)).await;
+        assert_eq!(runner.run_once_at(at).await.expect("miss"), 1);
+    }
+    let record = store
+        .get(env.org, goal, schedule_id)
+        .await
+        .expect("gets")
+        .expect("exists");
+    assert_eq!(record.consecutive_misses, 2);
+    assert!(record.enabled);
+    let (status, _) = send_json(
+        &env.state,
+        "PATCH",
+        &format!("/v1/goals/{goal}"),
+        Some(&env.owner_key),
+        Some(&json!({"max_cost_micros": null})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let delivered_at = base + Duration::minutes(10);
+    set_next_run_at(&env, schedule_id, delivered_at - Duration::seconds(1)).await;
+    assert_eq!(runner.run_once_at(delivered_at).await.expect("fires"), 1);
+    let record = store
+        .get(env.org, goal, schedule_id)
+        .await
+        .expect("gets")
+        .expect("exists");
+    assert_eq!(record.consecutive_misses, 0);
+    assert_eq!(
+        store.list_runs(schedule_id, 1).await.expect("runs")[0].outcome,
+        ScheduleOutcome::Delivered
+    );
+    let (status, _) = send_json(
+        &env.state,
+        "PATCH",
+        &format!("/v1/goals/{goal}"),
+        Some(&env.owner_key),
+        Some(&json!({"max_cost_micros": 0})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    for index in 0..5 {
+        let at = base + Duration::minutes(20 + index);
+        set_next_run_at(&env, schedule_id, at - Duration::seconds(1)).await;
+        assert_eq!(runner.run_once_at(at).await.expect("miss"), 1);
+    }
+    let record = store
+        .get(env.org, goal, schedule_id)
+        .await
+        .expect("gets")
+        .expect("exists");
+    assert!(!record.enabled);
+    assert_eq!(
+        record.disabled_reason,
+        Some(ScheduleDisabledReason::RepeatedFailures)
+    );
+    assert!(record.next_run_at.is_none());
+    assert_eq!(record.consecutive_misses, 5);
+    let (status, enabled) = send_json(
+        &env.state,
+        "PATCH",
+        &format!("/v1/goals/{goal}/schedules/{schedule_id}"),
+        Some(&env.owner_key),
+        Some(&json!({"enabled": true})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "response was {enabled}");
+    assert_eq!(enabled["enabled"], true);
+    assert_eq!(enabled["disabled_reason"], Value::Null);
+    assert_eq!(enabled["consecutive_misses"], 0);
+    assert!(enabled["next_run_at"].is_string());
+}
+
+#[tokio::test]
+async fn concurrent_runners_fire_one_occurrence_once() {
+    let Some(env) = test_env().await else { return };
+    let goal = create_goal(
+        &env,
+        json!({"name": "Concurrent goal", "visibility": "private"}),
+    )
+    .await;
+    insert_goal_session(&env, goal, "orchestrator", SessionStatus::Idle, None).await;
+    let (_, created) = create_schedule_http(
+        &env,
+        &env.owner_key,
+        goal,
+        json!({"title": "Once", "cron": "0 9 * * *", "prompt": "Work"}),
+    )
+    .await;
+    let schedule_id: ScheduleId = created["id"].as_str().expect("id").parse().expect("parses");
+    let now = time::macros::datetime!(2026-12-21 09:00:01 UTC);
+    set_next_run_at(&env, schedule_id, now - Duration::seconds(1)).await;
+    let runner = ScheduleRunner::new(env.state.clone());
+    let first = runner.clone();
+    let second = runner.clone();
+    let first_task = tokio::spawn(async move { first.run_once_at(now).await });
+    let second_task = tokio::spawn(async move { second.run_once_at(now).await });
+    let first_fired = first_task.await.expect("joins").expect("first");
+    let second_fired = second_task.await.expect("joins").expect("second");
+    assert_eq!(first_fired + second_fired, 1);
+    let store = GoalScheduleStore::new(env.db.clone());
+    let runs = store.list_runs(schedule_id, 10).await.expect("runs");
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].outcome, ScheduleOutcome::Delivered);
+    assert_eq!(wakeup_texts(&env, goal, "schedule").await.len(), 1);
+}
+
+#[tokio::test]
+async fn far_past_next_run_fires_once_and_moves_to_the_future() {
+    let Some(env) = test_env().await else { return };
+    let goal = create_goal(
+        &env,
+        json!({"name": "Far past goal", "visibility": "private"}),
+    )
+    .await;
+    insert_goal_session(&env, goal, "orchestrator", SessionStatus::Idle, None).await;
+    let (_, created) = create_schedule_http(
+        &env,
+        &env.owner_key,
+        goal,
+        json!({"title": "Missed", "cron": "0 9 * * 1-5", "prompt": "Work"}),
+    )
+    .await;
+    let schedule_id: ScheduleId = created["id"].as_str().expect("id").parse().expect("parses");
+    let now = time::macros::datetime!(2026-12-21 09:00:01 UTC);
+    set_next_run_at(&env, schedule_id, now - Duration::days(30)).await;
+    let runner = ScheduleRunner::new(env.state.clone());
+    assert_eq!(runner.run_once_at(now).await.expect("fires once"), 1);
+    assert_eq!(runner.run_once_at(now).await.expect("no replay"), 0);
+    let store = GoalScheduleStore::new(env.db.clone());
+    assert_eq!(
+        store.list_runs(schedule_id, 10).await.expect("runs").len(),
+        1
+    );
+    let record = store
+        .get(env.org, goal, schedule_id)
+        .await
+        .expect("gets")
+        .expect("exists");
+    assert_eq!(
+        record.next_run_at,
+        Some(time::macros::datetime!(2026-12-22 09:00:00 UTC))
+    );
+}
+
+#[tokio::test]
+async fn schedule_http_validates_cron_and_limits_ten_schedules() {
+    let Some(env) = test_env().await else { return };
+    let goal = create_goal(
+        &env,
+        json!({"name": "Validation goal", "visibility": "private"}),
+    )
+    .await;
+    for bad in ["*/1 * * * *", "0,3 * * * *", "0 9 1 * * 0", "not a cron"] {
+        let (status, body) = create_schedule_http(
+            &env,
+            &env.owner_key,
+            goal,
+            json!({"title": "Bad", "cron": bad, "prompt": "Work"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "cron {bad} gave {body}");
+    }
+    let (status, created) = create_schedule_http(
+        &env,
+        &env.owner_key,
+        goal,
+        json!({"title": "Good", "cron": "0 9 * * 1-5", "prompt": "Work"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "response was {created}");
+    for index in 1..10 {
+        let (status, body) = create_schedule_http(
+            &env,
+            &env.owner_key,
+            goal,
+            json!({
+                "title": format!("Schedule {index}"),
+                "cron": "0 9 * * 1-5",
+                "prompt": "Work",
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "response was {body}");
+    }
+    let (status, body) = create_schedule_http(
+        &env,
+        &env.owner_key,
+        goal,
+        json!({"title": "Eleventh", "cron": "0 9 * * 1-5", "prompt": "Work"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "response was {body}");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .expect("message")
+            .contains("10")
+    );
+}
+
+#[tokio::test]
+async fn orchestrator_schedule_tools_create_list_update_delete_and_refuse_agents() {
+    let Some(env) = test_env().await else { return };
+    let goal = create_goal(
+        &env,
+        json!({"name": "Tool schedules", "visibility": "private"}),
+    )
+    .await;
+    let orchestrator =
+        insert_goal_session(&env, goal, "orchestrator", SessionStatus::Idle, None).await;
+    let agent = insert_goal_session(&env, goal, "agent", SessionStatus::Idle, None).await;
+    let state = mcp_state(&env);
+    let token = valid_token(orchestrator);
+    let (is_error, text) = tool_call(
+        &state,
+        &token,
+        "schedule_create",
+        json!({"title": "Weekday", "cron": "0 9 * * 1-5", "prompt": "Summarise"}),
+    )
+    .await;
+    assert!(!is_error, "error was {text}");
+    let created: Value = serde_json::from_str(&text).expect("schedule json");
+    assert_eq!(created["title"], "Weekday");
+    assert_eq!(created["cron"], "0 9 * * 1-5");
+    assert!(created["next_run_at"].is_string());
+    let schedule_id = created["id"].as_str().expect("schedule id").to_owned();
+    let (is_error, board) = tool_call(&state, &token, "board_read", json!({})).await;
+    assert!(!is_error, "error was {board}");
+    let board: Value = serde_json::from_str(&board).expect("board json");
+    assert_eq!(board["schedules"].as_array().expect("schedules").len(), 1);
+    assert_eq!(board["schedules"][0]["id"], schedule_id);
+    assert_eq!(board["schedules"][0]["title"], "Weekday");
+    assert_eq!(board["schedules"][0]["cron"], "0 9 * * 1-5");
+    assert_eq!(board["schedules"][0]["enabled"], true);
+    let (is_error, listed) = tool_call(&state, &token, "schedule_list", json!({})).await;
+    assert!(!is_error, "error was {listed}");
+    let listed: Value = serde_json::from_str(&listed).expect("list json");
+    assert_eq!(listed["schedules"].as_array().expect("schedules").len(), 1);
+    assert_eq!(listed["schedules"][0]["id"], schedule_id);
+    assert_eq!(listed["schedules"][0]["last_run"], Value::Null);
+    let (is_error, updated) = tool_call(
+        &state,
+        &token,
+        "schedule_update",
+        json!({"id": schedule_id, "title": "Weekday updated"}),
+    )
+    .await;
+    assert!(!is_error, "error was {updated}");
+    let updated: Value = serde_json::from_str(&updated).expect("updated json");
+    assert_eq!(updated["title"], "Weekday updated");
+    let agent_token = valid_token(agent);
+    let (is_error, refused) = tool_call(
+        &state,
+        &agent_token,
+        "schedule_create",
+        json!({"title": "Agent", "cron": "0 9 * * *", "prompt": "Work"}),
+    )
+    .await;
+    assert!(is_error);
+    assert!(
+        refused.contains("only the orchestrator"),
+        "refusal was {refused}"
+    );
+    let (is_error, deleted) = tool_call(
+        &state,
+        &token,
+        "schedule_delete",
+        json!({"id": schedule_id}),
+    )
+    .await;
+    assert!(!is_error, "error was {deleted}");
+    assert!(deleted.contains("deleted"));
+    let (is_error, listed) = tool_call(&state, &token, "schedule_list", json!({})).await;
+    assert!(!is_error, "error was {listed}");
+    let listed: Value = serde_json::from_str(&listed).expect("list json");
+    assert!(
+        listed["schedules"]
+            .as_array()
+            .expect("schedules")
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn schedule_http_routes_enforce_permissions_and_audit_changes() {
+    let Some(env) = test_env().await else { return };
+    create_pool(&env).await;
+    let (minion, _) = create_minion(
+        &env,
+        json!({"name": "route-minion", "default_model": "test/model"}),
+    )
+    .await;
+    let goal = create_goal(
+        &env,
+        json!({
+            "name": "Schedule routes",
+            "visibility": "shared",
+            "minion": minion.to_string(),
+        }),
+    )
+    .await;
+    let (status, created) = create_schedule_http(
+        &env,
+        &env.owner_key,
+        goal,
+        json!({"title": "Routes", "cron": "0 9 * * *", "prompt": "Work"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "response was {created}");
+    let schedule_id = created["id"].as_str().expect("schedule id").to_owned();
+    let (status, listed) = send_json(
+        &env.state,
+        "GET",
+        &format!("/v1/goals/{goal}/schedules"),
+        Some(&env.viewer_key),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "response was {listed}");
+    assert_eq!(listed["schedules"].as_array().expect("schedules").len(), 1);
+    assert!(listed["schedules"][0]["runs"].is_array());
+    for (method, path, body) in [
+        (
+            "POST",
+            format!("/v1/goals/{goal}/schedules"),
+            Some(json!({"title": "Denied", "cron": "0 9 * * *", "prompt": "Work"})),
+        ),
+        (
+            "PATCH",
+            format!("/v1/goals/{goal}/schedules/{schedule_id}"),
+            Some(json!({"title": "Denied"})),
+        ),
+        (
+            "POST",
+            format!("/v1/goals/{goal}/schedules/{schedule_id}/run"),
+            None,
+        ),
+        (
+            "DELETE",
+            format!("/v1/goals/{goal}/schedules/{schedule_id}"),
+            None,
+        ),
+    ] {
+        let (status, body) = send_json(
+            &env.state,
+            method,
+            &path,
+            Some(&env.viewer_key),
+            body.as_ref(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}: {body}");
+    }
+    let (status, updated) = send_json(
+        &env.state,
+        "PATCH",
+        &format!("/v1/goals/{goal}/schedules/{schedule_id}"),
+        Some(&env.owner_key),
+        Some(&json!({"title": "Routes updated"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "response was {updated}");
+    assert_eq!(updated["title"], "Routes updated");
+    let (status, run) = send_json(
+        &env.state,
+        "POST",
+        &format!("/v1/goals/{goal}/schedules/{schedule_id}/run"),
+        Some(&env.owner_key),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "response was {run}");
+    assert_eq!(run["schedule_id"], schedule_id);
+    assert_eq!(run["trigger"], "manual");
+    assert_eq!(run["outcome"], "delivered");
+    let (status, listed) = send_json(
+        &env.state,
+        "GET",
+        &format!("/v1/goals/{goal}/schedules"),
+        Some(&env.owner_key),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "response was {listed}");
+    assert_eq!(
+        listed["schedules"][0]["runs"]
+            .as_array()
+            .expect("runs")
+            .len(),
+        1
+    );
+    assert_eq!(listed["schedules"][0]["runs"][0]["trigger"], "manual");
+    let (status, deleted) = send_json(
+        &env.state,
+        "DELETE",
+        &format!("/v1/goals/{goal}/schedules/{schedule_id}"),
+        Some(&env.owner_key),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "response was {deleted}");
+    for action in [
+        "goal.schedule_created",
+        "goal.schedule_updated",
+        "goal.schedule_deleted",
+    ] {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM audit_events WHERE action = $1 AND target = $2",
+        )
+        .bind(action)
+        .bind(goal.to_string())
+        .fetch_one(env.db.pool())
+        .await
+        .expect("counts audit");
+        assert!(count >= 1, "missing audit action {action}");
+    }
+}
+
+#[tokio::test]
+async fn inactive_creator_disables_schedule_and_missing_model_records_failed_run() {
+    let Some(env) = test_env().await else { return };
+    let now = time::macros::datetime!(2026-12-21 09:00:01 UTC);
+    let runner = ScheduleRunner::new(env.state.clone());
+    let store = GoalScheduleStore::new(env.db.clone());
+    let inactive_goal = create_goal(
+        &env,
+        json!({"name": "Inactive creator", "visibility": "private"}),
+    )
+    .await;
+    let (_, inactive_schedule) = create_schedule_http(
+        &env,
+        &env.owner_key,
+        inactive_goal,
+        json!({"title": "Inactive", "cron": "0 9 * * *", "prompt": "Work"}),
+    )
+    .await;
+    let inactive_id: ScheduleId = inactive_schedule["id"]
+        .as_str()
+        .expect("id")
+        .parse()
+        .expect("parses");
+    let (minion, _) = create_minion(&env, json!({"name": "no-model-minion"})).await;
+    let failed_goal = create_goal(
+        &env,
+        json!({
+            "name": "No model",
+            "visibility": "shared",
+            "minion": minion.to_string(),
+        }),
+    )
+    .await;
+    assert_eq!(
+        add_member(&env, failed_goal, env.member_user).await,
+        StatusCode::CREATED
+    );
+    let (_, failed_schedule) = create_schedule_http(
+        &env,
+        &env.member_key,
+        failed_goal,
+        json!({"title": "No model", "cron": "0 9 * * *", "prompt": "Work"}),
+    )
+    .await;
+    let failed_id: ScheduleId = failed_schedule["id"]
+        .as_str()
+        .expect("id")
+        .parse()
+        .expect("parses");
+    sqlx::query("DELETE FROM role_bindings WHERE org_id = $1 AND user_id = $2")
+        .bind(env.org.as_uuid())
+        .bind(env.owner_user.as_uuid())
+        .execute(env.db.pool())
+        .await
+        .expect("removes membership");
+    set_next_run_at(&env, inactive_id, now - Duration::seconds(1)).await;
+    set_next_run_at(&env, failed_id, now - Duration::seconds(1)).await;
+    assert_eq!(runner.run_once_at(now).await.expect("fires"), 2);
+    let record = store
+        .get(env.org, inactive_goal, inactive_id)
+        .await
+        .expect("gets")
+        .expect("exists");
+    assert!(!record.enabled);
+    assert_eq!(
+        record.disabled_reason,
+        Some(ScheduleDisabledReason::OwnerInactive)
+    );
+    assert!(record.next_run_at.is_none());
+    let runs = store.list_runs(inactive_id, 10).await.expect("runs");
+    assert_eq!(runs[0].outcome, ScheduleOutcome::Failed);
+    assert!(
+        runs[0]
+            .detail
+            .as_deref()
+            .expect("detail")
+            .contains("creator")
+    );
+    let runs = store.list_runs(failed_id, 10).await.expect("runs");
+    assert_eq!(runs[0].outcome, ScheduleOutcome::Failed);
+    assert!(
+        runs[0]
+            .detail
+            .as_deref()
+            .expect("detail")
+            .contains("no model")
+    );
+    let record = store
+        .get(env.org, failed_goal, failed_id)
+        .await
+        .expect("gets")
+        .expect("exists");
+    assert!(record.enabled);
+    assert_eq!(record.consecutive_misses, 1);
+    assert!(record.next_run_at.is_some());
 }

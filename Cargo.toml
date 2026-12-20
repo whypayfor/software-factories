@@ -27,6 +27,7 @@ base64 = "0.23"
 bytes = { version = "1.12", features = ["serde"] }
 chacha20poly1305 = "0.11"
 clap = { version = "4.6", features = ["derive", "env"] }
+croner = { version = "5.1.0", default-features = false, features = ["std"] }
 fuser = { version = "0.20", default-features = false }
 futures = "0.3.34"
 hex = "0.4.3"

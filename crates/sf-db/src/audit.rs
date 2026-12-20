@@ -260,6 +260,14 @@ pub enum AuditAction {
     GoalMessagePosted,
     /// A goal's orchestrator session was started.
     GoalOrchestratorStarted,
+    /// A schedule was created on a goal.
+    GoalScheduleCreated,
+    /// A schedule on a goal was updated.
+    GoalScheduleUpdated,
+    /// A schedule on a goal was deleted.
+    GoalScheduleDeleted,
+    /// A schedule on a goal was disabled.
+    GoalScheduleDisabled,
     /// An installation access token was minted for goal computers.
     GithubTokenIssued,
     /// The server opened a pull request on a goal's board.
@@ -365,6 +373,10 @@ impl AuditAction {
         Self::GithubLinkRefused,
         Self::GoalMessagePosted,
         Self::GoalOrchestratorStarted,
+        Self::GoalScheduleCreated,
+        Self::GoalScheduleUpdated,
+        Self::GoalScheduleDeleted,
+        Self::GoalScheduleDisabled,
         Self::GithubTokenIssued,
         Self::PullRequestOpened,
         Self::PullRequestOpenRefused,
@@ -466,6 +478,10 @@ impl AuditAction {
             Self::GithubLinkRefused => "github.link_refused",
             Self::GoalMessagePosted => "goal.message_posted",
             Self::GoalOrchestratorStarted => "goal.orchestrator_started",
+            Self::GoalScheduleCreated => "goal.schedule_created",
+            Self::GoalScheduleUpdated => "goal.schedule_updated",
+            Self::GoalScheduleDeleted => "goal.schedule_deleted",
+            Self::GoalScheduleDisabled => "goal.schedule_disabled",
             Self::GithubTokenIssued => "github.token_issued",
             Self::PullRequestOpened => "pull_request.opened",
             Self::PullRequestOpenRefused => "pull_request.open_refused",
