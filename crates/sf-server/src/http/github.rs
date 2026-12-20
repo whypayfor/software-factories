@@ -429,6 +429,26 @@ pub(super) async fn app_callback(
     Ok(Json(github_status(&state, auth.0.org).await?))
 }
 
+/// Removes the stored GitHub App without calling GitHub.
+pub(super) async fn remove_app(
+    State(state): State<AppState>,
+    auth: Auth,
+) -> Result<StatusCode, ApiError> {
+    auth.require(Permission::InstanceManage, None)?;
+    let actor = AuditActor::from_principal(auth.0.principal);
+    let (_app, installations) = state
+        .github_store()
+        .remove_app_audited(actor, &auth.audit_context(None, None))
+        .await?;
+    for installation in installations {
+        state
+            .secret_delivery
+            .github_installation_removed(installation.org_id, installation.installation_id)
+            .await;
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
 /// Starts installing the GitHub App and linking the new installation.
 pub(super) async fn install(
     State(state): State<AppState>,
@@ -1824,6 +1844,117 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(linked, response);
     }
+    #[tokio::test]
+    async fn removing_app_deletes_installations_states_tokens_and_allows_recreating() {
+        let Some(env) = test_env().await else { return };
+        let fake = FakeServer::start().await;
+        fake.fake
+            .add_installation(FakeInstallation::org(7001, 501, "acme-github", None));
+        let (_, instance_key) =
+            make_user(&env, "instance@example.com", BuiltinRole::Owner, true).await;
+        let (admin_id, admin_key) =
+            make_user(&env, "admin@example.com", BuiltinRole::Admin, false).await;
+        create_app(&env, &fake, &instance_key).await;
+        env.state
+            .github_store()
+            .link_installation_audited(
+                NewGithubInstallation {
+                    installation_id: 7001,
+                    org_id: env.org,
+                    account_id: 501,
+                    account_login: "acme-github".to_owned(),
+                    account_kind: GithubAccountKind::Organization,
+                    suspended_at: None,
+                    linked_by: admin_id,
+                },
+                AuditActor::System,
+                &AuditContext::default(),
+            )
+            .await
+            .expect("links installation");
+        let _ = start_flow(&env, "/v1/github/install", &admin_key).await;
+        let _ = start_flow(&env, "/v1/github/link", &admin_key).await;
+        let pending: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM github_link_states WHERE used_at IS NULL")
+                .fetch_one(env.db.pool())
+                .await
+                .expect("counts pending states");
+        assert_eq!(pending, 2);
+
+        let tokens = env.state.secret_delivery.github_tokens();
+        tokens.set_time(datetime!(2026-12-17 00:00:00 UTC));
+        let delivery = tokens.token_for_delivery(7001).await;
+        assert!(delivery.token.is_some());
+        assert!(tokens.cached(7001).is_some());
+
+        let github_requests = fake.fake.requests().len();
+        for key in [&env.member_key, &env.viewer_key, &admin_key] {
+            let response =
+                request(&env.state, "DELETE", "/v1/github/app", Some(key), None, &[]).await;
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        }
+        let response = request(
+            &env.state,
+            "DELETE",
+            "/v1/github/app",
+            Some(&instance_key),
+            None,
+            &[],
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        assert_eq!(fake.fake.requests().len(), github_requests);
+        assert!(tokens.cached(7001).is_none());
+        assert!(!tokens.is_tracked(7001));
+
+        let app_count: i64 = sqlx::query_scalar("SELECT count(*) FROM github_app")
+            .fetch_one(env.db.pool())
+            .await
+            .expect("counts apps");
+        assert_eq!(app_count, 0);
+        let installation_count: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM github_installations")
+                .fetch_one(env.db.pool())
+                .await
+                .expect("counts installations");
+        assert_eq!(installation_count, 0);
+        let state_count: i64 = sqlx::query_scalar("SELECT count(*) FROM github_link_states")
+            .fetch_one(env.db.pool())
+            .await
+            .expect("counts states");
+        assert_eq!(state_count, 0);
+        let (status, after) =
+            send_json(&env.state, "GET", "/v1/github", Some(&env.viewer_key), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(after, json!({"app": null, "installation": null}));
+
+        let audit: String = sqlx::query_scalar(
+            "SELECT row_to_json(a)::text FROM audit_events a WHERE action = 'github.app_removed'",
+        )
+        .fetch_one(env.db.pool())
+        .await
+        .expect("reads removed audit");
+        let audit: Value = serde_json::from_str(&audit).expect("audit parses");
+        assert_eq!(audit["target"], "4242");
+        assert_eq!(
+            audit["detail"],
+            json!({"app_id": 4242, "slug": "software-factory"})
+        );
+        let audit_text = audit.to_string();
+        assert!(!audit_text.contains("client-secret"));
+        assert!(!audit_text.contains("webhook-secret"));
+        assert!(!audit_text.contains("BEGIN RSA PRIVATE KEY"));
+
+        create_app(&env, &fake, &instance_key).await;
+        let (status, recreated) =
+            send_json(&env.state, "GET", "/v1/github", Some(&env.viewer_key), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            recreated["app"],
+            json!({"slug": "software-factory", "web_url": fake.base_url})
+        );
+    }
+
     async fn link_app_and_installation(env: &RouteEnv, fake: &FakeServer) {
         fake.fake
             .add_installation(FakeInstallation::org(7001, 501, "acme-github", None));

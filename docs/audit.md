@@ -219,6 +219,7 @@ sf audit verify
 | `goal_file.renamed` | goal id | `from`, `to`. High-volume: agent events are hidden unless `include_agents=true`. |
 | `goal_file.downloaded` | goal id | `path`, `size`. People through the web API only; agent reads are not recorded. |
 | `github.app_created` | GitHub App id | `app_id`, `slug`, `web_url`, `api_url`. Never the private key, client secret or webhook secret. |
+| `github.app_removed` | GitHub App id | `app_id`, `slug`. Never the private key, client secret or webhook secret. |
 | `github.installation_linked` | installation id | `org_id`, `account_id`, `account_login`, `account_kind`. |
 | `github.installation_unlinked` | installation id | `account_id`, `account_login`, `account_kind`. |
 | `github.link_refused` | org id, or `github` when no org is known | `reason`, `org_id`, `installation_id`. Never user tokens or installation tokens. |

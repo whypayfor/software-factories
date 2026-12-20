@@ -1438,6 +1438,10 @@ export function disconnectGithubInstallation(apiKey: string): Promise<void> {
   })
 }
 
+export function removeGithubApp(apiKey: string): Promise<void> {
+  return request<void>(apiKey, '/v1/github/app', { method: 'DELETE' })
+}
+
 export function verifyAudit(apiKey: string): Promise<AuditVerifyResponse> {
   return request<AuditVerifyResponse>(apiKey, '/v1/audit/verify')
 }

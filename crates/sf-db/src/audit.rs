@@ -248,6 +248,8 @@ pub enum AuditAction {
     GoalFileDownloaded,
     /// The instance's GitHub App was created.
     GithubAppCreated,
+    /// The instance's GitHub App was removed.
+    GithubAppRemoved,
     /// A GitHub App installation was linked to an organisation.
     GithubInstallationLinked,
     /// A GitHub App installation was unlinked from an organisation.
@@ -357,6 +359,7 @@ impl AuditAction {
         Self::GoalFileRenamed,
         Self::GoalFileDownloaded,
         Self::GithubAppCreated,
+        Self::GithubAppRemoved,
         Self::GithubInstallationLinked,
         Self::GithubInstallationUnlinked,
         Self::GithubLinkRefused,
@@ -457,6 +460,7 @@ impl AuditAction {
             Self::GoalFileRenamed => "goal_file.renamed",
             Self::GoalFileDownloaded => "goal_file.downloaded",
             Self::GithubAppCreated => "github.app_created",
+            Self::GithubAppRemoved => "github.app_removed",
             Self::GithubInstallationLinked => "github.installation_linked",
             Self::GithubInstallationUnlinked => "github.installation_unlinked",
             Self::GithubLinkRefused => "github.link_refused",

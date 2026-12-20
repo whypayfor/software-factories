@@ -175,6 +175,25 @@ export function githubLinkRefusalMessage(
   return 'Could not link the GitHub installation. Try again.'
 }
 
+export interface GithubOAuthCallbackOutcome {
+  message: string
+  action: 'link' | null
+}
+
+export function githubOAuthCallbackOutcome(
+  reason: string | null | undefined,
+  installationId: number | undefined,
+): GithubOAuthCallbackOutcome {
+  if (reason === 'missing_state' && installationId !== undefined) {
+    return {
+      message:
+        'The GitHub App is installed, but it is not linked to this organisation yet.',
+      action: 'link',
+    }
+  }
+  return { message: githubLinkRefusalMessage(reason), action: null }
+}
+
 export type OnceCallbackGuard = <T>(
   task: () => Promise<T>,
 ) => Promise<T> | null

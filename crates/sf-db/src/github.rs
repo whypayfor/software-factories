@@ -391,6 +391,69 @@ impl GithubStore {
         app_from_row(&row)
     }
 
+    /// Deletes the stored App, every linked installation and every link state, and records the removal.
+    pub async fn remove_app_audited(
+        &self,
+        actor: AuditActor,
+        context: &AuditContext,
+    ) -> StoreResult<(GithubApp, Vec<GithubInstallation>)> {
+        let mut tx = self.db.pool().begin().await.store()?;
+        let app_row = sqlx::query(
+            "SELECT app_id, slug, client_id, bot_user_id, web_url, api_url,
+                    webhooks_enabled, created_by, created_at
+             FROM github_app
+             WHERE id = 1
+             FOR UPDATE",
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .store()?
+        .ok_or(StoreError::NotFound)?;
+        let app = app_from_row(&app_row)?;
+        let installation_rows = sqlx::query(
+            "SELECT installation_id, org_id, account_id, account_login, account_kind,
+                    suspended_at, linked_by, linked_at
+             FROM github_installations
+             ORDER BY installation_id ASC
+             FOR UPDATE",
+        )
+        .fetch_all(&mut *tx)
+        .await
+        .store()?;
+        let installations = installation_rows
+            .iter()
+            .map(installation_from_row)
+            .collect::<StoreResult<Vec<_>>>()?;
+        sqlx::query("DELETE FROM github_installations")
+            .execute(&mut *tx)
+            .await
+            .store()?;
+        sqlx::query("DELETE FROM github_link_states")
+            .execute(&mut *tx)
+            .await
+            .store()?;
+        sqlx::query("DELETE FROM github_app WHERE id = 1")
+            .execute(&mut *tx)
+            .await
+            .store()?;
+        AuditLog::new(self.db.clone())
+            .record(
+                &mut tx,
+                None,
+                actor,
+                AuditAction::GithubAppRemoved,
+                &app.app_id.to_string(),
+                serde_json::json!({
+                    "app_id": app.app_id,
+                    "slug": app.slug,
+                }),
+                context,
+            )
+            .await?;
+        tx.commit().await.store()?;
+        Ok((app, installations))
+    }
+
     /// Generates and stores a single-use state, returning its raw value.
     pub async fn create_state(
         &self,
