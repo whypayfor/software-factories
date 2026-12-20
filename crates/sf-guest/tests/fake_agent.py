@@ -10,6 +10,8 @@ PERMISSION_REQUEST_ID = 1001
 current_model = "default"
 active_session_id = SESSION_ID
 conversations = {}
+ready_failures_remaining = 0
+server_unavailable = False
 
 
 def send(message):
@@ -87,6 +89,14 @@ def save_conversations():
     with open(temporary, "w") as handle:
         json.dump(conversations, handle)
     os.replace(temporary, path)
+
+
+def log_ready(outcome):
+    path = os.environ.get("SF_FAKE_AGENT_READY_LOG")
+    if not path:
+        return
+    with open(path, "a") as handle:
+        handle.write(outcome + "\n")
 
 
 def advertised_capabilities():
@@ -302,7 +312,12 @@ def handle_resume(request_id, method, params):
 
 def main():
     global current_model, active_session_id, conversations
+    global ready_failures_remaining, server_unavailable
     conversations = load_conversations()
+    ready_failures_remaining = int(
+        os.environ.get("SF_FAKE_AGENT_READY_FAILURES", "0") or "0"
+    )
+    server_unavailable = os.environ.get("SF_FAKE_AGENT_SERVER_UNAVAILABLE") == "1"
     dump_environment()
     for line in sys.stdin:
         line = line.strip()
@@ -335,8 +350,28 @@ def main():
         elif method == "session/set_config_option":
             current_model = params.get("value", current_model)
             respond(request_id, {"configOptions": config_options()})
+        elif method == "session/list":
+            if ready_failures_remaining != 0:
+                if ready_failures_remaining > 0:
+                    ready_failures_remaining -= 1
+                log_ready("unavailable")
+                error(
+                    request_id,
+                    -32603,
+                    "Internal error: OpenCode server is unavailable",
+                )
+            else:
+                log_ready("ok")
+                respond(request_id, {"sessions": []})
         elif method == "session/prompt":
-            handle_prompt(request_id, prompt_text(params))
+            if server_unavailable:
+                error(
+                    request_id,
+                    -32603,
+                    "Internal error: OpenCode server is unavailable",
+                )
+            else:
+                handle_prompt(request_id, prompt_text(params))
         elif method == "session/cancel":
             pass
         elif request_id is not None:
