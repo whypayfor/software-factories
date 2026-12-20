@@ -1111,6 +1111,10 @@ impl Drop for FakeProvider {
 }
 
 async fn spawn_fake_provider() -> Option<(FakeProvider, u16)> {
+    spawn_fake_provider_with_log(None).await
+}
+
+async fn spawn_fake_provider_with_log(log_path: Option<&Path>) -> Option<(FakeProvider, u16)> {
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../web/e2e/fake-provider.mjs");
     if !script.is_file() {
         return None;
@@ -1118,15 +1122,18 @@ async fn spawn_fake_provider() -> Option<(FakeProvider, u16)> {
     let probe = TcpListener::bind("127.0.0.1:0").await.ok()?;
     let port = probe.local_addr().ok()?.port();
     drop(probe);
-    let child = tokio::process::Command::new("node")
+    let mut command = tokio::process::Command::new("node");
+    command
         .arg(&script)
         .env("FAKE_PROVIDER_PORT", port.to_string())
         .env("FAKE_PROVIDER_AGENT_MODEL", "test/model")
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .ok()?;
+        .kill_on_drop(true);
+    if let Some(log_path) = log_path {
+        command.env("FAKE_PROVIDER_LOG", log_path);
+    }
+    let child = command.spawn().ok()?;
     let client = reqwest::Client::new();
     let health = format!("http://127.0.0.1:{port}/healthz");
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
@@ -1165,6 +1172,16 @@ fn spawn_node_process(
     config: &FirecrackerConfig,
     state_dir: &Path,
 ) -> SpawnedNode {
+    spawn_node_process_with_args(binary, control, config, state_dir, &[])
+}
+
+fn spawn_node_process_with_args(
+    binary: &Path,
+    control: &ControlEnv,
+    config: &FirecrackerConfig,
+    state_dir: &Path,
+    extra_args: &[&str],
+) -> SpawnedNode {
     let mut command = tokio::process::Command::new(binary);
     command
         .arg("--url")
@@ -1191,6 +1208,15 @@ fn spawn_node_process(
     if let Some(agent_image) = &config.agent_image_path {
         command.arg("--agent-image").arg(agent_image);
     }
+    if let Some(guest_bin) = config
+        .rootfs_path
+        .parent()
+        .map(|dir| dir.join("sf-guest"))
+        .filter(|path| path.is_file())
+    {
+        command.arg("--guest-bin").arg(guest_bin);
+    }
+    command.args(extra_args);
     SpawnedNode {
         child: command.spawn().expect("spawn sf-node"),
     }
@@ -3652,6 +3678,354 @@ async fn killed_microvm_restarts_and_resumes_session_for_second_prompt() {
         );
 
         node.stop().await.expect("node stops");
+        drop(state);
+    })
+    .await
+    .expect("test timed out");
+}
+
+fn message_text(content: &serde_json::Value) -> String {
+    match content {
+        serde_json::Value::String(text) => text.clone(),
+        serde_json::Value::Array(parts) => parts
+            .iter()
+            .filter_map(|part| {
+                part.as_str()
+                    .or_else(|| part.get("text").and_then(serde_json::Value::as_str))
+            })
+            .collect::<Vec<_>>()
+            .join(""),
+        _ => String::new(),
+    }
+}
+
+fn fake_provider_messages_for_prompt(
+    log_path: &Path,
+    prompt: &str,
+) -> Option<Vec<serde_json::Value>> {
+    let text = std::fs::read_to_string(log_path).ok()?;
+    for line in text.lines() {
+        let Ok(entry) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        let Some(messages) = entry
+            .get("body")
+            .and_then(|body| body.get("messages"))
+            .and_then(serde_json::Value::as_array)
+        else {
+            continue;
+        };
+        let title_request = messages.iter().any(|message| {
+            message.get("role").and_then(serde_json::Value::as_str) == Some("system")
+                && message
+                    .get("content")
+                    .map(message_text)
+                    .is_some_and(|text| text.contains("You name conversations"))
+        });
+        if title_request {
+            continue;
+        }
+        let last_user = messages
+            .iter()
+            .rev()
+            .find(|message| message.get("role").and_then(serde_json::Value::as_str) == Some("user"))
+            .and_then(|message| message.get("content"))
+            .map(message_text)
+            .unwrap_or_default();
+        if last_user == prompt {
+            return Some(messages.clone());
+        }
+    }
+    None
+}
+
+#[tokio::test]
+async fn persistent_computer_suspends_when_idle_and_resumes_for_second_prompt() {
+    let Some(harness) = firecracker_harness() else {
+        return;
+    };
+    if harness.config.agent_image_path.is_none() {
+        return;
+    }
+    let Some(binary) = sf_node_binary() else {
+        eprintln!("sf-node binary not built; skipping suspended computer test");
+        return;
+    };
+    let Some(control) = start_control().await else {
+        return;
+    };
+    let FcHarness { state, config } = harness;
+    let fake_log = state.path.join("fake-provider.jsonl");
+    let Some((_provider, provider_port)) = spawn_fake_provider_with_log(Some(&fake_log)).await
+    else {
+        return;
+    };
+    tokio::time::timeout(Duration::from_secs(300), async move {
+        sqlx::query("UPDATE providers SET base_url = $1 WHERE name = 'test'")
+            .bind(format!("http://127.0.0.1:{provider_port}/v1"))
+            .execute(control.db.pool())
+            .await
+            .expect("points test provider at fake provider");
+        let node_state_dir = state.path.join("node");
+        let node = spawn_node_process_with_args(
+            &binary,
+            &control,
+            &config,
+            &node_state_dir,
+            &["--suspend-busy-window-secs", "1"],
+        );
+        wait_node_online(&control).await;
+
+        let client = reqwest::Client::new();
+        let response = client
+            .post(format!("{}/v1/projects/web/computers", control.http_url))
+            .bearer_auth(&control.api_key)
+            .json(&serde_json::json!({
+                "persistent": true,
+                "resources": {"vcpus": 2, "memory_mib": 512, "disk_gib": 2},
+            }))
+            .send()
+            .await
+            .expect("creates persistent computer");
+        assert_eq!(response.status().as_u16(), 201);
+        let created: serde_json::Value = response.json().await.expect("computer json");
+        assert_eq!(created["persistent"], true);
+        let computer: ComputerId = created["id"]
+            .as_str()
+            .expect("computer id")
+            .parse()
+            .expect("computer id parses");
+        sqlx::query(
+            "UPDATE computers
+             SET spec = jsonb_set(spec, '{retention,idle_suspend_secs}', to_jsonb($2::bigint))
+             WHERE id = $1",
+        )
+        .bind(computer.as_uuid())
+        .bind(2_i64)
+        .execute(control.db.pool())
+        .await
+        .expect("shortens idle suspend limit");
+        wait_computer_running(&control, computer).await;
+
+        let response = client
+            .post(format!("{}/v1/projects/web/sessions", control.http_url))
+            .bearer_auth(&control.api_key)
+            .json(&serde_json::json!({
+                "model": "test/model",
+                "computer_id": computer.to_string(),
+            }))
+            .send()
+            .await
+            .expect("creates session");
+        assert_eq!(response.status().as_u16(), 201);
+        let created: serde_json::Value = response.json().await.expect("session json");
+        let session_id: SessionId = created["id"]
+            .as_str()
+            .expect("session id")
+            .parse()
+            .expect("session id parses");
+        assert_eq!(created["computer_id"], computer.to_string());
+        wait_until(
+            || async {
+                let types = session_event_types(&control, session_id).await;
+                session_status(&control, session_id).await == "idle"
+                    && types.iter().any(|kind| kind == "session.started")
+            },
+            Duration::from_secs(180),
+        )
+        .await;
+
+        let first_prompt = "first turn marker first-271";
+        let response = client
+            .post(format!(
+                "{}/v1/sessions/{session_id}/prompts",
+                control.http_url
+            ))
+            .bearer_auth(&control.api_key)
+            .json(&serde_json::json!({"text": first_prompt}))
+            .send()
+            .await
+            .expect("sends first prompt");
+        assert_eq!(response.status().as_u16(), 202);
+        wait_until(
+            || async {
+                let types = session_event_types(&control, session_id).await;
+                session_status(&control, session_id).await == "idle"
+                    && types
+                        .iter()
+                        .filter(|kind| kind.as_str() == "run.completed")
+                        .count()
+                        == 1
+            },
+            Duration::from_secs(180),
+        )
+        .await;
+
+        wait_until(
+            || async {
+                let state: Option<String> =
+                    sqlx::query_scalar("SELECT state FROM computers WHERE id = $1")
+                        .bind(computer.as_uuid())
+                        .fetch_optional(control.db.pool())
+                        .await
+                        .expect("reads computer state");
+                state.as_deref() == Some("suspended")
+            },
+            Duration::from_secs(180),
+        )
+        .await;
+        let (state_name, suspended_at): (String, Option<OffsetDateTime>) =
+            sqlx::query_as("SELECT state, suspended_at FROM computers WHERE id = $1")
+                .bind(computer.as_uuid())
+                .fetch_one(control.db.pool())
+                .await
+                .expect("reads suspended computer");
+        assert_eq!(state_name, "suspended");
+        assert!(suspended_at.is_some(), "suspended_at was not set");
+        let pids = firecracker_processes_using(&state.path);
+        assert!(
+            pids.is_empty(),
+            "firecracker process still alive after suspend: {pids:?}"
+        );
+        let suspended_audits: Vec<(String, serde_json::Value)> = sqlx::query_as(
+            "SELECT target, detail FROM audit_events
+             WHERE action = 'computer.suspended' ORDER BY id ASC",
+        )
+        .fetch_all(control.db.pool())
+        .await
+        .expect("reads suspended audits");
+        assert_eq!(suspended_audits.len(), 1);
+        assert_eq!(suspended_audits[0].0, computer.to_string());
+        assert!(suspended_audits[0].1["idle_secs"].is_i64());
+        assert!(suspended_audits[0].1["duration_ms"].is_u64());
+
+        let second_prompt = "reply: second-reply-271";
+        let response = client
+            .post(format!(
+                "{}/v1/sessions/{session_id}/prompts",
+                control.http_url
+            ))
+            .bearer_auth(&control.api_key)
+            .json(&serde_json::json!({"text": second_prompt}))
+            .send()
+            .await
+            .expect("sends second prompt");
+        assert_eq!(response.status().as_u16(), 202);
+        wait_until(
+            || async {
+                let types = session_event_types(&control, session_id).await;
+                session_status(&control, session_id).await == "idle"
+                    && types
+                        .iter()
+                        .filter(|kind| kind.as_str() == "run.completed")
+                        .count()
+                        == 2
+            },
+            Duration::from_secs(180),
+        )
+        .await;
+
+        let state_name: String = sqlx::query_scalar("SELECT state FROM computers WHERE id = $1")
+            .bind(computer.as_uuid())
+            .fetch_one(control.db.pool())
+            .await
+            .expect("reads computer state");
+        assert_eq!(state_name, "running");
+        let pids = firecracker_processes_using(&state.path);
+        assert_eq!(
+            pids.len(),
+            1,
+            "expected one firecracker process after resume: {pids:?}"
+        );
+
+        let seqs: Vec<i64> =
+            sqlx::query_scalar("SELECT seq FROM session_events WHERE session_id = $1 ORDER BY seq")
+                .bind(session_id.as_uuid())
+                .fetch_all(control.db.pool())
+                .await
+                .expect("reads event seqs");
+        assert!(!seqs.is_empty(), "session has no stored events");
+        for (index, seq) in seqs.iter().enumerate() {
+            let expected = i64::try_from(index).expect("index fits i64") + 1;
+            assert_eq!(*seq, expected, "non-contiguous event seqs: {seqs:?}");
+        }
+        let unique: std::collections::BTreeSet<i64> = seqs.iter().copied().collect();
+        assert_eq!(unique.len(), seqs.len(), "duplicate event seqs: {seqs:?}");
+        let types = session_event_types(&control, session_id).await;
+        assert_eq!(
+            types
+                .iter()
+                .filter(|kind| kind.as_str() == "session.resumed")
+                .count(),
+            0,
+            "resuming from a snapshot recorded session.resumed: {types:?}"
+        );
+        assert_eq!(
+            types
+                .iter()
+                .filter(|kind| kind.as_str() == "session.started")
+                .count(),
+            1,
+            "resuming from a snapshot restarted the agent: {types:?}"
+        );
+        assert_eq!(
+            types
+                .iter()
+                .filter(|kind| kind.as_str() == "run.completed")
+                .count(),
+            2
+        );
+        assert_eq!(
+            types
+                .iter()
+                .filter(|kind| kind.as_str() == "run.failed")
+                .count(),
+            0
+        );
+        let assistant_texts: Vec<String> = sqlx::query_scalar(
+            "SELECT body->'payload'->>'text' FROM session_events
+             WHERE session_id = $1
+               AND body->>'type' = 'message.completed'
+               AND body->'payload'->>'role' = 'assistant'
+             ORDER BY seq",
+        )
+        .bind(session_id.as_uuid())
+        .fetch_all(control.db.pool())
+        .await
+        .expect("reads assistant texts");
+        assert_eq!(
+            assistant_texts,
+            vec![
+                "Hello from the fake provider.".to_owned(),
+                "second-reply-271".to_owned()
+            ]
+        );
+
+        let history = fake_provider_messages_for_prompt(&fake_log, second_prompt)
+            .expect("fake provider recorded the second prompt");
+        let history = serde_json::to_string(&history).expect("serializes provider history");
+        assert!(
+            history.contains(first_prompt),
+            "second provider request lost the first user turn: {history}"
+        );
+        assert!(
+            history.contains("Hello from the fake provider."),
+            "second provider request lost the first assistant turn: {history}"
+        );
+
+        let resumed_audits: Vec<(String, serde_json::Value)> = sqlx::query_as(
+            "SELECT target, detail FROM audit_events
+             WHERE action = 'computer.resumed' ORDER BY id ASC",
+        )
+        .fetch_all(control.db.pool())
+        .await
+        .expect("reads resumed audits");
+        assert_eq!(resumed_audits.len(), 1);
+        assert_eq!(resumed_audits[0].0, computer.to_string());
+        assert_eq!(resumed_audits[0].1["trigger"], "prompt");
+        assert!(resumed_audits[0].1["duration_ms"].is_u64());
+
+        node.terminate().await;
         drop(state);
     })
     .await

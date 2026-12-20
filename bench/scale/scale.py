@@ -19,6 +19,7 @@ import socket
 import statistics
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -57,6 +58,17 @@ LOCK_PATH = Path("/tmp/sf-scale-213.lock")
 POLL_INTERVAL = 0.1
 GIB = 1024**3
 MIB = 1024**2
+SUSPEND_RESOURCES_2GIB = {"vcpus": 2, "memory_mib": 2048, "disk_gib": 10}
+SUSPEND_RESOURCES_8GIB = {"vcpus": 2, "memory_mib": 8192, "disk_gib": 10}
+SUSPEND_COMPUTER_COUNT = 10
+SUSPEND_IDLE_LIMIT_SECS = 1
+SUSPEND_POST_WAKE_IDLE_LIMIT_SECS = 1800
+SUSPEND_PROMPT = "reply: suspend-probe-271"
+SUSPEND_REPLY = "suspend-probe-271"
+SUSPEND_IDLE_CPU_SECONDS = 60.0
+SUSPEND_MAX_LIVE_MICROVMS = 12
+SUSPEND_BUSY_WINDOW_SECS = 0
+HOST_READY_TIMEOUT_SECONDS = 1800.0
 
 
 def log(message: str) -> None:
@@ -283,6 +295,89 @@ def wait_for_low_load(limit: float, timeout: float = 3600.0, label: str = "measu
                 f"1-minute load average stayed at or above {limit:.2f} for {timeout:.0f}s"
             )
         time.sleep(2.0)
+
+
+def wait_for_host_ready(
+    max_load: float,
+    min_available_gib: float,
+    timeout: float,
+    label: str,
+) -> dict:
+    """Waits until load and MemAvailable are both inside the run limits."""
+    started = time.monotonic()
+    last_log = 0.0
+    while True:
+        load = read_loadavg()
+        meminfo = read_meminfo()
+        available = meminfo["MemAvailableGiB"]
+        if load["1min"] <= max_load and available >= min_available_gib:
+            log(
+                f"{label}: host ready with 1-minute load {load['1min']:.2f} "
+                f"and MemAvailable {available:.2f} GiB"
+            )
+            return {"load_average": load, "meminfo": meminfo}
+        now = time.monotonic()
+        if now - last_log >= 15.0:
+            log(
+                f"{label}: waiting for 1-minute load <= {max_load:.2f} and "
+                f"MemAvailable >= {min_available_gib:.2f} GiB; currently "
+                f"{load['1min']:.2f} and {available:.2f} GiB"
+            )
+            last_log = now
+        if now - started > timeout:
+            raise TimeoutError(
+                f"host stayed outside load <= {max_load:.2f} and "
+                f"MemAvailable >= {min_available_gib:.2f} GiB for {timeout:.0f}s"
+            )
+        time.sleep(2.0)
+
+
+def read_process_cpu_seconds(pid: int) -> float | None:
+    """Reads utime plus stime for a process from /proc."""
+    try:
+        raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+    except OSError:
+        return None
+    end = raw.rfind(")")
+    if end < 0:
+        return None
+    fields = raw[end + 2 :].split()
+    if len(fields) < 13:
+        return None
+    ticks = int(fields[11]) + int(fields[12])
+    return ticks / os.sysconf("SC_CLK_TCK")
+
+
+def id_hex(prefix_id: str) -> str:
+    """Converts a prefixed typed id to its 32 hex digit uuid form."""
+    value = prefix_id.split("_", 1)[1] if "_" in prefix_id else prefix_id
+    if not re.fullmatch(r"[0-9a-fA-F]{32}", value):
+        raise RuntimeError(f"unexpected id format: {prefix_id}")
+    return value
+
+
+def snapshot_file_sizes(vms_dir: Path, computer_id: str) -> dict:
+    """Returns apparent and allocated sizes of the suspended computer's snapshot files."""
+    directory = vms_dir / computer_id
+    mem_files = sorted(directory.glob("snap-*.mem"))
+    vmstate_files = sorted(directory.glob("snap-*.vmstate"))
+    if len(mem_files) != 1 or len(vmstate_files) != 1:
+        raise RuntimeError(
+            f"expected one mem and one vmstate file for {computer_id}, "
+            f"found {[path.name for path in mem_files]} and {[path.name for path in vmstate_files]}"
+        )
+    mem = mem_files[0]
+    vmstate = vmstate_files[0]
+    mem_stat = mem.stat()
+    vmstate_stat = vmstate.stat()
+    return {
+        "mem_file": mem.name,
+        "mem_apparent_bytes": mem_stat.st_size,
+        "mem_allocated_bytes": mem_stat.st_blocks * 512,
+        "vmstate_file": vmstate.name,
+        "vmstate_apparent_bytes": vmstate_stat.st_size,
+        "vmstate_allocated_bytes": vmstate_stat.st_blocks * 512,
+    }
 
 
 def read_smaps_rollup(pid: int) -> dict:
@@ -522,6 +617,7 @@ class Stack:
         self.server_seq = 0
         self.node_seq = 0
         self.recorded_computers: set[str] = set()
+        self.suspend_busy_window_secs: int | None = None
 
     def check_prerequisites(self) -> None:
         required = [
@@ -593,7 +689,7 @@ class Stack:
         ]
 
     def node_command(self) -> list[str]:
-        return [
+        command = [
             str(NODE_BIN),
             "--url",
             f"ws://127.0.0.1:{self.server_port}/v1/node/connect",
@@ -617,6 +713,9 @@ class Stack:
             str(self.paths.guest_bin),
             "--stop-computers-on-exit",
         ]
+        if self.suspend_busy_window_secs is not None:
+            command.extend(["--suspend-busy-window-secs", str(self.suspend_busy_window_secs)])
+        return command
 
     def leftover_processes(self) -> list[str]:
         prefix = str(self.run_dir)
@@ -803,6 +902,153 @@ class Stack:
                 statuses[mapping[raw_id]] = status
         return statuses
 
+    def psql_json_rows(self, query: str) -> list[dict]:
+        result = self.shell(["psql", "-h", "/tmp/sf-pg", "-d", self.db, "-Atc", query])
+        rows = []
+        for line in result.stdout.splitlines():
+            if line.strip():
+                rows.append(json.loads(line))
+        return rows
+
+    def computer_states(self, computer_ids: list[str]) -> dict[str, dict]:
+        if not computer_ids:
+            return {}
+        mapping = {id_hex(computer_id): computer_id for computer_id in computer_ids}
+        quoted = ",".join(f"'{hex_id}'" for hex_id in mapping)
+        rows = self.psql_json_rows(
+            "select json_build_object("
+            "'id', replace(id::text, '-', ''), "
+            "'state', state, "
+            "'suspended_at', suspended_at, "
+            "'last_activity_at', last_activity_at)::text "
+            "from computers "
+            f"where replace(id::text, '-', '') in ({quoted})"
+        )
+        states = {}
+        for row in rows:
+            if row["id"] in mapping:
+                mapped = dict(row)
+                mapped["id"] = mapping[row["id"]]
+                states[mapped["id"]] = mapped
+        return states
+
+    def set_idle_suspend_secs(self, computer_id: str, secs: int) -> None:
+        hex_id = id_hex(computer_id)
+        self.shell(
+            [
+                "psql",
+                "-h",
+                "/tmp/sf-pg",
+                "-d",
+                self.db,
+                "-Atc",
+                "update computers set spec = jsonb_set("
+                "spec, '{retention,idle_suspend_secs}', to_jsonb("
+                f"{int(secs)}::bigint)) where replace(id::text, '-', '') = '{hex_id}'",
+            ]
+        )
+
+    def audit_details(self, action: str) -> list[dict]:
+        return self.psql_json_rows(
+            "select json_build_object('target', target, 'detail', detail)::text "
+            f"from audit_events where action = '{action}' order by id asc"
+        )
+
+    def prompt_round_trip(
+        self,
+        session_id: str,
+        text: str,
+        expected_reply: str,
+        timeout: float = 300.0,
+    ) -> dict:
+        api = self.api()
+        started = time.monotonic()
+        status, body = api.request(
+            "POST",
+            f"/v1/sessions/{session_id}/prompts",
+            {"text": text},
+            timeout=60,
+        )
+        if status != 202:
+            return {
+                "session_id": session_id,
+                "http_status": status,
+                "error": body,
+                "usable": False,
+                "seconds": time.monotonic() - started,
+                "_started": started,
+                "_finished": time.monotonic(),
+            }
+        run_id = body["run_id"]
+        result = None
+        while time.monotonic() - started < timeout:
+            current_status = api.session_status(session_id)
+            if current_status != "running":
+                events = api.all_events(session_id)
+                run_events = [event for event in events if event.get("run_id") == run_id]
+                terminals = [
+                    event
+                    for event in run_events
+                    if event["type"] in ("run.completed", "run.failed")
+                ]
+                if terminals:
+                    assistant_texts = [
+                        event["payload"].get("text", "")
+                        for event in run_events
+                        if event["type"] == "message.completed"
+                        and event["payload"].get("role") == "assistant"
+                    ]
+                    finished = time.monotonic()
+                    result = {
+                        "session_id": session_id,
+                        "http_status": status,
+                        "run_id": run_id,
+                        "status_after": current_status,
+                        "terminal_event": terminals[-1],
+                        "run_event_types": [event["type"] for event in run_events],
+                        "assistant_texts": assistant_texts,
+                        "usable": terminals[-1]["type"] == "run.completed"
+                        and assistant_texts.count(expected_reply) == 1,
+                        "seconds": finished - started,
+                        "_started": started,
+                        "_finished": finished,
+                    }
+                    break
+                if current_status in ("failed", "completed", "cancelled"):
+                    finished = time.monotonic()
+                    result = {
+                        "session_id": session_id,
+                        "http_status": status,
+                        "run_id": run_id,
+                        "status_after": current_status,
+                        "terminal_event": None,
+                        "run_event_types": [event["type"] for event in run_events],
+                        "assistant_texts": [],
+                        "usable": False,
+                        "seconds": finished - started,
+                        "_started": started,
+                        "_finished": finished,
+                    }
+                    break
+            time.sleep(POLL_INTERVAL)
+        if result is None:
+            finished = time.monotonic()
+            result = {
+                "session_id": session_id,
+                "http_status": status,
+                "run_id": run_id,
+                "status_after": api.session_status(session_id),
+                "terminal_event": None,
+                "run_event_types": [],
+                "assistant_texts": [],
+                "usable": False,
+                "seconds": finished - started,
+                "error": "prompt timed out",
+                "_started": started,
+                "_finished": finished,
+            }
+        return result
+
     def postgres_connections(self) -> dict:
         safe_db = "".join(ch for ch in self.db if ch.isalnum() or ch == "_")
         query = (
@@ -944,16 +1190,24 @@ class Stack:
         return measurement
 
     def start_session(
-        self, prefix: str, index: int, resources: dict, env: dict | None = None
+        self,
+        prefix: str,
+        index: int,
+        resources: dict,
+        env: dict | None = None,
+        persistent: bool = False,
     ) -> dict:
         api = self.api()
         started = time.monotonic()
         computer_id = None
         if env is not None:
+            computer_body = {"env": env, "resources": resources}
+            if persistent:
+                computer_body["persistent"] = True
             computer_status, computer = api.request(
                 "POST",
                 "/v1/projects/default/computers",
-                {"env": env, "resources": resources},
+                computer_body,
                 timeout=300,
             )
             if computer_status != 201:
@@ -2151,9 +2405,507 @@ def run_kill(args, paths: GuestPaths, output: dict, output_path: str) -> dict:
     return results
 
 
+def wait_provider_quiet(stack: Stack, quiet_seconds: float = 2.0, timeout: float = 30.0) -> None:
+    deadline = time.monotonic() + timeout
+    last = log_count(stack.fake_log, '"path"')
+    stable_since = time.monotonic()
+    while time.monotonic() < deadline:
+        time.sleep(0.5)
+        current = log_count(stack.fake_log, '"path"')
+        if current != last:
+            last = current
+            stable_since = time.monotonic()
+        elif time.monotonic() - stable_since >= quiet_seconds:
+            return
+
+
+def prompt_group(
+    stack: Stack,
+    session_ids: list[str],
+    prompt: str,
+    expected_reply: str,
+) -> dict:
+    count = len(session_ids)
+    barrier = threading.Barrier(count + 1)
+
+    def worker(session_id: str):
+        barrier.wait()
+        return session_id, stack.prompt_round_trip(session_id, prompt, expected_reply)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=count) as pool:
+        futures = [pool.submit(worker, session_id) for session_id in session_ids]
+        fire_at = time.monotonic()
+        barrier.wait()
+        pairs = [future.result() for future in futures]
+    cleaned = []
+    usable_finished = []
+    for _, result in pairs:
+        started = result.pop("_started")
+        finished = result.pop("_finished")
+        result["started_after_fire_seconds"] = started - fire_at
+        if result["usable"]:
+            usable_finished.append(finished)
+        cleaned.append(result)
+    all_usable_seconds = (
+        max(usable_finished) - fire_at
+        if len(usable_finished) == count and usable_finished
+        else None
+    )
+    usable_seconds = [result["seconds"] for result in cleaned if result["usable"]]
+    return {
+        "usable": len(usable_finished),
+        "unusable": count - len(usable_finished),
+        "seconds": summarize(usable_seconds),
+        "all_usable_seconds": all_usable_seconds,
+        "results": cleaned,
+    }
+
+
+def measure_idle_cpu(
+    stack: Stack,
+    computer_ids: list[str],
+    session_ids: list[str],
+    window_seconds: float,
+) -> dict:
+    firecrackers = stack.firecracker_pids()
+    pids_by_computer: dict[str, list[int]] = {}
+    for pid, computer_id in firecrackers.items():
+        pids_by_computer.setdefault(computer_id, []).append(pid)
+    before = {}
+    for computer_id in computer_ids:
+        pids = pids_by_computer.get(computer_id, [])
+        if len(pids) != 1:
+            raise RuntimeError(f"expected one firecracker process for {computer_id}, found {pids}")
+        pid = pids[0]
+        cpu_seconds = read_process_cpu_seconds(pid)
+        if cpu_seconds is None:
+            raise RuntimeError(f"could not read CPU time for firecracker pid {pid}")
+        before[computer_id] = (pid, cpu_seconds)
+    started = time.monotonic()
+    while True:
+        elapsed = time.monotonic() - started
+        if elapsed >= window_seconds:
+            break
+        time.sleep(min(1.0, window_seconds - elapsed))
+    finished = time.monotonic()
+    window = finished - started
+    per_computer = []
+    for computer_id, session_id in zip(computer_ids, session_ids, strict=True):
+        pid, before_seconds = before[computer_id]
+        after_seconds = read_process_cpu_seconds(pid)
+        if after_seconds is None:
+            raise RuntimeError(f"firecracker pid {pid} exited during idle CPU measurement")
+        delta = max(0.0, after_seconds - before_seconds)
+        per_computer.append(
+            {
+                "computer_id": computer_id,
+                "session_id": session_id,
+                "pid": pid,
+                "cpu_seconds": delta,
+                "cpu_millis": delta * 1000.0,
+                "cpu_millis_per_60s": delta * 1000.0 * 60.0 / window,
+            }
+        )
+    per_60s = [item["cpu_millis_per_60s"] for item in per_computer]
+    return {
+        "window_seconds": window,
+        "per_computer": per_computer,
+        "cpu_millis_per_60s": summarize(per_60s),
+        "cpu_millis": summarize([item["cpu_millis"] for item in per_computer]),
+    }
+
+
+def destroy_computers(stack: Stack, computer_ids: list[str]) -> dict:
+    api = stack.api()
+    statuses = {}
+    for computer_id in computer_ids:
+        status, body = api.request("DELETE", f"/v1/computers/{computer_id}", timeout=60)
+        statuses[computer_id] = {"status": status, "body": body}
+        log(f"destroyed computer {computer_id}: HTTP {status}")
+    if computer_ids:
+        wait_until(
+            lambda: (
+                len(stack.computer_states(computer_ids)) == len(computer_ids)
+                and all(
+                    row["state"] == "destroyed"
+                    for row in stack.computer_states(computer_ids).values()
+                )
+            ),
+            60,
+            0.2,
+            "computers destroyed",
+        )
+        wait_until(
+            lambda: len(stack.firecracker_pids()) == 0,
+            60,
+            0.2,
+            "no firecracker processes after destroying computers",
+        )
+    return statuses
+
+
+def run_suspend_group(
+    args,
+    stack: Stack,
+    label: str,
+    count: int,
+    resources: dict,
+    measure_cpu: bool,
+    require_memory_floor: bool,
+    output: dict,
+    output_path: str,
+) -> dict:
+    log(f"starting suspend group {label}: {count} computers with {resources}")
+    computer_ids: list[str] = []
+    session_ids: list[str] = []
+    started_sessions: list[dict] = []
+    result: dict = {
+        "label": label,
+        "skipped": False,
+        "count": count,
+        "resources": resources,
+        "computers": computer_ids,
+        "sessions": session_ids,
+    }
+    for index in range(count):
+        required_available = args.min_available_gib
+        if require_memory_floor:
+            required_available = max(args.min_available_gib, args.min_available_gib + 1.0)
+        try:
+            wait_for_host_ready(
+                RAMP_MAX_LOAD_AVERAGE,
+                required_available,
+                HOST_READY_TIMEOUT_SECONDS,
+                f"suspend {label} start {index + 1}/{count}",
+            )
+        except TimeoutError as error:
+            if require_memory_floor:
+                result["skipped"] = True
+                result["skip_reason"] = str(error)
+                return result
+            raise
+        item = stack.start_session(
+            f"suspend-{label}",
+            index,
+            resources,
+            KILL_SESSION_ENV,
+            persistent=True,
+        )
+        started_sessions.append(item)
+        computer_ids.append(item["computer_id"])
+        session_ids.append(item["id"])
+        live = len(stack.firecracker_pids())
+        if live > SUSPEND_MAX_LIVE_MICROVMS:
+            raise RuntimeError(
+                f"live microVM count {live} exceeded the {SUSPEND_MAX_LIVE_MICROVMS} cap"
+            )
+        available_after = read_meminfo()["MemAvailableGiB"]
+        log(
+            f"suspend {label}: started computer {index + 1}/{count} "
+            f"{item['computer_id']} session {item['id']} in {item['seconds']:.2f}s; "
+            f"MemAvailable {available_after:.2f} GiB, live microVMs {live}"
+        )
+        if require_memory_floor and available_after < args.min_available_gib:
+            destroy_computers(stack, computer_ids)
+            result["skipped"] = True
+            result["skip_reason"] = (
+                f"MemAvailable fell to {available_after:.2f} GiB with a "
+                f"{resources['memory_mib']} MiB computer running"
+            )
+            result["mem_available_after_start_gib"] = available_after
+            return result
+        write_output(output_path, output)
+
+    result["start_seconds"] = summarize([item["seconds"] for item in started_sessions])
+    result["mem_available_after_start_gib"] = read_meminfo()["MemAvailableGiB"]
+    running_mem_samples = [result["mem_available_after_start_gib"]]
+
+    if measure_cpu:
+        wait_provider_quiet(stack)
+        time.sleep(1.0)
+        ready = wait_for_host_ready(
+            RAMP_MAX_LOAD_AVERAGE,
+            args.min_available_gib,
+            HOST_READY_TIMEOUT_SECONDS,
+            f"suspend {label} idle CPU measurement",
+        )
+        result["load_average_before_idle_cpu"] = ready["load_average"]
+        result["mem_available_before_idle_cpu_gib"] = ready["meminfo"]["MemAvailableGiB"]
+        running_mem_samples.append(ready["meminfo"]["MemAvailableGiB"])
+        log(f"suspend {label}: measuring idle CPU for {SUSPEND_IDLE_CPU_SECONDS:.0f}s")
+        result["idle_cpu"] = measure_idle_cpu(
+            stack, computer_ids, session_ids, SUSPEND_IDLE_CPU_SECONDS
+        )
+        result["idle_cpu_summary"] = result["idle_cpu"]["cpu_millis_per_60s"]
+        log(
+            f"suspend {label}: idle CPU per 60s "
+            f"min={result['idle_cpu_summary']['min']:.1f}ms "
+            f"p50={result['idle_cpu_summary']['p50']:.1f}ms "
+            f"p95={result['idle_cpu_summary']['p95']:.1f}ms "
+            f"max={result['idle_cpu_summary']['max']:.1f}ms"
+        )
+        write_output(output_path, output)
+
+    log(f"suspend {label}: sending baseline prompts to {count} running sessions")
+    result["baseline_prompt"] = prompt_group(stack, session_ids, SUSPEND_PROMPT, SUSPEND_REPLY)
+    log(
+        f"suspend {label}: baseline usable {result['baseline_prompt']['usable']}/{count}, "
+        f"p50={result['baseline_prompt']['seconds']['p50']:.2f}s "
+        f"max={result['baseline_prompt']['seconds']['max']:.2f}s"
+    )
+    write_output(output_path, output)
+
+    time.sleep(1.0)
+    before_mem = read_meminfo()
+    before_load = read_loadavg()
+    before_measurement = stack.measure_memory(count)
+    running_mem_samples.append(before_mem["MemAvailableGiB"])
+    for computer_id in computer_ids:
+        stack.set_idle_suspend_secs(computer_id, SUSPEND_IDLE_LIMIT_SECS)
+    limit_changed = time.monotonic()
+
+    def all_suspended() -> bool:
+        rows = stack.computer_states(computer_ids)
+        return len(rows) == count and all(row["state"] == "suspended" for row in rows.values())
+
+    log(
+        f"suspend {label}: idle limit set to {SUSPEND_IDLE_LIMIT_SECS}s for "
+        f"{count} computers; waiting for the control plane to suspend them"
+    )
+    wait_until(all_suspended, 180, 0.2, f"{label} computers suspended")
+    suspend_wait_seconds = time.monotonic() - limit_changed
+    target_set = set(computer_ids)
+
+    def suspended_audits() -> list[dict]:
+        return [
+            audit
+            for audit in stack.audit_details("computer.suspended")
+            if audit["target"] in target_set
+        ]
+
+    wait_until(
+        lambda: len(suspended_audits()) == count,
+        60,
+        0.2,
+        f"{label} computer.suspended audits",
+    )
+    after_mem = read_meminfo()
+    after_load = read_loadavg()
+    after_measurement = stack.measure_memory(0)
+    freed_bytes = after_mem["MemAvailable"] - before_mem["MemAvailable"]
+    before_firecracker = {
+        "count": before_measurement["firecracker"]["count"],
+        "pss_sum": before_measurement["firecracker"]["pss_sum"],
+        "rss_sum": before_measurement["firecracker"]["rss_sum"],
+    }
+    after_firecracker = {
+        "count": after_measurement["firecracker"]["count"],
+        "pss_sum": after_measurement["firecracker"]["pss_sum"],
+        "rss_sum": after_measurement["firecracker"]["rss_sum"],
+    }
+    audit_by_target = {audit["target"]: audit["detail"] for audit in suspended_audits()}
+    per_computer = []
+    for computer_id, session_id in zip(computer_ids, session_ids, strict=True):
+        files = snapshot_file_sizes(stack.node_dir / "vms", computer_id)
+        detail = audit_by_target[computer_id]
+        entry = {
+            "computer_id": computer_id,
+            "session_id": session_id,
+            "suspend_audit_idle_secs": detail.get("idle_secs"),
+            "suspend_duration_ms": detail.get("duration_ms"),
+            **files,
+        }
+        per_computer.append(entry)
+    result["suspend"] = {
+        "limit_changed_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "seconds_from_limit_change_to_all_suspended": suspend_wait_seconds,
+        "load_average_before": before_load,
+        "load_average_after": after_load,
+        "meminfo_before": before_mem,
+        "meminfo_after": after_mem,
+        "mem_available_freed_bytes": freed_bytes,
+        "mem_available_freed_bytes_per_computer": freed_bytes / count,
+        "firecracker_before": before_firecracker,
+        "firecracker_after": after_firecracker,
+        "firecracker_pss_freed_bytes_per_computer": before_firecracker["pss_sum"] / count,
+        "per_computer": per_computer,
+        "duration_ms": summarize(
+            [
+                float(entry["suspend_duration_ms"])
+                for entry in per_computer
+                if entry["suspend_duration_ms"] is not None
+            ]
+        ),
+        "mem_apparent_bytes": summarize(
+            [float(entry["mem_apparent_bytes"]) for entry in per_computer]
+        ),
+        "mem_allocated_bytes": summarize(
+            [float(entry["mem_allocated_bytes"]) for entry in per_computer]
+        ),
+        "vmstate_apparent_bytes": summarize(
+            [float(entry["vmstate_apparent_bytes"]) for entry in per_computer]
+        ),
+        "vmstate_allocated_bytes": summarize(
+            [float(entry["vmstate_allocated_bytes"]) for entry in per_computer]
+        ),
+    }
+    log(
+        f"suspend {label}: {count} computers suspended; duration p50="
+        f"{result['suspend']['duration_ms']['p50']:.1f}ms "
+        f"max={result['suspend']['duration_ms']['max']:.1f}ms; "
+        f"mem apparent p50={result['suspend']['mem_apparent_bytes']['p50'] / MIB:.1f} MiB, "
+        f"allocated p50={result['suspend']['mem_allocated_bytes']['p50'] / MIB:.1f} MiB; "
+        f"MemAvailable freed per computer "
+        f"{result['suspend']['mem_available_freed_bytes_per_computer'] / MIB:.1f} MiB"
+    )
+    write_output(output_path, output)
+
+    for computer_id in computer_ids:
+        stack.set_idle_suspend_secs(computer_id, SUSPEND_POST_WAKE_IDLE_LIMIT_SECS)
+    before_wake_ready = wait_for_host_ready(
+        RAMP_MAX_LOAD_AVERAGE,
+        args.min_available_gib,
+        HOST_READY_TIMEOUT_SECONDS,
+        f"suspend {label} before wake",
+    )
+    result["load_average_before_wake"] = before_wake_ready["load_average"]
+    result["mem_available_before_wake_gib"] = before_wake_ready["meminfo"]["MemAvailableGiB"]
+    log(f"suspend {label}: waking {count} computers at once by prompts")
+    result["wake_prompt"] = prompt_group(stack, session_ids, SUSPEND_PROMPT, SUSPEND_REPLY)
+    wait_until(
+        lambda: (
+            len(
+                [
+                    audit
+                    for audit in stack.audit_details("computer.resumed")
+                    if audit["target"] in target_set
+                ]
+            )
+            == count
+        ),
+        60,
+        0.2,
+        f"{label} computer.resumed audits",
+    )
+    resumed_audits = [
+        audit for audit in stack.audit_details("computer.resumed") if audit["target"] in target_set
+    ]
+    resumed_entries = [
+        {
+            "computer_id": audit["target"],
+            "duration_ms": audit["detail"].get("duration_ms"),
+            "trigger": audit["detail"].get("trigger"),
+        }
+        for audit in resumed_audits
+    ]
+    resume_durations = [
+        float(entry["duration_ms"]) for entry in resumed_entries if entry["duration_ms"] is not None
+    ]
+    after_wake_mem = read_meminfo()
+    running_mem_samples.append(after_wake_mem["MemAvailableGiB"])
+    states_after_wake = stack.computer_states(computer_ids)
+    result["wake_prompt"]["mem_available_after_wake_gib"] = after_wake_mem["MemAvailableGiB"]
+    result["wake_prompt"]["resumed_audits"] = resumed_entries
+    result["wake_prompt"]["resumed_audit_count"] = len(resumed_entries)
+    result["wake_prompt"]["resume_duration_ms"] = summarize(resume_durations)
+    result["wake_prompt"]["computer_states_after_wake"] = {
+        computer_id: states_after_wake[computer_id]["state"]
+        for computer_id in computer_ids
+        if computer_id in states_after_wake
+    }
+    result["mem_available_min_while_running_gib"] = min(running_mem_samples)
+    log(
+        f"suspend {label}: wake usable {result['wake_prompt']['usable']}/{count}, "
+        f"time to usable p50={result['wake_prompt']['seconds']['p50']:.2f}s "
+        f"max={result['wake_prompt']['seconds']['max']:.2f}s; "
+        f"resume audit duration p50="
+        f"{result['wake_prompt']['resume_duration_ms']['p50']:.1f}ms "
+        f"max={result['wake_prompt']['resume_duration_ms']['max']:.1f}ms"
+    )
+    write_output(output_path, output)
+    return result
+
+
+def run_suspend(args, paths: GuestPaths, output: dict, output_path: str) -> dict:
+    results = {
+        "config": {
+            "model": MODEL,
+            "computers_2gib": SUSPEND_COMPUTER_COUNT,
+            "computers_8gib": 1,
+            "resources_2gib": SUSPEND_RESOURCES_2GIB,
+            "resources_8gib": SUSPEND_RESOURCES_8GIB,
+            "session_env": KILL_SESSION_ENV,
+            "idle_suspend_secs": SUSPEND_IDLE_LIMIT_SECS,
+            "post_wake_idle_suspend_secs": SUSPEND_POST_WAKE_IDLE_LIMIT_SECS,
+            "suspend_busy_window_secs": SUSPEND_BUSY_WINDOW_SECS,
+            "idle_cpu_window_seconds": SUSPEND_IDLE_CPU_SECONDS,
+            "prompt": SUSPEND_PROMPT,
+            "expected_reply": SUSPEND_REPLY,
+            "poll_interval_seconds": POLL_INTERVAL,
+            "max_live_microvms": SUSPEND_MAX_LIVE_MICROVMS,
+            "max_start_concurrency": 1,
+            "max_load_average": RAMP_MAX_LOAD_AVERAGE,
+            "min_available_gib": args.min_available_gib,
+            "host_ready_timeout_seconds": HOST_READY_TIMEOUT_SECONDS,
+            "node_capacity": {
+                "vcpus": NODE_VCPUS,
+                "memory_mib": NODE_MEMORY_MIB,
+                "disk_gib": NODE_DISK_GIB,
+            },
+        },
+        "phases": {},
+    }
+    output["suspend"] = results
+    stack = Stack(Path(args.run_dir) / "suspend", args.db, args.start_port, paths)
+    stack.suspend_busy_window_secs = SUSPEND_BUSY_WINDOW_SECS
+    try:
+        ready = wait_for_host_ready(
+            RAMP_MAX_LOAD_AVERAGE,
+            args.min_available_gib,
+            HOST_READY_TIMEOUT_SECONDS,
+            "suspend benchmark",
+        )
+        results["load_average_before_start"] = ready["load_average"]
+        results["mem_available_before_start_gib"] = ready["meminfo"]["MemAvailableGiB"]
+        log("starting suspend benchmark stack")
+        stack.start()
+        two_gib = run_suspend_group(
+            args,
+            stack,
+            "2gib",
+            SUSPEND_COMPUTER_COUNT,
+            SUSPEND_RESOURCES_2GIB,
+            True,
+            False,
+            output,
+            output_path,
+        )
+        results["phases"]["2gib"] = two_gib
+        results["phases"]["2gib_destroy"] = destroy_computers(stack, list(two_gib["computers"]))
+        write_output(output_path, output)
+        results["phases"]["8gib"] = run_suspend_group(
+            args,
+            stack,
+            "8gib",
+            1,
+            SUSPEND_RESOURCES_8GIB,
+            False,
+            True,
+            output,
+            output_path,
+        )
+        results["phases"]["8gib_destroy"] = destroy_computers(
+            stack, list(results["phases"]["8gib"]["computers"])
+        )
+        write_output(output_path, output)
+    finally:
+        stack.stop()
+    return results
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--mode", choices=["memory", "kill", "all"], default="all")
+    parser.add_argument("--mode", choices=["memory", "kill", "suspend", "all"], default="all")
     parser.add_argument("--run-dir", default="/tmp/sfs213")
     parser.add_argument("--db", default="sf_scale_213")
     parser.add_argument("--start-port", type=int, default=19180)
@@ -2206,7 +2958,7 @@ def main() -> int:
                 "max_load_average_before_measurement": MAX_LOAD_AVERAGE,
                 "max_load_average_before_session_start": RAMP_MAX_LOAD_AVERAGE,
                 "load_settle_wait_seconds": LOAD_SETTLE_WAIT_SECONDS,
-                "lock_path": str(LOCK_PATH),
+                "lock_path": LOCK_PATH.name,
             },
         }
         try:
@@ -2217,6 +2969,9 @@ def main() -> int:
                 write_output(args.output, output)
             if args.mode in ("kill", "all"):
                 output["kill"] = run_kill(args, paths, output, args.output)
+                write_output(args.output, output)
+            if args.mode in ("suspend", "all"):
+                output["suspend"] = run_suspend(args, paths, output, args.output)
                 write_output(args.output, output)
         finally:
             output["finished_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
