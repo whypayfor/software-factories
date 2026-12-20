@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import stat
 from pathlib import Path
@@ -27,6 +28,8 @@ def make_environment(
     extra_files: dict[str, str] | None = None,
     compose: bool = False,
     os_name: str = "linux",
+    memory_mib: int | None = None,
+    memory_sample_secs: float | None = None,
 ) -> SfEnvironment:
     """Builds an SfEnvironment rooted in tmp_path."""
     env_dir = tmp_path / "environment"
@@ -59,6 +62,8 @@ def make_environment(
         network_policy=network_policy or NetworkPolicy(),
         project="bench",
         boot_timeout_sec=5,
+        memory_mib=memory_mib,
+        memory_sample_secs=memory_sample_secs,
     )
 
 
@@ -325,3 +330,170 @@ def test_preflight_checks_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("SF_URL", "http://example.test")
     monkeypatch.setenv("SF_API_KEY", "sf_key")
     SfEnvironment.preflight({"project": "bench"})
+
+
+async def wait_for_command(fake: FakeSf, script: str, count: int) -> None:
+    """Waits until the fake has run script at least count times."""
+    for _ in range(1000):
+        if sum(1 for record in fake.exec_records if record.script == script) >= count:
+            return
+        await asyncio.sleep(0.005)
+    raise AssertionError(f"timed out waiting for {script}")
+
+
+def test_memory_mib_overrides_task_memory_request(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake = FakeSf()
+    with run_fake_server(fake) as server:
+        monkeypatch.setenv("SF_URL", server.url)
+        monkeypatch.setenv("SF_API_KEY", fake.api_key)
+        override = make_environment(
+            tmp_path / "override", docker_image="ubuntu:24.04", memory_mib=1024
+        )
+        default = make_environment(tmp_path / "default", docker_image="ubuntu:24.04")
+
+        async def run() -> None:
+            await override.start(force_build=False)
+            await override.stop(delete=True)
+            await default.start(force_build=False)
+            await default.stop(delete=True)
+
+        asyncio.run(run())
+    assert [request["body"]["resources"] for request in fake.create_computer_requests] == [
+        {"vcpus": 2, "memory_mib": 1024, "disk_gib": 10},
+        {"vcpus": 2, "memory_mib": 4096, "disk_gib": 10},
+    ]
+
+
+def test_memory_sampling_records_jsonl_and_summary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake = FakeSf()
+    fake.script_responses["cat /proc/meminfo"] = [
+        (b"MemTotal:       2048000 kB\nMemAvailable:   1235655 kB\n", 0),
+        (b"MemTotal:       2048000 kB\nMemAvailable:   1646766 kB\n", 0),
+    ]
+    fake.fs.write_file("/proc/meminfo", b"MemTotal:       2048000 kB\nMemAvailable:   1646766 kB\n")
+    fake.fs.write_file("/proc/vmstat", b"nr_free_pages 100\noom_kill 0\n")
+    with run_fake_server(fake) as server:
+        monkeypatch.setenv("SF_URL", server.url)
+        monkeypatch.setenv("SF_API_KEY", fake.api_key)
+        env = make_environment(
+            tmp_path,
+            docker_image="ubuntu:24.04",
+            workdir="/app",
+            memory_mib=2048,
+            memory_sample_secs=0.01,
+        )
+
+        async def run() -> None:
+            await env.start(force_build=False)
+            await wait_for_command(fake, "cat /proc/meminfo", 3)
+            await env.stop(delete=True)
+
+        asyncio.run(run())
+    trial_dir = tmp_path / "trial"
+    lines = [json.loads(line) for line in (trial_dir / "memory.jsonl").read_text().splitlines()]
+    assert len(lines) >= 3
+    assert lines[0]["mem_total_kb"] == 2048000
+    assert lines[0]["mem_available_kb"] == 1235655
+    assert lines[0]["used_kb"] == 812345
+    assert isinstance(lines[0]["t"], float)
+    assert lines[0]["t"] >= 0
+    assert lines[1]["used_kb"] == 401234
+    assert lines[-1]["used_kb"] == 401234
+    summary = json.loads((trial_dir / "memory.json").read_text())
+    assert summary == {
+        "memory_mib": 2048,
+        "samples": len(lines),
+        "failed_samples": 0,
+        "peak_used_kb": 812345,
+        "final_used_kb": 401234,
+        "oom_kills": 0,
+    }
+
+
+def test_failed_memory_sample_is_counted_and_trial_stops(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake = FakeSf()
+    fake.script_responses["cat /proc/meminfo"] = [(b"cat: permission denied\n", 1)]
+    fake.fs.write_file("/proc/meminfo", b"MemTotal:       2048000 kB\nMemAvailable:   1646766 kB\n")
+    with run_fake_server(fake) as server:
+        monkeypatch.setenv("SF_URL", server.url)
+        monkeypatch.setenv("SF_API_KEY", fake.api_key)
+        env = make_environment(
+            tmp_path,
+            docker_image="ubuntu:24.04",
+            workdir="/app",
+            memory_sample_secs=0.01,
+        )
+
+        async def run() -> None:
+            await env.start(force_build=False)
+            await wait_for_command(fake, "cat /proc/meminfo", 3)
+            await env.stop(delete=True)
+
+        asyncio.run(run())
+    trial_dir = tmp_path / "trial"
+    lines = [json.loads(line) for line in (trial_dir / "memory.jsonl").read_text().splitlines()]
+    assert len(lines) >= 2
+    assert all(line["used_kb"] == 401234 for line in lines)
+    summary = json.loads((trial_dir / "memory.json").read_text())
+    assert summary["samples"] == len(lines)
+    assert summary["failed_samples"] == 1
+    assert summary["peak_used_kb"] == 401234
+    assert summary["final_used_kb"] == 401234
+    assert summary["oom_kills"] is None
+    assert fake.deleted_computers == ["cmp_test1"]
+
+
+def test_oom_kill_counter_is_recorded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = FakeSf()
+    fake.fs.write_file("/proc/meminfo", b"MemTotal:       2048000 kB\nMemAvailable:   1646766 kB\n")
+    fake.fs.write_file("/proc/vmstat", b"nr_free_pages 10\noom_kill 3\nextfrag_steal 0\n")
+    with run_fake_server(fake) as server:
+        monkeypatch.setenv("SF_URL", server.url)
+        monkeypatch.setenv("SF_API_KEY", fake.api_key)
+        env = make_environment(
+            tmp_path,
+            docker_image="ubuntu:24.04",
+            workdir="/app",
+            memory_sample_secs=0.01,
+        )
+
+        async def run() -> None:
+            await env.start(force_build=False)
+            await wait_for_command(fake, "cat /proc/meminfo", 3)
+            await env.stop(delete=True)
+
+        asyncio.run(run())
+    summary = json.loads((tmp_path / "trial" / "memory.json").read_text())
+    assert summary["oom_kills"] == 3
+
+
+def test_sampling_off_makes_no_memory_execs_or_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake = FakeSf()
+    with run_fake_server(fake) as server:
+        monkeypatch.setenv("SF_URL", server.url)
+        monkeypatch.setenv("SF_API_KEY", fake.api_key)
+        env = make_environment(
+            tmp_path, docker_image="ubuntu:24.04", workdir="/app", memory_mib=1024
+        )
+
+        async def run() -> None:
+            await env.start(force_build=False)
+            result = await env.exec("true")
+            assert result.return_code == 0
+            await env.stop(delete=True)
+
+        asyncio.run(run())
+    assert not any(
+        record.script in ("cat /proc/meminfo", "cat /proc/vmstat") for record in fake.exec_records
+    )
+    trial_dir = tmp_path / "trial"
+    assert not (trial_dir / "memory.json").exists()
+    assert not (trial_dir / "memory.jsonl").exists()

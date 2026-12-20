@@ -184,6 +184,7 @@ class FakeSf:
         self.cancelled_sessions: list[str] = []
         self.session_events: list[dict[str, Any]] = []
         self.state_sequences: dict[str, list[str]] = {}
+        self.script_responses: dict[str, list[tuple[bytes, int]]] = {}
         self.exec_close_code: int | None = None
         self.exec_error: str | None = None
         self.exec_delay: float = 0.0
@@ -377,6 +378,9 @@ class FakeSf:
         self.exec_records.append(ExecRecord(original_argv, cwd, stdin, env, user, command))
         if not command:
             return b"", 0
+        scripted = self.script_responses.get(command)
+        if scripted:
+            return scripted.pop(0)
         output = bytearray()
         for part in command.split(" && "):
             segment_output, code = self.run_segment(part.strip(), effective_cwd, stdin, env)
