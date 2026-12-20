@@ -18,7 +18,10 @@ use sf_core::{
     },
     ids::{ComputerId, SnapshotId},
 };
-use sf_firecracker::{FirecrackerBackend, FirecrackerConfig, ImageTools};
+use sf_firecracker::{
+    FirecrackerBackend, FirecrackerConfig, ImageTools,
+    api::{ApiError, Balloon, FirecrackerApi},
+};
 use sf_proto::{
     GATEWAY_VSOCK_PORT, PROTOCOL_VERSION,
     codec::{Incoming, NodeSide},
@@ -123,7 +126,7 @@ fn harness() -> Option<Harness> {
         state_dir: state.path.clone(),
         resize2fs_bin: None,
         e2fsck_bin: None,
-        free_page_reporting: false,
+        free_page_reporting: true,
     };
     Some(Harness { state, config })
 }
@@ -571,8 +574,7 @@ async fn pause_rejects_guest_connections_until_resumed() {
 
 #[tokio::test]
 async fn free_page_reporting_returns_freed_guest_pages_to_host() {
-    let Some(mut harness) = harness() else { return };
-    harness.config.free_page_reporting = true;
+    let Some(harness) = harness() else { return };
     let config = harness.config.clone();
     let state_dir = harness.state.path.clone();
     let _state = harness.state;
@@ -644,7 +646,8 @@ async fn free_page_reporting_returns_freed_guest_pages_to_host() {
 
 #[tokio::test]
 async fn free_page_reporting_off_keeps_freed_pages_resident() {
-    let Some(harness) = harness() else { return };
+    let Some(mut harness) = harness() else { return };
+    harness.config.free_page_reporting = false;
     let config = harness.config.clone();
     let state_dir = harness.state.path.clone();
     let _state = harness.state;
@@ -707,6 +710,47 @@ async fn free_page_reporting_off_keeps_freed_pages_resident() {
 }
 
 #[tokio::test]
+async fn balloon_free_page_reporting_defaults_on_and_is_absent_when_off() {
+    let Some(harness) = harness() else { return };
+    assert!(harness.config.free_page_reporting);
+    let base_config = harness.config.clone();
+    let state_dir = harness.state.path.clone();
+    let _state = harness.state;
+    tokio::time::timeout(REPORTING_TIMEOUT, async move {
+        let backend = FirecrackerBackend::new(base_config.clone()).expect("create backend");
+        let on_id = ComputerId::new();
+        backend.create(on_id, spec()).await.expect("create");
+        backend.start(on_id).await.expect("start");
+        let api = FirecrackerApi::new(api_sock(&state_dir, on_id));
+        assert_eq!(
+            api.get_balloon().await.expect("balloon device present"),
+            Balloon {
+                amount_mib: 0,
+                deflate_on_oom: false,
+                free_page_reporting: true,
+            }
+        );
+        backend.destroy(on_id).await.expect("destroy on computer");
+
+        let mut off_config = base_config;
+        off_config.free_page_reporting = false;
+        let backend = FirecrackerBackend::new(off_config).expect("create off backend");
+        let off_id = ComputerId::new();
+        backend.create(off_id, spec()).await.expect("create");
+        backend.start(off_id).await.expect("start");
+        let api = FirecrackerApi::new(api_sock(&state_dir, off_id));
+        match api.get_balloon().await {
+            Err(ApiError::Api { status, .. }) => assert_eq!(status, 400),
+            other => panic!("expected no balloon device, got {other:?}"),
+        }
+        backend.destroy(off_id).await.expect("destroy off computer");
+        backend.shutdown().await;
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test]
 async fn suspend_and_resume_with_free_page_reporting_keeps_guest_working() {
     let Some(mut harness) = harness() else { return };
     harness.config.free_page_reporting = true;
@@ -746,6 +790,7 @@ async fn suspend_and_resume_with_free_page_reporting_keeps_guest_working() {
 async fn suspended_computer_resumes_with_other_free_page_reporting_setting() {
     let Some(harness) = harness() else { return };
     let base_config = harness.config.clone();
+    let state_dir = harness.state.path.clone();
     let _state = harness.state;
     tokio::time::timeout(SUSPEND_TIMEOUT, async move {
         for (boot_flag, resume_flag) in [(false, true), (true, false)] {
@@ -771,6 +816,22 @@ async fn suspended_computer_resumes_with_other_free_page_reporting_setting() {
                 resumed.state(id).await.expect("state"),
                 ComputerState::Running
             );
+            let api = FirecrackerApi::new(api_sock(&state_dir, id));
+            if boot_flag {
+                assert_eq!(
+                    api.get_balloon().await.expect("restored balloon device"),
+                    Balloon {
+                        amount_mib: 0,
+                        deflate_on_oom: false,
+                        free_page_reporting: true,
+                    }
+                );
+            } else {
+                match api.get_balloon().await {
+                    Err(ApiError::Api { status, .. }) => assert_eq!(status, 400),
+                    other => panic!("expected no balloon device after resume, got {other:?}"),
+                }
+            }
             let mut link = connect(&resumed, id).await;
             let (stdout, stderr, code) = exec(&mut link, 2, &["sh", "-c", "echo resumed"]).await;
             assert_eq!(

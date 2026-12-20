@@ -2434,7 +2434,7 @@ mod tests {
             state_dir,
             resize2fs_bin: None,
             e2fsck_bin: None,
-            free_page_reporting: false,
+            free_page_reporting: true,
         };
         (config, id, computer_dir)
     }
@@ -2516,7 +2516,7 @@ mod tests {
             state_dir: root.path.join("state"),
             resize2fs_bin: None,
             e2fsck_bin: None,
-            free_page_reporting: false,
+            free_page_reporting: true,
         };
         let backend = FirecrackerBackend::new(config).expect("create backend");
         assert!(backend.capabilities().memory_snapshot);

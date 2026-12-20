@@ -12,6 +12,26 @@ scale = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(scale)
 
 
+def test_node_command_passes_free_page_reporting_explicitly() -> None:
+    stack = scale.Stack(
+        Path("/tmp/sf-scale-test"),
+        "sf_test",
+        20000,
+        scale.GuestPaths(Path("/tmp/sf-guest")),
+    )
+    stack.join_token = "token"
+
+    stack.free_page_reporting = False
+    command = stack.node_command()
+    index = command.index("--free-page-reporting")
+    assert command[index + 1] == "false"
+
+    stack.free_page_reporting = True
+    command = stack.node_command()
+    index = command.index("--free-page-reporting")
+    assert command[index + 1] == "true"
+
+
 def summary(
     cpu_mean: float,
     cpu_min: float,
