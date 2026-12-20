@@ -1121,6 +1121,7 @@ export interface GoalSchedule {
   prompt: string
   cron: string | null
   webhook_enabled: boolean
+  webhook_path?: string
   enabled: boolean
   disabled_reason: GoalScheduleDisabledReason | null
   created_by: string
@@ -1134,7 +1135,7 @@ export interface GoalSchedule {
 
 export interface CreateGoalScheduleRequest {
   title: string
-  cron?: string
+  cron?: string | null
   webhook?: boolean
   prompt: string
 }
