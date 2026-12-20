@@ -26,6 +26,7 @@ import type {
   SessionEvent,
 } from '../../types'
 import { ChatTranscript } from '../ChatTranscript'
+import { MarkdownContent } from '../MarkdownContent'
 import { Button } from '../ui/button'
 import { Textarea } from '../ui/textarea'
 
@@ -85,8 +86,8 @@ function PendingMessage({ message }: { message: GoalMessage }) {
         <span aria-hidden="true">·</span>
         <span className="text-warn">waiting</span>
       </div>
-      <div className="max-w-[85%] rounded-[6px] border border-dashed border-line bg-panel2 px-3 py-2 text-[13px] whitespace-pre-wrap break-words text-mut">
-        {message.text}
+      <div className="max-w-[85%] rounded-[6px] border border-dashed border-line bg-panel2 px-3 py-2 text-[13px] break-words text-mut">
+        <MarkdownContent text={message.text} />
       </div>
     </div>
   )

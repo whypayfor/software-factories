@@ -240,6 +240,7 @@
   color: var(--acc);
   text-decoration: underline;
   text-underline-offset: 2px;
+  overflow-wrap: anywhere;
 }
 
 .markdown code {

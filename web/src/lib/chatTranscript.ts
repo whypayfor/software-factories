@@ -53,6 +53,8 @@ export interface ChatEditEntry {
   status: ToolStatus
   path: string | null
   diff: EditDiff
+  startedAt: string
+  updatedAt: string
 }
 
 export interface ChatPlanEntry {
@@ -96,6 +98,22 @@ export type ChatEntry =
   | ChatApprovalEntry
   | ChatNoticeEntry
   | ChatUsageEntry
+
+export type ChatStepEntry = ChatToolGroupEntry | ChatEditEntry
+
+export interface ChatStepGroupEntry {
+  kind: 'step_group'
+  id: string
+  steps: ChatStepEntry[]
+  members: (ChatStepEntry | ChatThinkingEntry)[]
+  label: string
+  durationMs: number
+  running: boolean
+  failed: boolean
+  needsApproval: boolean
+}
+
+export type ChatTranscriptRow = ChatEntry | ChatStepGroupEntry
 
 function plural(count: number, word: string): string {
   return count === 1 ? word : `${word}s`
@@ -149,6 +167,113 @@ function groupDuration(calls: ToolCallItem[]): number | null {
   const end = Date.parse(last.updatedAt)
   if (Number.isNaN(start) || Number.isNaN(end)) return null
   return Math.max(0, end - start)
+}
+
+function stepBounds(
+  step: ChatStepEntry,
+): { start: number; end: number } | null {
+  if (step.kind === 'tool_group') {
+    const first = step.calls[0]
+    const last = step.calls[step.calls.length - 1]
+    if (!first || !last) return null
+    const start = Date.parse(first.startedAt)
+    const end = Date.parse(last.updatedAt)
+    if (Number.isNaN(start) || Number.isNaN(end)) return null
+    return { start, end }
+  }
+  const start = Date.parse(step.startedAt)
+  const end = Date.parse(step.updatedAt)
+  if (Number.isNaN(start) || Number.isNaN(end)) return null
+  return { start, end }
+}
+
+function stepsDurationMs(steps: ChatStepEntry[]): number {
+  let earliest = Number.POSITIVE_INFINITY
+  let latest = Number.NEGATIVE_INFINITY
+  for (const step of steps) {
+    const bounds = stepBounds(step)
+    if (!bounds) continue
+    earliest = Math.min(earliest, bounds.start)
+    latest = Math.max(latest, bounds.end)
+  }
+  if (!Number.isFinite(earliest) || !Number.isFinite(latest)) return 0
+  return Math.max(0, latest - earliest)
+}
+
+function stepFailed(step: ChatStepEntry): boolean {
+  if (step.kind === 'tool_group') {
+    return step.calls.some((call) => call.status === 'failed')
+  }
+  return step.status === 'failed'
+}
+
+function stepNeedsApproval(step: ChatStepEntry): boolean {
+  if (step.kind === 'tool_group') {
+    return step.calls.some((call) => call.status === 'pending')
+  }
+  return step.status === 'pending'
+}
+
+function buildStepGroup(steps: ChatStepEntry[]): ChatStepGroupEntry {
+  const first = steps[0]
+  const last = steps[steps.length - 1]
+  const durationMs = stepsDurationMs(steps)
+  const count = steps.length
+  const countLabel = `${count} ${plural(count, 'step')}`
+  const running =
+    last !== undefined && last.kind === 'tool_group' && last.running !== null
+  const latestLabel =
+    last === undefined
+      ? ''
+      : last.kind === 'tool_group'
+        ? last.summary
+        : last.title
+  const label = running
+    ? `Running · ${countLabel} · ${latestLabel}`
+    : `Worked for ${formatDuration(durationMs)} · ${countLabel}`
+  return {
+    kind: 'step_group',
+    id: `steps-${first?.id ?? 'empty'}`,
+    steps,
+    members: steps,
+    label,
+    durationMs,
+    running,
+    failed: steps.some(stepFailed),
+    needsApproval: steps.some(stepNeedsApproval),
+  }
+}
+
+export function groupTranscriptSteps(
+  entries: readonly ChatEntry[],
+): ChatTranscriptRow[] {
+  const rows: ChatTranscriptRow[] = []
+  let members: (ChatStepEntry | ChatThinkingEntry)[] = []
+  const flushSteps = () => {
+    const steps = members.filter(
+      (member): member is ChatStepEntry => member.kind !== 'thinking',
+    )
+    if (steps.length > 1) {
+      rows.push({ ...buildStepGroup(steps), members })
+    } else {
+      rows.push(...members)
+    }
+    members = []
+  }
+  for (const entry of entries) {
+    if (
+      entry.kind === 'tool_group' ||
+      entry.kind === 'edit' ||
+      entry.kind === 'thinking'
+    ) {
+      members.push(entry)
+    } else {
+      flushSteps()
+      rows.push(entry)
+    }
+  }
+  flushSteps()
+  return rows
 }
 
 function buildToolGroup(calls: ToolCallItem[]): ChatToolGroupEntry {
@@ -271,6 +396,8 @@ export function buildChatEntries(
             status: item.status,
             path: diff.path,
             diff,
+            startedAt: item.startedAt,
+            updatedAt: item.updatedAt,
           })
         } else {
           groupCalls = groupCalls ? [...groupCalls, item] : [item]

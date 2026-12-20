@@ -6,6 +6,7 @@ import {
   type ReactNode,
 } from 'react'
 import ReactMarkdown from 'react-markdown'
+import remarkGfm from 'remark-gfm'
 import { Button } from './ui/button'
 
 function nodeText(node: ReactNode): string {
@@ -86,12 +87,45 @@ function CodeBlock({ children }: { children?: ReactNode }) {
   )
 }
 
+function safeLinkHref(href: string | undefined): string | null {
+  if (!href) return null
+  let url: URL
+  try {
+    url = new URL(href)
+  } catch {
+    return null
+  }
+  switch (url.protocol) {
+    case 'http:':
+    case 'https:':
+    case 'mailto:':
+      return href
+    default:
+      return null
+  }
+}
+
 export function MarkdownContent({ text }: { text: string }) {
   return (
     <div className="markdown">
       <ReactMarkdown
+        remarkPlugins={[remarkGfm]}
         components={{
           pre: ({ children }) => <CodeBlock>{children}</CodeBlock>,
+          a: ({ href, children }) => {
+            const safe = safeLinkHref(href)
+            if (!safe) return <span>{children}</span>
+            return (
+              <a
+                href={safe}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="break-words"
+              >
+                {children}
+              </a>
+            )
+          },
         }}
       >
         {text}
