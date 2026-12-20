@@ -6,9 +6,12 @@ Run with: harbor run -e sf_harbor.environment:SfEnvironment ...
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import json
 import math
 import re
 import shlex
+import time
 from pathlib import Path, PurePosixPath
 from typing import Any, override
 
@@ -39,6 +42,38 @@ _ENV_KEY = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _NAME_UNSAFE = re.compile(r"[^A-Za-z0-9._-]")
 _ROOT_USERS = (None, "root", 0, "0")
 _COMPUTER_TTL_SECS = 43_200
+_MEMINFO_PATH = "/proc/meminfo"
+_VMSTAT_PATH = "/proc/vmstat"
+_MEMORY_EXEC_TIMEOUT_SECS = 5.0
+
+
+def _parse_meminfo(text: str) -> tuple[int, int] | None:
+    """Parses MemTotal and MemAvailable in kB from /proc/meminfo."""
+    values: dict[str, int] = {}
+    for line in text.splitlines():
+        key, separator, rest = line.partition(":")
+        if not separator or key not in ("MemTotal", "MemAvailable"):
+            continue
+        parts = rest.split()
+        if not parts or not parts[0].isdigit():
+            return None
+        values[key] = int(parts[0])
+    if "MemTotal" not in values or "MemAvailable" not in values:
+        return None
+    return values["MemTotal"], values["MemAvailable"]
+
+
+def _parse_oom_kills(text: str) -> int | None:
+    """Parses the oom_kill counter from /proc/vmstat."""
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) != 2 or parts[0] != "oom_kill":
+            continue
+        try:
+            return int(parts[1])
+        except ValueError:
+            return None
+    return 0
 
 
 class SfEnvironmentOptions(EnvironmentOptions):
@@ -47,6 +82,14 @@ class SfEnvironmentOptions(EnvironmentOptions):
     project: str = Field(description="Project slug that owns the benchmark computers.")
     boot_timeout_sec: float = Field(
         default=900.0, description="How long to wait for a computer to reach running."
+    )
+    memory_mib: int | None = Field(
+        default=None,
+        description="Override the task's memory size in MiB when set.",
+    )
+    memory_sample_secs: float | None = Field(
+        default=None,
+        description="Sample guest memory every this many seconds when set.",
     )
 
 
@@ -61,6 +104,13 @@ class SfEnvironment(BaseEnvironment):
         self._client: SfClient | None = None
         self.computer_id: str | None = None
         self._build: LiteBuild | None = None
+        self._requested_memory_mib: int | None = None
+        self._sampler_task: asyncio.Task[None] | None = None
+        self._sampler_started_at: float | None = None
+        self._sample_count = 0
+        self._failed_sample_count = 0
+        self._peak_used_kb: int | None = None
+        self._final_used_kb: int | None = None
         self._workdir: str | None = self.task_env_config.workdir or final_workdir(
             self.environment_dir / DOCKERFILE_NAME
         )
@@ -117,7 +167,11 @@ class SfEnvironment(BaseEnvironment):
     def _computer_request(self, image: str) -> dict[str, Any]:
         cfg = self.task_env_config
         cpus = math.ceil(cfg.cpus) if cfg.cpus else 1
-        memory_mib = cfg.memory_mb or 2048
+        memory_mib = (
+            self.options.memory_mib
+            if self.options.memory_mib is not None
+            else cfg.memory_mb or 2048
+        )
         disk_gib = math.ceil((cfg.storage_mb or 10240) / 1024)
         policy = self.network_policy
         if policy.network_mode == NetworkMode.PUBLIC:
@@ -138,14 +192,16 @@ class SfEnvironment(BaseEnvironment):
     async def start(self, force_build: bool) -> None:
         self._client = SfClient.from_env()
         image = self._boot_image(force_build)
-        computer = await self._client.create_computer(
-            self.options.project, self._computer_request(image)
-        )
+        request = self._computer_request(image)
+        computer = await self._client.create_computer(self.options.project, request)
         self.computer_id = computer["id"]
+        self._requested_memory_mib = request["resources"]["memory_mib"]
         self.logger.debug(f"created computer {self.computer_id} from {image}")
         try:
             async with asyncio.timeout(self.options.boot_timeout_sec):
                 await self._client.wait_running(self.computer_id)
+            if self.options.memory_sample_secs is not None:
+                self._start_sampler()
             if self._workdir:
                 await self._run_root(f"mkdir -p {shlex.quote(self._workdir)}", 60)
             if self._build is not None:
@@ -153,11 +209,91 @@ class SfEnvironment(BaseEnvironment):
             await self.ensure_dirs(self._mount_targets(writable_only=True))
             await self._upload_environment_dir_after_start()
         except BaseException:
+            await self._stop_sampler()
+            self._sampler_started_at = None
             await asyncio.shield(self._delete())
             if self._client is not None:
                 await self._client.aclose()
                 self._client = None
             raise
+
+    def _start_sampler(self) -> None:
+        """Starts the background guest memory sampler."""
+        if self.options.memory_sample_secs is None:
+            return
+        self._sampler_started_at = time.monotonic()
+        self._sampler_task = asyncio.create_task(self._sample_loop(self.options.memory_sample_secs))
+
+    async def _sample_loop(self, interval_secs: float) -> None:
+        """Samples guest memory repeatedly until cancelled."""
+        while True:
+            await self._sample_memory()
+            await asyncio.sleep(interval_secs)
+
+    async def _sample_memory(self) -> None:
+        """Runs one memory sample, appending it or counting the failure."""
+        sample_started = time.monotonic()
+        try:
+            result = await self._run_root(f"cat {_MEMINFO_PATH}", _MEMORY_EXEC_TIMEOUT_SECS)
+            if result.return_code != 0:
+                raise RuntimeError(f"meminfo read failed with {result.return_code}")
+            parsed = _parse_meminfo(result.stdout or "")
+            if parsed is None:
+                raise ValueError("unparsable meminfo")
+            total_kb, available_kb = parsed
+            used_kb = total_kb - available_kb
+            started_at = self._sampler_started_at
+            elapsed = sample_started - (started_at if started_at is not None else sample_started)
+            record = {
+                "t": elapsed,
+                "mem_total_kb": total_kb,
+                "mem_available_kb": available_kb,
+                "used_kb": used_kb,
+            }
+            log_path = self.trial_paths.trial_dir / "memory.jsonl"
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            with log_path.open("a") as handle:
+                handle.write(json.dumps(record) + "\n")
+            self._sample_count += 1
+            self._final_used_kb = used_kb
+            if self._peak_used_kb is None or used_kb > self._peak_used_kb:
+                self._peak_used_kb = used_kb
+        except Exception:
+            self._failed_sample_count += 1
+
+    async def _stop_sampler(self) -> None:
+        """Cancels and waits for the background memory sampler."""
+        task = self._sampler_task
+        self._sampler_task = None
+        if task is None:
+            return
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await task
+
+    async def _read_oom_kills(self) -> int | None:
+        """Reads the guest oom_kill counter, returning None if the exec fails."""
+        try:
+            result = await self._run_root(f"cat {_VMSTAT_PATH}", _MEMORY_EXEC_TIMEOUT_SECS)
+        except Exception:
+            return None
+        if result.return_code != 0:
+            return None
+        return _parse_oom_kills(result.stdout or "")
+
+    def _write_memory_json(self, oom_kills: int | None) -> None:
+        """Writes the per-trial memory summary."""
+        payload = {
+            "memory_mib": self._requested_memory_mib,
+            "samples": self._sample_count,
+            "failed_samples": self._failed_sample_count,
+            "peak_used_kb": self._peak_used_kb,
+            "final_used_kb": self._final_used_kb,
+            "oom_kills": oom_kills,
+        }
+        path = self.trial_paths.trial_dir / "memory.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(payload) + "\n")
 
     async def _replay_build(self, build: LiteBuild) -> None:
         for step in build.steps:
@@ -176,6 +312,11 @@ class SfEnvironment(BaseEnvironment):
 
     @override
     async def stop(self, delete: bool) -> None:
+        if self.options.memory_sample_secs is not None and self._sampler_started_at is not None:
+            await self._stop_sampler()
+            oom_kills = await self._read_oom_kills()
+            self._write_memory_json(oom_kills)
+            self._sampler_started_at = None
         if not delete:
             self.logger.info(f"keeping computer {self.computer_id} (delete=False)")
         else:

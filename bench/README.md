@@ -58,6 +58,36 @@ harbor run -d terminal-bench/terminal-bench@6 $SMOKE -k 1 -n 5 \
 
 This proves the pipeline works; it does not measure quality. Few or no passes are expected on Terminal-Bench 4.x with a small model. A quality signal at low cost needs SWE-bench Verified pinned instances with the same adapter and Dockerfile-lite replay.
 
+## Memory by computer size
+
+To measure peak guest memory per task at 1, 2 and 4 GiB, sample `/proc/meminfo` every 5 seconds and override the task's memory size. Sampling stays off unless `--ek memory_sample_secs` is set, and each trial writes `memory.jsonl` and `memory.json` in its trial directory. The three runs use the same tasks and settings; only `memory_mib` changes.
+
+```sh
+harbor run -d terminal-bench/terminal-bench@6 $SMOKE -k 1 -n 5 \
+  -e sf_harbor.environment:SfEnvironment --ek project=bench \
+  --ek memory_mib=1024 --ek memory_sample_secs=5 \
+  -a sf_harbor.agent:SfSessionAgent -m anthropic/claude-haiku-5-5 --ak max_cost_usd=1 \
+  --agent-timeout-multiplier 0.05 -o jobs --job-name tb-memory-1024
+
+harbor run -d terminal-bench/terminal-bench@6 $SMOKE -k 1 -n 5 \
+  -e sf_harbor.environment:SfEnvironment --ek project=bench \
+  --ek memory_mib=2048 --ek memory_sample_secs=5 \
+  -a sf_harbor.agent:SfSessionAgent -m anthropic/claude-haiku-5-5 --ak max_cost_usd=1 \
+  --agent-timeout-multiplier 0.05 -o jobs --job-name tb-memory-2048
+
+harbor run -d terminal-bench/terminal-bench@6 $SMOKE -k 1 -n 5 \
+  -e sf_harbor.environment:SfEnvironment --ek project=bench \
+  --ek memory_mib=4096 --ek memory_sample_secs=5 \
+  -a sf_harbor.agent:SfSessionAgent -m anthropic/claude-haiku-5-5 --ak max_cost_usd=1 \
+  --agent-timeout-multiplier 0.05 -o jobs --job-name tb-memory-4096
+
+uv run python -m memory.summarise \
+  jobs/tb-memory-1024 jobs/tb-memory-2048 jobs/tb-memory-4096 \
+  -o jobs/tb-memory-summary.json
+```
+
+The summary prints per-trial peaks, per-size p95 peak fractions and OOM counts, and the smallest size with no OOM kills and p95 peak use at most 75% of the size. It reads only task names and numbers from the job directories.
+
 ## What is skipped
 
 - **Docker Compose tasks.** The adapter refuses an environment directory containing `docker-compose.yaml` because Software Factories computers are single microVMs and the platform has no compose sidecars. In Terminal-Bench 4.1.1 that is 11 of 66 tasks.
