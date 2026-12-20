@@ -60,7 +60,7 @@ This proves the pipeline works; it does not measure quality. Few or no passes ar
 
 ## Memory by computer size
 
-To measure peak guest memory per task at 1, 2 and 4 GiB, sample `/proc/meminfo` every 5 seconds and override the task's memory size. Sampling stays off unless `--ek memory_sample_secs` is set, and each trial writes `memory.jsonl` and `memory.json` in its trial directory. The three runs use the same tasks and settings; only `memory_mib` changes.
+To measure peak guest memory per task at 1, 2 and 4 GiB, sample `/proc/meminfo` every 5 seconds and override the task's memory size. Sampling stays off unless `--ek memory_sample_secs` is set, and each computer of a trial writes `memory-<computer id>.jsonl` and `memory-<computer id>.json` (Harbor verifies in a second, fresh computer, so a trial has two of each) in its trial directory. The three runs use the same tasks and settings; only `memory_mib` changes.
 
 ```sh
 harbor run -d terminal-bench/terminal-bench@6 $SMOKE -k 1 -n 5 \

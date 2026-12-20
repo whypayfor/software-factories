@@ -394,7 +394,9 @@ def test_memory_sampling_records_jsonl_and_summary(
 
         asyncio.run(run())
     trial_dir = tmp_path / "trial"
-    lines = [json.loads(line) for line in (trial_dir / "memory.jsonl").read_text().splitlines()]
+    lines = [
+        json.loads(line) for line in next(trial_dir.glob("memory-*.jsonl")).read_text().splitlines()
+    ]
     assert len(lines) >= 3
     assert lines[0]["mem_total_kb"] == 2048000
     assert lines[0]["mem_available_kb"] == 1235655
@@ -403,7 +405,7 @@ def test_memory_sampling_records_jsonl_and_summary(
     assert lines[0]["t"] >= 0
     assert lines[1]["used_kb"] == 401234
     assert lines[-1]["used_kb"] == 401234
-    summary = json.loads((trial_dir / "memory.json").read_text())
+    summary = json.loads(next(trial_dir.glob("memory-*.json")).read_text())
     assert summary == {
         "memory_mib": 2048,
         "samples": len(lines),
@@ -437,10 +439,12 @@ def test_failed_memory_sample_is_counted_and_trial_stops(
 
         asyncio.run(run())
     trial_dir = tmp_path / "trial"
-    lines = [json.loads(line) for line in (trial_dir / "memory.jsonl").read_text().splitlines()]
+    lines = [
+        json.loads(line) for line in next(trial_dir.glob("memory-*.jsonl")).read_text().splitlines()
+    ]
     assert len(lines) >= 2
     assert all(line["used_kb"] == 401234 for line in lines)
-    summary = json.loads((trial_dir / "memory.json").read_text())
+    summary = json.loads(next(trial_dir.glob("memory-*.json")).read_text())
     assert summary["samples"] == len(lines)
     assert summary["failed_samples"] == 1
     assert summary["peak_used_kb"] == 401234
@@ -469,7 +473,7 @@ def test_oom_kill_counter_is_recorded(tmp_path: Path, monkeypatch: pytest.Monkey
             await env.stop(delete=True)
 
         asyncio.run(run())
-    summary = json.loads((tmp_path / "trial" / "memory.json").read_text())
+    summary = json.loads(next((tmp_path / "trial").glob("memory-*.json")).read_text())
     assert summary["oom_kills"] == 3
 
 
@@ -495,5 +499,4 @@ def test_sampling_off_makes_no_memory_execs_or_files(
         record.script in ("cat /proc/meminfo", "cat /proc/vmstat") for record in fake.exec_records
     )
     trial_dir = tmp_path / "trial"
-    assert not (trial_dir / "memory.json").exists()
-    assert not (trial_dir / "memory.jsonl").exists()
+    assert not list(trial_dir.glob("memory*"))
