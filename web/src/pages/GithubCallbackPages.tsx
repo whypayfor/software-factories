@@ -1,13 +1,14 @@
-import { useQueryClient } from '@tanstack/react-query'
+import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import {
   ApiError,
   completeGithubAppCallback,
   completeGithubOAuthCallback,
+  startGithubLink,
 } from '../api'
 import { useAuth } from '../auth'
 import { Brand } from '../components/Logo'
-import { buttonVariants } from '../components/ui/button'
+import { Button, buttonVariants } from '../components/ui/button'
 import {
   Card,
   CardContent,
@@ -19,17 +20,19 @@ import {
   createOnceCallbackGuard,
   githubAccountKindLabel,
   githubErrorMessage,
-  githubLinkRefusalMessage,
+  githubOAuthCallbackOutcome,
   parseGithubCallbackQuery,
   type OnceCallbackGuard,
 } from '../lib/github'
 import { cn } from '../lib/utils'
 import type { GithubOAuthCallbackRequest, GithubStatus } from '../types'
 
-type CallbackState =
+type AppCallbackState =
   | { kind: 'pending' }
   | { kind: 'success'; status: GithubStatus }
   | { kind: 'error'; message: string }
+
+type OAuthCallbackState = AppCallbackState | { kind: 'installed'; message: string }
 
 function replaceWithSettingsUrl(path: string): void {
   History.prototype.replaceState.call(
@@ -85,7 +88,7 @@ export function GithubAppCallbackPage() {
   if (guardRef.current === null) {
     guardRef.current = createOnceCallbackGuard()
   }
-  const [state, setState] = useState<CallbackState>({ kind: 'pending' })
+  const [state, setState] = useState<AppCallbackState>({ kind: 'pending' })
 
   useEffect(() => {
     if (!apiKey) return
@@ -178,7 +181,19 @@ export function GithubOAuthCallbackPage() {
   if (guardRef.current === null) {
     guardRef.current = createOnceCallbackGuard()
   }
-  const [state, setState] = useState<CallbackState>({ kind: 'pending' })
+  const [state, setState] = useState<OAuthCallbackState>({ kind: 'pending' })
+  const [linkError, setLinkError] = useState<string | null>(null)
+  const linkMutation = useMutation({
+    mutationFn: () => startGithubLink(apiKey ?? ''),
+    onSuccess: (response) => {
+      window.location.assign(response.url)
+    },
+    onError: (cause) => {
+      setLinkError(
+        githubErrorMessage(cause, 'Could not start linking the installation.'),
+      )
+    },
+  })
 
   useEffect(() => {
     if (!apiKey) return
@@ -204,10 +219,12 @@ export function GithubOAuthCallbackPage() {
       .catch((cause) => {
         replaceWithSettingsUrl('/settings/integrations')
         const reason = cause instanceof ApiError ? cause.code : null
-        setState({
-          kind: 'error',
-          message: githubLinkRefusalMessage(reason),
-        })
+        const outcome = githubOAuthCallbackOutcome(reason, parsed.installationId)
+        if (outcome.action === 'link') {
+          setState({ kind: 'installed', message: outcome.message })
+        } else {
+          setState({ kind: 'error', message: outcome.message })
+        }
       })
   }, [apiKey, queryClient])
 
@@ -220,6 +237,35 @@ export function GithubOAuthCallbackPage() {
         <p className="text-[12px] text-mut" role="status">
           Linking the installation...
         </p>
+      </CallbackCard>
+    )
+  }
+
+  if (state.kind === 'installed') {
+    return (
+      <CallbackCard
+        title="GitHub App installed"
+        description="The App is on GitHub, but this organisation is not connected to it yet."
+      >
+        <p className="text-[12px] text-fg" role="status">
+          {state.message}
+        </p>
+        {linkError ? (
+          <p className="text-[12px] text-bad" role="alert">
+            {linkError}
+          </p>
+        ) : null}
+        <Button
+          type="button"
+          size="sm"
+          disabled={linkMutation.isPending}
+          onClick={() => {
+            setLinkError(null)
+            linkMutation.mutate()
+          }}
+        >
+          {linkMutation.isPending ? 'Opening GitHub...' : 'Link the installation'}
+        </Button>
       </CallbackCard>
     )
   }

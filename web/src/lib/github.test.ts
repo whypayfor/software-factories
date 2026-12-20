@@ -9,6 +9,7 @@ import {
   githubAccountKindLabel,
   githubInstallationSettingsUrl,
   githubLinkRefusalMessage,
+  githubOAuthCallbackOutcome,
   normalizeGithubHost,
   parseGithubCallbackQuery,
   validateGithubAppForm,
@@ -184,6 +185,23 @@ describe('github link refusal messages', () => {
     expect(githubLinkRefusalMessage(null)).toBe(
       'Could not link the GitHub installation. Try again.',
     )
+  })
+
+  it('offers the link flow for a missing state with an installation id', () => {
+    expect(githubOAuthCallbackOutcome('missing_state', 7001)).toEqual({
+      message:
+        'The GitHub App is installed, but it is not linked to this organisation yet.',
+      action: 'link',
+    })
+    expect(githubOAuthCallbackOutcome('missing_state', undefined)).toEqual({
+      message: 'Could not link the GitHub installation. Try again.',
+      action: null,
+    })
+    expect(githubOAuthCallbackOutcome('not_org_admin', 7001)).toEqual({
+      message:
+        'You need to be an admin of the GitHub organisation to link this installation.',
+      action: null,
+    })
   })
 })
 

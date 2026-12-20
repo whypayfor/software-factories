@@ -3871,6 +3871,24 @@ mod tests {
                     ),
                 )
             }
+            AuditAction::GithubAppRemoved => {
+                env.env
+                    .state
+                    .github_store()
+                    .remove_app_audited(AuditActor::User(owner), &AuditContext::default())
+                    .await
+                    .expect("removes github app");
+                (
+                    db,
+                    expected(
+                        AuditActor::User(owner),
+                        "9001".to_owned(),
+                        vec!["app_id", "slug"],
+                        None,
+                        None,
+                    ),
+                )
+            }
             AuditAction::GithubInstallationLinked => {
                 env.env
                     .state

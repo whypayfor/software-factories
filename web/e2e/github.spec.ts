@@ -826,4 +826,57 @@ test.describe('github settings and callbacks', () => {
     await page.setViewportSize(originalViewport)
   })
 
+  test('remove app asks for confirmation and deletes the stored app without calling github', async ({
+    page,
+    request,
+  }) => {
+    const cfg = stack()
+    await signInWithApiKey(page)
+    await page.goto(`${cfg.baseURL}/p/default/settings`)
+    const nav = page.getByRole('complementary', {
+      name: 'Settings navigation',
+    })
+    await nav.getByRole('link', { name: 'GitHub', exact: true }).click()
+    await expect(page).toHaveURL(/\/settings\/github$/)
+    await expect(
+      page.getByRole('heading', { name: 'GitHub App', exact: true }),
+    ).toBeVisible()
+    await expect(page.getByText('software-factory')).toBeVisible()
+
+    await page.getByRole('button', { name: 'Remove app' }).click()
+    const dialog = page.getByRole('dialog', { name: 'Remove GitHub App?' })
+    await expect(dialog).toBeVisible()
+    await expect(dialog).toContainText('software-factory')
+    await expect(dialog).toContainText(
+      'Every organisation loses its GitHub link',
+    )
+    await expect(dialog).toContainText(
+      'goals can no longer push or open pull requests',
+    )
+    await expect(dialog).toContainText('must also be deleted on GitHub')
+    await saveShots(page, 'remove-app-confirm', false)
+    await dialog.getByRole('button', { name: 'Cancel' }).click()
+    await expect(dialog).toHaveCount(0)
+    await expect(
+      page.getByRole('heading', { name: 'GitHub App', exact: true }),
+    ).toBeVisible()
+
+    const pathsBefore = fake.paths.length
+    await page.getByRole('button', { name: 'Remove app' }).click()
+    const confirmDialog = page.getByRole('dialog', {
+      name: 'Remove GitHub App?',
+    })
+    await confirmDialog.getByRole('button', { name: 'Remove app' }).click()
+    await expect(
+      page.getByRole('button', { name: 'Create on GitHub' }),
+    ).toBeVisible()
+    await expect(
+      page.getByRole('heading', { name: 'GitHub App', exact: true }),
+    ).toHaveCount(0)
+    expect(fake.paths.length).toBe(pathsBefore)
+    await saveShots(page, 'app-removed')
+    const status = await getGithubStatus(request)
+    expect(status).toEqual({ app: null, installation: null })
+  })
+
 })

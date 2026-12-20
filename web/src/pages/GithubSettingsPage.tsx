@@ -1,7 +1,13 @@
-import { useMutation, useQuery } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useState, type FormEvent } from 'react'
-import { createGithubAppManifest, getGithubStatus, listProjects } from '../api'
+import {
+  createGithubAppManifest,
+  getGithubStatus,
+  listProjects,
+  removeGithubApp,
+} from '../api'
 import { useAuth } from '../auth'
+import { ConfirmDialog } from '../components/people/peopleUi'
 import { SettingsShell } from '../components/SettingsShell'
 import { Badge } from '../components/ui/badge'
 import { Button, buttonVariants } from '../components/ui/button'
@@ -26,6 +32,7 @@ import {
   type GithubManifestForm,
 } from '../lib/github'
 import { cn } from '../lib/utils'
+import type { GithubStatus } from '../types'
 
 function submitManifestForm(submission: GithubManifestForm): void {
   const form = document.createElement('form')
@@ -223,11 +230,32 @@ function CreateAppForm({ apiKey }: { apiKey: string }) {
 
 export function GithubSettingsPage() {
   const { apiKey } = useAuth()
+  const queryClient = useQueryClient()
   const whoamiQuery = useWhoami()
+  const [confirmRemove, setConfirmRemove] = useState(false)
+  const [removeError, setRemoveError] = useState<string | null>(null)
   const githubQuery = useQuery({
     queryKey: ['github', apiKey],
     queryFn: () => getGithubStatus(apiKey ?? ''),
     enabled: apiKey !== null,
+  })
+
+  const removeMutation = useMutation({
+    mutationFn: () => removeGithubApp(apiKey ?? ''),
+    onSuccess: () => {
+      setConfirmRemove(false)
+      setRemoveError(null)
+      queryClient.setQueryData<GithubStatus>(['github', apiKey], {
+        app: null,
+        installation: null,
+      })
+      void queryClient.invalidateQueries({ queryKey: ['github', apiKey] })
+    },
+    onError: (cause) => {
+      setRemoveError(
+        githubErrorMessage(cause, 'Could not remove the GitHub App.'),
+      )
+    },
   })
 
   const canCreate = canCreateGithubApp(whoamiQuery.data)
@@ -293,7 +321,8 @@ export function GithubSettingsPage() {
             </div>
             <CardDescription>
               The GitHub App is created for this installation. Organisations
-              connect their own installations from Integrations.
+              connect their own installations from Integrations. Removing it
+              here does not delete the App on GitHub.
             </CardDescription>
           </CardHeader>
           <CardContent className="flex flex-wrap items-center gap-2">
@@ -313,8 +342,45 @@ export function GithubSettingsPage() {
             >
               Go to Organisation → Integrations
             </a>
+            {canCreate ? (
+              <Button
+                type="button"
+                variant="destructive"
+                size="sm"
+                onClick={() => {
+                  setRemoveError(null)
+                  setConfirmRemove(true)
+                }}
+              >
+                Remove app
+              </Button>
+            ) : null}
           </CardContent>
         </Card>
+      ) : null}
+
+      {confirmRemove && app ? (
+        <ConfirmDialog
+          title="Remove GitHub App?"
+          description={
+            <p>
+              Remove{' '}
+              <span className="font-mono font-medium text-fg">{app.slug}</span>?
+              Every organisation loses its GitHub link, and goals can no longer
+              push or open pull requests. The App must also be deleted on
+              GitHub.
+            </p>
+          }
+          confirmLabel="Remove app"
+          pendingLabel="Removing..."
+          pending={removeMutation.isPending}
+          error={removeError}
+          onCancel={() => {
+            setConfirmRemove(false)
+            setRemoveError(null)
+          }}
+          onConfirm={() => removeMutation.mutate()}
+        />
       ) : null}
     </div>
   )

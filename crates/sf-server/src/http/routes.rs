@@ -53,6 +53,7 @@ pub(super) fn router(state: AppState) -> Router {
             get(providers::get_access).put(providers::set_access),
         )
         .route("/v1/github", get(github::status))
+        .route("/v1/github/app", axum::routing::delete(github::remove_app))
         .route("/v1/github/app/manifest", post(github::create_app_manifest))
         .route("/v1/github/app/callback", post(github::app_callback))
         .route("/v1/github/install", post(github::install))
