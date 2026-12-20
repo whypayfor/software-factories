@@ -2558,6 +2558,135 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn attach_retries_agent_server_unavailable_before_reporting_resumed_session() {
+        let host_root = temp_dir("attach-ready-retry-root");
+        let ready_log = host_root.join("ready.log");
+        let env = BTreeMap::from([
+            ("SF_FAKE_AGENT_READY_FAILURES".to_owned(), "1".to_owned()),
+            (
+                "SF_FAKE_AGENT_READY_LOG".to_owned(),
+                ready_log.to_string_lossy().into_owned(),
+            ),
+        ]);
+        let Some(host) = fake_host_with_env(&host_root, env) else {
+            return;
+        };
+        tokio::time::timeout(TEST_TIMEOUT, async {
+            let session_id = SessionId::new();
+            let mut first = SessionClient::new(Arc::clone(&host));
+            first.start_session(session_id, "test-model").await;
+            first.finish().await;
+
+            let mut second = SessionClient::new(Arc::clone(&host));
+            second
+                .node
+                .send(&GuestRequest::SessionAttach { session_id })
+                .await
+                .expect("send session attach");
+            second.hello_barrier().await;
+            assert!(
+                second.collected.errors.is_empty(),
+                "attach reported an error after the agent recovered: {:?}",
+                second.collected.errors
+            );
+
+            second.prompt(session_id, RunId::new(), "hello").await;
+            second
+                .wait_for_last(|body| matches!(body, EventBody::RunCompleted { .. }))
+                .await;
+            assert!(second.collected.errors.is_empty());
+            assert_eq!(
+                second
+                    .bodies()
+                    .iter()
+                    .filter(|body| matches!(body, EventBody::RunStarted))
+                    .count(),
+                1
+            );
+            assert!(second.bodies().iter().any(|body| matches!(
+                body,
+                EventBody::MessageCompleted {
+                    role: Role::Assistant,
+                    channel: Channel::Text,
+                    text,
+                } if text == "hello world"
+            )));
+            assert_eq!(
+                std::fs::read_to_string(&ready_log).expect("read ready log"),
+                "unavailable\nok\n"
+            );
+            second.finish().await;
+        })
+        .await
+        .expect("test timed out");
+        let _ = std::fs::remove_dir_all(&host_root);
+    }
+
+    #[tokio::test]
+    async fn persistent_agent_server_unavailable_fails_run_once() {
+        let host_root = temp_dir("attach-ready-persistent-root");
+        let env = BTreeMap::from([
+            ("SF_FAKE_AGENT_READY_FAILURES".to_owned(), "-1".to_owned()),
+            (
+                "SF_FAKE_AGENT_SERVER_UNAVAILABLE".to_owned(),
+                "1".to_owned(),
+            ),
+        ]);
+        let Some(host) = fake_host_with_env(&host_root, env) else {
+            return;
+        };
+        tokio::time::timeout(TEST_TIMEOUT, async {
+            let session_id = SessionId::new();
+            let mut first = SessionClient::new(Arc::clone(&host));
+            first.start_session(session_id, "test-model").await;
+            first.finish().await;
+
+            let mut second = SessionClient::new(Arc::clone(&host));
+            second
+                .node
+                .send(&GuestRequest::SessionAttach { session_id })
+                .await
+                .expect("send session attach");
+            second.hello_barrier().await;
+            assert_eq!(second.collected.errors.len(), 1);
+            assert!(
+                second.collected.errors[0]
+                    .1
+                    .contains("agent did not become ready"),
+                "unexpected attach error: {:?}",
+                second.collected.errors
+            );
+
+            second.prompt(session_id, RunId::new(), "hello").await;
+            second
+                .wait_for_last(|body| matches!(body, EventBody::RunFailed { .. }))
+                .await;
+            let failed: Vec<&str> = second
+                .bodies()
+                .into_iter()
+                .filter_map(|body| match body {
+                    EventBody::RunFailed { error } => Some(error.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                failed,
+                vec!["json-rpc error -32603: Internal error: OpenCode server is unavailable"]
+            );
+            assert!(
+                !second
+                    .bodies()
+                    .iter()
+                    .any(|body| matches!(body, EventBody::RunCompleted { .. }))
+            );
+            second.finish().await;
+        })
+        .await
+        .expect("test timed out");
+        let _ = std::fs::remove_dir_all(&host_root);
+    }
+
+    #[tokio::test]
     async fn session_attach_resends_buffered_events_with_original_local_seqs() {
         if !enter_fake_agent(
             "server::tests::session_attach_resends_buffered_events_with_original_local_seqs",

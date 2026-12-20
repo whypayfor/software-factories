@@ -1,0 +1,1457 @@
+{
+  "started_at": "2026-12-20T03:23:31Z",
+  "arguments": {
+    "mode": "suspend",
+    "run_dir": ".sf/bench-273-2",
+    "db": "sf_bench_273",
+    "start_port": 19990,
+    "guest_dir": ".sf/guest",
+    "targets": [
+      1,
+      10,
+      25,
+      50
+    ],
+    "min_available_gib": 8.0,
+    "scenarios": [
+      "control_plane",
+      "node",
+      "firecracker_idle",
+      "firecracker_midturn"
+    ],
+    "max_start_concurrency": 2,
+    "max_live_microvms": 50,
+    "max_load_average_before_measurement": 4.0,
+    "max_load_average_before_session_start": 6.0,
+    "load_settle_wait_seconds": 60.0,
+    "lock_path": "sf-scale-213.lock"
+  },
+  "metadata": {
+    "date_utc": "2026-12-20T03:23:31Z",
+    "git_revision": "5f251a6e2a1025e9acd18dbd7ccba5b5fcacc2fa",
+    "git_status_porcelain": "M crates/sf-guest/src/acp.rs\n M crates/sf-guest/src/server.rs\n M crates/sf-guest/src/sessions.rs\n M crates/sf-guest/tests/fake_agent.py\n?? bench/scale/results/2026-12-20-suspend-after-1.json",
+    "sf_binary_sha256": "744d2190b1387e448d0f6d68ac6da5507c39eac1de6959bb85e25107647338d9",
+    "sf_node_binary_sha256": "658c98a2dd132973caceaf9a8c77b67bf731a0044bbf8c5881bea108fc17265d",
+    "host": {
+      "cpu_model": "13th Gen Intel(R) Core(TM) i5-13500",
+      "cpu_count_python": 20,
+      "nproc": 12,
+      "os": "NixOS 27.05 (Axolotl)",
+      "kernel": "6.18.66",
+      "kernel_full": "Linux nixos 6.18.66 #1-NixOS SMP PREEMPT_DYNAMIC @1796039645 x86_64 ",
+      "mem_total_bytes": 33379389440,
+      "mem_total_gib": 31.086978912353516,
+      "firecracker_version": "Firecracker v1.18.0"
+    },
+    "guest": {
+      "directory": ".sf/guest",
+      "kernel_path": ".sf/guest/vmlinux",
+      "kernel_sha256": "bd5a9e387316661ffbe4fe37c016856c7d9e03123a6842b3e88d2b9d2ce325f9",
+      "guest_kernel_version": "Linux version 6.1.194 (nixbld@localhost) (gcc (GCC) 16.2.0, GNU ld (GNU Binutils) 2.46) #1-NixOS SMP PREEMPT_DYNAMIC Sun Dec  6 00:01:12 UTC 2026",
+      "rootfs_sha256": "ce7cd8bf2eea3cab30449dadf54de679e429a20096f5695d8f9706a8c31f31b3",
+      "rootfs_bytes": 571473920,
+      "agent_image_sha256": "5469072d1c75ade3e130456af6517f7601da55c0cf550347cff0f3ce5ebbda73",
+      "agent_image_bytes": 1548746752,
+      "guest_bin_sha256": "a4988cbb5bd8cb95e1af5f0f456e86c553a5f24425b401da95b664670c95db5c"
+    }
+  },
+  "suspend": {
+    "config": {
+      "model": "fake/fake-model",
+      "computers_2gib": 10,
+      "computers_8gib": 1,
+      "resources_2gib": {
+        "vcpus": 2,
+        "memory_mib": 2048,
+        "disk_gib": 10
+      },
+      "resources_8gib": {
+        "vcpus": 2,
+        "memory_mib": 8192,
+        "disk_gib": 10
+      },
+      "session_env": {
+        "OPENCODE_DISABLE_MODELS_FETCH": "1"
+      },
+      "idle_suspend_secs": 1,
+      "post_wake_idle_suspend_secs": 1800,
+      "suspend_busy_window_secs": 0,
+      "idle_cpu_window_seconds": 60.0,
+      "prompt": "reply: suspend-probe-271",
+      "expected_reply": "suspend-probe-271",
+      "poll_interval_seconds": 0.1,
+      "max_live_microvms": 12,
+      "max_start_concurrency": 1,
+      "max_load_average": 6.0,
+      "min_available_gib": 8.0,
+      "host_ready_timeout_seconds": 1800.0,
+      "node_capacity": {
+        "vcpus": 512,
+        "memory_mib": 262144,
+        "disk_gib": 2048
+      }
+    },
+    "phases": {
+      "2gib": {
+        "label": "2gib",
+        "skipped": false,
+        "count": 10,
+        "resources": {
+          "vcpus": 2,
+          "memory_mib": 2048,
+          "disk_gib": 10
+        },
+        "computers": [
+          "cmp_01a29179e29a71ad88d5de090b104745",
+          "cmp_01a29179f66e70fe88bf2ddf8dca5f4f",
+          "cmp_01a29179ff5972899712cabb808ac06d",
+          "cmp_01a2917a090c735b9e3819a6603c94b9",
+          "cmp_01a2917a11ee757b9a1e4a5fe8a4a655",
+          "cmp_01a2917a1a047224a604c3bf5d07f50e",
+          "cmp_01a2917a222274fca1843a7b4edec812",
+          "cmp_01a2917a29d57603bc4057379c7fa0d6",
+          "cmp_01a2917a31ea71cb995659149105098a",
+          "cmp_01a2917a399c70e8b1400d7c18cff0dc"
+        ],
+        "sessions": [
+          "ses_01a29179ea4271e79fd56f707111316e",
+          "ses_01a29179fa7471e7acada9addd860ec2",
+          "ses_01a2917a0428765d88e18263ce7c4520",
+          "ses_01a2917a0dda70de8cbea1c8ae9d4327",
+          "ses_01a2917a158974d48cc14968979ee982",
+          "ses_01a2917a1da37433a1583d649c963abf",
+          "ses_01a2917a255873c6acc7a97ae6cda35f",
+          "ses_01a2917a2d7072999e77d7549b4d4e96",
+          "ses_01a2917a3521766bb7fef047ffe04751",
+          "ses_01a2917a3cd275f0a623603c6726f314"
+        ],
+        "start_seconds": {
+          "count": 10,
+          "min": 1.9528714080224745,
+          "p50": 2.058870756009128,
+          "p95": 5.061698627017904,
+          "max": 5.061698627017904,
+          "mean": 2.4186341042106507
+        },
+        "mem_available_after_start_gib": 13.662818908691406,
+        "load_average_before_idle_cpu": {
+          "1min": 4.79,
+          "5min": 8.24,
+          "15min": 10.42,
+          "running": "3/4354"
+        },
+        "mem_available_before_idle_cpu_gib": 13.653446197509766,
+        "idle_cpu": {
+          "window_seconds": 60.00007823598571,
+          "per_computer": [
+            {
+              "computer_id": "cmp_01a29179e29a71ad88d5de090b104745",
+              "session_id": "ses_01a29179ea4271e79fd56f707111316e",
+              "pid": 1454841,
+              "cpu_seconds": 0.3799999999999999,
+              "cpu_millis": 379.9999999999999,
+              "cpu_millis_per_60s": 379.9995045060698
+            },
+            {
+              "computer_id": "cmp_01a29179f66e70fe88bf2ddf8dca5f4f",
+              "session_id": "ses_01a29179fa7471e7acada9addd860ec2",
+              "pid": 1454957,
+              "cpu_seconds": 0.3999999999999999,
+              "cpu_millis": 399.9999999999999,
+              "cpu_millis_per_60s": 399.9994784274419
+            },
+            {
+              "computer_id": "cmp_01a29179ff5972899712cabb808ac06d",
+              "session_id": "ses_01a2917a0428765d88e18263ce7c4520",
+              "pid": 1455010,
+              "cpu_seconds": 0.41000000000000014,
+              "cpu_millis": 410.0000000000001,
+              "cpu_millis_per_60s": 409.9994653881282
+            },
+            {
+              "computer_id": "cmp_01a2917a090c735b9e3819a6603c94b9",
+              "session_id": "ses_01a2917a0dda70de8cbea1c8ae9d4327",
+              "pid": 1455094,
+              "cpu_seconds": 0.4500000000000002,
+              "cpu_millis": 450.00000000000017,
+              "cpu_millis_per_60s": 449.99941323087245
+            },
+            {
+              "computer_id": "cmp_01a2917a11ee757b9a1e4a5fe8a4a655",
+              "session_id": "ses_01a2917a158974d48cc14968979ee982",
+              "pid": 1455126,
+              "cpu_seconds": 0.43999999999999995,
+              "cpu_millis": 439.99999999999994,
+              "cpu_millis_per_60s": 439.9994262701862
+            },
+            {
+              "computer_id": "cmp_01a2917a1a047224a604c3bf5d07f50e",
+              "session_id": "ses_01a2917a1da37433a1583d649c963abf",
+              "pid": 1455184,
+              "cpu_seconds": 0.48,
+              "cpu_millis": 480.0,
+              "cpu_millis_per_60s": 479.9993741129304
+            },
+            {
+              "computer_id": "cmp_01a2917a222274fca1843a7b4edec812",
+              "session_id": "ses_01a2917a255873c6acc7a97ae6cda35f",
+              "pid": 1455221,
+              "cpu_seconds": 0.5800000000000001,
+              "cpu_millis": 580.0000000000001,
+              "cpu_millis_per_60s": 579.999243719791
+            },
+            {
+              "computer_id": "cmp_01a2917a29d57603bc4057379c7fa0d6",
+              "session_id": "ses_01a2917a2d7072999e77d7549b4d4e96",
+              "pid": 1455256,
+              "cpu_seconds": 0.5699999999999998,
+              "cpu_millis": 569.9999999999999,
+              "cpu_millis_per_60s": 569.9992567591048
+            },
+            {
+              "computer_id": "cmp_01a2917a31ea71cb995659149105098a",
+              "session_id": "ses_01a2917a3521766bb7fef047ffe04751",
+              "pid": 1455289,
+              "cpu_seconds": 0.5899999999999999,
+              "cpu_millis": 589.9999999999999,
+              "cpu_millis_per_60s": 589.9992306804769
+            },
+            {
+              "computer_id": "cmp_01a2917a399c70e8b1400d7c18cff0dc",
+              "session_id": "ses_01a2917a3cd275f0a623603c6726f314",
+              "pid": 1455323,
+              "cpu_seconds": 0.7800000000000002,
+              "cpu_millis": 780.0000000000002,
+              "cpu_millis_per_60s": 779.9989829335121
+            }
+          ],
+          "cpu_millis_per_60s": {
+            "count": 10,
+            "min": 379.9995045060698,
+            "p50": 464.99939367190143,
+            "p95": 779.9989829335121,
+            "max": 779.9989829335121,
+            "mean": 507.99933760285137
+          },
+          "cpu_millis": {
+            "count": 10,
+            "min": 379.9999999999999,
+            "p50": 465.0000000000001,
+            "p95": 780.0000000000002,
+            "max": 780.0000000000002,
+            "mean": 508.0
+          }
+        },
+        "idle_cpu_summary": {
+          "count": 10,
+          "min": 379.9995045060698,
+          "p50": 464.99939367190143,
+          "p95": 779.9989829335121,
+          "max": 779.9989829335121,
+          "mean": 507.99933760285137
+        },
+        "baseline_prompt": {
+          "usable": 10,
+          "unusable": 0,
+          "seconds": {
+            "count": 10,
+            "min": 0.34188620699569583,
+            "p50": 0.5538910159957595,
+            "p95": 0.66904634895036,
+            "max": 0.66904634895036,
+            "mean": 0.5344009575957898
+          },
+          "all_usable_seconds": 0.6697362219565548,
+          "results": [
+            {
+              "session_id": "ses_01a29179ea4271e79fd56f707111316e",
+              "http_status": 202,
+              "run_id": "run_01a2917b3802740abe944f85d1069339",
+              "status_after": "idle",
+              "terminal_event": {
+                "session_id": "ses_01a29179ea4271e79fd56f707111316e",
+                "seq": 7,
+                "run_id": "run_01a2917b3802740abe944f85d1069339",
+                "ts": "2026-12-20T03:25:01.850498Z",
+                "type": "run.completed",
+                "payload": {
+                  "stop_reason": "end_turn"
+                }
+              },
+              "run_event_types": [
+                "run.started",
+                "message.completed",
+                "message.completed",
+                "run.completed"
+              ],
+              "assistant_texts": [
+                "suspend-probe-271"
+              ],
+              "usable": true,
+              "seconds": 0.66904634895036,
+              "started_after_fire_seconds": 4.8451998736709356e-05
+            },
+            {
+              "session_id": "ses_01a29179fa7471e7acada9addd860ec2",
+              "http_status": 202,
+              "run_id": "run_01a2917b37e67711b275613729303a79",
+              "status_after": "idle",
+              "terminal_event": {
+                "session_id": "ses_01a29179fa7471e7acada9addd860ec2",
+                "seq": 7,
+                "run_id": "run_01a2917b37e67711b275613729303a79",
+                "ts": "2026-12-20T03:25:01.55821Z",
+                "type": "run.completed",
+                "payload": {
+                  "stop_reason": "end_turn"
+                }
+              },
+              "run_event_types": [
+                "run.started",
+                "message.completed",
+                "message.completed",
+                "run.completed"
+              ],
+              "assistant_texts": [
+                "suspend-probe-271"
+              ],
+              "usable": true,
+              "seconds": 0.3443704119999893,
+              "started_after_fire_seconds": 0.0002373549505136907
+            },
+            {
+              "session_id": "ses_01a2917a0428765d88e18263ce7c4520",
+              "http_status": 202,
+              "run_id": "run_01a2917b37f77697969cb75ceb0ae840",
+              "status_after": "idle",
+              "terminal_event": {
+                "session_id": "ses_01a2917a0428765d88e18263ce7c4520",
+                "seq": 7,
+                "run_id": "run_01a2917b37f77697969cb75ceb0ae840",
+                "ts": "2026-12-20T03:25:01.770342Z",
+                "type": "run.completed",
+                "payload": {
+                  "stop_reason": "end_turn"
+                }
+              },
+              "run_event_types": [
+                "run.started",
+                "message.completed",
+                "message.completed",
+                "run.completed"
+              ],
+              "assistant_texts": [
+                "suspend-probe-271"
+              ],
+              "usable": true,
+              "seconds": 0.5589828889933415,
+              "started_after_fire_seconds": 0.0003719449741765857
+            },
+            {
+              "session_id": "ses_01a2917a0dda70de8cbea1c8ae9d4327",
+              "http_status": 202,
+              "run_id": "run_01a2917b37e771c39ce158bb3e6e4ff6",
+              "status_after": "idle",
+              "terminal_event": {
+                "session_id": "ses_01a2917a0dda70de8cbea1c8ae9d4327",
+                "seq": 7,
+                "run_id": "run_01a2917b37e771c39ce158bb3e6e4ff6",
+                "ts": "2026-12-20T03:25:01.692852Z",
+                "type": "run.completed",
+                "payload": {
+                  "stop_reason": "end_turn"
+                }
+              },
+              "run_event_types": [
+                "run.started",
+                "message.completed",
+                "message.completed",
+                "run.completed"
+              ],
+              "assistant_texts": [
+                "suspend-probe-271"
+              ],
+              "usable": true,
+              "seconds": 0.5450757560320199,
+              "started_after_fire_seconds": 0.0005425969720818102
+            },
+            {
+              "session_id": "ses_01a2917a158974d48cc14968979ee982",
+              "http_status": 202,
+              "run_id": "run_01a2917b37fa73519ee3ade087c8b83b",
+              "status_after": "idle",
+              "terminal_event": {
+                "session_id": "ses_01a2917a158974d48cc14968979ee982",
+                "seq": 7,
+                "run_id": "run_01a2917b37fa73519ee3ade087c8b83b",
+                "ts": "2026-12-20T03:25:01.761245Z",
+                "type": "run.completed",
+                "payload": {
+                  "stop_reason": "end_turn"
+                }
+              },
+              "run_event_types": [
+                "run.started",
+                "message.completed",
+                "message.completed",
+                "run.completed"
+              ],
+              "assistant_texts": [
+                "suspend-probe-271"
+              ],
+              "usable": true,
+              "seconds": 0.5582121579791419,
+              "started_after_fire_seconds": 0.0007017049938440323
+            },
+            {
+              "session_id": "ses_01a2917a1da37433a1583d649c963abf",
+              "http_status": 202,
+              "run_id": "run_01a2917b380470f6ab1fa6fb0e7b6cc5",
+              "status_after": "idle",
+              "terminal_event": {
+                "session_id": "ses_01a2917a1da37433a1583d649c963abf",
+                "seq": 7,
+                "run_id": "run_01a2917b380470f6ab1fa6fb0e7b6cc5",
+                "ts": "2026-12-20T03:25:01.83124Z",
+                "type": "run.completed",
+                "payload": {
+                  "stop_reason": "end_turn"
+                }
+              },
+              "run_event_types": [
+                "run.started",
+                "message.completed",
+                "message.completed",
+                "run.completed"
+              ],
+              "assistant_texts": [
+                "suspend-probe-271"
+              ],
+              "usable": true,
+              "seconds": 0.668464875954669,
+              "started_after_fire_seconds": 0.0012713460018858314
+            },
+            {
+              "session_id": "ses_01a2917a255873c6acc7a97ae6cda35f",
+              "http_status": 202,
+              "run_id": "run_01a2917b37f8730a885ec0f1722f67d8",
+              "status_after": "idle",
+              "terminal_event": {
+                "session_id": "ses_01a2917a255873c6acc7a97ae6cda35f",
+                "seq": 7,
+                "run_id": "run_01a2917b37f8730a885ec0f1722f67d8",
+                "ts": "2026-12-20T03:25:01.762102Z",
+                "type": "run.completed",
+                "payload": {
+                  "stop_reason": "end_turn"
+                }
+              },
+              "run_event_types": [
+                "run.started",
+                "message.completed",
+                "message.completed",
+                "run.completed"
+              ],
+              "assistant_texts": [
+                "suspend-probe-271"
+              ],
+              "usable": true,
+              "seconds": 0.5495482650003396,
+              "started_after_fire_seconds": 0.0008775459718890488
+            },
+            {
+              "session_id": "ses_01a2917a2d7072999e77d7549b4d4e96",
+              "http_status": 202,
+              "run_id": "run_01a2917b37e67711b27561352e5b098a",
+              "status_after": "idle",
+              "terminal_event": {
+                "session_id": "ses_01a2917a2d7072999e77d7549b4d4e96",
+                "seq": 7,
+                "run_id": "run_01a2917b37e67711b27561352e5b098a",
+                "ts": "2026-12-20T03:25:01.589545Z",
+                "type": "run.completed",
+                "payload": {
+                  "stop_reason": "end_turn"
+                }
+              },
+              "run_event_types": [
+                "run.started",
+                "message.completed",
+                "message.completed",
+                "run.completed"
+              ],
+              "assistant_texts": [
+                "suspend-probe-271"
+              ],
+              "usable": true,
+              "seconds": 0.34188620699569583,
+              "started_after_fire_seconds": 0.0010068959672935307
+            },
+            {
+              "session_id": "ses_01a2917a3521766bb7fef047ffe04751",
+              "http_status": 202,
+              "run_id": "run_01a2917b37e8775da98d48ca3cead937",
+              "status_after": "idle",
+              "terminal_event": {
+                "session_id": "ses_01a2917a3521766bb7fef047ffe04751",
+                "seq": 7,
+                "run_id": "run_01a2917b37e8775da98d48ca3cead937",
+                "ts": "2026-12-20T03:25:01.739384Z",
+                "type": "run.completed",
+                "payload": {
+                  "stop_reason": "end_turn"
+                }
+              },
+              "run_event_types": [
+                "run.started",
+                "message.completed",
+                "message.completed",
+                "run.completed"
+              ],
+              "assistant_texts": [
+                "suspend-probe-271"
+              ],
+              "usable": true,
+              "seconds": 0.5495698740123771,
+              "started_after_fire_seconds": 0.0014507289743050933
+            },
+            {
+              "session_id": "ses_01a2917a3cd275f0a623603c6726f314",
+              "http_status": 202,
+              "run_id": "run_01a2917b37fb70b887fcac648310b565",
+              "status_after": "idle",
+              "terminal_event": {
+                "session_id": "ses_01a2917a3cd275f0a623603c6726f314",
+                "seq": 7,
+                "run_id": "run_01a2917b37fb70b887fcac648310b565",
+                "ts": "2026-12-20T03:25:01.780139Z",
+                "type": "run.completed",
+                "payload": {
+                  "stop_reason": "end_turn"
+                }
+              },
+              "run_event_types": [
+                "run.started",
+                "message.completed",
+                "message.completed",
+                "run.completed"
+              ],
+              "assistant_texts": [
+                "suspend-probe-271"
+              ],
+              "usable": true,
+              "seconds": 0.558852790039964,
+              "started_after_fire_seconds": 0.001105557952541858
+            }
+          ]
+        },
+        "suspend": {
+          "limit_changed_at_utc": "2026-12-20T03:25:54Z",
+          "seconds_from_limit_change_to_all_suspended": 51.671387988026254,
+          "load_average_before": {
+            "1min": 3.68,
+            "5min": 7.26,
+            "15min": 9.93,
+            "running": "2/4374"
+          },
+          "load_average_after": {
+            "1min": 14.06,
+            "5min": 9.47,
+            "15min": 10.54,
+            "running": "4/4319"
+          },
+          "meminfo_before": {
+            "MemTotal": 33379389440,
+            "MemFree": 1956093952,
+            "MemAvailable": 14234984448,
+            "Buffers": 412418048,
+            "Cached": 14241357824,
+            "SwapCached": 187604992,
+            "SwapTotal": 16344408064,
+            "SwapFree": 4402450432,
+            "Shmem": 4273524736,
+            "SReclaimable": 2379530240,
+            "MemAvailableGiB": 13.257362365722656,
+            "MemTotalGiB": 31.086978912353516,
+            "SwapFreeGiB": 4.100101470947266
+          },
+          "meminfo_after": {
+            "MemTotal": 33379389440,
+            "MemFree": 8115757056,
+            "MemAvailable": 19251507200,
+            "Buffers": 363204608,
+            "Cached": 13131509760,
+            "SwapCached": 182591488,
+            "SwapTotal": 16344408064,
+            "SwapFree": 4374925312,
+            "Shmem": 4245319680,
+            "SReclaimable": 2367131648,
+            "MemAvailableGiB": 17.929363250732422,
+            "MemTotalGiB": 31.086978912353516,
+            "SwapFreeGiB": 4.074466705322266
+          },
+          "mem_available_freed_bytes": 5016522752,
+          "mem_available_freed_bytes_per_computer": 501652275.2,
+          "firecracker_before": {
+            "count": 10,
+            "pss_sum": 5044457472,
+            "rss_sum": 5098381312
+          },
+          "firecracker_after": {
+            "count": 0,
+            "pss_sum": 0,
+            "rss_sum": 0
+          },
+          "firecracker_pss_freed_bytes_per_computer": 504445747.2,
+          "per_computer": [
+            {
+              "computer_id": "cmp_01a29179e29a71ad88d5de090b104745",
+              "session_id": "ses_01a29179ea4271e79fd56f707111316e",
+              "suspend_audit_idle_secs": 1,
+              "suspend_duration_ms": 50796,
+              "mem_file": "snap-1.mem",
+              "mem_apparent_bytes": 2147483648,
+              "mem_allocated_bytes": 2147487744,
+              "vmstate_file": "snap-1.vmstate",
+              "vmstate_apparent_bytes": 25648,
+              "vmstate_allocated_bytes": 28672
+            },
+            {
+              "computer_id": "cmp_01a29179f66e70fe88bf2ddf8dca5f4f",
+              "session_id": "ses_01a29179fa7471e7acada9addd860ec2",
+              "suspend_audit_idle_secs": 2,
+              "suspend_duration_ms": 50773,
+              "mem_file": "snap-1.mem",
+              "mem_apparent_bytes": 2147483648,
+              "mem_allocated_bytes": 2147487744,
+              "vmstate_file": "snap-1.vmstate",
+              "vmstate_apparent_bytes": 25712,
+              "vmstate_allocated_bytes": 28672
+            },
+            {
+              "computer_id": "cmp_01a29179ff5972899712cabb808ac06d",
+              "session_id": "ses_01a2917a0428765d88e18263ce7c4520",
+              "suspend_audit_idle_secs": 1,
+              "suspend_duration_ms": 50390,
+              "mem_file": "snap-1.mem",
+              "mem_apparent_bytes": 2147483648,
+              "mem_allocated_bytes": 2147487744,
+              "vmstate_file": "snap-1.vmstate",
+              "vmstate_apparent_bytes": 25712,
+              "vmstate_allocated_bytes": 28672
+            },
+            {
+              "computer_id": "cmp_01a2917a090c735b9e3819a6603c94b9",
+              "session_id": "ses_01a2917a0dda70de8cbea1c8ae9d4327",
+              "suspend_audit_idle_secs": 2,
+              "suspend_duration_ms": 50778,
+              "mem_file": "snap-1.mem",
+              "mem_apparent_bytes": 2147483648,
+              "mem_allocated_bytes": 2147487744,
+              "vmstate_file": "snap-1.vmstate",
+              "vmstate_apparent_bytes": 25648,
+              "vmstate_allocated_bytes": 28672
+            },
+            {
+              "computer_id": "cmp_01a2917a11ee757b9a1e4a5fe8a4a655",
+              "session_id": "ses_01a2917a158974d48cc14968979ee982",
+              "suspend_audit_idle_secs": 1,
+              "suspend_duration_ms": 50799,
+              "mem_file": "snap-1.mem",
+              "mem_apparent_bytes": 2147483648,
+              "mem_allocated_bytes": 2147487744,
+              "vmstate_file": "snap-1.vmstate",
+              "vmstate_apparent_bytes": 25648,
+              "vmstate_allocated_bytes": 28672
+            },
+            {
+              "computer_id": "cmp_01a2917a1a047224a604c3bf5d07f50e",
+              "session_id": "ses_01a2917a1da37433a1583d649c963abf",
+              "suspend_audit_idle_secs": 1,
+              "suspend_duration_ms": 50639,
+              "mem_file": "snap-1.mem",
+              "mem_apparent_bytes": 2147483648,
+              "mem_allocated_bytes": 2147487744,
+              "vmstate_file": "snap-1.vmstate",
+              "vmstate_apparent_bytes": 25648,
+              "vmstate_allocated_bytes": 28672
+            },
+            {
+              "computer_id": "cmp_01a2917a222274fca1843a7b4edec812",
+              "session_id": "ses_01a2917a255873c6acc7a97ae6cda35f",
+              "suspend_audit_idle_secs": 1,
+              "suspend_duration_ms": 50781,
+              "mem_file": "snap-1.mem",
+              "mem_apparent_bytes": 2147483648,
+              "mem_allocated_bytes": 2147487744,
+              "vmstate_file": "snap-1.vmstate",
+              "vmstate_apparent_bytes": 25712,
+              "vmstate_allocated_bytes": 28672
+            },
+            {
+              "computer_id": "cmp_01a2917a29d57603bc4057379c7fa0d6",
+              "session_id": "ses_01a2917a2d7072999e77d7549b4d4e96",
+              "suspend_audit_idle_secs": 2,
+              "suspend_duration_ms": 50792,
+              "mem_file": "snap-1.mem",
+              "mem_apparent_bytes": 2147483648,
+              "mem_allocated_bytes": 2147487744,
+              "vmstate_file": "snap-1.vmstate",
+              "vmstate_apparent_bytes": 25712,
+              "vmstate_allocated_bytes": 28672
+            },
+            {
+              "computer_id": "cmp_01a2917a31ea71cb995659149105098a",
+              "session_id": "ses_01a2917a3521766bb7fef047ffe04751",
+              "suspend_audit_idle_secs": 2,
+              "suspend_duration_ms": 45454,
+              "mem_file": "snap-1.mem",
+              "mem_apparent_bytes": 2147483648,
+              "mem_allocated_bytes": 2147487744,
+              "vmstate_file": "snap-1.vmstate",
+              "vmstate_apparent_bytes": 25712,
+              "vmstate_allocated_bytes": 28672
+            },
+            {
+              "computer_id": "cmp_01a2917a399c70e8b1400d7c18cff0dc",
+              "session_id": "ses_01a2917a3cd275f0a623603c6726f314",
+              "suspend_audit_idle_secs": 1,
+              "suspend_duration_ms": 50827,
+              "mem_file": "snap-1.mem",
+              "mem_apparent_bytes": 2147483648,
+              "mem_allocated_bytes": 2147487744,
+              "vmstate_file": "snap-1.vmstate",
+              "vmstate_apparent_bytes": 25712,
+              "vmstate_allocated_bytes": 28672
+            }
+          ],
+          "duration_ms": {
+            "count": 10,
+            "min": 45454.0,
+            "p50": 50779.5,
+            "p95": 50827.0,
+            "max": 50827.0,
+            "mean": 50202.9
+          },
+          "mem_apparent_bytes": {
+            "count": 10,
+            "min": 2147483648.0,
+            "p50": 2147483648.0,
+            "p95": 2147483648.0,
+            "max": 2147483648.0,
+            "mean": 2147483648.0
+          },
+          "mem_allocated_bytes": {
+            "count": 10,
+            "min": 2147487744.0,
+            "p50": 2147487744.0,
+            "p95": 2147487744.0,
+            "max": 2147487744.0,
+            "mean": 2147487744.0
+          },
+          "vmstate_apparent_bytes": {
+            "count": 10,
+            "min": 25648.0,
+            "p50": 25712.0,
+            "p95": 25712.0,
+            "max": 25712.0,
+            "mean": 25686.4
+          },
+          "vmstate_allocated_bytes": {
+            "count": 10,
+            "min": 28672.0,
+            "p50": 28672.0,
+            "p95": 28672.0,
+            "max": 28672.0,
+            "mean": 28672.0
+          }
+        },
+        "load_average_before_wake": {
+          "1min": 5.7,
+          "5min": 7.96,
+          "15min": 9.94,
+          "running": "2/4312"
+        },
+        "mem_available_before_wake_gib": 18.02215576171875,
+        "wake_prompt": {
+          "usable": 10,
+          "unusable": 0,
+          "seconds": {
+            "count": 10,
+            "min": 2.5765357540221885,
+            "p50": 5.877825149975251,
+            "p95": 10.168253953044768,
+            "max": 10.168253953044768,
+            "mean": 6.361956184188602
+          },
+          "all_usable_seconds": 10.168289237015415,
+          "results": [
+            {
+              "session_id": "ses_01a29179ea4271e79fd56f707111316e",
+              "http_status": 202,
+              "run_id": "run_01a2917d12dc73e5a85f4667b7d8d333",
+              "status_after": "idle",
+              "terminal_event": {
+                "session_id": "ses_01a29179ea4271e79fd56f707111316e",
+                "seq": 12,
+                "run_id": "run_01a2917d12dc73e5a85f4667b7d8d333",
+                "ts": "2026-12-20T03:27:06.328022Z",
+                "type": "run.completed",
+                "payload": {
+                  "stop_reason": "end_turn"
+                }
+              },
+              "run_event_types": [
+                "run.started",
+                "message.completed",
+                "message.completed",
+                "run.completed"
+              ],
+              "assistant_texts": [
+                "suspend-probe-271"
+              ],
+              "usable": true,
+              "seconds": 3.4980992029886693,
+              "started_after_fire_seconds": 0.0007475870079360902
+            },
+            {
+              "session_id": "ses_01a29179fa7471e7acada9addd860ec2",
+              "http_status": 202,
+              "run_id": "run_01a2917d12dc73e5a85f466bd88234e0",
+              "status_after": "idle",
+              "terminal_event": {
+                "session_id": "ses_01a29179fa7471e7acada9addd860ec2",
+                "seq": 12,
+                "run_id": "run_01a2917d12dc73e5a85f466bd88234e0",
+                "ts": "2026-12-20T03:27:11.00836Z",
+                "type": "run.completed",
+                "payload": {
+                  "stop_reason": "end_turn"
+                }
+              },
+              "run_event_types": [
+                "run.started",
+                "message.completed",
+                "message.completed",
+                "run.completed"
+              ],
+              "assistant_texts": [
+                "suspend-probe-271"
+              ],
+              "usable": true,
+              "seconds": 8.206284618994687,
+              "started_after_fire_seconds": 0.0002397070056758821
+            },
+            {
+              "session_id": "ses_01a2917a0428765d88e18263ce7c4520",
+              "http_status": 202,
+              "run_id": "run_01a2917d12dc73e5a85f46697e4ccd78",
+              "status_after": "idle",
+              "terminal_event": {
+                "session_id": "ses_01a2917a0428765d88e18263ce7c4520",
+                "seq": 12,
+                "run_id": "run_01a2917d12dc73e5a85f46697e4ccd78",
+                "ts": "2026-12-20T03:27:06.065035Z",
+                "type": "run.completed",
+                "payload": {
+                  "stop_reason": "end_turn"
+                }
+              },
+              "run_event_types": [
+                "run.started",
+                "message.completed",
+                "message.completed",
+                "run.completed"
+              ],
+              "assistant_texts": [
+                "suspend-probe-271"
+              ],
+              "usable": true,
+              "seconds": 3.3060252109426074,
+              "started_after_fire_seconds": 0.00038846302777528763
+            },
+            {
+              "session_id": "ses_01a2917a0dda70de8cbea1c8ae9d4327",
+              "http_status": 202,
+              "run_id": "run_01a2917d12db761fb85eedad082c0c0b",
+              "status_after": "idle",
+              "terminal_event": {
+                "session_id": "ses_01a2917a0dda70de8cbea1c8ae9d4327",
+                "seq": 12,
+                "run_id": "run_01a2917d12db761fb85eedad082c0c0b",
+                "ts": "2026-12-20T03:27:05.307859Z",
+                "type": "run.completed",
+                "payload": {
+                  "stop_reason": "end_turn"
+                }
+              },
+              "run_event_types": [
+                "run.started",
+                "message.completed",
+                "message.completed",
+                "run.completed"
+              ],
+              "assistant_texts": [
+                "suspend-probe-271"
+              ],
+              "usable": true,
+              "seconds": 2.5765357540221885,
+              "started_after_fire_seconds": 0.00105557800270617
+            },
+            {
+              "session_id": "ses_01a2917a158974d48cc14968979ee982",
+              "http_status": 202,
+              "run_id": "run_01a2917d12dd72268c75c68ed3da293a",
+              "status_after": "idle",
+              "terminal_event": {
+                "session_id": "ses_01a2917a158974d48cc14968979ee982",
+                "seq": 12,
+                "run_id": "run_01a2917d12dd72268c75c68ed3da293a",
+                "ts": "2026-12-20T03:27:12.442727Z",
+                "type": "run.completed",
+                "payload": {
+                  "stop_reason": "end_turn"
+                }
+              },
+              "run_event_types": [
+                "run.started",
+                "message.completed",
+                "message.completed",
+                "run.completed"
+              ],
+              "assistant_texts": [
+                "suspend-probe-271"
+              ],
+              "usable": true,
+              "seconds": 9.63615173602011,
+              "started_after_fire_seconds": 0.0005087199970148504
+            },
+            {
+              "session_id": "ses_01a2917a1da37433a1583d649c963abf",
+              "http_status": 202,
+              "run_id": "run_01a2917d12e5757aa1ca2af9d3160715",
+              "status_after": "idle",
+              "terminal_event": {
+                "session_id": "ses_01a2917a1da37433a1583d649c963abf",
+                "seq": 12,
+                "run_id": "run_01a2917d12e5757aa1ca2af9d3160715",
+                "ts": "2026-12-20T03:27:09.363787Z",
+                "type": "run.completed",
+                "payload": {
+                  "stop_reason": "end_turn"
+                }
+              },
+              "run_event_types": [
+                "run.started",
+                "message.completed",
+                "message.completed",
+                "run.completed"
+              ],
+              "assistant_texts": [
+                "suspend-probe-271"
+              ],
+              "usable": true,
+              "seconds": 6.600748338969424,
+              "started_after_fire_seconds": 0.0011717560118995607
+            },
+            {
+              "session_id": "ses_01a2917a255873c6acc7a97ae6cda35f",
+              "http_status": 202,
+              "run_id": "run_01a2917d12de7703810a78bba2a645f5",
+              "status_after": "idle",
+              "terminal_event": {
+                "session_id": "ses_01a2917a255873c6acc7a97ae6cda35f",
+                "seq": 12,
+                "run_id": "run_01a2917d12de7703810a78bba2a645f5",
+                "ts": "2026-12-20T03:27:07.696336Z",
+                "type": "run.completed",
+                "payload": {
+                  "stop_reason": "end_turn"
+                }
+              },
+              "run_event_types": [
+                "run.started",
+                "message.completed",
+                "message.completed",
+                "run.completed"
+              ],
+              "assistant_texts": [
+                "suspend-probe-271"
+              ],
+              "usable": true,
+              "seconds": 4.9395600779680535,
+              "started_after_fire_seconds": 0.0006103710038587451
+            },
+            {
+              "session_id": "ses_01a2917a2d7072999e77d7549b4d4e96",
+              "http_status": 202,
+              "run_id": "run_01a2917d12e070ccadbb03266244b354",
+              "status_after": "idle",
+              "terminal_event": {
+                "session_id": "ses_01a2917a2d7072999e77d7549b4d4e96",
+                "seq": 12,
+                "run_id": "run_01a2917d12e070ccadbb03266244b354",
+                "ts": "2026-12-20T03:27:12.325343Z",
+                "type": "run.completed",
+                "payload": {
+                  "stop_reason": "end_turn"
+                }
+              },
+              "run_event_types": [
+                "run.started",
+                "message.completed",
+                "message.completed",
+                "run.completed"
+              ],
+              "assistant_texts": [
+                "suspend-probe-271"
+              ],
+              "usable": true,
+              "seconds": 9.533000987954438,
+              "started_after_fire_seconds": 0.0013577290228568017
+            },
+            {
+              "session_id": "ses_01a2917a3521766bb7fef047ffe04751",
+              "http_status": 202,
+              "run_id": "run_01a2917d12df7667856832bd20240c99",
+              "status_after": "idle",
+              "terminal_event": {
+                "session_id": "ses_01a2917a3521766bb7fef047ffe04751",
+                "seq": 12,
+                "run_id": "run_01a2917d12df7667856832bd20240c99",
+                "ts": "2026-12-20T03:27:07.906599Z",
+                "type": "run.completed",
+                "payload": {
+                  "stop_reason": "end_turn"
+                }
+              },
+              "run_event_types": [
+                "run.started",
+                "message.completed",
+                "message.completed",
+                "run.completed"
+              ],
+              "assistant_texts": [
+                "suspend-probe-271"
+              ],
+              "usable": true,
+              "seconds": 5.1549019609810784,
+              "started_after_fire_seconds": 0.0009008700144477189
+            },
+            {
+              "session_id": "ses_01a2917a3cd275f0a623603c6726f314",
+              "http_status": 202,
+              "run_id": "run_01a2917d12e8715caafc4e9e109d00fe",
+              "status_after": "idle",
+              "terminal_event": {
+                "session_id": "ses_01a2917a3cd275f0a623603c6726f314",
+                "seq": 12,
+                "run_id": "run_01a2917d12e8715caafc4e9e109d00fe",
+                "ts": "2026-12-20T03:27:12.899334Z",
+                "type": "run.completed",
+                "payload": {
+                  "stop_reason": "end_turn"
+                }
+              },
+              "run_event_types": [
+                "run.started",
+                "message.completed",
+                "message.completed",
+                "run.completed"
+              ],
+              "assistant_texts": [
+                "suspend-probe-271"
+              ],
+              "usable": true,
+              "seconds": 10.168253953044768,
+              "started_after_fire_seconds": 3.528397064656019e-05
+            }
+          ],
+          "mem_available_after_wake_gib": 16.923328399658203,
+          "resumed_audits": [
+            {
+              "computer_id": "cmp_01a2917a090c735b9e3819a6603c94b9",
+              "duration_ms": 416,
+              "trigger": "prompt"
+            },
+            {
+              "computer_id": "cmp_01a29179e29a71ad88d5de090b104745",
+              "duration_ms": 411,
+              "trigger": "prompt"
+            },
+            {
+              "computer_id": "cmp_01a29179ff5972899712cabb808ac06d",
+              "duration_ms": 404,
+              "trigger": "prompt"
+            },
+            {
+              "computer_id": "cmp_01a29179f66e70fe88bf2ddf8dca5f4f",
+              "duration_ms": 408,
+              "trigger": "prompt"
+            },
+            {
+              "computer_id": "cmp_01a2917a11ee757b9a1e4a5fe8a4a655",
+              "duration_ms": 458,
+              "trigger": "prompt"
+            },
+            {
+              "computer_id": "cmp_01a2917a222274fca1843a7b4edec812",
+              "duration_ms": 417,
+              "trigger": "prompt"
+            },
+            {
+              "computer_id": "cmp_01a2917a31ea71cb995659149105098a",
+              "duration_ms": 445,
+              "trigger": "prompt"
+            },
+            {
+              "computer_id": "cmp_01a2917a29d57603bc4057379c7fa0d6",
+              "duration_ms": 451,
+              "trigger": "prompt"
+            },
+            {
+              "computer_id": "cmp_01a2917a1a047224a604c3bf5d07f50e",
+              "duration_ms": 407,
+              "trigger": "prompt"
+            },
+            {
+              "computer_id": "cmp_01a2917a399c70e8b1400d7c18cff0dc",
+              "duration_ms": 388,
+              "trigger": "prompt"
+            }
+          ],
+          "resumed_audit_count": 10,
+          "resume_duration_ms": {
+            "count": 10,
+            "min": 388.0,
+            "p50": 413.5,
+            "p95": 458.0,
+            "max": 458.0,
+            "mean": 420.5
+          },
+          "computer_states_after_wake": {
+            "cmp_01a29179e29a71ad88d5de090b104745": "running",
+            "cmp_01a29179f66e70fe88bf2ddf8dca5f4f": "running",
+            "cmp_01a29179ff5972899712cabb808ac06d": "running",
+            "cmp_01a2917a090c735b9e3819a6603c94b9": "running",
+            "cmp_01a2917a11ee757b9a1e4a5fe8a4a655": "running",
+            "cmp_01a2917a1a047224a604c3bf5d07f50e": "running",
+            "cmp_01a2917a222274fca1843a7b4edec812": "running",
+            "cmp_01a2917a29d57603bc4057379c7fa0d6": "running",
+            "cmp_01a2917a31ea71cb995659149105098a": "running",
+            "cmp_01a2917a399c70e8b1400d7c18cff0dc": "running"
+          }
+        },
+        "mem_available_min_while_running_gib": 13.257362365722656
+      },
+      "2gib_destroy": {
+        "cmp_01a29179e29a71ad88d5de090b104745": {
+          "status": 204,
+          "body": null
+        },
+        "cmp_01a29179f66e70fe88bf2ddf8dca5f4f": {
+          "status": 204,
+          "body": null
+        },
+        "cmp_01a29179ff5972899712cabb808ac06d": {
+          "status": 204,
+          "body": null
+        },
+        "cmp_01a2917a090c735b9e3819a6603c94b9": {
+          "status": 204,
+          "body": null
+        },
+        "cmp_01a2917a11ee757b9a1e4a5fe8a4a655": {
+          "status": 204,
+          "body": null
+        },
+        "cmp_01a2917a1a047224a604c3bf5d07f50e": {
+          "status": 204,
+          "body": null
+        },
+        "cmp_01a2917a222274fca1843a7b4edec812": {
+          "status": 204,
+          "body": null
+        },
+        "cmp_01a2917a29d57603bc4057379c7fa0d6": {
+          "status": 204,
+          "body": null
+        },
+        "cmp_01a2917a31ea71cb995659149105098a": {
+          "status": 204,
+          "body": null
+        },
+        "cmp_01a2917a399c70e8b1400d7c18cff0dc": {
+          "status": 204,
+          "body": null
+        }
+      },
+      "8gib": {
+        "label": "8gib",
+        "skipped": false,
+        "count": 1,
+        "resources": {
+          "vcpus": 2,
+          "memory_mib": 8192,
+          "disk_gib": 10
+        },
+        "computers": [
+          "cmp_01a2917d3d447114b4dfa798641e02eb"
+        ],
+        "sessions": [
+          "ses_01a2917d40de77dfab8a417264ee8d03"
+        ],
+        "start_seconds": {
+          "count": 1,
+          "min": 2.1530925989500247,
+          "p50": 2.1530925989500247,
+          "p95": 2.1530925989500247,
+          "max": 2.1530925989500247,
+          "mean": 2.1530925989500247
+        },
+        "mem_available_after_start_gib": 17.334224700927734,
+        "baseline_prompt": {
+          "usable": 1,
+          "unusable": 0,
+          "seconds": {
+            "count": 1,
+            "min": 0.3140190429985523,
+            "p50": 0.3140190429985523,
+            "p95": 0.3140190429985523,
+            "max": 0.3140190429985523,
+            "mean": 0.3140190429985523
+          },
+          "all_usable_seconds": 0.31403676699846983,
+          "results": [
+            {
+              "session_id": "ses_01a2917d40de77dfab8a417264ee8d03",
+              "http_status": 202,
+              "run_id": "run_01a2917d45c871dcb712629d62e55902",
+              "status_after": "idle",
+              "terminal_event": {
+                "session_id": "ses_01a2917d40de77dfab8a417264ee8d03",
+                "seq": 7,
+                "run_id": "run_01a2917d45c871dcb712629d62e55902",
+                "ts": "2026-12-20T03:27:16.086463Z",
+                "type": "run.completed",
+                "payload": {
+                  "stop_reason": "end_turn"
+                }
+              },
+              "run_event_types": [
+                "run.started",
+                "message.completed",
+                "message.completed",
+                "run.completed"
+              ],
+              "assistant_texts": [
+                "suspend-probe-271"
+              ],
+              "usable": true,
+              "seconds": 0.3140190429985523,
+              "started_after_fire_seconds": 1.772399991750717e-05
+            }
+          ]
+        },
+        "suspend": {
+          "limit_changed_at_utc": "2026-12-20T03:27:26Z",
+          "seconds_from_limit_change_to_all_suspended": 8.88739537098445,
+          "load_average_before": {
+            "1min": 5.16,
+            "5min": 7.73,
+            "15min": 9.83,
+            "running": "2/4324"
+          },
+          "load_average_after": {
+            "1min": 5.22,
+            "5min": 7.7,
+            "15min": 9.81,
+            "running": "4/4314"
+          },
+          "meminfo_before": {
+            "MemTotal": 33379389440,
+            "MemFree": 9867825152,
+            "MemAvailable": 18618224640,
+            "Buffers": 359718912,
+            "Cached": 10868232192,
+            "SwapCached": 168009728,
+            "SwapTotal": 16344408064,
+            "SwapFree": 4339519488,
+            "Shmem": 4254621696,
+            "SReclaimable": 2257960960,
+            "MemAvailableGiB": 17.33957290649414,
+            "MemTotalGiB": 31.086978912353516,
+            "SwapFreeGiB": 4.041492462158203
+          },
+          "meminfo_after": {
+            "MemTotal": 33379389440,
+            "MemFree": 1464479744,
+            "MemAvailable": 19290599424,
+            "Buffers": 359800832,
+            "Cached": 19770380288,
+            "SwapCached": 167940096,
+            "SwapTotal": 16344408064,
+            "SwapFree": 4341125120,
+            "Shmem": 4254609408,
+            "SReclaimable": 2431418368,
+            "MemAvailableGiB": 17.965770721435547,
+            "MemTotalGiB": 31.086978912353516,
+            "SwapFreeGiB": 4.042987823486328
+          },
+          "mem_available_freed_bytes": 672374784,
+          "mem_available_freed_bytes_per_computer": 672374784.0,
+          "firecracker_before": {
+            "count": 1,
+            "pss_sum": 697063424,
+            "rss_sum": 698900480
+          },
+          "firecracker_after": {
+            "count": 0,
+            "pss_sum": 0,
+            "rss_sum": 0
+          },
+          "firecracker_pss_freed_bytes_per_computer": 697063424.0,
+          "per_computer": [
+            {
+              "computer_id": "cmp_01a2917d3d447114b4dfa798641e02eb",
+              "session_id": "ses_01a2917d40de77dfab8a417264ee8d03",
+              "suspend_audit_idle_secs": 3,
+              "suspend_duration_ms": 6299,
+              "mem_file": "snap-1.mem",
+              "mem_apparent_bytes": 8589934592,
+              "mem_allocated_bytes": 8589938688,
+              "vmstate_file": "snap-1.vmstate",
+              "vmstate_apparent_bytes": 25737,
+              "vmstate_allocated_bytes": 28672
+            }
+          ],
+          "duration_ms": {
+            "count": 1,
+            "min": 6299.0,
+            "p50": 6299.0,
+            "p95": 6299.0,
+            "max": 6299.0,
+            "mean": 6299.0
+          },
+          "mem_apparent_bytes": {
+            "count": 1,
+            "min": 8589934592.0,
+            "p50": 8589934592.0,
+            "p95": 8589934592.0,
+            "max": 8589934592.0,
+            "mean": 8589934592.0
+          },
+          "mem_allocated_bytes": {
+            "count": 1,
+            "min": 8589938688.0,
+            "p50": 8589938688.0,
+            "p95": 8589938688.0,
+            "max": 8589938688.0,
+            "mean": 8589938688.0
+          },
+          "vmstate_apparent_bytes": {
+            "count": 1,
+            "min": 25737.0,
+            "p50": 25737.0,
+            "p95": 25737.0,
+            "max": 25737.0,
+            "mean": 25737.0
+          },
+          "vmstate_allocated_bytes": {
+            "count": 1,
+            "min": 28672.0,
+            "p50": 28672.0,
+            "p95": 28672.0,
+            "max": 28672.0,
+            "mean": 28672.0
+          }
+        },
+        "load_average_before_wake": {
+          "1min": 5.22,
+          "5min": 7.7,
+          "15min": 9.81,
+          "running": "7/4314"
+        },
+        "mem_available_before_wake_gib": 17.967159271240234,
+        "wake_prompt": {
+          "usable": 1,
+          "unusable": 0,
+          "seconds": {
+            "count": 1,
+            "min": 2.203021618013736,
+            "p50": 2.203021618013736,
+            "p95": 2.203021618013736,
+            "max": 2.203021618013736,
+            "mean": 2.203021618013736
+          },
+          "all_usable_seconds": 2.20305064501008,
+          "results": [
+            {
+              "session_id": "ses_01a2917d40de77dfab8a417264ee8d03",
+              "http_status": 202,
+              "run_id": "run_01a2917d6df074baa8ad4c0a99dbac80",
+              "status_after": "idle",
+              "terminal_event": {
+                "session_id": "ses_01a2917d40de77dfab8a417264ee8d03",
+                "seq": 12,
+                "run_id": "run_01a2917d6df074baa8ad4c0a99dbac80",
+                "ts": "2026-12-20T03:27:28.234296Z",
+                "type": "run.completed",
+                "payload": {
+                  "stop_reason": "end_turn"
+                }
+              },
+              "run_event_types": [
+                "run.started",
+                "message.completed",
+                "message.completed",
+                "run.completed"
+              ],
+              "assistant_texts": [
+                "suspend-probe-271"
+              ],
+              "usable": true,
+              "seconds": 2.203021618013736,
+              "started_after_fire_seconds": 2.9026996344327927e-05
+            }
+          ],
+          "mem_available_after_wake_gib": 17.8565673828125,
+          "resumed_audits": [
+            {
+              "computer_id": "cmp_01a2917d3d447114b4dfa798641e02eb",
+              "duration_ms": 165,
+              "trigger": "prompt"
+            }
+          ],
+          "resumed_audit_count": 1,
+          "resume_duration_ms": {
+            "count": 1,
+            "min": 165.0,
+            "p50": 165.0,
+            "p95": 165.0,
+            "max": 165.0,
+            "mean": 165.0
+          },
+          "computer_states_after_wake": {
+            "cmp_01a2917d3d447114b4dfa798641e02eb": "running"
+          }
+        },
+        "mem_available_min_while_running_gib": 17.334224700927734
+      },
+      "8gib_destroy": {
+        "cmp_01a2917d3d447114b4dfa798641e02eb": {
+          "status": 204,
+          "body": null
+        }
+      }
+    },
+    "load_average_before_start": {
+      "1min": 5.26,
+      "5min": 8.61,
+      "15min": 10.59,
+      "running": "2/4269"
+    },
+    "mem_available_before_start_gib": 18.104061126708984
+  },
+  "finished_at": "2026-12-20T03:27:29Z"
+}

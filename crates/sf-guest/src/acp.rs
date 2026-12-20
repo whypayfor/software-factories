@@ -313,12 +313,12 @@ impl AcpClient {
             .map_err(|_| AcpError::InputClosed)
     }
 
-    /// Sends a request and returns a receiver for its response.
-    pub(crate) async fn start_request(
+    /// Sends a request and returns its id and a receiver for its response.
+    pub(crate) async fn start_request_with_id(
         &self,
         method: &str,
         params: Value,
-    ) -> Result<oneshot::Receiver<Result<Value, AcpError>>, AcpError> {
+    ) -> Result<(u64, oneshot::Receiver<Result<Value, AcpError>>), AcpError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         lock(&self.pending).insert(id, tx);
@@ -332,7 +332,23 @@ impl AcpClient {
             lock(&self.pending).remove(&id);
             return Err(error);
         }
-        Ok(rx)
+        Ok((id, rx))
+    }
+
+    /// Sends a request and returns a receiver for its response.
+    pub(crate) async fn start_request(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> Result<oneshot::Receiver<Result<Value, AcpError>>, AcpError> {
+        self.start_request_with_id(method, params)
+            .await
+            .map(|(_, rx)| rx)
+    }
+
+    /// Stops waiting for a response to a request that timed out.
+    pub(crate) fn forget_request(&self, id: u64) {
+        lock(&self.pending).remove(&id);
     }
 
     /// Sends a request and waits for its response.

@@ -7,6 +7,7 @@ use std::{
     os::unix::fs::{OpenOptionsExt, PermissionsExt, chown},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
+    time::Duration,
 };
 
 use serde::{Deserialize, Serialize};
@@ -16,7 +17,10 @@ use sf_core::{
     session::{Channel, EventBody, NewSessionEvent, PlanEntry, Role, SessionStatus, StopReason},
 };
 use time::OffsetDateTime;
-use tokio::sync::{mpsc, oneshot};
+use tokio::{
+    sync::{mpsc, oneshot},
+    time::{Instant, sleep, timeout},
+};
 
 use crate::{
     acp::{AcpClient, AcpConnection, AcpError, AgentIncoming},
@@ -35,6 +39,8 @@ const MAX_STARTED_RUNS: usize = 64;
 const ACP_SESSION_FILE_NAME: &str = "acp.json";
 const SESSION_DIR_MODE: u32 = 0o700;
 const ACP_SESSION_FILE_MODE: u32 = 0o600;
+const AGENT_READY_TIMEOUT: Duration = Duration::from_secs(5);
+const AGENT_READY_RETRY_DELAY: Duration = Duration::from_millis(50);
 
 /// Fields needed to launch a session's agent.
 pub(crate) struct SessionStart {
@@ -930,7 +936,12 @@ impl SessionActor {
             Command::Attach { outbox, reply } => {
                 self.attached = Some(outbox);
                 self.resend_buffer().await;
-                let _ = reply.send(Ok(()));
+                let result = if self.run.is_some() {
+                    Ok(())
+                } else {
+                    self.wait_until_agent_ready().await
+                };
+                let _ = reply.send(result);
                 true
             }
             Command::Prompt {
@@ -1040,6 +1051,73 @@ impl SessionActor {
             },
         )
         .await;
+    }
+
+    async fn wait_until_agent_ready(&mut self) -> Result<(), String> {
+        let deadline = Instant::now() + AGENT_READY_TIMEOUT;
+        let mut last_error = String::new();
+        let mut attempts = 0_u32;
+        loop {
+            attempts = attempts.saturating_add(1);
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                tracing::warn!(
+                    session_id = %self.session_id,
+                    attempts,
+                    error = %last_error,
+                    "agent did not become ready"
+                );
+                return Err(format!("agent did not become ready: {last_error}"));
+            }
+            let (request_id, response) = match self
+                .client
+                .start_request_with_id("session/list", json!({"cwd": self.cwd}))
+                .await
+            {
+                Ok(started) => started,
+                Err(error) => {
+                    tracing::warn!(
+                        session_id = %self.session_id,
+                        attempts,
+                        error = %error,
+                        "agent readiness request failed"
+                    );
+                    return Err(format!("agent did not become ready: {error}"));
+                }
+            };
+            match timeout(remaining, response).await {
+                Ok(Ok(Ok(_result))) => return Ok(()),
+                Ok(Ok(Err(error))) if is_server_unavailable(&error) => {
+                    last_error = error.to_string();
+                }
+                Ok(Ok(Err(AcpError::Rpc { .. }))) => return Ok(()),
+                Ok(Ok(Err(error))) => return Err(format!("agent did not become ready: {error}")),
+                Ok(Err(_)) => {
+                    return Err("agent connection closed while checking readiness".to_string());
+                }
+                Err(_) => {
+                    self.client.forget_request(request_id);
+                    last_error = "timed out waiting for session/list".to_string();
+                }
+            }
+            tracing::debug!(
+                session_id = %self.session_id,
+                attempts,
+                error = %last_error,
+                "agent not ready; retrying"
+            );
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                tracing::warn!(
+                    session_id = %self.session_id,
+                    attempts,
+                    error = %last_error,
+                    "agent did not become ready"
+                );
+                return Err(format!("agent did not become ready: {last_error}"));
+            }
+            sleep(AGENT_READY_RETRY_DELAY.min(remaining)).await;
+        }
     }
 
     async fn start_prompt(&mut self, run_id: RunId, text: &str) -> Result<(), String> {
@@ -1492,6 +1570,14 @@ impl SessionActor {
         };
         self.send_attached(message).await;
     }
+}
+
+fn is_server_unavailable(error: &AcpError) -> bool {
+    matches!(
+        error,
+        AcpError::Rpc { code, message }
+            if *code == -32603 && message.contains("OpenCode server is unavailable")
+    )
 }
 
 fn is_budget_error(error: &AcpError) -> bool {
