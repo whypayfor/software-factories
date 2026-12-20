@@ -404,6 +404,17 @@ export function ChatTranscript({
             <MarkdownContent text={entry.text} />
           </div>
         )
+      case 'schedule':
+        return (
+          <div key={entry.id} role="status" className="space-y-1">
+            <span className="font-mono text-[10px] text-mut">
+              {`Scheduled · ${entry.title}`}
+            </span>
+            <div className="rounded-[4px] border border-line bg-panel2/40 px-3 py-2 text-[12px] text-mut">
+              <MarkdownContent text={entry.text} />
+            </div>
+          </div>
+        )
       case 'usage':
         return (
           <p key={entry.id} className="font-mono text-[10.5px] text-mut">

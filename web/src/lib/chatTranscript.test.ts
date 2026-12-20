@@ -608,6 +608,27 @@ describe('chat transcript grouping reducer', () => {
       summary: 'Edited 1 file',
     })
   })
+
+  it('turns a scheduled goal prompt into a scheduled entry', () => {
+    const state = applyEvents([
+      {
+        ...base(1, '2026-01-01T00:00:00Z'),
+        type: 'message.user',
+        payload: {
+          text: '[schedule "Daily CI"] Check the CI board',
+          parts: [{ text: '[schedule "Daily CI"] Check the CI board' }],
+        },
+      },
+    ])
+    expect(state.entries).toEqual([
+      {
+        kind: 'schedule',
+        id: 'notice-1-0',
+        title: 'Daily CI',
+        text: 'Check the CI board',
+      },
+    ])
+  })
 })
 
 function textEntry(id: string, role: Role = 'assistant', text = 'Result'): ChatMessageEntry {

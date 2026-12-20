@@ -25,6 +25,7 @@ import { ChatView } from '../components/ChatView'
 import { GoalAgentsTab } from '../components/goals/GoalAgentsTab'
 import { GoalFilesTab } from '../components/goals/GoalFilesTab'
 import { GoalPullRequestsTab } from '../components/goals/GoalPullRequestsTab'
+import { GoalSchedulesTab } from '../components/goals/GoalSchedulesTab'
 import { GoalSettingsTab } from '../components/goals/GoalSettingsTab'
 import { GoalStatusStrip } from '../components/goals/GoalStatusStrip'
 import { GoalTasksTab } from '../components/goals/GoalTasksTab'
@@ -60,7 +61,14 @@ import type {
   SessionStatus,
 } from '../types'
 
-type GoalTab = 'tasks' | 'agents' | 'prs' | 'files' | 'activity' | 'settings'
+type GoalTab =
+  | 'tasks'
+  | 'agents'
+  | 'prs'
+  | 'schedules'
+  | 'files'
+  | 'activity'
+  | 'settings'
 
 interface GoalChatProps {
   apiKey: string | null
@@ -96,6 +104,9 @@ function GoalChat({
         })
         void queryClient.invalidateQueries({
           queryKey: ['goal-prs', apiKey, goalId],
+        })
+        void queryClient.invalidateQueries({
+          queryKey: ['goal-schedules', apiKey, goalId],
         })
         void queryClient.invalidateQueries({
           queryKey: ['goal-thread', apiKey, goalId],
@@ -211,6 +222,9 @@ export function GoalPage() {
       })
       void queryClient.invalidateQueries({
         queryKey: ['goal-agents', apiKey, goalId],
+      })
+      void queryClient.invalidateQueries({
+        queryKey: ['goal-schedules', apiKey, goalId],
       })
       void queryClient.invalidateQueries({
         queryKey: ['goal-thread', apiKey, goalId],
@@ -342,6 +356,7 @@ export function GoalPage() {
               { value: 'tasks', label: 'Tasks' },
               { value: 'agents', label: 'Agents' },
               { value: 'prs', label: 'Pull requests' },
+              { value: 'schedules', label: 'Schedules' },
               { value: 'files', label: 'Files' },
               { value: 'activity', label: 'Activity' },
               { value: 'settings', label: 'Settings' },
@@ -378,6 +393,13 @@ export function GoalPage() {
               slug={slug}
               goal={activeGoal}
               agents={agents}
+              pollInterval={pollWhileLive}
+            />
+          ) : null}
+          {activeTab === 'schedules' ? (
+            <GoalSchedulesTab
+              apiKey={apiKey}
+              goal={activeGoal}
               pollInterval={pollWhileLive}
             />
           ) : null}

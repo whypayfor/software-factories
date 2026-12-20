@@ -12,6 +12,7 @@ import type {
   CreateComputerRequest,
   CreateGithubAppManifestRequest,
   CreateGoalRequest,
+  CreateGoalScheduleRequest,
   CreateGoalTaskRequest,
   CreateInviteRequest,
   CreateMinionRequest,
@@ -34,6 +35,8 @@ import type {
   GoalMember,
   GoalMessage,
   GoalPullRequest,
+  GoalSchedule,
+  GoalScheduleRun,
   GoalTask,
   GoalThread,
   JoinTokenRecord,
@@ -71,6 +74,7 @@ import type {
   Team,
   TestProviderResponse,
   UpdateGoalRequest,
+  UpdateGoalScheduleRequest,
   UpdateGoalTaskRequest,
   UpdateMinionRequest,
   UpdateProviderRequest,
@@ -1278,6 +1282,66 @@ export function cancelGoalThread(
   return request<void>(
     apiKey,
     `/v1/goals/${encodeURIComponent(goalId)}/thread/cancel`,
+    { method: 'POST' },
+  )
+}
+
+export async function listGoalSchedules(
+  apiKey: string,
+  goalId: string,
+): Promise<GoalSchedule[]> {
+  const body = await request<{ schedules: GoalSchedule[] }>(
+    apiKey,
+    `/v1/goals/${encodeURIComponent(goalId)}/schedules`,
+  )
+  return body.schedules
+}
+
+export function createGoalSchedule(
+  apiKey: string,
+  goalId: string,
+  body: CreateGoalScheduleRequest,
+): Promise<GoalSchedule> {
+  return request<GoalSchedule>(
+    apiKey,
+    `/v1/goals/${encodeURIComponent(goalId)}/schedules`,
+    { method: 'POST', body: JSON.stringify(body) },
+  )
+}
+
+export function updateGoalSchedule(
+  apiKey: string,
+  goalId: string,
+  scheduleId: string,
+  body: UpdateGoalScheduleRequest,
+): Promise<GoalSchedule> {
+  return request<GoalSchedule>(
+    apiKey,
+    `/v1/goals/${encodeURIComponent(goalId)}/schedules/${encodeURIComponent(scheduleId)}`,
+    { method: 'PATCH', body: JSON.stringify(body) },
+  )
+}
+
+export function deleteGoalSchedule(
+  apiKey: string,
+  goalId: string,
+  scheduleId: string,
+): Promise<void> {
+  return request<void>(
+    apiKey,
+    `/v1/goals/${encodeURIComponent(goalId)}/schedules/${encodeURIComponent(scheduleId)}`,
+    { method: 'DELETE' },
+  )
+}
+
+export function runGoalSchedule(
+  apiKey: string,
+  goalId: string,
+  scheduleId: string,
+): Promise<GoalScheduleRun> {
+  return request<GoalScheduleRun>(
+    apiKey,
+    `/v1/goals/${encodeURIComponent(goalId)}/schedules/${encodeURIComponent(scheduleId)}/run`,
     { method: 'POST' },
   )
 }

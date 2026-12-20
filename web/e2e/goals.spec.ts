@@ -1356,4 +1356,245 @@ test.describe('goals web UI', () => {
     }
   })
 
+  test('goal schedules: create, run, pause, resume, edit, delete and viewer read-only', async ({
+    page,
+    request,
+  }) => {
+    const cfg = stack()
+    await waitForSetupNode(request)
+    await ensureProvider(request)
+    await signInWithApiKey(page)
+    const minion = await defaultMinion(request)
+    const email = `e2e-schedule-viewer-${Date.now()}@example.com`
+    const password = 'e2e-schedule-viewer-password'
+    let goalId = ''
+    let viewerUserId = ''
+    try {
+      const invited = await request.post(`${cfg.baseURL}/v1/invites`, {
+        headers: authHeaders(),
+        data: { email, role: 'viewer' },
+      })
+      expect(invited.status(), await invited.text()).toBe(201)
+      const invite = (await invited.json()) as { token: string }
+      const accepted = await request.post(`${cfg.baseURL}/v1/invites/accept`, {
+        data: {
+          token: invite.token,
+          display_name: 'Schedule Viewer',
+          password,
+        },
+      })
+      expect(accepted.status(), await accepted.text()).toBe(200)
+      viewerUserId = ((await accepted.json()) as { user: { id: string } }).user.id
+      const loggedIn = await request.post(`${cfg.baseURL}/v1/auth/login`, {
+        data: { email, password },
+      })
+      expect(loggedIn.status(), await loggedIn.text()).toBe(200)
+      const viewerToken = ((await loggedIn.json()) as { token: string }).token
+
+      const created = await request.post(
+        `${cfg.baseURL}/v1/projects/default/goals`,
+        {
+          headers: authHeaders(),
+          data: {
+            name: 'Scheduled release goal',
+            visibility: 'shared',
+            minion: minion.id,
+            orchestrator_model: cfg.model,
+          },
+        },
+      )
+      expect(created.status(), await created.text()).toBe(201)
+      goalId = ((await created.json()) as { id: string }).id
+
+      await page.goto(`${cfg.baseURL}/p/default/goals/${goalId}`)
+      await expect(
+        page.getByRole('heading', {
+          name: 'Scheduled release goal',
+          exact: true,
+        }),
+      ).toBeVisible()
+      await page.getByRole('tab', { name: 'Schedules' }).click()
+      await expect(
+        page.getByText(
+          "A schedule wakes this goal's orchestrator with a saved prompt at the times you choose.",
+        ),
+      ).toBeVisible()
+      await expect(
+        page.getByText('You can also ask the orchestrator in the chat.'),
+      ).toBeVisible()
+      await page.getByRole('button', { name: 'New schedule' }).click()
+      await expect(
+        page.getByText('Times are evaluated in UTC with no daylight saving time.'),
+      ).toBeVisible()
+      await expect(
+        page.getByText('At least 5 minutes apart · up to 10 schedules per goal.'),
+      ).toBeVisible()
+      await page.getByLabel('Title', { exact: true }).fill('Hourly check')
+      await page.getByLabel('Schedule', { exact: true }).selectOption('custom')
+      await page.getByLabel('Cron expression').fill('*/1 * * * *')
+      await page.getByLabel('Prompt', { exact: true }).fill('Check the CI board')
+      await page.getByRole('button', { name: 'Create schedule' }).click()
+      await expect(page.getByRole('alert')).toContainText(
+        'at least 5 minutes apart',
+      )
+      await page.getByLabel('Schedule', { exact: true }).selectOption('hourly')
+      await page.getByRole('button', { name: 'Create schedule' }).click()
+      const row = page
+        .locator('li[data-schedule-id]')
+        .filter({ hasText: 'Hourly check' })
+      await expect(row).toBeVisible()
+      await expect(row).toContainText('Every hour · 0 * * * *')
+      await expect(row).toContainText('Next run')
+      await expect(row).toContainText('Never run')
+      await expect(row).toContainText('by you')
+      await saveGoalShots(page, 'goal-schedules')
+
+      await row.getByRole('button', { name: 'Run now' }).click()
+      await expect(row).toContainText('Sent to the orchestrator', {
+        timeout: 60_000,
+      })
+      const goalChat = page.getByRole('region', { name: 'Goal chat' })
+      await expect(
+        goalChat.getByText('Scheduled · Hourly check').first(),
+      ).toBeVisible({ timeout: 60_000 })
+      await expect(
+        goalChat.getByText('Check the CI board').first(),
+      ).toBeVisible({ timeout: 60_000 })
+
+      const toggle = row.getByRole('switch')
+      await expect(toggle).toHaveAttribute('aria-checked', 'true')
+      await toggle.click()
+      await expect(toggle).toHaveAttribute('aria-checked', 'false')
+      await expect(row).toContainText('Paused')
+      await expect(row).not.toContainText('Next run')
+      await toggle.click()
+      await expect(toggle).toHaveAttribute('aria-checked', 'true')
+      await expect(row).toContainText('Next run')
+
+      await row.getByRole('button', { name: 'Edit', exact: true }).click()
+      await row.getByLabel('Title', { exact: true }).fill('Hourly audit')
+      await row
+        .getByLabel('Prompt', { exact: true })
+        .fill('Check the CI board again')
+      await row.getByRole('button', { name: 'Save schedule' }).click()
+      const editedRow = page
+        .locator('li[data-schedule-id]')
+        .filter({ hasText: 'Hourly audit' })
+      await expect(editedRow).toBeVisible()
+      await editedRow
+        .getByRole('button', { name: 'Hourly audit', exact: true })
+        .click()
+      await expect(editedRow).toContainText('Check the CI board again')
+      await expect(editedRow).toContainText('Manual')
+      await expect(editedRow).toContainText('Sent to the orchestrator')
+      await saveGoalShots(page, 'goal-schedules-detail')
+
+      await page.setViewportSize({ width: 380, height: 800 })
+      await expectNoHorizontalScroll(page)
+      await page
+        .locator('header[aria-label="Goal status"]')
+        .getByRole('button', { name: 'Goal panel' })
+        .click()
+      const panelDialog = page.getByRole('dialog', { name: 'Goal panel' })
+      await expect(panelDialog).toBeVisible()
+      await expect(
+        panelDialog.locator('li[data-schedule-id]'),
+      ).toBeVisible()
+      await panelDialog.getByRole('button', { name: 'New schedule' }).click()
+      await expect(panelDialog.getByLabel('Title', { exact: true })).toBeVisible()
+      await expectNoHorizontalScroll(page)
+      await panelDialog.getByRole('button', { name: 'Cancel' }).click()
+      await panelDialog.getByRole('button', { name: 'Close' }).click()
+      await expect(panelDialog).toHaveCount(0)
+      await page.setViewportSize({ width: 1280, height: 900 })
+
+      await page.evaluate(() => window.localStorage.clear())
+      await page.goto(cfg.baseURL)
+      await page.getByRole('button', { name: 'Use an API key instead' }).click()
+      await page.getByLabel('API key').fill(viewerToken)
+      await page.getByRole('button', { name: 'Sign in' }).click()
+      await expect(page).toHaveURL(/\/p\/default$/)
+      await page.goto(`${cfg.baseURL}/p/default/goals/${goalId}`)
+      await expect(
+        page.getByRole('heading', {
+          name: 'Scheduled release goal',
+          exact: true,
+        }),
+      ).toBeVisible()
+      await page.getByRole('tab', { name: 'Schedules' }).click()
+      const viewerRow = page
+        .locator('li[data-schedule-id]')
+        .filter({ hasText: 'Hourly audit' })
+      await expect(viewerRow).toBeVisible()
+      await expect(viewerRow.getByRole('switch')).toHaveCount(0)
+      await expect(
+        page.getByRole('button', { name: 'New schedule' }),
+      ).toHaveCount(0)
+      await expect(
+        viewerRow.getByRole('button', { name: 'Run now' }),
+      ).toHaveCount(0)
+      await expect(
+        viewerRow.getByRole('button', { name: 'Edit', exact: true }),
+      ).toHaveCount(0)
+      await expect(
+        viewerRow.getByRole('button', { name: 'Delete', exact: true }),
+      ).toHaveCount(0)
+      await viewerRow
+        .getByRole('button', { name: 'Hourly audit', exact: true })
+        .click()
+      await expect(viewerRow).toContainText('Check the CI board again')
+
+      await page.evaluate(() => window.localStorage.clear())
+      await page.goto(cfg.baseURL)
+      await page.getByRole('button', { name: 'Use an API key instead' }).click()
+      await page.getByLabel('API key').fill(cfg.apiKey)
+      await page.getByRole('button', { name: 'Sign in' }).click()
+      await expect(page).toHaveURL(/\/p\/default$/)
+      await page.goto(`${cfg.baseURL}/p/default/goals/${goalId}`)
+      await expect(
+        page.getByRole('heading', {
+          name: 'Scheduled release goal',
+          exact: true,
+        }),
+      ).toBeVisible()
+      await page.getByRole('tab', { name: 'Schedules' }).click()
+      const deleteRow = page
+        .locator('li[data-schedule-id]')
+        .filter({ hasText: 'Hourly audit' })
+      await expect(deleteRow).toBeVisible()
+      await deleteRow
+        .getByRole('button', { name: 'Delete', exact: true })
+        .click()
+      const deleteDialog = page.getByRole('dialog', { name: 'Delete schedule?' })
+      await expect(deleteDialog).toBeVisible()
+      await deleteDialog
+        .getByRole('button', { name: 'Delete', exact: true })
+        .click()
+      await expect(deleteDialog).toHaveCount(0)
+      await expect(page.locator('li[data-schedule-id]')).toHaveCount(0)
+      await expect(
+        page.getByRole('button', { name: 'New schedule' }),
+      ).toBeVisible()
+    } finally {
+      if (goalId) {
+        await cleanupGoalAgents(request, goalId)
+      }
+      const membersResponse = await request.get(`${cfg.baseURL}/v1/members`, {
+        headers: authHeaders(),
+      })
+      if (membersResponse.ok()) {
+        const body = (await membersResponse.json()) as {
+          members: Array<{ user: string; email: string }>
+        }
+        const member = body.members.find((entry) => entry.email === email)
+        if (member || viewerUserId) {
+          await request.delete(
+            `${cfg.baseURL}/v1/members/${member?.user || viewerUserId}`,
+            { headers: authHeaders() },
+          )
+        }
+      }
+    }
+  })
+
 })
