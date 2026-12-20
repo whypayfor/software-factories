@@ -848,4 +848,47 @@ describe('chat transcript step groups', () => {
       durationMs: 4000,
     })
   })
+
+  it('keeps thinking between steps inside the group', () => {
+    const first = stepEntry(
+      'call_1',
+      '2026-01-01T00:00:00Z',
+      '2026-01-01T00:00:01Z',
+    )
+    const thought: ChatEntry = {
+      kind: 'thinking',
+      id: 'thinking-1',
+      text: 'next, run the tests',
+      streaming: false,
+    }
+    const second = stepEntry(
+      'call_2',
+      '2026-01-01T00:00:02Z',
+      '2026-01-01T00:00:03Z',
+    )
+    const rows = groupTranscriptSteps([first, thought, second])
+
+    expect(rows).toHaveLength(1)
+    expect(rows[0]).toMatchObject({
+      kind: 'step_group',
+      steps: [first, second],
+      members: [first, thought, second],
+      label: 'Worked for 3s · 2 steps',
+    })
+  })
+
+  it('leaves thinking beside a single step ungrouped', () => {
+    const thought: ChatEntry = {
+      kind: 'thinking',
+      id: 'thinking-1',
+      text: 'look first',
+      streaming: false,
+    }
+    const only = stepEntry(
+      'call_1',
+      '2026-01-01T00:00:00Z',
+      '2026-01-01T00:00:01Z',
+    )
+    expect(groupTranscriptSteps([thought, only])).toEqual([thought, only])
+  })
 })

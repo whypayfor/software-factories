@@ -476,7 +476,7 @@ export function ChatTranscript({
             </button>
             {expanded ? (
               <div className="ml-1.5 space-y-1 border-l border-line pl-3">
-                {row.steps.map((step) => renderEntry(step))}
+                {row.members.map((member) => renderEntry(member))}
               </div>
             ) : null}
           </div>

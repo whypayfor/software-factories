@@ -105,6 +105,7 @@ export interface ChatStepGroupEntry {
   kind: 'step_group'
   id: string
   steps: ChatStepEntry[]
+  members: (ChatStepEntry | ChatThinkingEntry)[]
   label: string
   durationMs: number
   running: boolean
@@ -234,6 +235,7 @@ function buildStepGroup(steps: ChatStepEntry[]): ChatStepGroupEntry {
     kind: 'step_group',
     id: `steps-${first?.id ?? 'empty'}`,
     steps,
+    members: steps,
     label,
     durationMs,
     running,
@@ -246,19 +248,25 @@ export function groupTranscriptSteps(
   entries: readonly ChatEntry[],
 ): ChatTranscriptRow[] {
   const rows: ChatTranscriptRow[] = []
-  let steps: ChatStepEntry[] = []
+  let members: (ChatStepEntry | ChatThinkingEntry)[] = []
   const flushSteps = () => {
-    if (steps.length === 1) {
-      const only = steps[0]
-      if (only) rows.push(only)
-    } else if (steps.length > 1) {
-      rows.push(buildStepGroup(steps))
+    const steps = members.filter(
+      (member): member is ChatStepEntry => member.kind !== 'thinking',
+    )
+    if (steps.length > 1) {
+      rows.push({ ...buildStepGroup(steps), members })
+    } else {
+      rows.push(...members)
     }
-    steps = []
+    members = []
   }
   for (const entry of entries) {
-    if (entry.kind === 'tool_group' || entry.kind === 'edit') {
-      steps.push(entry)
+    if (
+      entry.kind === 'tool_group' ||
+      entry.kind === 'edit' ||
+      entry.kind === 'thinking'
+    ) {
+      members.push(entry)
     } else {
       flushSteps()
       rows.push(entry)
