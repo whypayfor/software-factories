@@ -407,3 +407,43 @@ The rule is **not met**: reporting lowered settled PSS by more than 25% (92.7% a
 - **Shared host load and limits.** Before every computer start the script waited for 1-minute load <= 6.00 and `MemAvailable` >= 8.00 GiB, up to 30 minutes; all 12 starts had recorded load between 2.39 and 5.96 and `MemAvailable` between 15.58 and 17.21 GiB before start and at least 15.54 GiB after start. One wait occurred before run 3 with `drop_caches` of the off configuration, and another before run 2 with `drop_caches` of the on configuration; both resolved within the recorded limits. Only one 2,048 MiB computer was running at any time, and no Firecracker process, state directory or database from the run remained.
 - **Interpretation of one run.** One run with reporting on and no `drop_caches` settled at 26.6 MiB PSS, below the 84.5 MiB idle PSS for that run; the other two settled at 105.3 and 122.5 MiB. The table reports the mean and the full range rather than hiding that spread.
 - **No real model or key.** The fake provider was started because the scale script stack expects it, but no session was created and no prompt or model call was made; no real API key was used. The results JSON uses an absolute guest directory path and contains no secrets.
+
+## Guest memory by computer size on real tasks (#277)
+
+Measured on 2026-12-20 between 15:01:59 UTC and 17:04:55 UTC on the demo instance, with server and node release binaries built from revision `09698e9` and free page reporting off. The per-trial numbers are in [`bench/memory/results/2026-12-20-memory-by-size.json`](../../bench/memory/results/2026-12-20-memory-by-size.json).
+
+This is measurement 1 of Part 4 of [09-recovery-and-suspend.md](09-recovery-and-suspend.md): how much memory an agent's computer uses on benchmark tasks at 1, 2 and 4 GiB.
+
+### Configuration
+
+- **Tasks:** the five Terminal-Bench tasks in `bench/smoke.txt`, one sample each per size, 15 trials in total, run through the Harbor adapter as normal sessions.
+- **Model:** `openrouter/deepseek/deepseek-v4.1-flash-1214` through the gateway, capped at $0.35 per session, with the agent timeout cut to 24 minutes.
+- **Sizes:** 1,024, 2,048 and 4,096 MiB, set with `--ek memory_mib`; two trials at a time for 1 and 2 GiB, one at a time for 4 GiB.
+- **Sampling:** `MemTotal - MemAvailable` from guest `/proc/meminfo` every 5 seconds through exec. Only the agent's computer is counted, not the fresh computer Harbor verifies in.
+- **Host:** as in the sections above (i5-13500, 31.09 GiB RAM, Firecracker v1.18.0).
+
+### Results
+
+| Size | Peak used, range over 5 tasks | p95 peak as a share of the size | Lowest `MemAvailable` seen | Tasks passed | Cost |
+|---|---:|---:|---:|---:|---:|
+| 1,024 MiB | 562–757 MiB | 74.0% | 227 MiB | 1 of 5 | $0.99 |
+| 2,048 MiB | 562–699 MiB | 34.1% | 1,292 MiB | 3 of 5 | $1.13 |
+| 4,096 MiB | 605–766 MiB | 18.7% | 3,173 MiB | 1 of 5 | $0.99 |
+
+Total model spend was $3.11.
+
+- **Use does not grow with size.** Peak use was between 562 and 766 MiB at every size, so on these tasks the agent and its tools need about 0.6 to 0.8 GiB and extra memory is left untouched.
+- **1 GiB is at the edge of the rule.** The rule proposed in 09 is no out-of-memory kill and p95 peak at most 75% of the size. At 1 GiB the p95 peak is 74.0% of the nominal size and 76.9% of the 984 MiB the guest actually sees as `MemTotal`.
+- **2 GiB passes with room.** p95 peak is 34.1%.
+- **Pass counts say nothing about memory.** Two of the 4 GiB failures were agent timeouts and one 1 GiB failure was a provider error (`Response still truncated after two output token limit continuations`); with one sample per task the differences are noise.
+
+### Caveats specific to this run
+
+- **Out-of-memory kills were not counted for the agent's computers.** The adapter wrote one `memory.json` per trial, and the verifier's computer overwrote the agent's, taking the `oom_kill` counter with it. The peaks above come from the raw samples, which were complete. `MemAvailable` never fell below 227 MiB at a 5-second resolution, which makes a kill unlikely but does not rule one out. The adapter now writes one file per computer.
+- **Five light tasks.** None of them builds a large project or runs a heavy test suite. A compile of a large Rust or C++ code base, or a browser test run, will use more.
+- **5-second sampling** misses shorter spikes.
+- **One model.** A different agent or model may run different tools.
+
+### What this means for the default
+
+The default stays at 2,048 MiB. 1 GiB only just meets the rule on light tasks, with no margin and an uncounted kill risk. Memory a guest never touches costs the host nothing, so the cost of the larger default is only in placement, which reserves by size. Lowering the reservation, or enabling free page reporting, would raise density more safely than a smaller default.

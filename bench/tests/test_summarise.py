@@ -125,6 +125,8 @@ def test_summarise_reports_trials_sizes_p95_and_recommendation_with_oom(
         "peak_fraction": 0.75,
         "final_used_kb": 524288,
         "oom_kills": 1,
+        "computers": 1,
+        "samples": 10,
         "reward": 0.0,
         "agent_wall_secs": 12.5,
         "cost_usd": 0.5,
@@ -222,3 +224,26 @@ def test_summarise_cli_prints_json_and_writes_output_file(
     written = json.loads(output.read_text())
     assert printed == written == summarise([job])
     assert printed["recommended_memory_mib"] == 1024
+
+
+def test_summarise_combines_the_computers_of_one_trial(tmp_path: Path) -> None:
+    job = tmp_path / "job-two-computers"
+    write_trial(job, "task-a__1", "task-a", memory=None)
+    trial_dir = job / "task-a__1"
+    agent = memory_record(1024, 700000, final_used_kb=400000, oom_kills=2)
+    agent["samples"] = 120
+    verifier = memory_record(1024, 100000, final_used_kb=100000, oom_kills=0)
+    verifier["samples"] = 2
+    (trial_dir / "memory-cmp_agent.json").write_text(json.dumps(agent))
+    (trial_dir / "memory-cmp_verifier.json").write_text(json.dumps(verifier))
+
+    summary = summarise([job])
+
+    assert summary["skipped"] == []
+    trial = summary["trials"][0]
+    assert trial["peak_used_kb"] == 700000
+    assert trial["final_used_kb"] == 400000
+    assert trial["oom_kills"] == 2
+    assert trial["computers"] == 2
+    assert trial["samples"] == 122
+    assert summary["sizes"]["1024"]["oom_trials"] == 1

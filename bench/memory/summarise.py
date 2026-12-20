@@ -39,7 +39,7 @@ def _trial_dirs(job_dirs: Sequence[Path]) -> list[Path]:
     for job_dir in job_dirs:
         if not job_dir.is_dir():
             continue
-        for memory_path in job_dir.rglob("memory.json"):
+        for memory_path in job_dir.rglob("memory*.json"):
             candidates.add(memory_path.parent.resolve())
         for result_path in job_dir.rglob("result.json"):
             if _is_trial_result(_load_json(result_path)):
@@ -140,6 +140,52 @@ def _passed(reward: float | int | None) -> bool:
     return isinstance(reward, (int, float)) and reward >= 1.0
 
 
+def _memory_records(trial_dir: Path) -> list[Any] | None:
+    """Loads every memory summary in a trial directory, or None when there is none."""
+    paths = sorted(trial_dir.glob("memory*.json"))
+    if not paths:
+        return None
+    return [_load_json(path) for path in paths]
+
+
+def _combine_records(records: Sequence[Any]) -> dict[str, Any] | None:
+    """Combines the summaries of every computer a trial used.
+
+    The peak is the highest of any computer, out-of-memory kills are summed,
+    and the final use is that of the computer with the most samples, which is
+    the one the agent worked in.
+    """
+    valid = [
+        record
+        for record in records
+        if isinstance(record, dict) and isinstance(record.get("memory_mib"), int)
+    ]
+    if not valid:
+        return None
+    peaks = [
+        record["peak_used_kb"]
+        for record in valid
+        if isinstance(record.get("peak_used_kb"), (int, float))
+    ]
+    kills = [
+        record["oom_kills"] for record in valid if isinstance(record.get("oom_kills"), (int, float))
+    ]
+
+    def samples(record: dict[str, Any]) -> int:
+        count = record.get("samples")
+        return count if isinstance(count, int) else 0
+
+    longest = max(valid, key=samples)
+    return {
+        "memory_mib": longest["memory_mib"],
+        "peak_used_kb": max(peaks) if peaks else None,
+        "final_used_kb": longest.get("final_used_kb"),
+        "oom_kills": sum(kills) if kills else None,
+        "computers": len(valid),
+        "samples": sum(samples(record) for record in valid),
+    }
+
+
 def summarise(job_dirs: Sequence[Path]) -> dict[str, Any]:
     """Builds the memory summary for every trial under the job directories."""
     trials: list[dict[str, Any]] = []
@@ -152,18 +198,16 @@ def summarise(job_dirs: Sequence[Path]) -> dict[str, Any]:
         else:
             result = None
             task = trial_dir.name
-        memory_path = trial_dir / "memory.json"
-        if not memory_path.exists():
+        records = _memory_records(trial_dir)
+        if records is None:
             skipped.append({"task": task, "reason": "missing memory.json"})
             continue
-        memory = _load_json(memory_path)
-        if not isinstance(memory, dict) or not isinstance(memory.get("memory_mib"), int):
+        memory = _combine_records(records)
+        if memory is None:
             skipped.append({"task": task, "reason": "invalid memory.json"})
             continue
         memory_mib = memory["memory_mib"]
-        peak_used_kb = memory.get("peak_used_kb")
-        if not isinstance(peak_used_kb, (int, float)):
-            peak_used_kb = None
+        peak_used_kb = memory["peak_used_kb"]
         peak_fraction = (
             peak_used_kb / (memory_mib * 1024) if peak_used_kb is not None and memory_mib else None
         )
@@ -174,8 +218,10 @@ def summarise(job_dirs: Sequence[Path]) -> dict[str, Any]:
                 "memory_mib": memory_mib,
                 "peak_used_kb": peak_used_kb,
                 "peak_fraction": peak_fraction,
-                "final_used_kb": memory.get("final_used_kb"),
-                "oom_kills": memory.get("oom_kills"),
+                "final_used_kb": memory["final_used_kb"],
+                "oom_kills": memory["oom_kills"],
+                "computers": memory["computers"],
+                "samples": memory["samples"],
                 "reward": reward,
                 "agent_wall_secs": _agent_wall_secs(result),
                 "cost_usd": _cost_usd(result),

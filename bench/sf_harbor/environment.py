@@ -250,7 +250,7 @@ class SfEnvironment(BaseEnvironment):
                 "mem_available_kb": available_kb,
                 "used_kb": used_kb,
             }
-            log_path = self.trial_paths.trial_dir / "memory.jsonl"
+            log_path = self.trial_paths.trial_dir / f"memory-{self.computer_id}.jsonl"
             log_path.parent.mkdir(parents=True, exist_ok=True)
             with log_path.open("a") as handle:
                 handle.write(json.dumps(record) + "\n")
@@ -282,7 +282,11 @@ class SfEnvironment(BaseEnvironment):
         return _parse_oom_kills(result.stdout or "")
 
     def _write_memory_json(self, oom_kills: int | None) -> None:
-        """Writes the per-trial memory summary."""
+        """Writes the memory summary of this environment's computer.
+
+        A trial can use more than one computer (Harbor verifies in a fresh
+        environment), so the files are named after the computer.
+        """
         payload = {
             "memory_mib": self._requested_memory_mib,
             "samples": self._sample_count,
@@ -291,7 +295,7 @@ class SfEnvironment(BaseEnvironment):
             "final_used_kb": self._final_used_kb,
             "oom_kills": oom_kills,
         }
-        path = self.trial_paths.trial_dir / "memory.json"
+        path = self.trial_paths.trial_dir / f"memory-{self.computer_id}.json"
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(payload) + "\n")
 
