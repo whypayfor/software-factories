@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import type { ChatSessionController } from '../hooks/useChatSession'
 import { followReducer, initialFollowState } from '../lib/follow'
 import { ChatTranscript } from './ChatTranscript'
+import { DictationButton } from './DictationButton'
 import { Button } from './ui/button'
 import { Textarea } from './ui/textarea'
 
@@ -12,8 +13,10 @@ interface ChatViewProps {
 
 export function ChatView({ chat, onOpenFile }: ChatViewProps) {
   const scrollRef = useRef<HTMLDivElement | null>(null)
+  const promptRef = useRef<HTMLTextAreaElement | null>(null)
   const followRef = useRef(initialFollowState())
   const [atBottom, setAtBottom] = useState(true)
+  const [dictationError, setDictationError] = useState<string | null>(null)
 
   useEffect(() => {
     const fromInbox =
@@ -177,6 +180,7 @@ export function ChatView({ chat, onOpenFile }: ChatViewProps) {
       >
         <div className="mx-auto w-full max-w-[720px] space-y-2">
           <Textarea
+            ref={promptRef}
             value={chat.promptText}
             onChange={(event) => chat.setPromptText(event.target.value)}
             onKeyDown={chat.handlePromptKeyDown}
@@ -188,9 +192,9 @@ export function ChatView({ chat, onOpenFile }: ChatViewProps) {
           />
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="min-w-0 text-[11px] text-mut">
-              {chat.actionError ? (
+              {chat.actionError ?? dictationError ? (
                 <span className="text-bad" role="alert">
-                  {chat.actionError}
+                  {chat.actionError ?? dictationError}
                 </span>
               ) : chat.active ? (
                 'The agent is working. Cancel it or wait for it to finish.'
@@ -200,28 +204,37 @@ export function ChatView({ chat, onOpenFile }: ChatViewProps) {
                 'Enter sends · Shift+Enter adds a new line'
               )}
             </div>
-            {chat.active ? (
-              <Button
-                variant="destructive"
-                size="sm"
-                disabled={chat.cancelPending}
-                onClick={chat.cancel}
-              >
-                {chat.cancelPending ? 'Cancelling...' : 'Cancel'}
-              </Button>
-            ) : (
-              <Button
-                type="submit"
-                size="sm"
-                disabled={
-                  !chat.canPrompt ||
-                  !chat.promptText.trim() ||
-                  chat.promptPending
-                }
-              >
-                {chat.promptPending ? 'Sending...' : 'Send'}
-              </Button>
-            )}
+            <div className="flex items-center gap-2">
+              <DictationButton
+                value={chat.promptText}
+                onChange={chat.setPromptText}
+                textareaRef={promptRef}
+                disabled={!chat.canPrompt || chat.promptPending}
+                onError={setDictationError}
+              />
+              {chat.active ? (
+                <Button
+                  variant="destructive"
+                  size="sm"
+                  disabled={chat.cancelPending}
+                  onClick={chat.cancel}
+                >
+                  {chat.cancelPending ? 'Cancelling...' : 'Cancel'}
+                </Button>
+              ) : (
+                <Button
+                  type="submit"
+                  size="sm"
+                  disabled={
+                    !chat.canPrompt ||
+                    !chat.promptText.trim() ||
+                    chat.promptPending
+                  }
+                >
+                  {chat.promptPending ? 'Sending...' : 'Send'}
+                </Button>
+              )}
+            </div>
           </div>
         </div>
       </form>
