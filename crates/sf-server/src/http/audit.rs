@@ -4297,7 +4297,13 @@ mod tests {
                     expected(
                         AuditActor::User(owner),
                         goal_id,
-                        vec!["schedule_id", "title", "cron", "created_via"],
+                        vec![
+                            "schedule_id",
+                            "title",
+                            "cron",
+                            "created_via",
+                            "webhook_enabled",
+                        ],
                         Some("api_key"),
                         Some(org),
                     ),
@@ -4333,7 +4339,46 @@ mod tests {
                     expected(
                         AuditActor::User(owner),
                         goal_id,
-                        vec!["schedule_id", "changed"],
+                        vec!["schedule_id", "changed", "webhook_enabled"],
+                        Some("api_key"),
+                        Some(org),
+                    ),
+                )
+            }
+            AuditAction::GoalScheduleWebhookRotated => {
+                let goal_id = env
+                    .create_private_goal("Audit rotated schedule webhook")
+                    .await;
+                let (status, created) = send_json(
+                    &env.env.state,
+                    "POST",
+                    &format!("/v1/goals/{goal_id}/schedules"),
+                    Some(&env.env.owner_key),
+                    Some(&json!({
+                        "title": "Audit schedule",
+                        "cron": "0 9 * * 1-5",
+                        "prompt": "Check CI",
+                        "webhook": true,
+                    })),
+                )
+                .await;
+                assert_eq!(status, StatusCode::CREATED, "response was {created}");
+                let schedule_id = created["id"].as_str().expect("schedule id");
+                let (status, body) = send_json(
+                    &env.env.state,
+                    "POST",
+                    &format!("/v1/goals/{goal_id}/schedules/{schedule_id}/webhook/rotate"),
+                    Some(&env.env.owner_key),
+                    None,
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK, "response was {body}");
+                (
+                    db,
+                    expected(
+                        AuditActor::User(owner),
+                        goal_id,
+                        vec!["schedule_id"],
                         Some("api_key"),
                         Some(org),
                     ),

@@ -225,10 +225,11 @@ sf audit verify
 | `github.link_refused` | org id, or `github` when no org is known | `reason`, `org_id`, `installation_id`. Never user tokens or installation tokens. |
 | `goal.message_posted` | goal id | `author`, `length`. Never the message text. |
 | `goal.orchestrator_started` | goal id | `session_id`, `model`. |
-| `goal.schedule_created` | goal id | `schedule_id`, `title`, `cron`, `created_via` (`person` or `orchestrator`). Never the prompt text. |
-| `goal.schedule_updated` | goal id | `schedule_id`, `changed` (changed field names among `title`, `cron`, `prompt`, `enabled`). Never the prompt text. |
+| `goal.schedule_created` | goal id | `schedule_id`, `title`, `cron`, `created_via` (`person` or `orchestrator`), `webhook_enabled`. Never the prompt text or webhook token. |
+| `goal.schedule_updated` | goal id | `schedule_id`, `changed` (changed field names among `title`, `cron`, `prompt`, `enabled`, `webhook`), `webhook_enabled`. Never the prompt text or webhook token. |
 | `goal.schedule_deleted` | goal id | `schedule_id`. |
 | `goal.schedule_disabled` | goal id | `schedule_id`, `reason` (`user`, `goal_archived`, `repeated_failures` or `owner_inactive`). |
+| `goal.schedule_webhook_rotated` | goal id | `schedule_id`. Never the webhook token. |
 | `github.token_issued` | installation id | `installation_id`, `permissions`, `expires_at`, and `repositories` for a repository-scoped pull request or issue token. Never the token. |
 | `pull_request.opened` | goal id | `pull_request_id`, `repository`, `number`, `head`, `base`, `task`, `url`, `existing`. Never the token or body. |
 | `pull_request.open_refused` | goal id | `reason` (a refusal code, or GitHub's refusal message), `repository`, `head`, `task`; when a GitHub call refused after recording, also `pull_request_id`. Never the token. |

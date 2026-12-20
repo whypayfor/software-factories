@@ -1095,7 +1095,7 @@ export type GoalScheduleDisabledReason =
 
 export type GoalScheduleCreatedVia = 'person' | 'orchestrator'
 
-export type GoalScheduleTrigger = 'schedule' | 'manual'
+export type GoalScheduleTrigger = 'schedule' | 'manual' | 'webhook'
 
 export type GoalScheduleOutcome =
   | 'delivered'
@@ -1119,7 +1119,8 @@ export interface GoalSchedule {
   goal_id: string
   title: string
   prompt: string
-  cron: string
+  cron: string | null
+  webhook_enabled: boolean
   enabled: boolean
   disabled_reason: GoalScheduleDisabledReason | null
   created_by: string
@@ -1133,13 +1134,15 @@ export interface GoalSchedule {
 
 export interface CreateGoalScheduleRequest {
   title: string
-  cron: string
+  cron?: string
+  webhook?: boolean
   prompt: string
 }
 
 export interface UpdateGoalScheduleRequest {
   title?: string
-  cron?: string
+  cron?: string | null
   prompt?: string
   enabled?: boolean
+  webhook?: boolean
 }

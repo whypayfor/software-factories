@@ -202,15 +202,16 @@ fn orchestrator_tools() -> Vec<Value> {
         }),
         json!({
             "name": "schedule_create",
-            "description": "Create a saved schedule on the goal from a five-field UTC cron expression.",
+            "description": "Create a saved schedule on the goal from a five-field UTC cron expression, a webhook, or both.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "title": {"type": "string"},
                     "cron": {"type": "string"},
                     "prompt": {"type": "string"},
+                    "webhook": {"type": "boolean"},
                 },
-                "required": ["title", "cron", "prompt"],
+                "required": ["title", "prompt"],
                 "additionalProperties": false,
             },
         }),
@@ -224,15 +225,16 @@ fn orchestrator_tools() -> Vec<Value> {
         }),
         json!({
             "name": "schedule_update",
-            "description": "Update a schedule's title, cron, prompt or enabled state.",
+            "description": "Update a schedule's title, cron, prompt, enabled state or webhook.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "id": {"type": "string"},
                     "title": {"type": "string"},
-                    "cron": {"type": "string"},
+                    "cron": {"type": ["string", "null"]},
                     "prompt": {"type": "string"},
                     "enabled": {"type": "boolean"},
+                    "webhook": {"type": "boolean"},
                 },
                 "required": ["id"],
                 "additionalProperties": false,
@@ -331,6 +333,18 @@ fn optional_string(args: &Map<String, Value>, name: &str) -> Result<Option<Strin
     match args.get(name) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(value)) => Ok(Some(value.clone())),
+        Some(_) => Err(ToolError::Failed(format!("{name} must be a string"))),
+    }
+}
+
+fn optional_nullable_string(
+    args: &Map<String, Value>,
+    name: &str,
+) -> Result<Option<Option<String>>, ToolError> {
+    match args.get(name) {
+        None => Ok(None),
+        Some(Value::Null) => Ok(Some(None)),
+        Some(Value::String(value)) => Ok(Some(Some(value.clone()))),
         Some(_) => Err(ToolError::Failed(format!("{name} must be a string"))),
     }
 }
@@ -505,6 +519,7 @@ async fn board_read(state: &AppState, caller: &ToolCaller) -> Result<String, Too
                     "id": schedule.id.to_string(),
                     "title": schedule.title,
                     "cron": schedule.cron,
+                    "webhook_enabled": schedule.webhook_enabled,
                     "enabled": schedule.enabled,
                     "next_run_at": schedule.next_run_at.and_then(rfc3339),
                 })
@@ -1043,6 +1058,7 @@ fn schedule_json(record: &GoalScheduleRecord, last_run: Option<&GoalScheduleRunR
         "title": record.title,
         "prompt": record.prompt,
         "cron": record.cron,
+        "webhook_enabled": record.webhook_enabled,
         "enabled": record.enabled,
         "disabled_reason": record.disabled_reason.map(|reason| reason.as_str()),
         "created_by": record.created_by.to_string(),
@@ -1053,6 +1069,20 @@ fn schedule_json(record: &GoalScheduleRecord, last_run: Option<&GoalScheduleRunR
         "updated_at": rfc3339(record.updated_at),
         "last_run": last_run.map(run_json),
     })
+}
+
+fn schedule_result_text(
+    record: &GoalScheduleRecord,
+    last_run: Option<&GoalScheduleRunRecord>,
+) -> Result<String, ToolError> {
+    let mut text = serde_json::to_string_pretty(&schedule_json(record, last_run))
+        .map_err(|error| ToolError::Failed(format!("could not encode the schedule: {error}")))?;
+    if record.webhook_enabled {
+        text.push_str(
+            "\n\nwebhook enabled; a person can get the URL with \"New URL\" on the Schedules tab",
+        );
+    }
+    Ok(text)
 }
 
 fn run_json(run: &GoalScheduleRunRecord) -> Value {
@@ -1074,10 +1104,11 @@ async fn schedule_create(
 ) -> Result<String, ToolError> {
     ensure_role(caller, GoalRole::Orchestrator, "schedule_create")?;
     let title = required_string(args, "title")?;
-    let cron = required_string(args, "cron")?;
+    let cron = optional_string(args, "cron")?;
     let prompt = required_string(args, "prompt")?;
+    let webhook = optional_bool(args, "webhook")?.unwrap_or(false);
     let created_by = caller.requested_by.unwrap_or(caller.goal.created_by);
-    let record = GoalScheduleStore::new(state.db.clone())
+    let saved = GoalScheduleStore::new(state.db.clone())
         .create_audited(
             caller.org,
             AuditActor::Agent(caller.session_id),
@@ -1088,13 +1119,13 @@ async fn schedule_create(
                 title,
                 cron,
                 prompt,
+                webhook,
             },
             &context_for(caller),
         )
         .await
         .map_err(map_goal_error)?;
-    serde_json::to_string_pretty(&schedule_json(&record, None))
-        .map_err(|error| ToolError::Failed(format!("could not encode the schedule: {error}")))
+    schedule_result_text(&saved.schedule, None)
 }
 
 async fn schedule_list(state: &AppState, caller: &ToolCaller) -> Result<String, ToolError> {
@@ -1128,7 +1159,7 @@ async fn schedule_update(
     let schedule_id: ScheduleId = raw_id
         .parse()
         .map_err(|_| ToolError::Failed("id must be a schedule id".to_owned()))?;
-    let record = GoalScheduleStore::new(state.db.clone())
+    let saved = GoalScheduleStore::new(state.db.clone())
         .update_audited(
             caller.org,
             AuditActor::Agent(caller.session_id),
@@ -1136,22 +1167,22 @@ async fn schedule_update(
             schedule_id,
             UpdateGoalSchedule {
                 title: optional_string(args, "title")?,
-                cron: optional_string(args, "cron")?,
+                cron: optional_nullable_string(args, "cron")?,
                 prompt: optional_string(args, "prompt")?,
                 enabled: optional_bool(args, "enabled")?,
+                webhook: optional_bool(args, "webhook")?,
             },
             &context_for(caller),
         )
         .await
         .map_err(map_goal_error)?;
     let last_run = GoalScheduleStore::new(state.db.clone())
-        .list_runs(record.id, 1)
+        .list_runs(saved.schedule.id, 1)
         .await
         .map_err(map_goal_error)?
         .into_iter()
         .next();
-    serde_json::to_string_pretty(&schedule_json(&record, last_run.as_ref()))
-        .map_err(|error| ToolError::Failed(format!("could not encode the schedule: {error}")))
+    schedule_result_text(&saved.schedule, last_run.as_ref())
 }
 
 async fn schedule_delete(

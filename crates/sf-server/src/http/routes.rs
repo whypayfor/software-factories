@@ -14,10 +14,14 @@ use super::{
     secrets, service_accounts, sessions, setup, teams,
 };
 
+#[path = "hooks.rs"]
+mod hooks;
+
 /// Builds the API router.
 pub(super) fn router(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
+        .route("/v1/hooks/{token}", post(hooks::receive))
         .route("/v1/auth/login", post(login::login))
         .route("/v1/auth/logout", post(login::logout))
         .route("/v1/whoami", get(whoami))
@@ -214,6 +218,10 @@ pub(super) fn router(state: AppState) -> Router {
         .route(
             "/v1/goals/{id}/schedules/{schedule_id}/run",
             post(goals::run_schedule),
+        )
+        .route(
+            "/v1/goals/{id}/schedules/{schedule_id}/webhook/rotate",
+            post(goals::rotate_schedule_webhook),
         )
         .route(
             "/v1/projects/{project}/sessions",

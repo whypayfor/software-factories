@@ -432,20 +432,25 @@ pub(super) struct GoalThreadResponse {
 #[derive(Deserialize)]
 pub(super) struct CreateScheduleRequest {
     title: String,
-    cron: String,
+    #[serde(default)]
+    cron: Option<String>,
     prompt: String,
+    #[serde(default)]
+    webhook: bool,
 }
 
 #[derive(Deserialize, Default)]
 pub(super) struct UpdateScheduleRequest {
     #[serde(default)]
     title: Option<String>,
-    #[serde(default)]
-    cron: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    cron: Option<Option<String>>,
     #[serde(default)]
     prompt: Option<String>,
     #[serde(default)]
     enabled: Option<bool>,
+    #[serde(default)]
+    webhook: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -480,7 +485,10 @@ pub(super) struct ScheduleResponse {
     goal_id: GoalId,
     title: String,
     prompt: String,
-    cron: String,
+    cron: Option<String>,
+    webhook_enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    webhook_path: Option<String>,
     enabled: bool,
     disabled_reason: Option<&'static str>,
     created_by: UserId,
@@ -503,6 +511,8 @@ impl ScheduleResponse {
             title: record.title,
             prompt: record.prompt,
             cron: record.cron,
+            webhook_enabled: record.webhook_enabled,
+            webhook_path: None,
             enabled: record.enabled,
             disabled_reason: record.disabled_reason.map(|reason| reason.as_str()),
             created_by: record.created_by,
@@ -516,6 +526,18 @@ impl ScheduleResponse {
                 .map(ScheduleRunResponse::from_record)
                 .collect(),
         }
+    }
+
+    fn with_saved(
+        saved: sf_db::goal_schedules::SavedGoalSchedule,
+        runs: Vec<GoalScheduleRunRecord>,
+    ) -> Self {
+        let webhook_path = saved
+            .webhook_token
+            .map(|token| format!("/v1/hooks/{token}"));
+        let mut response = Self::from_record(saved.schedule, runs);
+        response.webhook_path = webhook_path;
+        response
     }
 }
 
@@ -1490,13 +1512,14 @@ pub(super) async fn create_schedule(
                 title: request.title,
                 cron: request.cron,
                 prompt: request.prompt,
+                webhook: request.webhook,
             },
             &auth.audit_context(None, None),
         )
         .await?;
     Ok((
         StatusCode::CREATED,
-        Json(ScheduleResponse::from_record(record, Vec::new())),
+        Json(ScheduleResponse::with_saved(record, Vec::new())),
     ))
 }
 
@@ -1517,6 +1540,7 @@ pub(super) async fn update_schedule(
         && request.cron.is_none()
         && request.prompt.is_none()
         && request.enabled.is_none()
+        && request.webhook.is_none()
     {
         return Err(ApiError::BadRequest(
             "at least one field is required".to_owned(),
@@ -1526,7 +1550,7 @@ pub(super) async fn update_schedule(
         .parse()
         .map_err(|_| ApiError::BadRequest("invalid schedule id".to_owned()))?;
     let store = GoalScheduleStore::new(state.db.clone());
-    let record = store
+    let saved = store
         .update_audited(
             org,
             AuditActor::from_principal(auth.0.principal),
@@ -1537,12 +1561,40 @@ pub(super) async fn update_schedule(
                 cron: request.cron,
                 prompt: request.prompt,
                 enabled: request.enabled,
+                webhook: request.webhook,
             },
             &auth.audit_context(None, None),
         )
         .await?;
-    let runs = store.list_runs(record.id, 10).await?;
-    Ok(Json(ScheduleResponse::from_record(record, runs)))
+    let runs = store.list_runs(saved.schedule.id, 10).await?;
+    Ok(Json(ScheduleResponse::with_saved(saved, runs)))
+}
+
+/// Replaces a schedule's webhook token and returns the new URL path once.
+pub(super) async fn rotate_schedule_webhook(
+    State(state): State<AppState>,
+    auth: Auth,
+    Path((raw_id, raw_schedule)): Path<(String, String)>,
+) -> Result<Json<ScheduleResponse>, ApiError> {
+    let (org, goal) = load_goal(&state, &auth, &raw_id).await?;
+    if !can_change_goal(&goal, &auth) {
+        return Err(ApiError::Forbidden);
+    }
+    let schedule_id: ScheduleId = raw_schedule
+        .parse()
+        .map_err(|_| ApiError::BadRequest("invalid schedule id".to_owned()))?;
+    let store = GoalScheduleStore::new(state.db.clone());
+    let saved = store
+        .rotate_webhook_audited(
+            org,
+            AuditActor::from_principal(auth.0.principal),
+            goal.id,
+            schedule_id,
+            &auth.audit_context(None, None),
+        )
+        .await?;
+    let runs = store.list_runs(saved.schedule.id, 10).await?;
+    Ok(Json(ScheduleResponse::with_saved(saved, runs)))
 }
 
 /// Deletes one schedule from a goal.

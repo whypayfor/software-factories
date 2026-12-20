@@ -200,7 +200,8 @@ export function cronInWords(cron: string): string | null {
   return null
 }
 
-export function scheduleRecurrenceLabel(cron: string): string {
+export function scheduleRecurrenceLabel(cron: string | null): string {
+  if (cron === null) return 'Webhook only'
   const trimmed = cron.trim()
   const words = cronInWords(trimmed)
   return words ? `${words} · ${trimmed}` : trimmed
@@ -272,9 +273,18 @@ export function schedulePresetCron(
 }
 
 export function schedulePresetFromCron(
-  cron: string,
+  cron: string | null,
   offsetMinutesEast: number,
 ): SchedulePresetState {
+  if (cron === null) {
+    return {
+      preset: 'custom',
+      hour: 9,
+      minute: 0,
+      weekday: 1,
+      customCron: '',
+    }
+  }
   const trimmed = cron.trim()
   const fields = trimmed.split(/\s+/)
   const fallback: SchedulePresetState = {
@@ -400,7 +410,14 @@ export function scheduleOutcomeText(
 }
 
 export function scheduleTriggerLabel(trigger: GoalScheduleTrigger): string {
-  return trigger === 'manual' ? 'Manual' : 'Scheduled'
+  switch (trigger) {
+    case 'schedule':
+      return 'Scheduled'
+    case 'manual':
+      return 'Manual'
+    case 'webhook':
+      return 'Webhook'
+  }
 }
 
 export function formatUtcDateTime(iso: string): string {
