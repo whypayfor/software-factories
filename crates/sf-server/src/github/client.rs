@@ -732,17 +732,23 @@ impl GithubClient {
     }
 
     /// Mints an installation token limited to one repository and pull request writes.
+    ///
+    /// `repository` may be `owner/name` or a bare name; GitHub accepts only the
+    /// bare name here and answers 422 to an owner-qualified one.
     pub async fn create_pull_request_token(
         &self,
         app_jwt: &str,
         installation_id: i64,
         repository: &str,
     ) -> Result<InstallationAccessToken, GithubError> {
+        let name = repository
+            .rsplit_once('/')
+            .map_or(repository, |(_, name)| name);
         self.mint_installation_token(
             app_jwt,
             installation_id,
             serde_json::json!({
-                "repositories": [repository],
+                "repositories": [name],
                 "permissions": {"pull_requests": "write"},
             }),
         )

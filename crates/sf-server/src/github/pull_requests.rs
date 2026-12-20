@@ -1467,7 +1467,7 @@ mod tests {
         assert_eq!(
             token_requests[1],
             json!({
-                "repositories": [REPO],
+                "repositories": ["repo"],
                 "permissions": {"pull_requests": "write"},
             })
         );

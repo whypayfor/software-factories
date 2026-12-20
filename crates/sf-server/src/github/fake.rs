@@ -911,6 +911,22 @@ fn fake_router(fake: FakeGithub) -> Router {
             &format!("/api/v3/app/installations/{id}/access_tokens"),
             &headers,
         );
+        let qualified = body
+            .get("repositories")
+            .and_then(Value::as_array)
+            .is_some_and(|names| {
+                names
+                    .iter()
+                    .any(|name| name.as_str().is_none_or(|name| name.contains('/')))
+            });
+        if qualified {
+            return (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(
+                    json!({"message": "There is at least one repository that does not exist or is not accessible to the parent installation."}),
+                ),
+            );
+        }
         let block = {
             let mut state = fake.inner.lock().expect("fake lock");
             state.access_token_requests.push(body);
