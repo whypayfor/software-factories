@@ -408,6 +408,43 @@ The rule is **not met**: reporting lowered settled PSS by more than 25% (92.7% a
 - **Interpretation of one run.** One run with reporting on and no `drop_caches` settled at 26.6 MiB PSS, below the 84.5 MiB idle PSS for that run; the other two settled at 105.3 and 122.5 MiB. The table reports the mean and the full range rather than hiding that spread.
 - **No real model or key.** The fake provider was started because the scale script stack expects it, but no session was created and no prompt or model call was made; no real API key was used. The results JSON uses an absolute guest directory path and contains no secrets.
 
+## Free page reporting and reclaim with a long workload (#297)
+
+Measured on 2026-12-20 between 21:26:31 UTC and 22:10:58 UTC on revision `d3e8cfcee1cb4f04679ff61598e7f2b722c49174` with the issue #297 changes in the working tree, including rebuilt `sf` and `sf-node` release binaries. The raw output is [`bench/scale/results/2026-12-20-reclaim-long.json`](../../bench/scale/results/2026-12-20-reclaim-long.json); every number below comes from that file or from the configuration recorded in it.
+
+This extends the #278 measurement with a longer workload so the CPU and wall-time cost of free page reporting can be separated from startup noise. It compares the same node without `--free-page-reporting` and with it.
+
+### Hardware and configuration
+
+- **Host and guest:** same i5-13500 host, NixOS 27.05 host kernel 6.18.66, 31.09 GiB RAM and Firecracker v1.18.0 as in #278; the guest image metadata in the results file has the same kernel, rootfs, agent image and `sf-guest` SHA-256 hashes as the #278 run.
+- **Stacks:** two sequential `bench/scale/scale.py --mode reclaim --reclaim-workload long --settle-secs 120` stacks, one node without `--free-page-reporting` and one node with it, each on a fresh database under `.sf/bench-297` with node capacity `--vcpus 512 --memory-mib 262144 --disk-gib 2048` and the default suspend busy window. Each stack started the local fake provider but no session, prompt, model or API key was used; the workload ran directly through the guest exec WebSocket as root shell commands.
+- **Computers:** one persistent 2,048 MiB computer at a time, with 2 vCPUs and a 10 GiB disk, created through `POST /v1/projects/default/computers` and destroyed after each run. Each configuration ran 3 times; the long workload did not run the short workload's `drop_caches`, suspend or snapshot steps. Before every computer start the script waited for 1-minute load <= 6.00 and `MemAvailable` >= 8.00 GiB.
+- **Workload:** a fixed 44 cycles per computer. Each cycle wrote 8 files of 128 MiB each to `/workspace` with `dd`, ran `sync`, checksummed each with `sha256sum`, compressed and decompressed each with `gzip` and checked the round trip with `cmp`, deleted the files, then wrote a 960 MiB file to the guest's `/tmp` tmpfs and deleted it. Fixed-cycle wall time was a result, not a timeout. Every run exited 0.
+- **Measurements:** Firecracker PSS is the `Pss` field of `/proc/<pid>/smaps_rollup`, read 1 s after the computer became running, immediately after the workload ended and after the 120 s settle. Firecracker CPU seconds is the `utime + stime` delta from `/proc/<pid>/stat` across the workload exec; workload wall time is the host elapsed time across the same exec.
+
+### Results
+
+Each cell is the mean across 3 runs with the minimum–maximum range in parentheses unless noted.
+
+| Free page reporting | PSS idle after boot | PSS after workload | PSS settled after 120 s | Firecracker CPU over workload | Workload wall time |
+|---|---:|---:|---:|---:|---:|
+| off | 86.0 MiB (85.2–87.7) | 1,266.8 MiB (1,232.0–1,315.1) | 1,255.2 MiB (1,224.7–1,315.1) | 307.230 s (302.330–314.120) | 292.744 s (288.760–299.637) |
+| on | 86.3 MiB (83.7–89.1) | 1,081.1 MiB (1,049.3–1,097.8) | 318.3 MiB (276.7–342.2) | 307.243 s (303.580–313.230) | 294.418 s (291.306–300.508) |
+
+With reporting on, mean settled PSS fell from 1,255.2 MiB to 318.3 MiB (a 74.6% reduction), and mean PSS immediately after the workload fell from 1,266.8 MiB to 1,081.1 MiB (14.7% lower). Mean Firecracker CPU rose by 0.013 s (0.004%, from 307.230 s to 307.243 s) and mean workload wall time rose by 1.674 s (0.57%, from 292.744 s to 294.418 s). The off-run min–max ranges were 11.790 s for CPU and 10.877 s for wall time, so both mean differences were also smaller than the off-run range.
+
+The rule, recorded in the results file before the runs, is: the default should become **on** when, with the long workload, mean Firecracker CPU and mean wall time with reporting on are each at most 3% above reporting off, or the difference is smaller than the min–max range of the off runs. Otherwise it stays off. Here both metrics are within 3% and both differences are smaller than the off-run ranges, so the rule says the default should become **on**. The default of `--free-page-reporting` is not changed in this issue.
+
+### Caveats specific to this run
+
+- **Shared host load.** All 6 starts had recorded 1-minute load between 2.86 and 5.91 and `MemAvailable` between 16.27 and 18.38 GiB before start and at least 16.15 GiB after start. Two waits occurred: before run 3 without reporting and before the stack with reporting; both resolved within the recorded limits. Only one 2,048 MiB computer was running at any time, and no Firecracker process, state directory or database from the run remained.
+- **Fixed cycle count sizing.** The count was chosen from a separate one-computer trial to land near five minutes, then fixed at 44 cycles before the 6 measured runs; the measured wall times were 288.760–300.508 s.
+- **Sequential stacks and load drift.** The off stack ran first and the on stack second, not interleaved, as in the issue; host load differed between runs, though both configurations finished within similar wall times and the measured CPU difference is far smaller than the off-run range.
+- **Compressible files.** The workload writes zero-filled files, as #278 did, so `gzip` compresses them quickly. Both configurations see the same workload, but the CPU and wall mix on incompressible data would differ.
+- **Reporting does not restore the idle baseline.** Settled PSS with reporting on was 318.3 MiB against 86.3 MiB idle, so reporting reclaimed most but not all of the memory used by the workload.
+- **No suspend or snapshot measurement.** The long workload skipped suspension and snapshot sizing because #278 already showed snapshots do not change.
+- **No real model or key.** The fake provider was started because the scale script stack expects it, but no session was created and no prompt or model call was made; no real API key was used. The results JSON uses an absolute guest directory path and contains no secrets.
+
 ## Guest memory by computer size on real tasks (#277)
 
 Measured on 2026-12-20 between 15:01:59 UTC and 17:04:55 UTC on the demo instance, with server and node release binaries built from revision `09698e9` and free page reporting off. The per-trial numbers are in [`bench/memory/results/2026-12-20-memory-by-size.json`](../../bench/memory/results/2026-12-20-memory-by-size.json).

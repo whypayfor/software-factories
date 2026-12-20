@@ -98,7 +98,82 @@ RECLAIM_FILE_COMMAND = "\n".join(
     ]
 )
 RECLAIM_DROP_CACHES_COMMAND = "echo 3 > /proc/sys/vm/drop_caches"
+RECLAIM_LONG_CYCLES = 44
+RECLAIM_LONG_MAX_INCREASE_FRACTION = 0.03
+RECLAIM_LONG_EXEC_TIMEOUT_SECONDS = 1800.0
+RECLAIM_LONG_RULE = (
+    "default on when, with the long workload, mean Firecracker CPU and mean wall time "
+    "with reporting on are each at most 3% above reporting off, or the difference is "
+    "smaller than the min-max range of the off runs; otherwise default off"
+)
 HOST_READY_TIMEOUT_SECONDS = 1800.0
+
+
+def reclaim_long_command(cycles: int) -> str:
+    """Builds the fixed-cycle long reclaim workload shell command."""
+    return "\n".join(
+        [
+            "set -e",
+            "mkdir -p /workspace",
+            "cycle=0",
+            f'while [ "$cycle" -lt {cycles} ]; do',
+            "  i=0",
+            f'  while [ "$i" -lt {RECLAIM_FILE_COUNT} ]; do',
+            '    file="/workspace/sf-reclaim-$i.bin"',
+            f'    dd if=/dev/zero of="$file" bs=1M count={RECLAIM_FILE_MIB} 2>/dev/null',
+            "    i=$((i + 1))",
+            "  done",
+            "  sync",
+            "  i=0",
+            f'  while [ "$i" -lt {RECLAIM_FILE_COUNT} ]; do',
+            '    file="/workspace/sf-reclaim-$i.bin"',
+            '    sha256sum "$file" >/dev/null',
+            '    gzip -c "$file" > "$file.gz"',
+            '    gzip -dc "$file.gz" > "$file.out"',
+            '    cmp "$file" "$file.out" >/dev/null',
+            '    rm -f "$file" "$file.gz" "$file.out"',
+            "    i=$((i + 1))",
+            "  done",
+            "  dd if=/dev/zero of=/tmp/sf-reclaim-anon.bin "
+            f"bs=1M count={RECLAIM_ANON_MIB} 2>/dev/null",
+            "  rm -f /tmp/sf-reclaim-anon.bin",
+            "  cycle=$((cycle + 1))",
+            "done",
+        ]
+    )
+
+
+def evaluate_long_reclaim_rule(
+    without: dict,
+    with_reporting: dict,
+    max_increase_fraction: float = RECLAIM_LONG_MAX_INCREASE_FRACTION,
+) -> dict:
+    """Applies the long-workload default rule to two configuration summaries."""
+    metrics = {}
+    for key in ("firecracker_cpu_seconds", "workload_wall_seconds"):
+        base = without[key]
+        improved = with_reporting[key]
+        difference = improved["mean"] - base["mean"]
+        off_range = base["max"] - base["min"]
+        increase_fraction = difference / base["mean"] if base["mean"] else 0.0
+        within_margin = difference <= base["mean"] * max_increase_fraction
+        smaller_than_range = difference < off_range
+        metrics[key] = {
+            "without_mean": base["mean"],
+            "with_mean": improved["mean"],
+            "difference_seconds": difference,
+            "increase_fraction": increase_fraction,
+            "without_min_max_range_seconds": off_range,
+            "within_max_increase": within_margin,
+            "difference_smaller_than_without_range": smaller_than_range,
+            "acceptable": within_margin or smaller_than_range,
+        }
+    return {
+        "max_increase_fraction": max_increase_fraction,
+        "metrics": metrics,
+        "default_on": metrics["firecracker_cpu_seconds"]["acceptable"]
+        and metrics["workload_wall_seconds"]["acceptable"],
+    }
 
 
 def log(message: str) -> None:
@@ -3023,8 +3098,12 @@ def run_reclaim_computer(
     run_index: int,
     drop_caches: bool,
 ) -> dict:
+    workload_mode = getattr(args, "reclaim_workload", "short")
     drop_label = "drop_caches" if drop_caches else "no_drop_caches"
-    context = f"reclaim {label} run {run_index} {drop_label}"
+    if workload_mode == "long":
+        context = f"reclaim {label} run {run_index} long"
+    else:
+        context = f"reclaim {label} run {run_index} {drop_label}"
     log(f"{context}: waiting for host ready before starting computer")
     ready = wait_for_host_ready(
         RAMP_MAX_LOAD_AVERAGE,
@@ -3059,6 +3138,62 @@ def run_reclaim_computer(
         if cpu_before is None:
             raise RuntimeError(f"{context}: could not read CPU time for firecracker pid {pid}")
         workload_started = time.monotonic()
+        if workload_mode == "long":
+            long_output, long_code = stack.exec_computer(
+                computer_id,
+                ["sh", "-c", reclaim_long_command(RECLAIM_LONG_CYCLES)],
+                timeout=RECLAIM_LONG_EXEC_TIMEOUT_SECONDS,
+            )
+            workload_finished = time.monotonic()
+            if long_code != 0:
+                raise RuntimeError(
+                    f"{context}: long workload exited with {long_code}: "
+                    f"{long_output.decode('utf-8', 'replace')}"
+                )
+            cpu_after = read_process_cpu_seconds(pid)
+            if cpu_after is None:
+                raise RuntimeError(f"{context}: firecracker pid {pid} exited during workload")
+            workload_wall = workload_finished - workload_started
+            cpu_seconds = max(0.0, cpu_after - cpu_before)
+            pss_after_workload = read_pss_bytes(pid, "after workload")
+            log(
+                f"{context}: workload wall {workload_wall:.2f}s, firecracker CPU "
+                f"{cpu_seconds:.3f}s; PSS idle {pss_idle / MIB:.1f} MiB, "
+                f"after workload {pss_after_workload / MIB:.1f} MiB"
+            )
+            settle_started = time.monotonic()
+            time.sleep(args.settle_secs)
+            settle_elapsed = time.monotonic() - settle_started
+            pss_settled = read_pss_bytes(pid, "after settle")
+            log(f"{context}: settled after {settle_elapsed:.2f}s; PSS {pss_settled / MIB:.1f} MiB")
+            return {
+                "configuration": label,
+                "run": run_index,
+                "workload_mode": "long",
+                "computer_id": computer_id,
+                "resources": RECLAIM_RESOURCES,
+                "load_average_before_start": ready["load_average"],
+                "mem_available_before_start_gib": ready["meminfo"]["MemAvailableGiB"],
+                "start_seconds": started_computer["seconds"],
+                "mem_available_after_start_gib": available_after,
+                "firecracker_pid": pid,
+                "pss": {
+                    "idle_after_boot_bytes": pss_idle,
+                    "after_workload_bytes": pss_after_workload,
+                    "settled_bytes": pss_settled,
+                },
+                "workload": {
+                    "mode": "long",
+                    "cycles": RECLAIM_LONG_CYCLES,
+                    "wall_seconds": workload_wall,
+                    "firecracker_cpu_seconds": cpu_seconds,
+                    "exit_code": long_code,
+                    "anonymous_tmpfs_mib": RECLAIM_ANON_MIB,
+                    "file_count": RECLAIM_FILE_COUNT,
+                    "file_mib": RECLAIM_FILE_MIB,
+                },
+                "settle_seconds": settle_elapsed,
+            }
         phase1_started = time.monotonic()
         alloc_output, alloc_code = stack.exec_computer(
             computer_id,
@@ -3206,7 +3341,24 @@ def run_reclaim_computer(
             raise cleanup_error
 
 
-def summarize_reclaim_runs(runs: list[dict]) -> dict:
+def summarize_reclaim_runs(runs: list[dict], workload: str = "short") -> dict:
+    if workload == "long":
+        return {
+            "count": len(runs),
+            "pss_idle_after_boot_bytes": summarize(
+                [float(run["pss"]["idle_after_boot_bytes"]) for run in runs]
+            ),
+            "pss_after_workload_bytes": summarize(
+                [float(run["pss"]["after_workload_bytes"]) for run in runs]
+            ),
+            "pss_settled_bytes": summarize([float(run["pss"]["settled_bytes"]) for run in runs]),
+            "firecracker_cpu_seconds": summarize(
+                [float(run["workload"]["firecracker_cpu_seconds"]) for run in runs]
+            ),
+            "workload_wall_seconds": summarize(
+                [float(run["workload"]["wall_seconds"]) for run in runs]
+            ),
+        }
     summary = {}
     for drop_caches, key in [
         (False, "no_drop_caches"),
@@ -3242,11 +3394,13 @@ def summarize_reclaim_runs(runs: list[dict]) -> dict:
     return summary
 
 
-def compare_reclaim(configurations: dict) -> dict:
+def compare_reclaim(configurations: dict, workload: str = "short") -> dict:
     without = configurations.get("without_free_page_reporting", {}).get("summary")
     with_reporting = configurations.get("with_free_page_reporting", {}).get("summary")
     if not without or not with_reporting:
         return {}
+    if workload == "long":
+        return evaluate_long_reclaim_rule(without, with_reporting)
     comparison = {}
     for key in ("no_drop_caches", "drop_caches_before_suspend"):
         if key not in without or key not in with_reporting:
@@ -3275,34 +3429,57 @@ def compare_reclaim(configurations: dict) -> dict:
 
 
 def run_reclaim(args, paths: GuestPaths, output: dict, output_path: str) -> dict:
-    results = {
-        "config": {
-            "resources": RECLAIM_RESOURCES,
-            "runs_per_configuration": RECLAIM_RUNS,
-            "computers_per_run": 2,
-            "settle_secs": args.settle_secs,
-            "workload": {
-                "anonymous_tmpfs_mib": RECLAIM_ANON_MIB,
-                "file_count": RECLAIM_FILE_COUNT,
-                "file_mib": RECLAIM_FILE_MIB,
-                "anonymous_allocate_command": RECLAIM_ANON_ALLOC_COMMAND,
-                "anonymous_free_command": RECLAIM_ANON_FREE_COMMAND,
-                "file_command": RECLAIM_FILE_COMMAND,
-                "drop_caches_command": RECLAIM_DROP_CACHES_COMMAND,
-            },
-            "poll_interval_seconds": POLL_INTERVAL,
-            "max_load_average": RAMP_MAX_LOAD_AVERAGE,
-            "min_available_gib": args.min_available_gib,
-            "host_ready_timeout_seconds": HOST_READY_TIMEOUT_SECONDS,
-            "node_capacity": {
-                "vcpus": NODE_VCPUS,
-                "memory_mib": NODE_MEMORY_MIB,
-                "disk_gib": NODE_DISK_GIB,
-            },
+    workload_mode = getattr(args, "reclaim_workload", "short")
+    if workload_mode == "long":
+        workload_config = {
+            "mode": "long",
+            "cycles": RECLAIM_LONG_CYCLES,
+            "anonymous_tmpfs_mib": RECLAIM_ANON_MIB,
+            "file_count": RECLAIM_FILE_COUNT,
+            "file_mib": RECLAIM_FILE_MIB,
+            "command": reclaim_long_command(RECLAIM_LONG_CYCLES),
+        }
+        computers_per_run = 1
+    else:
+        workload_config = {
+            "mode": "short",
+            "anonymous_tmpfs_mib": RECLAIM_ANON_MIB,
+            "file_count": RECLAIM_FILE_COUNT,
+            "file_mib": RECLAIM_FILE_MIB,
+            "anonymous_allocate_command": RECLAIM_ANON_ALLOC_COMMAND,
+            "anonymous_free_command": RECLAIM_ANON_FREE_COMMAND,
+            "file_command": RECLAIM_FILE_COMMAND,
+            "drop_caches_command": RECLAIM_DROP_CACHES_COMMAND,
+        }
+        computers_per_run = 2
+    config = {
+        "resources": RECLAIM_RESOURCES,
+        "runs_per_configuration": RECLAIM_RUNS,
+        "computers_per_run": computers_per_run,
+        "settle_secs": args.settle_secs,
+        "workload": workload_config,
+        "poll_interval_seconds": POLL_INTERVAL,
+        "max_load_average": RAMP_MAX_LOAD_AVERAGE,
+        "min_available_gib": args.min_available_gib,
+        "host_ready_timeout_seconds": HOST_READY_TIMEOUT_SECONDS,
+        "node_capacity": {
+            "vcpus": NODE_VCPUS,
+            "memory_mib": NODE_MEMORY_MIB,
+            "disk_gib": NODE_DISK_GIB,
         },
+    }
+    if workload_mode == "long":
+        config["rule"] = {
+            "text": RECLAIM_LONG_RULE,
+            "max_increase_fraction": RECLAIM_LONG_MAX_INCREASE_FRACTION,
+            "metrics": ["firecracker_cpu_seconds", "workload_wall_seconds"],
+        }
+    results = {
+        "config": config,
         "configurations": {},
     }
     output["reclaim"] = results
+    write_output(output_path, output)
     for label, enabled in [
         ("without_free_page_reporting", False),
         ("with_free_page_reporting", True),
@@ -3333,15 +3510,16 @@ def run_reclaim(args, paths: GuestPaths, output: dict, output_path: str) -> dict
             ]
             log(f"starting reclaim stack {label} (free_page_reporting={enabled})")
             stack.start()
+            drop_caches_values = (False,) if workload_mode == "long" else (False, True)
             for run_index in range(1, RECLAIM_RUNS + 1):
-                for drop_caches in (False, True):
+                for drop_caches in drop_caches_values:
                     runs.append(run_reclaim_computer(args, stack, label, run_index, drop_caches))
                     write_output(output_path, output)
-            configuration_result["summary"] = summarize_reclaim_runs(runs)
+            configuration_result["summary"] = summarize_reclaim_runs(runs, workload_mode)
             write_output(output_path, output)
         finally:
             stack.stop()
-    results["comparison"] = compare_reclaim(results["configurations"])
+    results["comparison"] = compare_reclaim(results["configurations"], workload_mode)
     write_output(output_path, output)
     return results
 
@@ -3370,6 +3548,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--output", default="")
     parser.add_argument("--settle-secs", type=float, default=RECLAIM_SETTLE_SECS)
+    parser.add_argument("--reclaim-workload", choices=["short", "long"], default="short")
     args = parser.parse_args()
     args.targets = [int(part) for part in args.targets.split(",") if part]
     args.scenarios = [part for part in args.scenarios.split(",") if part]
@@ -3400,6 +3579,7 @@ def main() -> int:
                 "min_available_gib": args.min_available_gib,
                 "scenarios": args.scenarios,
                 "settle_secs": args.settle_secs,
+                "reclaim_workload": args.reclaim_workload,
                 "max_start_concurrency": MAX_START_CONCURRENCY,
                 "max_live_microvms": MAX_LIVE_MICROVMS,
                 "max_load_average_before_measurement": MAX_LOAD_AVERAGE,

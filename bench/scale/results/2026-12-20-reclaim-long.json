@@ -1,0 +1,458 @@
+{
+  "started_at": "2026-12-20T21:26:31Z",
+  "arguments": {
+    "mode": "reclaim",
+    "run_dir": ".sf/bench-297",
+    "db": "sf_bench_297",
+    "start_port": 19980,
+    "guest_dir": "/home/t3/whypayfor/software-factories/.sf/guest",
+    "targets": [
+      1,
+      10,
+      25,
+      50
+    ],
+    "min_available_gib": 8.0,
+    "scenarios": [
+      "control_plane",
+      "node",
+      "firecracker_idle",
+      "firecracker_midturn"
+    ],
+    "settle_secs": 120.0,
+    "reclaim_workload": "long",
+    "max_start_concurrency": 2,
+    "max_live_microvms": 50,
+    "max_load_average_before_measurement": 4.0,
+    "max_load_average_before_session_start": 6.0,
+    "load_settle_wait_seconds": 60.0,
+    "lock_path": "sf-scale-213.lock"
+  },
+  "metadata": {
+    "date_utc": "2026-12-20T21:26:31Z",
+    "git_revision": "d3e8cfcee1cb4f04679ff61598e7f2b722c49174",
+    "git_status_porcelain": "M bench/scale/scale.py\n?? bench/tests/test_scale.py",
+    "sf_binary_sha256": "eb1630e138ab4982caecba6ddb83b05c330c57eef2754007acb1cf18707146c5",
+    "sf_node_binary_sha256": "d0cea398f674cce8559fed38e26f1ce1f575508c31bc5044aa62191c78e24ff0",
+    "host": {
+      "cpu_model": "13th Gen Intel(R) Core(TM) i5-13500",
+      "cpu_count_python": 20,
+      "nproc": 12,
+      "os": "NixOS 27.05 (Axolotl)",
+      "kernel": "6.18.66",
+      "kernel_full": "Linux nixos 6.18.66 #1-NixOS SMP PREEMPT_DYNAMIC @1796039645 x86_64 ",
+      "mem_total_bytes": 33379389440,
+      "mem_total_gib": 31.086978912353516,
+      "firecracker_version": "Firecracker v1.18.0"
+    },
+    "guest": {
+      "directory": "/home/t3/whypayfor/software-factories/.sf/guest",
+      "kernel_path": "/home/t3/whypayfor/software-factories/.sf/guest/vmlinux",
+      "kernel_sha256": "bd5a9e387316661ffbe4fe37c016856c7d9e03123a6842b3e88d2b9d2ce325f9",
+      "guest_kernel_version": "Linux version 6.1.194 (nixbld@localhost) (gcc (GCC) 16.2.0, GNU ld (GNU Binutils) 2.46) #1-NixOS SMP PREEMPT_DYNAMIC Sun Dec  6 00:01:12 UTC 2026",
+      "rootfs_sha256": "ce7cd8bf2eea3cab30449dadf54de679e429a20096f5695d8f9706a8c31f31b3",
+      "rootfs_bytes": 571473920,
+      "agent_image_sha256": "5469072d1c75ade3e130456af6517f7601da55c0cf550347cff0f3ce5ebbda73",
+      "agent_image_bytes": 1548746752,
+      "guest_bin_sha256": "a4988cbb5bd8cb95e1af5f0f456e86c553a5f24425b401da95b664670c95db5c"
+    }
+  },
+  "reclaim": {
+    "config": {
+      "resources": {
+        "vcpus": 2,
+        "memory_mib": 2048,
+        "disk_gib": 10
+      },
+      "runs_per_configuration": 3,
+      "computers_per_run": 1,
+      "settle_secs": 120.0,
+      "workload": {
+        "mode": "long",
+        "cycles": 44,
+        "anonymous_tmpfs_mib": 960,
+        "file_count": 8,
+        "file_mib": 128,
+        "command": "set -e\nmkdir -p /workspace\ncycle=0\nwhile [ \"$cycle\" -lt 44 ]; do\n  i=0\n  while [ \"$i\" -lt 8 ]; do\n    file=\"/workspace/sf-reclaim-$i.bin\"\n    dd if=/dev/zero of=\"$file\" bs=1M count=128 2>/dev/null\n    i=$((i + 1))\n  done\n  sync\n  i=0\n  while [ \"$i\" -lt 8 ]; do\n    file=\"/workspace/sf-reclaim-$i.bin\"\n    sha256sum \"$file\" >/dev/null\n    gzip -c \"$file\" > \"$file.gz\"\n    gzip -dc \"$file.gz\" > \"$file.out\"\n    cmp \"$file\" \"$file.out\" >/dev/null\n    rm -f \"$file\" \"$file.gz\" \"$file.out\"\n    i=$((i + 1))\n  done\n  dd if=/dev/zero of=/tmp/sf-reclaim-anon.bin bs=1M count=960 2>/dev/null\n  rm -f /tmp/sf-reclaim-anon.bin\n  cycle=$((cycle + 1))\ndone"
+      },
+      "poll_interval_seconds": 0.1,
+      "max_load_average": 6.0,
+      "min_available_gib": 8.0,
+      "host_ready_timeout_seconds": 1800.0,
+      "node_capacity": {
+        "vcpus": 512,
+        "memory_mib": 262144,
+        "disk_gib": 2048
+      },
+      "rule": {
+        "text": "default on when, with the long workload, mean Firecracker CPU and mean wall time with reporting on are each at most 3% above reporting off, or the difference is smaller than the min-max range of the off runs; otherwise default off",
+        "max_increase_fraction": 0.03,
+        "metrics": [
+          "firecracker_cpu_seconds",
+          "workload_wall_seconds"
+        ]
+      }
+    },
+    "configurations": {
+      "without_free_page_reporting": {
+        "free_page_reporting": false,
+        "runs": [
+          {
+            "configuration": "without_free_page_reporting",
+            "run": 1,
+            "workload_mode": "long",
+            "computer_id": "cmp_01a295596666744786703f7fc8a374f4",
+            "resources": {
+              "vcpus": 2,
+              "memory_mib": 2048,
+              "disk_gib": 10
+            },
+            "load_average_before_start": {
+              "1min": 4.51,
+              "5min": 4.78,
+              "15min": 3.8,
+              "running": "3/3925"
+            },
+            "mem_available_before_start_gib": 17.031158447265625,
+            "start_seconds": 1.9558163860347122,
+            "mem_available_after_start_gib": 17.010059356689453,
+            "firecracker_pid": 3251145,
+            "pss": {
+              "idle_after_boot_bytes": 91931648,
+              "after_workload_bytes": 1378939904,
+              "settled_bytes": 1378957312
+            },
+            "workload": {
+              "mode": "long",
+              "cycles": 44,
+              "wall_seconds": 288.7597675769939,
+              "firecracker_cpu_seconds": 302.33000000000004,
+              "exit_code": 0,
+              "anonymous_tmpfs_mib": 960,
+              "file_count": 8,
+              "file_mib": 128
+            },
+            "settle_seconds": 120.00007247296162
+          },
+          {
+            "configuration": "without_free_page_reporting",
+            "run": 2,
+            "workload_mode": "long",
+            "computer_id": "cmp_01a2955faf7373f798021912ca222dac",
+            "resources": {
+              "vcpus": 2,
+              "memory_mib": 2048,
+              "disk_gib": 10
+            },
+            "load_average_before_start": {
+              "1min": 4.46,
+              "5min": 5.5,
+              "15min": 4.61,
+              "running": "4/3947"
+            },
+            "mem_available_before_start_gib": 16.27184295654297,
+            "start_seconds": 0.7253732579993084,
+            "mem_available_after_start_gib": 16.14886474609375,
+            "firecracker_pid": 3272937,
+            "pss": {
+              "idle_after_boot_bytes": 89380864,
+              "after_workload_bytes": 1291850752,
+              "settled_bytes": 1285385216
+            },
+            "workload": {
+              "mode": "long",
+              "cycles": 44,
+              "wall_seconds": 289.8344066500431,
+              "firecracker_cpu_seconds": 305.24,
+              "exit_code": 0,
+              "anonymous_tmpfs_mib": 960,
+              "file_count": 8,
+              "file_mib": 128
+            },
+            "settle_seconds": 120.00016224605497
+          },
+          {
+            "configuration": "without_free_page_reporting",
+            "run": 3,
+            "workload_mode": "long",
+            "computer_id": "cmp_01a295683a8977c08c8f369d58c6b68a",
+            "resources": {
+              "vcpus": 2,
+              "memory_mib": 2048,
+              "disk_gib": 10
+            },
+            "load_average_before_start": {
+              "1min": 5.91,
+              "5min": 6.21,
+              "15min": 5.4,
+              "running": "3/4038"
+            },
+            "mem_available_before_start_gib": 18.378101348876953,
+            "start_seconds": 0.8392115120077506,
+            "mem_available_after_start_gib": 18.38147735595703,
+            "firecracker_pid": 3303043,
+            "pss": {
+              "idle_after_boot_bytes": 89341952,
+              "after_workload_bytes": 1314120704,
+              "settled_bytes": 1284209664
+            },
+            "workload": {
+              "mode": "long",
+              "cycles": 44,
+              "wall_seconds": 299.6367090950371,
+              "firecracker_cpu_seconds": 314.12,
+              "exit_code": 0,
+              "anonymous_tmpfs_mib": 960,
+              "file_count": 8,
+              "file_mib": 128
+            },
+            "settle_seconds": 120.00028425297933
+          }
+        ],
+        "load_average_before_start": {
+          "1min": 4.51,
+          "5min": 4.78,
+          "15min": 3.8,
+          "running": "2/3880"
+        },
+        "mem_available_before_start_gib": 17.09360122680664,
+        "summary": {
+          "count": 3,
+          "pss_idle_after_boot_bytes": {
+            "count": 3,
+            "min": 89341952.0,
+            "p50": 89380864.0,
+            "p95": 91931648.0,
+            "max": 91931648.0,
+            "mean": 90218154.66666667
+          },
+          "pss_after_workload_bytes": {
+            "count": 3,
+            "min": 1291850752.0,
+            "p50": 1314120704.0,
+            "p95": 1378939904.0,
+            "max": 1378939904.0,
+            "mean": 1328303786.6666667
+          },
+          "pss_settled_bytes": {
+            "count": 3,
+            "min": 1284209664.0,
+            "p50": 1285385216.0,
+            "p95": 1378957312.0,
+            "max": 1378957312.0,
+            "mean": 1316184064.0
+          },
+          "firecracker_cpu_seconds": {
+            "count": 3,
+            "min": 302.33000000000004,
+            "p50": 305.24,
+            "p95": 314.12,
+            "max": 314.12,
+            "mean": 307.23
+          },
+          "workload_wall_seconds": {
+            "count": 3,
+            "min": 288.7597675769939,
+            "p50": 289.8344066500431,
+            "p95": 299.6367090950371,
+            "max": 299.6367090950371,
+            "mean": 292.7436277740247
+          }
+        }
+      },
+      "with_free_page_reporting": {
+        "free_page_reporting": true,
+        "runs": [
+          {
+            "configuration": "with_free_page_reporting",
+            "run": 1,
+            "workload_mode": "long",
+            "computer_id": "cmp_01a2956ef8847727b5cdfb2e31c6c48f",
+            "resources": {
+              "vcpus": 2,
+              "memory_mib": 2048,
+              "disk_gib": 10
+            },
+            "load_average_before_start": {
+              "1min": 5.75,
+              "5min": 6.65,
+              "15min": 6.02,
+              "running": "6/4253"
+            },
+            "mem_available_before_start_gib": 16.670745849609375,
+            "start_seconds": 2.1606726630125195,
+            "mem_available_after_start_gib": 17.085411071777344,
+            "firecracker_pid": 3320456,
+            "pss": {
+              "idle_after_boot_bytes": 87800832,
+              "after_workload_bytes": 1100237824,
+              "settled_bytes": 290142208
+            },
+            "workload": {
+              "mode": "long",
+              "cycles": 44,
+              "wall_seconds": 300.50799699599156,
+              "firecracker_cpu_seconds": 313.23,
+              "exit_code": 0,
+              "anonymous_tmpfs_mib": 960,
+              "file_count": 8,
+              "file_mib": 128
+            },
+            "settle_seconds": 120.0000802820432
+          },
+          {
+            "configuration": "with_free_page_reporting",
+            "run": 2,
+            "workload_mode": "long",
+            "computer_id": "cmp_01a29575703870b293d73b74b3b7d902",
+            "resources": {
+              "vcpus": 2,
+              "memory_mib": 2048,
+              "disk_gib": 10
+            },
+            "load_average_before_start": {
+              "1min": 3.45,
+              "5min": 5.25,
+              "15min": 5.75,
+              "running": "4/4198"
+            },
+            "mem_available_before_start_gib": 16.443042755126953,
+            "start_seconds": 0.8305930329952389,
+            "mem_available_after_start_gib": 16.378646850585938,
+            "firecracker_pid": 3335493,
+            "pss": {
+              "idle_after_boot_bytes": 93390848,
+              "after_workload_bytes": 1151154176,
+              "settled_bytes": 352139264
+            },
+            "workload": {
+              "mode": "long",
+              "cycles": 44,
+              "wall_seconds": 291.30554859299446,
+              "firecracker_cpu_seconds": 303.58,
+              "exit_code": 0,
+              "anonymous_tmpfs_mib": 960,
+              "file_count": 8,
+              "file_mib": 128
+            },
+            "settle_seconds": 120.0000665030093
+          },
+          {
+            "configuration": "with_free_page_reporting",
+            "run": 3,
+            "workload_mode": "long",
+            "computer_id": "cmp_01a2957bbe8273219b4f417455caf5b3",
+            "resources": {
+              "vcpus": 2,
+              "memory_mib": 2048,
+              "disk_gib": 10
+            },
+            "load_average_before_start": {
+              "1min": 2.86,
+              "5min": 3.97,
+              "15min": 5.04,
+              "running": "4/4131"
+            },
+            "mem_available_before_start_gib": 16.465255737304688,
+            "start_seconds": 0.82658883795375,
+            "mem_available_after_start_gib": 16.368480682373047,
+            "firecracker_pid": 3346047,
+            "pss": {
+              "idle_after_boot_bytes": 90270720,
+              "after_workload_bytes": 1149465600,
+              "settled_bytes": 358853632
+            },
+            "workload": {
+              "mode": "long",
+              "cycles": 44,
+              "wall_seconds": 291.4404666390037,
+              "firecracker_cpu_seconds": 304.92,
+              "exit_code": 0,
+              "anonymous_tmpfs_mib": 960,
+              "file_count": 8,
+              "file_mib": 128
+            },
+            "settle_seconds": 120.00006169301923
+          }
+        ],
+        "load_average_before_start": {
+          "1min": 5.75,
+          "5min": 6.65,
+          "15min": 6.02,
+          "running": "6/4201"
+        },
+        "mem_available_before_start_gib": 16.70703125,
+        "summary": {
+          "count": 3,
+          "pss_idle_after_boot_bytes": {
+            "count": 3,
+            "min": 87800832.0,
+            "p50": 90270720.0,
+            "p95": 93390848.0,
+            "max": 93390848.0,
+            "mean": 90487466.66666667
+          },
+          "pss_after_workload_bytes": {
+            "count": 3,
+            "min": 1100237824.0,
+            "p50": 1149465600.0,
+            "p95": 1151154176.0,
+            "max": 1151154176.0,
+            "mean": 1133619200.0
+          },
+          "pss_settled_bytes": {
+            "count": 3,
+            "min": 290142208.0,
+            "p50": 352139264.0,
+            "p95": 358853632.0,
+            "max": 358853632.0,
+            "mean": 333711701.3333333
+          },
+          "firecracker_cpu_seconds": {
+            "count": 3,
+            "min": 303.58,
+            "p50": 304.92,
+            "p95": 313.23,
+            "max": 313.23,
+            "mean": 307.24333333333334
+          },
+          "workload_wall_seconds": {
+            "count": 3,
+            "min": 291.30554859299446,
+            "p50": 291.4404666390037,
+            "p95": 300.50799699599156,
+            "max": 300.50799699599156,
+            "mean": 294.4180040759966
+          }
+        }
+      }
+    },
+    "comparison": {
+      "max_increase_fraction": 0.03,
+      "metrics": {
+        "firecracker_cpu_seconds": {
+          "without_mean": 307.23,
+          "with_mean": 307.24333333333334,
+          "difference_seconds": 0.013333333333321207,
+          "increase_fraction": 4.339853963910167e-05,
+          "without_min_max_range_seconds": 11.789999999999964,
+          "within_max_increase": true,
+          "difference_smaller_than_without_range": true,
+          "acceptable": true
+        },
+        "workload_wall_seconds": {
+          "without_mean": 292.7436277740247,
+          "with_mean": 294.4180040759966,
+          "difference_seconds": 1.674376301971904,
+          "increase_fraction": 0.005719599482672232,
+          "without_min_max_range_seconds": 10.876941518043168,
+          "within_max_increase": true,
+          "difference_smaller_than_without_range": true,
+          "acceptable": true
+        }
+      },
+      "default_on": true
+    }
+  },
+  "finished_at": "2026-12-20T22:10:58Z"
+}
