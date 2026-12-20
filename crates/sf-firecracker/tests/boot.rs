@@ -30,6 +30,8 @@ const OCI_TIMEOUT: Duration = Duration::from_secs(300);
 const AGENT_TIMEOUT: Duration = Duration::from_secs(120);
 const SUSPEND_TIMEOUT: Duration = Duration::from_secs(180);
 const CLOCK_TIMEOUT: Duration = Duration::from_secs(180);
+const REPORTING_TIMEOUT: Duration = Duration::from_secs(180);
+const MIB: u64 = 1024 * 1024;
 
 struct TempState {
     path: PathBuf,
@@ -121,8 +123,31 @@ fn harness() -> Option<Harness> {
         state_dir: state.path.clone(),
         resize2fs_bin: None,
         e2fsck_bin: None,
+        free_page_reporting: false,
     };
     Some(Harness { state, config })
+}
+
+fn spec_with_memory(memory_mib: u32) -> ComputerSpec {
+    let mut request = spec();
+    request.resources.memory_mib = memory_mib;
+    request
+}
+
+fn process_rss_bytes(pid: u32) -> u64 {
+    let status =
+        std::fs::read_to_string(format!("/proc/{pid}/status")).expect("read process status");
+    let line = status
+        .lines()
+        .find(|line| line.starts_with("VmRSS:"))
+        .expect("status has VmRSS");
+    let kib: u64 = line
+        .split_whitespace()
+        .nth(1)
+        .expect("VmRSS has a value")
+        .parse()
+        .expect("VmRSS value is a number");
+    kib * 1024
 }
 
 fn spec() -> ComputerSpec {
@@ -539,6 +564,227 @@ async fn pause_rejects_guest_connections_until_resumed() {
         let (stdout, _, code) = exec(&mut link, 2, &["sh", "-c", "echo resumed"]).await;
         assert_eq!(stdout, b"resumed\n");
         assert_eq!(code, 0);
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test]
+async fn free_page_reporting_returns_freed_guest_pages_to_host() {
+    let Some(mut harness) = harness() else { return };
+    harness.config.free_page_reporting = true;
+    let config = harness.config.clone();
+    let state_dir = harness.state.path.clone();
+    let _state = harness.state;
+    tokio::time::timeout(REPORTING_TIMEOUT, async move {
+        let backend = FirecrackerBackend::new(config).expect("create backend");
+        let id = ComputerId::new();
+        backend
+            .create(id, spec_with_memory(1024))
+            .await
+            .expect("create");
+        backend.start(id).await.expect("start");
+        let pid = find_firecracker_pid(&api_sock(&state_dir, id))
+            .expect("firecracker process should be running");
+        let mut link = connect(&backend, id).await;
+        let (_, stderr, code) = exec(
+            &mut link,
+            2,
+            &[
+                "sh",
+                "-c",
+                "dd if=/dev/zero of=/dev/shm/sf-fpr.bin bs=1M count=400 2>/dev/null",
+            ],
+        )
+        .await;
+        assert_eq!(
+            code,
+            0,
+            "writing tmpfs file failed: {}",
+            String::from_utf8_lossy(&stderr)
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let rss_with_file = process_rss_bytes(pid);
+        let (_, stderr, code) = exec(
+            &mut link,
+            4,
+            &["sh", "-c", "rm -f /dev/shm/sf-fpr.bin"],
+        )
+        .await;
+        assert_eq!(
+            code,
+            0,
+            "deleting tmpfs file failed: {}",
+            String::from_utf8_lossy(&stderr)
+        );
+        let started = Instant::now();
+        let threshold = 250 * MIB;
+        let mut rss_after = process_rss_bytes(pid);
+        while rss_with_file.saturating_sub(rss_after) < threshold
+            && started.elapsed() < Duration::from_secs(60)
+        {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            rss_after = process_rss_bytes(pid);
+        }
+        let dropped = rss_with_file.saturating_sub(rss_after);
+        eprintln!(
+            "free_page_reporting=on rss_with_file={rss_with_file} rss_after={rss_after} dropped={dropped} waited={:?}",
+            started.elapsed()
+        );
+        assert!(
+            dropped >= threshold,
+            "host RSS dropped only {dropped} bytes in {:?}; with file {rss_with_file}, after {rss_after}",
+            started.elapsed()
+        );
+        backend.shutdown().await;
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test]
+async fn free_page_reporting_off_keeps_freed_pages_resident() {
+    let Some(harness) = harness() else { return };
+    let config = harness.config.clone();
+    let state_dir = harness.state.path.clone();
+    let _state = harness.state;
+    tokio::time::timeout(REPORTING_TIMEOUT, async move {
+        let backend = FirecrackerBackend::new(config).expect("create backend");
+        let id = ComputerId::new();
+        backend
+            .create(id, spec_with_memory(1024))
+            .await
+            .expect("create");
+        backend.start(id).await.expect("start");
+        let pid = find_firecracker_pid(&api_sock(&state_dir, id))
+            .expect("firecracker process should be running");
+        let mut link = connect(&backend, id).await;
+        let (_, stderr, code) = exec(
+            &mut link,
+            2,
+            &[
+                "sh",
+                "-c",
+                "dd if=/dev/zero of=/dev/shm/sf-fpr.bin bs=1M count=400 2>/dev/null",
+            ],
+        )
+        .await;
+        assert_eq!(
+            code,
+            0,
+            "writing tmpfs file failed: {}",
+            String::from_utf8_lossy(&stderr)
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let rss_with_file = process_rss_bytes(pid);
+        let (_, stderr, code) = exec(
+            &mut link,
+            4,
+            &["sh", "-c", "rm -f /dev/shm/sf-fpr.bin"],
+        )
+        .await;
+        assert_eq!(
+            code,
+            0,
+            "deleting tmpfs file failed: {}",
+            String::from_utf8_lossy(&stderr)
+        );
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        let rss_after = process_rss_bytes(pid);
+        eprintln!(
+            "free_page_reporting=off rss_with_file={rss_with_file} rss_after={rss_after} difference={}",
+            rss_after.abs_diff(rss_with_file)
+        );
+        assert!(
+            rss_after.abs_diff(rss_with_file) <= 100 * MIB,
+            "host RSS changed by {} bytes with reporting off; with file {rss_with_file}, after {rss_after}",
+            rss_after.abs_diff(rss_with_file)
+        );
+        backend.shutdown().await;
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test]
+async fn suspend_and_resume_with_free_page_reporting_keeps_guest_working() {
+    let Some(mut harness) = harness() else { return };
+    harness.config.free_page_reporting = true;
+    let config = harness.config.clone();
+    let _state = harness.state;
+    tokio::time::timeout(SUSPEND_TIMEOUT, async move {
+        let backend = FirecrackerBackend::new(config).expect("create backend");
+        let id = ComputerId::new();
+        backend.create(id, spec()).await.expect("create");
+        backend.start(id).await.expect("start");
+        backend.stop(id, StopMode::Suspend).await.expect("suspend");
+        assert_eq!(
+            backend.state(id).await.expect("state"),
+            ComputerState::Suspended
+        );
+        backend.start(id).await.expect("resume");
+        assert_eq!(
+            backend.state(id).await.expect("state"),
+            ComputerState::Running
+        );
+        let mut link = connect(&backend, id).await;
+        let (stdout, stderr, code) = exec(&mut link, 2, &["sh", "-c", "echo resumed"]).await;
+        assert_eq!(
+            code,
+            0,
+            "exec after resume failed: {}",
+            String::from_utf8_lossy(&stderr)
+        );
+        assert_eq!(stdout, b"resumed\n");
+        backend.shutdown().await;
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test]
+async fn suspended_computer_resumes_with_other_free_page_reporting_setting() {
+    let Some(harness) = harness() else { return };
+    let base_config = harness.config.clone();
+    let _state = harness.state;
+    tokio::time::timeout(SUSPEND_TIMEOUT, async move {
+        for (boot_flag, resume_flag) in [(false, true), (true, false)] {
+            let mut boot_config = base_config.clone();
+            boot_config.free_page_reporting = boot_flag;
+            let id = ComputerId::new();
+            let backend = FirecrackerBackend::new(boot_config).expect("create boot backend");
+            backend.create(id, spec()).await.expect("create");
+            backend.start(id).await.expect("start");
+            backend.stop(id, StopMode::Suspend).await.expect("suspend");
+            backend.detach().await;
+            drop(backend);
+
+            let mut resume_config = base_config.clone();
+            resume_config.free_page_reporting = resume_flag;
+            let resumed = FirecrackerBackend::new(resume_config).expect("create resume backend");
+            assert_eq!(
+                resumed.state(id).await.expect("state"),
+                ComputerState::Suspended
+            );
+            resumed.start(id).await.expect("resume");
+            assert_eq!(
+                resumed.state(id).await.expect("state"),
+                ComputerState::Running
+            );
+            let mut link = connect(&resumed, id).await;
+            let (stdout, stderr, code) = exec(&mut link, 2, &["sh", "-c", "echo resumed"]).await;
+            assert_eq!(
+                code,
+                0,
+                "exec after resume failed: {}",
+                String::from_utf8_lossy(&stderr)
+            );
+            assert_eq!(stdout, b"resumed\n");
+            drop(link);
+            resumed.destroy(id).await.expect("destroy");
+            resumed.detach().await;
+            drop(resumed);
+        }
     })
     .await
     .expect("test timed out");

@@ -92,6 +92,9 @@ struct Args {
     /// Maximum Firecracker CPU milliseconds allowed over the busy window.
     #[arg(long, env = "SF_NODE_SUSPEND_BUSY_CPU_MILLIS", default_value_t = 3000)]
     suspend_busy_cpu_millis: u64,
+    /// Configure virtio-balloon free page reporting on cold boot.
+    #[arg(long, env = "SF_NODE_FREE_PAGE_REPORTING", default_value_t = false)]
+    free_page_reporting: bool,
     /// Maximum bytes kept in the goal file chunk cache.
     #[arg(
         long,
@@ -175,6 +178,7 @@ async fn main() -> anyhow::Result<()> {
                 state_dir: args.state_dir.join("vms"),
                 resize2fs_bin: args.resize2fs_bin.clone(),
                 e2fsck_bin: args.e2fsck_bin.clone(),
+                free_page_reporting: args.free_page_reporting,
             };
             let tools = ImageTools {
                 guest_bin,

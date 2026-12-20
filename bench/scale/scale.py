@@ -68,6 +68,36 @@ SUSPEND_REPLY = "suspend-probe-271"
 SUSPEND_IDLE_CPU_SECONDS = 60.0
 SUSPEND_MAX_LIVE_MICROVMS = 12
 SUSPEND_BUSY_WINDOW_SECS = 0
+RECLAIM_RESOURCES = {"vcpus": 2, "memory_mib": 2048, "disk_gib": 10}
+RECLAIM_RUNS = 3
+RECLAIM_SETTLE_SECS = 300.0
+RECLAIM_ANON_MIB = 960
+RECLAIM_FILE_COUNT = 8
+RECLAIM_FILE_MIB = 128
+RECLAIM_ANON_ALLOC_COMMAND = (
+    f"dd if=/dev/zero of=/tmp/sf-reclaim-anon.bin bs=1M count={RECLAIM_ANON_MIB} 2>/dev/null"
+)
+RECLAIM_ANON_FREE_COMMAND = "rm -f /tmp/sf-reclaim-anon.bin"
+RECLAIM_FILE_COMMAND = "\n".join(
+    [
+        "set -e",
+        "mkdir -p /workspace",
+        "i=0",
+        f'while [ "$i" -lt {RECLAIM_FILE_COUNT} ]; do',
+        '  dd if=/dev/zero of="/workspace/sf-reclaim-$i.bin" bs=1M '
+        f"count={RECLAIM_FILE_MIB} 2>/dev/null",
+        "  i=$((i + 1))",
+        "done",
+        "sync",
+        "i=0",
+        f'while [ "$i" -lt {RECLAIM_FILE_COUNT} ]; do',
+        '  sha256sum "/workspace/sf-reclaim-$i.bin" >/dev/null',
+        "  i=$((i + 1))",
+        "done",
+        "rm -f /workspace/sf-reclaim-*.bin",
+    ]
+)
+RECLAIM_DROP_CACHES_COMMAND = "echo 3 > /proc/sys/vm/drop_caches"
 HOST_READY_TIMEOUT_SECONDS = 1800.0
 
 
@@ -618,6 +648,7 @@ class Stack:
         self.node_seq = 0
         self.recorded_computers: set[str] = set()
         self.suspend_busy_window_secs: int | None = None
+        self.free_page_reporting = False
 
     def check_prerequisites(self) -> None:
         required = [
@@ -715,6 +746,8 @@ class Stack:
         ]
         if self.suspend_busy_window_secs is not None:
             command.extend(["--suspend-busy-window-secs", str(self.suspend_busy_window_secs)])
+        if self.free_page_reporting:
+            command.append("--free-page-reporting")
         return command
 
     def leftover_processes(self) -> list[str]:
@@ -840,6 +873,78 @@ class Stack:
 
     def api(self) -> Api:
         return Api(self.base_url, self.api_key)
+
+    def create_persistent_computer(self, resources: dict, timeout: float = 900.0) -> dict:
+        api = self.api()
+        started = time.monotonic()
+        status, body = api.request(
+            "POST",
+            "/v1/projects/default/computers",
+            {"resources": resources, "persistent": True},
+            timeout=300,
+        )
+        if status != 201:
+            raise RuntimeError(f"create computer failed: {status} {body}")
+        computer_id = body["id"]
+        while True:
+            poll_status, info = api.request("GET", f"/v1/computers/{computer_id}", timeout=60)
+            if poll_status == 0:
+                if time.monotonic() - started > timeout:
+                    raise TimeoutError(f"computer {computer_id} did not become running: {info}")
+                time.sleep(POLL_INTERVAL)
+                continue
+            if poll_status != 200:
+                raise RuntimeError(f"get computer {computer_id} failed: {poll_status} {info}")
+            state = info["state"]
+            if state == "running":
+                return {"id": computer_id, "seconds": time.monotonic() - started}
+            if state in ("failed", "destroyed"):
+                raise RuntimeError(f"computer {computer_id} ended during start: {info}")
+            if time.monotonic() - started > timeout:
+                raise TimeoutError(f"computer {computer_id} did not become running")
+            time.sleep(POLL_INTERVAL)
+
+    def exec_computer(
+        self, computer_id: str, argv: list[str], timeout: float = 600.0
+    ) -> tuple[bytes, int | None]:
+        from websockets.sync.client import connect
+
+        url = self.base_url.replace("http://", "ws://", 1) + f"/v1/computers/{computer_id}/exec"
+        with connect(
+            url,
+            additional_headers={"Authorization": f"Bearer {self.api_key}"},
+            open_timeout=30,
+            max_size=None,
+            compression=None,
+            proxy=None,
+        ) as connection:
+            connection.send(json.dumps({"type": "start", "argv": argv, "cwd": None, "tty": None}))
+            output = bytearray()
+            code = None
+            deadline = time.monotonic() + timeout
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(f"guest exec timed out for {computer_id}: {argv}")
+                message = connection.recv(timeout=remaining)
+                if isinstance(message, (bytes, bytearray)):
+                    output.extend(message)
+                    continue
+                if not isinstance(message, str):
+                    raise RuntimeError(
+                        f"unexpected guest exec message type for {computer_id}: {type(message)!r}"
+                    )
+                value = json.loads(message)
+                kind = value.get("type")
+                if kind == "exit":
+                    code = value.get("code")
+                    break
+                if kind == "error":
+                    raise RuntimeError(
+                        f"guest exec error for {computer_id}: {value.get('message')}"
+                    )
+                raise RuntimeError(f"unexpected guest exec message for {computer_id}: {value}")
+            return bytes(output), code
 
     def firecracker_pids(self) -> dict[int, str]:
         prefix = str(self.node_dir / "vms") + "/"
@@ -2903,9 +3008,349 @@ def run_suspend(args, paths: GuestPaths, output: dict, output_path: str) -> dict
     return results
 
 
+def read_pss_bytes(pid: int, label: str) -> int:
+    smaps = read_smaps_rollup(pid)
+    value = smaps.get("Pss")
+    if smaps.get("gone") or value is None:
+        raise RuntimeError(f"could not read PSS for firecracker pid {pid} during {label}: {smaps}")
+    return int(value)
+
+
+def run_reclaim_computer(
+    args,
+    stack: Stack,
+    label: str,
+    run_index: int,
+    drop_caches: bool,
+) -> dict:
+    drop_label = "drop_caches" if drop_caches else "no_drop_caches"
+    context = f"reclaim {label} run {run_index} {drop_label}"
+    log(f"{context}: waiting for host ready before starting computer")
+    ready = wait_for_host_ready(
+        RAMP_MAX_LOAD_AVERAGE,
+        args.min_available_gib,
+        HOST_READY_TIMEOUT_SECONDS,
+        context,
+    )
+    started_computer = stack.create_persistent_computer(RECLAIM_RESOURCES)
+    computer_id = started_computer["id"]
+    try:
+        available_after = read_meminfo()["MemAvailableGiB"]
+        live = stack.firecracker_pids()
+        pids = [pid for pid, held in live.items() if held == computer_id]
+        log(
+            f"{context}: started computer {computer_id} in "
+            f"{started_computer['seconds']:.2f}s; MemAvailable {available_after:.2f} GiB, "
+            f"live microVMs {len(live)}"
+        )
+        if len(live) != 1 or len(pids) != 1:
+            raise RuntimeError(
+                f"{context}: expected one firecracker process for {computer_id}, found {live}"
+            )
+        if available_after < args.min_available_gib:
+            raise RuntimeError(
+                f"{context}: MemAvailable fell to {available_after:.2f} GiB with a "
+                f"{RECLAIM_RESOURCES['memory_mib']} MiB computer running"
+            )
+        pid = pids[0]
+        time.sleep(1.0)
+        pss_idle = read_pss_bytes(pid, "idle after boot")
+        cpu_before = read_process_cpu_seconds(pid)
+        if cpu_before is None:
+            raise RuntimeError(f"{context}: could not read CPU time for firecracker pid {pid}")
+        workload_started = time.monotonic()
+        phase1_started = time.monotonic()
+        alloc_output, alloc_code = stack.exec_computer(
+            computer_id,
+            ["sh", "-c", RECLAIM_ANON_ALLOC_COMMAND],
+            timeout=600,
+        )
+        phase1_alloc_seconds = time.monotonic() - phase1_started
+        if alloc_code != 0:
+            raise RuntimeError(
+                f"{context}: anonymous tmpfs allocation exited with {alloc_code}: "
+                f"{alloc_output.decode('utf-8', 'replace')}"
+            )
+        pss_holding = read_pss_bytes(pid, "while workload holds memory")
+        phase1_free_started = time.monotonic()
+        free_output, free_code = stack.exec_computer(
+            computer_id,
+            ["sh", "-c", RECLAIM_ANON_FREE_COMMAND],
+            timeout=120,
+        )
+        phase1_free_seconds = time.monotonic() - phase1_free_started
+        if free_code != 0:
+            raise RuntimeError(
+                f"{context}: anonymous tmpfs free exited with {free_code}: "
+                f"{free_output.decode('utf-8', 'replace')}"
+            )
+        phase2_started = time.monotonic()
+        file_output, file_code = stack.exec_computer(
+            computer_id,
+            ["sh", "-c", RECLAIM_FILE_COMMAND],
+            timeout=900,
+        )
+        phase2_seconds = time.monotonic() - phase2_started
+        if file_code != 0:
+            raise RuntimeError(
+                f"{context}: file-heavy phase exited with {file_code}: "
+                f"{file_output.decode('utf-8', 'replace')}"
+            )
+        workload_finished = time.monotonic()
+        cpu_after = read_process_cpu_seconds(pid)
+        if cpu_after is None:
+            raise RuntimeError(f"{context}: firecracker pid {pid} exited during workload")
+        workload_wall = workload_finished - workload_started
+        cpu_seconds = max(0.0, cpu_after - cpu_before)
+        pss_after_workload = read_pss_bytes(pid, "after workload")
+        log(
+            f"{context}: workload wall {workload_wall:.2f}s, firecracker CPU "
+            f"{cpu_seconds:.3f}s; PSS idle {pss_idle / MIB:.1f} MiB, holding "
+            f"{pss_holding / MIB:.1f} MiB, after workload {pss_after_workload / MIB:.1f} MiB"
+        )
+        settle_started = time.monotonic()
+        time.sleep(args.settle_secs)
+        settle_elapsed = time.monotonic() - settle_started
+        pss_settled = read_pss_bytes(pid, "after settle")
+        log(f"{context}: settled after {settle_elapsed:.2f}s; PSS {pss_settled / MIB:.1f} MiB")
+        drop_caches_code = None
+        if drop_caches:
+            drop_output, drop_caches_code = stack.exec_computer(
+                computer_id,
+                ["sh", "-c", RECLAIM_DROP_CACHES_COMMAND],
+                timeout=120,
+            )
+            if drop_caches_code != 0:
+                raise RuntimeError(
+                    f"{context}: drop_caches exited with {drop_caches_code}: "
+                    f"{drop_output.decode('utf-8', 'replace')}"
+                )
+        stack.set_idle_suspend_secs(computer_id, 1)
+        suspend_limit_started = time.monotonic()
+
+        def is_suspended() -> bool:
+            rows = stack.computer_states([computer_id])
+            return rows.get(computer_id, {}).get("state") == "suspended"
+
+        wait_until(is_suspended, 120, 0.2, f"{context} computer suspended")
+        seconds_to_suspend = time.monotonic() - suspend_limit_started
+
+        def suspended_audits() -> list[dict]:
+            return [
+                audit
+                for audit in stack.audit_details("computer.suspended")
+                if audit["target"] == computer_id
+            ]
+
+        wait_until(
+            lambda: len(suspended_audits()) >= 1,
+            60,
+            0.2,
+            f"{context} computer.suspended audit",
+        )
+        audit = suspended_audits()[-1]
+        files = snapshot_file_sizes(stack.node_dir / "vms", computer_id)
+        log(
+            f"{context}: suspended; snapshot mem apparent "
+            f"{files['mem_apparent_bytes'] / MIB:.1f} MiB, allocated "
+            f"{files['mem_allocated_bytes'] / MIB:.1f} MiB"
+        )
+        return {
+            "configuration": label,
+            "run": run_index,
+            "drop_caches_before_suspend": drop_caches,
+            "computer_id": computer_id,
+            "resources": RECLAIM_RESOURCES,
+            "load_average_before_start": ready["load_average"],
+            "mem_available_before_start_gib": ready["meminfo"]["MemAvailableGiB"],
+            "start_seconds": started_computer["seconds"],
+            "mem_available_after_start_gib": available_after,
+            "firecracker_pid": pid,
+            "pss": {
+                "idle_after_boot_bytes": pss_idle,
+                "while_workload_holds_memory_bytes": pss_holding,
+                "after_workload_bytes": pss_after_workload,
+                "settled_bytes": pss_settled,
+            },
+            "workload": {
+                "wall_seconds": workload_wall,
+                "firecracker_cpu_seconds": cpu_seconds,
+                "phase1_allocate_seconds": phase1_alloc_seconds,
+                "phase1_free_seconds": phase1_free_seconds,
+                "phase2_file_seconds": phase2_seconds,
+                "phase1_allocate_exit_code": alloc_code,
+                "phase1_free_exit_code": free_code,
+                "phase2_file_exit_code": file_code,
+                "anonymous_tmpfs_mib": RECLAIM_ANON_MIB,
+                "file_count": RECLAIM_FILE_COUNT,
+                "file_mib": RECLAIM_FILE_MIB,
+            },
+            "settle_seconds": settle_elapsed,
+            "drop_caches_exit_code": drop_caches_code,
+            "suspend": {
+                "idle_suspend_secs": 1,
+                "seconds_from_idle_limit_to_suspended": seconds_to_suspend,
+                "duration_ms": audit["detail"].get("duration_ms"),
+                "idle_secs": audit["detail"].get("idle_secs"),
+                **files,
+            },
+        }
+    finally:
+        cleanup_error = None
+        try:
+            destroy_computers(stack, [computer_id])
+        except Exception as error:
+            cleanup_error = error
+            log(f"{context}: failed to destroy computer {computer_id}: {error}")
+        if cleanup_error is not None and sys.exc_info()[0] is None:
+            raise cleanup_error
+
+
+def summarize_reclaim_runs(runs: list[dict]) -> dict:
+    summary = {}
+    for drop_caches, key in [
+        (False, "no_drop_caches"),
+        (True, "drop_caches_before_suspend"),
+    ]:
+        selected = [run for run in runs if run["drop_caches_before_suspend"] == drop_caches]
+        if not selected:
+            continue
+        summary[key] = {
+            "count": len(selected),
+            "pss_idle_after_boot_bytes": summarize(
+                [float(run["pss"]["idle_after_boot_bytes"]) for run in selected]
+            ),
+            "pss_while_workload_holds_memory_bytes": summarize(
+                [float(run["pss"]["while_workload_holds_memory_bytes"]) for run in selected]
+            ),
+            "pss_settled_bytes": summarize(
+                [float(run["pss"]["settled_bytes"]) for run in selected]
+            ),
+            "firecracker_cpu_seconds": summarize(
+                [float(run["workload"]["firecracker_cpu_seconds"]) for run in selected]
+            ),
+            "workload_wall_seconds": summarize(
+                [float(run["workload"]["wall_seconds"]) for run in selected]
+            ),
+            "snapshot_mem_apparent_bytes": summarize(
+                [float(run["suspend"]["mem_apparent_bytes"]) for run in selected]
+            ),
+            "snapshot_mem_allocated_bytes": summarize(
+                [float(run["suspend"]["mem_allocated_bytes"]) for run in selected]
+            ),
+        }
+    return summary
+
+
+def compare_reclaim(configurations: dict) -> dict:
+    without = configurations.get("without_free_page_reporting", {}).get("summary")
+    with_reporting = configurations.get("with_free_page_reporting", {}).get("summary")
+    if not without or not with_reporting:
+        return {}
+    comparison = {}
+    for key in ("no_drop_caches", "drop_caches_before_suspend"):
+        if key not in without or key not in with_reporting:
+            continue
+        base = without[key]
+        improved = with_reporting[key]
+        base_settled = base["pss_settled_bytes"]["mean"]
+        with_settled = improved["pss_settled_bytes"]["mean"]
+        base_snapshot = base["snapshot_mem_allocated_bytes"]["mean"]
+        with_snapshot = improved["snapshot_mem_allocated_bytes"]["mean"]
+        base_cpu = base["firecracker_cpu_seconds"]["mean"]
+        with_cpu = improved["firecracker_cpu_seconds"]["mean"]
+        settled_reduction = (base_settled - with_settled) / base_settled if base_settled else 0.0
+        snapshot_reduction = (
+            (base_snapshot - with_snapshot) / base_snapshot if base_snapshot else 0.0
+        )
+        cpu_increase = (with_cpu - base_cpu) / base_cpu if base_cpu else 0.0
+        comparison[key] = {
+            "settled_pss_reduction_fraction": settled_reduction,
+            "snapshot_allocated_reduction_fraction": snapshot_reduction,
+            "firecracker_cpu_increase_fraction": cpu_increase,
+            "meets_rule": (settled_reduction >= 0.25 or snapshot_reduction >= 0.25)
+            and cpu_increase < 0.01,
+        }
+    return comparison
+
+
+def run_reclaim(args, paths: GuestPaths, output: dict, output_path: str) -> dict:
+    results = {
+        "config": {
+            "resources": RECLAIM_RESOURCES,
+            "runs_per_configuration": RECLAIM_RUNS,
+            "computers_per_run": 2,
+            "settle_secs": args.settle_secs,
+            "workload": {
+                "anonymous_tmpfs_mib": RECLAIM_ANON_MIB,
+                "file_count": RECLAIM_FILE_COUNT,
+                "file_mib": RECLAIM_FILE_MIB,
+                "anonymous_allocate_command": RECLAIM_ANON_ALLOC_COMMAND,
+                "anonymous_free_command": RECLAIM_ANON_FREE_COMMAND,
+                "file_command": RECLAIM_FILE_COMMAND,
+                "drop_caches_command": RECLAIM_DROP_CACHES_COMMAND,
+            },
+            "poll_interval_seconds": POLL_INTERVAL,
+            "max_load_average": RAMP_MAX_LOAD_AVERAGE,
+            "min_available_gib": args.min_available_gib,
+            "host_ready_timeout_seconds": HOST_READY_TIMEOUT_SECONDS,
+            "node_capacity": {
+                "vcpus": NODE_VCPUS,
+                "memory_mib": NODE_MEMORY_MIB,
+                "disk_gib": NODE_DISK_GIB,
+            },
+        },
+        "configurations": {},
+    }
+    output["reclaim"] = results
+    for label, enabled in [
+        ("without_free_page_reporting", False),
+        ("with_free_page_reporting", True),
+    ]:
+        stack = Stack(
+            Path(args.run_dir) / f"reclaim-{label}",
+            args.db,
+            args.start_port,
+            paths,
+        )
+        stack.free_page_reporting = enabled
+        runs: list[dict] = []
+        configuration_result = {
+            "free_page_reporting": enabled,
+            "runs": runs,
+        }
+        results["configurations"][label] = configuration_result
+        try:
+            ready = wait_for_host_ready(
+                RAMP_MAX_LOAD_AVERAGE,
+                args.min_available_gib,
+                HOST_READY_TIMEOUT_SECONDS,
+                f"reclaim {label}",
+            )
+            configuration_result["load_average_before_start"] = ready["load_average"]
+            configuration_result["mem_available_before_start_gib"] = ready["meminfo"][
+                "MemAvailableGiB"
+            ]
+            log(f"starting reclaim stack {label} (free_page_reporting={enabled})")
+            stack.start()
+            for run_index in range(1, RECLAIM_RUNS + 1):
+                for drop_caches in (False, True):
+                    runs.append(run_reclaim_computer(args, stack, label, run_index, drop_caches))
+                    write_output(output_path, output)
+            configuration_result["summary"] = summarize_reclaim_runs(runs)
+            write_output(output_path, output)
+        finally:
+            stack.stop()
+    results["comparison"] = compare_reclaim(results["configurations"])
+    write_output(output_path, output)
+    return results
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--mode", choices=["memory", "kill", "suspend", "all"], default="all")
+    parser.add_argument(
+        "--mode", choices=["memory", "kill", "suspend", "reclaim", "all"], default="all"
+    )
     parser.add_argument("--run-dir", default="/tmp/sfs213")
     parser.add_argument("--db", default="sf_scale_213")
     parser.add_argument("--start-port", type=int, default=19180)
@@ -2924,6 +3369,7 @@ def parse_args() -> argparse.Namespace:
         default=",".join(DEFAULT_SCENARIOS),
     )
     parser.add_argument("--output", default="")
+    parser.add_argument("--settle-secs", type=float, default=RECLAIM_SETTLE_SECS)
     args = parser.parse_args()
     args.targets = [int(part) for part in args.targets.split(",") if part]
     args.scenarios = [part for part in args.scenarios.split(",") if part]
@@ -2953,6 +3399,7 @@ def main() -> int:
                 "targets": args.targets,
                 "min_available_gib": args.min_available_gib,
                 "scenarios": args.scenarios,
+                "settle_secs": args.settle_secs,
                 "max_start_concurrency": MAX_START_CONCURRENCY,
                 "max_live_microvms": MAX_LIVE_MICROVMS,
                 "max_load_average_before_measurement": MAX_LOAD_AVERAGE,
@@ -2972,6 +3419,9 @@ def main() -> int:
                 write_output(args.output, output)
             if args.mode in ("suspend", "all"):
                 output["suspend"] = run_suspend(args, paths, output, args.output)
+                write_output(args.output, output)
+            if args.mode in ("reclaim", "all"):
+                output["reclaim"] = run_reclaim(args, paths, output, args.output)
                 write_output(args.output, output)
         finally:
             output["finished_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
