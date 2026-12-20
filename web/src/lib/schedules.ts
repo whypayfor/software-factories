@@ -303,7 +303,7 @@ export function cronInWords(cron: string): string | null {
 }
 
 export function scheduleRecurrenceLabel(cron: string | null): string {
-  if (cron === null) return 'Webhook only'
+  if (cron === null) return 'When its URL is called'
   const trimmed = cron.trim()
   const words = cronInWords(trimmed)
   return words ? `${words} · ${trimmed}` : trimmed
