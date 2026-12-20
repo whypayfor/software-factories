@@ -189,6 +189,12 @@ pub async fn run_with_suspend(
         suspend,
         cpu_time,
     ));
+    let sampler_shutdown = CancellationToken::new();
+    let sampler = tokio::spawn(Arc::clone(&dispatcher).run_cpu_sampler(sampler_shutdown.clone()));
+    let _sampler_guard = TaskAbortGuard {
+        shutdown: sampler_shutdown,
+        handle: sampler,
+    };
     let mut backend_events = backend.events();
     let mut events_open = true;
     let mut backoff = INITIAL_BACKOFF;
@@ -280,6 +286,18 @@ enum ConnectionEnd {
     Shutdown,
     Rejected(String),
     Disconnected,
+}
+
+struct TaskAbortGuard {
+    shutdown: CancellationToken,
+    handle: JoinHandle<()>,
+}
+
+impl Drop for TaskAbortGuard {
+    fn drop(&mut self) {
+        self.shutdown.cancel();
+        self.handle.abort();
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

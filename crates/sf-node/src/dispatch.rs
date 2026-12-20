@@ -17,6 +17,8 @@ use sf_proto::{
     guest::GuestRequest,
     node::{Capacity, Command, CommandOutcome, ComputerReport, ErrorCode, SecretUse},
 };
+use tokio::time::{Instant, MissedTickBehavior};
+use tokio_util::sync::CancellationToken;
 
 use crate::{
     egress::{EgressPolicies, default_egress_policies},
@@ -26,11 +28,17 @@ use crate::{
 
 const MAX_CACHED_COMMANDS: usize = 1024;
 const MIB_PER_GIB: u64 = 1024;
+const DEFAULT_CPU_SAMPLE_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Reads the host CPU time consumed by a computer's process.
 pub trait CpuTimeReader: Send + Sync {
     /// Returns total CPU time in milliseconds, or `None` when no host process can be read.
     fn cpu_millis(&self, computer_id: ComputerId) -> Option<u64>;
+
+    /// Returns whether computers on this backend have a host process to sample.
+    fn has_host_process(&self) -> bool {
+        true
+    }
 }
 
 /// A CPU time reader for backends that cannot report a host process id.
@@ -41,12 +49,16 @@ impl CpuTimeReader for NoCpuTimeReader {
     fn cpu_millis(&self, _computer_id: ComputerId) -> Option<u64> {
         None
     }
+
+    fn has_host_process(&self) -> bool {
+        false
+    }
 }
 
 /// Configuration for the check that a computer's process is quiet before suspending.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SuspendConfig {
-    /// How long to observe the process CPU time before suspending.
+    /// How much background CPU sampling history is compared before suspending.
     pub busy_window: Duration,
     /// Maximum CPU time in milliseconds the process may use over the window.
     pub busy_cpu_millis: u64,
@@ -75,6 +87,17 @@ pub struct Dispatcher {
     boot_digests: Mutex<HashMap<ComputerId, String>>,
     suspend: SuspendConfig,
     cpu_time: Arc<dyn CpuTimeReader>,
+    cpu_samples: Mutex<HashMap<ComputerId, CpuHistory>>,
+}
+
+struct CpuSample {
+    at: Instant,
+    cpu_millis: Option<u64>,
+}
+
+#[derive(Default)]
+struct CpuHistory {
+    samples: VecDeque<CpuSample>,
 }
 
 struct CommandCache {
@@ -285,6 +308,16 @@ fn disk_mib_for(computer: &HeldComputer) -> u64 {
     }
 }
 
+fn cpu_sample_interval(busy_window: Duration) -> Duration {
+    if busy_window.is_zero() {
+        DEFAULT_CPU_SAMPLE_INTERVAL
+    } else if busy_window < DEFAULT_CPU_SAMPLE_INTERVAL {
+        busy_window
+    } else {
+        DEFAULT_CPU_SAMPLE_INTERVAL
+    }
+}
+
 fn load_inventory(capacity: &CapacityTracker, path: &Path) -> Vec<InventoryEntry> {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
@@ -409,6 +442,7 @@ impl Dispatcher {
             boot_digests,
             suspend,
             cpu_time,
+            cpu_samples: Mutex::new(HashMap::new()),
         }
     }
 
@@ -433,6 +467,76 @@ impl Dispatcher {
     fn remove_computer_state(&self, computer_id: ComputerId) {
         self.egress_policies.remove(computer_id);
         self.drop_computer_secrets(computer_id);
+        self.clear_cpu_samples(computer_id);
+    }
+
+    fn clear_cpu_samples(&self, computer_id: ComputerId) {
+        self.cpu_samples
+            .lock()
+            .expect("cpu samples mutex poisoned")
+            .remove(&computer_id);
+    }
+
+    /// Samples the CPU time of every running computer once.
+    pub(crate) async fn sample_cpu_once(&self) {
+        if self.suspend.busy_window.is_zero() || !self.cpu_time.has_host_process() {
+            return;
+        }
+        let ids: Vec<ComputerId> = {
+            let held = self.capacity.held.lock().expect("capacity mutex poisoned");
+            held.keys().copied().collect()
+        };
+        for computer_id in ids {
+            let running = matches!(
+                self.backend.state(computer_id).await,
+                Ok(ComputerState::Running)
+            );
+            if !running {
+                self.clear_cpu_samples(computer_id);
+                continue;
+            }
+            let reading = self.cpu_time.cpu_millis(computer_id);
+            let now = Instant::now();
+            let still_held = self
+                .capacity
+                .held
+                .lock()
+                .expect("capacity mutex poisoned")
+                .contains_key(&computer_id);
+            if !still_held {
+                self.clear_cpu_samples(computer_id);
+                continue;
+            }
+            let mut histories = self.cpu_samples.lock().expect("cpu samples mutex poisoned");
+            let history = histories.entry(computer_id).or_default();
+            history.samples.push_back(CpuSample {
+                at: now,
+                cpu_millis: reading,
+            });
+            let window = self.suspend.busy_window;
+            while history.samples.len() >= 2
+                && now.saturating_duration_since(history.samples[1].at) >= window
+            {
+                history.samples.pop_front();
+            }
+        }
+    }
+
+    /// Samples running computers on the node until `shutdown` is cancelled.
+    pub(crate) async fn run_cpu_sampler(self: Arc<Self>, shutdown: CancellationToken) {
+        if self.suspend.busy_window.is_zero() || !self.cpu_time.has_host_process() {
+            return;
+        }
+        let interval = cpu_sample_interval(self.suspend.busy_window);
+        let mut ticker = tokio::time::interval_at(Instant::now() + interval, interval);
+        ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        self.sample_cpu_once().await;
+        loop {
+            tokio::select! {
+                _ = shutdown.cancelled() => break,
+                _ = ticker.tick() => self.sample_cpu_once().await,
+            }
+        }
     }
 
     fn drop_computer_secrets(&self, computer_id: ComputerId) {
@@ -674,6 +778,7 @@ impl Dispatcher {
                 }
                 match self.backend.start(computer_id).await {
                     Ok(()) => {
+                        self.clear_cpu_samples(computer_id);
                         self.egress_policies.insert(computer_id, egress);
                         if let Some(digest) = boot_digest {
                             self.boot_digests
@@ -726,6 +831,7 @@ impl Dispatcher {
                 }
                 let outcome = unit_outcome(self.backend.start(computer_id).await);
                 if matches!(outcome, CommandOutcome::Ok) {
+                    self.clear_cpu_samples(computer_id);
                     match previous_state {
                         Some(ComputerState::Suspended) => {
                             self.capacity.set_memory_file(computer_id, true);
@@ -756,6 +862,7 @@ impl Dispatcher {
                 }
                 let outcome = unit_outcome(self.backend.stop(computer_id, mode).await);
                 if matches!(outcome, CommandOutcome::Ok) {
+                    self.clear_cpu_samples(computer_id);
                     match mode {
                         StopMode::Suspend => {
                             self.capacity.mark_suspended(computer_id);
@@ -907,21 +1014,40 @@ impl Dispatcher {
                 message: "not enough disk to suspend computer".to_owned(),
             });
         }
-        if self.suspend.busy_window.is_zero() {
+        if self.suspend.busy_window.is_zero() || !self.cpu_time.has_host_process() {
             return Ok(());
         }
-        let Some(before) = self.cpu_time.cpu_millis(computer_id) else {
+        self.check_cpu_quiet(computer_id)
+    }
+
+    fn check_cpu_quiet(&self, computer_id: ComputerId) -> Result<(), CommandOutcome> {
+        let window = self.suspend.busy_window;
+        let interval = cpu_sample_interval(window);
+        let now = Instant::now();
+        let histories = self.cpu_samples.lock().expect("cpu samples mutex poisoned");
+        let Some(history) = histories.get(&computer_id) else {
+            return Err(computer_busy());
+        };
+        let Some(latest) = history.samples.back() else {
+            return Err(computer_busy());
+        };
+        let Some(latest_millis) = latest.cpu_millis else {
             return Ok(());
         };
-        tokio::time::sleep(self.suspend.busy_window).await;
-        let Some(after) = self.cpu_time.cpu_millis(computer_id) else {
+        if now.saturating_duration_since(latest.at) > interval {
+            return Err(computer_busy());
+        }
+        let Some(anchor) = history.samples.iter().rev().find(|sample| {
+            now.saturating_duration_since(sample.at) >= window
+                && latest.at.saturating_duration_since(sample.at) >= window
+        }) else {
+            return Err(computer_busy());
+        };
+        let Some(anchor_millis) = anchor.cpu_millis else {
             return Ok(());
         };
-        if after.saturating_sub(before) > self.suspend.busy_cpu_millis {
-            return Err(CommandOutcome::Error {
-                code: ErrorCode::InvalidState,
-                message: "computer busy".to_owned(),
-            });
+        if latest_millis.saturating_sub(anchor_millis) > self.suspend.busy_cpu_millis {
+            return Err(computer_busy());
         }
         Ok(())
     }
@@ -941,6 +1067,13 @@ impl Dispatcher {
             Ok(()) => CommandOutcome::Ok,
             Err(error) => guest_error_outcome(error),
         }
+    }
+}
+
+fn computer_busy() -> CommandOutcome {
+    CommandOutcome::Error {
+        code: ErrorCode::InvalidState,
+        message: "computer busy".to_owned(),
     }
 }
 
@@ -2276,6 +2409,54 @@ mod tests {
         })
     }
 
+    async fn create_computer(dispatcher: &Dispatcher, command_id: u64, id: ComputerId) {
+        let outcome = dispatcher
+            .handle(
+                command_id,
+                Command::CreateComputer {
+                    computer_id: id,
+                    spec: memory_spec(2048, 1),
+                },
+            )
+            .await;
+        assert_eq!(outcome, CommandOutcome::Ok);
+    }
+
+    async fn sample_after(dispatcher: &Dispatcher, elapsed: Duration) {
+        tokio::time::advance(elapsed).await;
+        dispatcher.sample_cpu_once().await;
+    }
+
+    fn cpu_sample_count(dispatcher: &Dispatcher, computer_id: ComputerId) -> usize {
+        dispatcher
+            .cpu_samples
+            .lock()
+            .expect("cpu samples mutex poisoned")
+            .get(&computer_id)
+            .map_or(0, |history| history.samples.len())
+    }
+
+    #[test]
+    fn cpu_sample_interval_keeps_short_windows_covered() {
+        assert_eq!(
+            cpu_sample_interval(Duration::from_secs(60)),
+            Duration::from_secs(10)
+        );
+        assert_eq!(
+            cpu_sample_interval(Duration::from_secs(10)),
+            Duration::from_secs(10)
+        );
+        assert_eq!(
+            cpu_sample_interval(Duration::from_secs(1)),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            cpu_sample_interval(Duration::from_millis(250)),
+            Duration::from_millis(250)
+        );
+        assert_eq!(cpu_sample_interval(Duration::ZERO), Duration::from_secs(10));
+    }
+
     #[tokio::test]
     async fn suspend_accounts_for_its_memory_file_until_the_next_stop() {
         let backend = backend();
@@ -2424,33 +2605,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn suspend_refuses_a_busy_computer_over_the_cpu_threshold() {
+    async fn suspend_proceeds_immediately_when_growth_is_below_the_threshold() {
+        tokio::time::pause();
         let backend = backend();
-        let cpu = ScriptedCpuTime::new([Some(1000), Some(4001)]);
+        let cpu = ScriptedCpuTime::new([Some(1000), Some(1100), Some(1200), Some(1300)]);
         let dispatcher = new_dispatcher_with_suspend(
             Arc::clone(&backend),
             capacity_with_disk(10),
             SuspendConfig {
-                busy_window: Duration::from_millis(20),
+                busy_window: Duration::from_secs(30),
                 busy_cpu_millis: 3000,
             },
             cpu.clone(),
         );
         let id = ComputerId::new();
-        assert_eq!(
-            dispatcher
-                .handle(
-                    1,
-                    Command::CreateComputer {
-                        computer_id: id,
-                        spec: memory_spec(2048, 1),
-                    },
-                )
-                .await,
-            CommandOutcome::Ok
-        );
-        let before = dispatcher.capacity();
+        create_computer(&dispatcher, 1, id).await;
+        dispatcher.sample_cpu_once().await;
+        sample_after(&dispatcher, Duration::from_secs(10)).await;
+        sample_after(&dispatcher, Duration::from_secs(10)).await;
+        sample_after(&dispatcher, Duration::from_secs(10)).await;
 
+        let before = tokio::time::Instant::now();
         let outcome = dispatcher
             .handle(
                 2,
@@ -2460,7 +2635,52 @@ mod tests {
                 },
             )
             .await;
+        let after = tokio::time::Instant::now();
 
+        assert_eq!(outcome, CommandOutcome::Ok);
+        assert_eq!(before, after);
+        assert_eq!(
+            backend.state(id).await.expect("state"),
+            ComputerState::Suspended
+        );
+        assert_eq!(cpu.calls(), 4);
+    }
+
+    #[tokio::test]
+    async fn suspend_refuses_a_busy_computer_over_the_cpu_threshold() {
+        tokio::time::pause();
+        let backend = backend();
+        let cpu = ScriptedCpuTime::new([Some(1000), Some(1500), Some(2500), Some(4001)]);
+        let dispatcher = new_dispatcher_with_suspend(
+            Arc::clone(&backend),
+            capacity_with_disk(10),
+            SuspendConfig {
+                busy_window: Duration::from_secs(30),
+                busy_cpu_millis: 3000,
+            },
+            cpu.clone(),
+        );
+        let id = ComputerId::new();
+        create_computer(&dispatcher, 1, id).await;
+        dispatcher.sample_cpu_once().await;
+        sample_after(&dispatcher, Duration::from_secs(10)).await;
+        sample_after(&dispatcher, Duration::from_secs(10)).await;
+        sample_after(&dispatcher, Duration::from_secs(10)).await;
+        let before = dispatcher.capacity();
+
+        let before_time = tokio::time::Instant::now();
+        let outcome = dispatcher
+            .handle(
+                2,
+                Command::StopComputer {
+                    computer_id: id,
+                    mode: StopMode::Suspend,
+                },
+            )
+            .await;
+        let after_time = tokio::time::Instant::now();
+
+        assert_eq!(after_time, before_time);
         assert_eq!(
             assert_error_code(outcome, ErrorCode::InvalidState),
             "computer busy"
@@ -2470,35 +2690,29 @@ mod tests {
             ComputerState::Running
         );
         assert_eq!(dispatcher.capacity(), before);
-        assert_eq!(cpu.calls(), 2);
+        assert_eq!(cpu.calls(), 4);
     }
 
     #[tokio::test]
     async fn suspend_proceeds_when_cpu_growth_equals_the_threshold() {
+        tokio::time::pause();
         let backend = backend();
-        let cpu = ScriptedCpuTime::new([Some(1000), Some(4000)]);
+        let cpu = ScriptedCpuTime::new([Some(1000), Some(2000), Some(3000), Some(4000)]);
         let dispatcher = new_dispatcher_with_suspend(
             Arc::clone(&backend),
             capacity_with_disk(10),
             SuspendConfig {
-                busy_window: Duration::from_millis(20),
+                busy_window: Duration::from_secs(30),
                 busy_cpu_millis: 3000,
             },
             cpu.clone(),
         );
         let id = ComputerId::new();
-        assert_eq!(
-            dispatcher
-                .handle(
-                    1,
-                    Command::CreateComputer {
-                        computer_id: id,
-                        spec: memory_spec(2048, 1),
-                    },
-                )
-                .await,
-            CommandOutcome::Ok
-        );
+        create_computer(&dispatcher, 1, id).await;
+        dispatcher.sample_cpu_once().await;
+        sample_after(&dispatcher, Duration::from_secs(10)).await;
+        sample_after(&dispatcher, Duration::from_secs(10)).await;
+        sample_after(&dispatcher, Duration::from_secs(10)).await;
 
         assert_eq!(
             dispatcher
@@ -2516,7 +2730,400 @@ mod tests {
             backend.state(id).await.expect("state"),
             ComputerState::Suspended
         );
-        assert_eq!(cpu.calls(), 2);
+        assert_eq!(cpu.calls(), 4);
+    }
+
+    #[tokio::test]
+    async fn suspend_refuses_until_samples_cover_the_window() {
+        tokio::time::pause();
+        let backend = backend();
+        let cpu = ScriptedCpuTime::new([Some(1000), Some(1100), Some(1200), Some(1300)]);
+        let dispatcher = new_dispatcher_with_suspend(
+            Arc::clone(&backend),
+            capacity_with_disk(10),
+            SuspendConfig {
+                busy_window: Duration::from_secs(30),
+                busy_cpu_millis: 3000,
+            },
+            cpu.clone(),
+        );
+        let id = ComputerId::new();
+        create_computer(&dispatcher, 1, id).await;
+
+        let no_samples = dispatcher
+            .handle(
+                2,
+                Command::StopComputer {
+                    computer_id: id,
+                    mode: StopMode::Suspend,
+                },
+            )
+            .await;
+        assert_eq!(
+            assert_error_code(no_samples, ErrorCode::InvalidState),
+            "computer busy"
+        );
+        assert_eq!(
+            backend.state(id).await.expect("state"),
+            ComputerState::Running
+        );
+
+        dispatcher.sample_cpu_once().await;
+        sample_after(&dispatcher, Duration::from_secs(10)).await;
+        sample_after(&dispatcher, Duration::from_secs(10)).await;
+
+        let partial = dispatcher
+            .handle(
+                3,
+                Command::StopComputer {
+                    computer_id: id,
+                    mode: StopMode::Suspend,
+                },
+            )
+            .await;
+        assert_eq!(
+            assert_error_code(partial, ErrorCode::InvalidState),
+            "computer busy"
+        );
+        assert_eq!(
+            backend.state(id).await.expect("state"),
+            ComputerState::Running
+        );
+
+        sample_after(&dispatcher, Duration::from_secs(10)).await;
+
+        assert_eq!(
+            dispatcher
+                .handle(
+                    4,
+                    Command::StopComputer {
+                        computer_id: id,
+                        mode: StopMode::Suspend,
+                    },
+                )
+                .await,
+            CommandOutcome::Ok
+        );
+        assert_eq!(
+            backend.state(id).await.expect("state"),
+            ComputerState::Suspended
+        );
+        assert_eq!(cpu.calls(), 4);
+    }
+
+    #[tokio::test]
+    async fn another_command_is_not_delayed_by_the_suspend_window() {
+        tokio::time::pause();
+        let backend = backend();
+        let cpu = ScriptedCpuTime::new([Some(1000), Some(1100), Some(1200), Some(1300)]);
+        let dispatcher = new_dispatcher_with_suspend(
+            Arc::clone(&backend),
+            capacity_with_disk(10),
+            SuspendConfig {
+                busy_window: Duration::from_secs(30),
+                busy_cpu_millis: 3000,
+            },
+            cpu.clone(),
+        );
+        let id = ComputerId::new();
+        create_computer(&dispatcher, 1, id).await;
+        dispatcher.sample_cpu_once().await;
+        sample_after(&dispatcher, Duration::from_secs(10)).await;
+        sample_after(&dispatcher, Duration::from_secs(10)).await;
+        sample_after(&dispatcher, Duration::from_secs(10)).await;
+        let snapshot_id = SnapshotId::new();
+
+        let before = tokio::time::Instant::now();
+        let (suspend, snapshot) = tokio::join!(
+            dispatcher.handle(
+                2,
+                Command::StopComputer {
+                    computer_id: id,
+                    mode: StopMode::Suspend,
+                },
+            ),
+            dispatcher.handle(
+                3,
+                Command::SnapshotComputer {
+                    computer_id: id,
+                    snapshot_id,
+                    include_memory: true,
+                },
+            )
+        );
+        let after = tokio::time::Instant::now();
+
+        assert_eq!(suspend, CommandOutcome::Ok);
+        match snapshot {
+            CommandOutcome::Snapshot(info) => assert_eq!(info.id, snapshot_id),
+            other => panic!("expected snapshot outcome, got {other:?}"),
+        }
+        assert_eq!(before, after);
+        assert_eq!(cpu.calls(), 4);
+    }
+
+    #[tokio::test]
+    async fn samples_are_dropped_on_stop_and_restart_needs_a_fresh_window() {
+        tokio::time::pause();
+        let backend = backend();
+        let cpu = ScriptedCpuTime::new([
+            Some(1000),
+            Some(1100),
+            Some(1200),
+            Some(1300),
+            Some(1400),
+            Some(1500),
+            Some(1600),
+            Some(1700),
+        ]);
+        let dispatcher = new_dispatcher_with_suspend(
+            Arc::clone(&backend),
+            capacity_with_disk(10),
+            SuspendConfig {
+                busy_window: Duration::from_secs(30),
+                busy_cpu_millis: 3000,
+            },
+            cpu.clone(),
+        );
+        let id = ComputerId::new();
+        create_computer(&dispatcher, 1, id).await;
+        dispatcher.sample_cpu_once().await;
+        sample_after(&dispatcher, Duration::from_secs(10)).await;
+        sample_after(&dispatcher, Duration::from_secs(10)).await;
+        sample_after(&dispatcher, Duration::from_secs(10)).await;
+        assert_eq!(cpu_sample_count(&dispatcher, id), 4);
+
+        assert_eq!(
+            dispatcher
+                .handle(
+                    2,
+                    Command::StopComputer {
+                        computer_id: id,
+                        mode: StopMode::Shutdown,
+                    },
+                )
+                .await,
+            CommandOutcome::Ok
+        );
+        assert_eq!(cpu_sample_count(&dispatcher, id), 0);
+        assert_eq!(
+            dispatcher
+                .handle(3, Command::StartComputer { computer_id: id })
+                .await,
+            CommandOutcome::Ok
+        );
+        assert_eq!(cpu_sample_count(&dispatcher, id), 0);
+
+        let restarted = dispatcher
+            .handle(
+                4,
+                Command::StopComputer {
+                    computer_id: id,
+                    mode: StopMode::Suspend,
+                },
+            )
+            .await;
+        assert_eq!(
+            assert_error_code(restarted, ErrorCode::InvalidState),
+            "computer busy"
+        );
+        assert_eq!(
+            backend.state(id).await.expect("state"),
+            ComputerState::Running
+        );
+
+        dispatcher.sample_cpu_once().await;
+        sample_after(&dispatcher, Duration::from_secs(10)).await;
+        sample_after(&dispatcher, Duration::from_secs(10)).await;
+        sample_after(&dispatcher, Duration::from_secs(10)).await;
+        assert_eq!(
+            dispatcher
+                .handle(
+                    5,
+                    Command::StopComputer {
+                        computer_id: id,
+                        mode: StopMode::Suspend,
+                    },
+                )
+                .await,
+            CommandOutcome::Ok
+        );
+        assert_eq!(cpu_sample_count(&dispatcher, id), 0);
+        assert_eq!(cpu.calls(), 8);
+    }
+
+    #[tokio::test]
+    async fn samples_are_dropped_on_suspend_and_resume_needs_a_fresh_window() {
+        tokio::time::pause();
+        let backend = backend();
+        let cpu = ScriptedCpuTime::new([Some(100), Some(200), Some(300), Some(400)]);
+        let dispatcher = new_dispatcher_with_suspend(
+            Arc::clone(&backend),
+            capacity_with_disk(10),
+            SuspendConfig {
+                busy_window: Duration::from_secs(30),
+                busy_cpu_millis: 3000,
+            },
+            cpu.clone(),
+        );
+        let id = ComputerId::new();
+        create_computer(&dispatcher, 1, id).await;
+        dispatcher.sample_cpu_once().await;
+        sample_after(&dispatcher, Duration::from_secs(10)).await;
+        sample_after(&dispatcher, Duration::from_secs(10)).await;
+        sample_after(&dispatcher, Duration::from_secs(10)).await;
+
+        assert_eq!(
+            dispatcher
+                .handle(
+                    2,
+                    Command::StopComputer {
+                        computer_id: id,
+                        mode: StopMode::Suspend,
+                    },
+                )
+                .await,
+            CommandOutcome::Ok
+        );
+        assert_eq!(cpu_sample_count(&dispatcher, id), 0);
+        assert_eq!(
+            dispatcher
+                .handle(3, Command::StartComputer { computer_id: id })
+                .await,
+            CommandOutcome::Ok
+        );
+        assert_eq!(cpu_sample_count(&dispatcher, id), 0);
+
+        let resumed = dispatcher
+            .handle(
+                4,
+                Command::StopComputer {
+                    computer_id: id,
+                    mode: StopMode::Suspend,
+                },
+            )
+            .await;
+        assert_eq!(
+            assert_error_code(resumed, ErrorCode::InvalidState),
+            "computer busy"
+        );
+        assert_eq!(
+            backend.state(id).await.expect("state"),
+            ComputerState::Running
+        );
+        assert_eq!(cpu.calls(), 4);
+    }
+
+    #[tokio::test]
+    async fn samples_are_dropped_on_destroy() {
+        tokio::time::pause();
+        let backend = backend();
+        let cpu = ScriptedCpuTime::new([Some(100), Some(200), Some(300), Some(400)]);
+        let dispatcher = new_dispatcher_with_suspend(
+            Arc::clone(&backend),
+            capacity_with_disk(10),
+            SuspendConfig {
+                busy_window: Duration::from_secs(30),
+                busy_cpu_millis: 3000,
+            },
+            cpu.clone(),
+        );
+        let id = ComputerId::new();
+        create_computer(&dispatcher, 1, id).await;
+        dispatcher.sample_cpu_once().await;
+        sample_after(&dispatcher, Duration::from_secs(10)).await;
+        sample_after(&dispatcher, Duration::from_secs(10)).await;
+        sample_after(&dispatcher, Duration::from_secs(10)).await;
+        assert_eq!(cpu_sample_count(&dispatcher, id), 4);
+
+        assert_eq!(
+            dispatcher
+                .handle(2, Command::DestroyComputer { computer_id: id })
+                .await,
+            CommandOutcome::Ok
+        );
+        assert_eq!(cpu_sample_count(&dispatcher, id), 0);
+        assert_eq!(cpu.calls(), 4);
+    }
+
+    #[tokio::test]
+    async fn samples_are_dropped_when_a_computer_crashes() {
+        tokio::time::pause();
+        let backend = backend();
+        let cpu = ScriptedCpuTime::new([Some(100), Some(200), Some(300), Some(400)]);
+        let dispatcher = new_dispatcher_with_suspend(
+            Arc::clone(&backend),
+            capacity_with_disk(10),
+            SuspendConfig {
+                busy_window: Duration::from_secs(30),
+                busy_cpu_millis: 3000,
+            },
+            cpu.clone(),
+        );
+        let id = ComputerId::new();
+        create_computer(&dispatcher, 1, id).await;
+        dispatcher.sample_cpu_once().await;
+        sample_after(&dispatcher, Duration::from_secs(10)).await;
+        sample_after(&dispatcher, Duration::from_secs(10)).await;
+        sample_after(&dispatcher, Duration::from_secs(10)).await;
+        assert_eq!(cpu_sample_count(&dispatcher, id), 4);
+
+        backend.crash(id, "firecracker exited unexpectedly");
+        dispatcher.sample_cpu_once().await;
+        assert_eq!(cpu_sample_count(&dispatcher, id), 0);
+        assert_eq!(cpu.calls(), 4);
+        assert_eq!(
+            dispatcher
+                .handle(2, Command::StartComputer { computer_id: id })
+                .await,
+            CommandOutcome::Ok
+        );
+        assert_eq!(cpu_sample_count(&dispatcher, id), 0);
+
+        let restarted = dispatcher
+            .handle(
+                3,
+                Command::StopComputer {
+                    computer_id: id,
+                    mode: StopMode::Suspend,
+                },
+            )
+            .await;
+        assert_eq!(
+            assert_error_code(restarted, ErrorCode::InvalidState),
+            "computer busy"
+        );
+    }
+
+    #[tokio::test]
+    async fn background_sampler_records_readings_on_the_window_interval() {
+        let backend = backend();
+        let cpu = ScriptedCpuTime::new((0..8).map(|index| Some(1000 + index * 100)));
+        let dispatcher = Arc::new(new_dispatcher_with_suspend(
+            Arc::clone(&backend),
+            capacity_with_disk(10),
+            SuspendConfig {
+                busy_window: Duration::from_millis(50),
+                busy_cpu_millis: 3000,
+            },
+            cpu.clone(),
+        ));
+        let id = ComputerId::new();
+        create_computer(&dispatcher, 1, id).await;
+        let shutdown = CancellationToken::new();
+        let task = tokio::spawn(Arc::clone(&dispatcher).run_cpu_sampler(shutdown.clone()));
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while cpu.calls() < 3 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("sampler did not tick on its interval");
+        assert!(cpu_sample_count(&dispatcher, id) >= 2);
+
+        shutdown.cancel();
+        task.await.expect("sampler task");
     }
 
     #[tokio::test]
@@ -2545,6 +3152,7 @@ mod tests {
                 .await,
             CommandOutcome::Ok
         );
+        dispatcher.sample_cpu_once().await;
 
         let outcome = tokio::time::timeout(
             Duration::from_millis(200),
