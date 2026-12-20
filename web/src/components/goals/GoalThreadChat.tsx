@@ -18,6 +18,7 @@ import {
   GOAL_THREAD_EXAMPLES,
   describeBoardToolCall,
 } from '../../lib/goalThread'
+import { parseScheduledMessage } from '../../lib/schedules'
 import type {
   Goal,
   GoalMessage,
@@ -79,6 +80,23 @@ function ThreadOrchestratorSession({
 }
 
 function PendingMessage({ message }: { message: GoalMessage }) {
+  if (message.kind === 'schedule') {
+    const parsed = parseScheduledMessage(message.text)
+    const title = message.schedule_title ?? parsed?.title ?? 'Schedule'
+    const prompt = parsed?.prompt ?? message.text
+    return (
+      <div role="status" className="space-y-1">
+        <div className="flex items-center gap-2 font-mono text-[10px] text-mut">
+          <span>{`Scheduled · ${title}`}</span>
+          <span aria-hidden="true">·</span>
+          <span className="text-warn">waiting</span>
+        </div>
+        <div className="rounded-[4px] border border-line bg-panel2/40 px-3 py-2 text-[12px] break-words text-mut">
+          <MarkdownContent text={prompt} />
+        </div>
+      </div>
+    )
+  }
   return (
     <div className="flex flex-col items-end gap-1">
       <div className="flex items-center gap-2 font-mono text-[10px] text-mut">
@@ -189,6 +207,9 @@ export function GoalThreadChat({
         void queryClient.invalidateQueries({
           queryKey: ['goal-agents', apiKey, goal.id],
         })
+        void queryClient.invalidateQueries({
+          queryKey: ['goal-schedules', apiKey, goal.id],
+        })
       }
       if (
         event.type === 'run.completed' ||
@@ -206,6 +227,9 @@ export function GoalThreadChat({
         })
         void queryClient.invalidateQueries({
           queryKey: ['goal-agents', apiKey, goal.id],
+        })
+        void queryClient.invalidateQueries({
+          queryKey: ['goal-schedules', apiKey, goal.id],
         })
       }
     },

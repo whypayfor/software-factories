@@ -56,6 +56,19 @@ describe('ChatTranscript messages', () => {
     )
   })
 
+  it('renders a scheduled run with a label above the prompt', () => {
+    const html = renderTranscript([
+      {
+        kind: 'schedule',
+        id: 'notice-8-0',
+        title: 'Daily CI',
+        text: 'Check the CI board',
+      },
+    ])
+    expect(html).toContain('Scheduled · Daily CI')
+    expect(html).toContain('Check the CI board')
+  })
+
   it('keeps raw HTML inert in messages', () => {
     const html = renderTranscript([
       {

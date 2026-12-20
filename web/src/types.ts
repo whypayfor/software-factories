@@ -938,12 +938,18 @@ export interface UpdateGoalRequest {
   orchestrator_model?: string | null
 }
 
+export type GoalMessageKind = 'message' | 'schedule'
+
 export interface GoalMessage {
   id: number
+  kind: GoalMessageKind
   author: string | null
   author_name: string
   text: string
   state: string
+  schedule_id?: string
+  schedule_title?: string
+  title?: string
   created_at: string
 }
 
@@ -1079,4 +1085,61 @@ export interface StartGoalAgentRequest {
   model?: string
   placement?: Placement
   instructions?: string
+}
+
+export type GoalScheduleDisabledReason =
+  | 'user'
+  | 'goal_archived'
+  | 'repeated_failures'
+  | 'owner_inactive'
+
+export type GoalScheduleCreatedVia = 'person' | 'orchestrator'
+
+export type GoalScheduleTrigger = 'schedule' | 'manual'
+
+export type GoalScheduleOutcome =
+  | 'delivered'
+  | 'skipped_pending'
+  | 'skipped_budget'
+  | 'skipped_goal_inactive'
+  | 'failed'
+
+export interface GoalScheduleRun {
+  id: number
+  schedule_id: string
+  fired_at: string
+  trigger: GoalScheduleTrigger
+  outcome: GoalScheduleOutcome
+  wakeup_id: number | null
+  detail: string | null
+}
+
+export interface GoalSchedule {
+  id: string
+  goal_id: string
+  title: string
+  prompt: string
+  cron: string
+  enabled: boolean
+  disabled_reason: GoalScheduleDisabledReason | null
+  created_by: string
+  created_via: GoalScheduleCreatedVia
+  next_run_at: string | null
+  consecutive_misses: number
+  created_at: string
+  updated_at: string
+  runs: GoalScheduleRun[]
+}
+
+export interface CreateGoalScheduleRequest {
+  title: string
+  cron: string
+  prompt: string
+}
+
+export interface UpdateGoalScheduleRequest {
+  title?: string
+  cron?: string
+  prompt?: string
+  enabled?: boolean
 }

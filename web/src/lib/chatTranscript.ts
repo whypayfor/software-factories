@@ -9,6 +9,7 @@ import type {
   ToolStatus,
 } from '../types'
 import { extractEditDiff, type EditDiff } from './diff'
+import { parseScheduledMessage } from './schedules'
 import {
   applyEvent,
   initialTranscript,
@@ -81,6 +82,13 @@ export interface ChatNoticeEntry {
   text: string
 }
 
+export interface ChatScheduleEntry {
+  kind: 'schedule'
+  id: string
+  title: string
+  text: string
+}
+
 export interface ChatUsageEntry {
   kind: 'usage'
   id: string
@@ -97,6 +105,7 @@ export type ChatEntry =
   | ChatPlanEntry
   | ChatApprovalEntry
   | ChatNoticeEntry
+  | ChatScheduleEntry
   | ChatUsageEntry
 
 export type ChatStepEntry = ChatToolGroupEntry | ChatEditEntry
@@ -422,16 +431,27 @@ export function buildChatEntries(
           resolved: (item as ApprovalItem).resolved,
         })
         break
-      case 'notice':
+      case 'notice': {
         flushGroup()
         if (usage && (usage.runId ?? '') === runKey) flushUsage()
-        entries.push({
-          kind: 'notice',
-          id: item.id,
-          tone: item.tone,
-          text: item.text,
-        })
+        const scheduled = parseScheduledMessage(item.text)
+        if (scheduled) {
+          entries.push({
+            kind: 'schedule',
+            id: item.id,
+            title: scheduled.title,
+            text: scheduled.prompt,
+          })
+        } else {
+          entries.push({
+            kind: 'notice',
+            id: item.id,
+            tone: item.tone,
+            text: item.text,
+          })
+        }
         break
+      }
       case 'usage': {
         if (!usage) {
           usage = {
