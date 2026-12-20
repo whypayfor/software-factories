@@ -821,8 +821,9 @@ class Stack:
         ]
         if self.suspend_busy_window_secs is not None:
             command.extend(["--suspend-busy-window-secs", str(self.suspend_busy_window_secs)])
-        if self.free_page_reporting:
-            command.append("--free-page-reporting")
+        command.extend(
+            ["--free-page-reporting", "true" if self.free_page_reporting else "false"]
+        )
         return command
 
     def leftover_processes(self) -> list[str]:

@@ -93,7 +93,12 @@ struct Args {
     #[arg(long, env = "SF_NODE_SUSPEND_BUSY_CPU_MILLIS", default_value_t = 3000)]
     suspend_busy_cpu_millis: u64,
     /// Configure virtio-balloon free page reporting on cold boot.
-    #[arg(long, env = "SF_NODE_FREE_PAGE_REPORTING", default_value_t = false)]
+    #[arg(
+        long,
+        env = "SF_NODE_FREE_PAGE_REPORTING",
+        default_value_t = true,
+        action = clap::ArgAction::Set
+    )]
     free_page_reporting: bool,
     /// Maximum bytes kept in the goal file chunk cache.
     #[arg(
@@ -335,4 +340,98 @@ fn resolve_on_path(program: &Path, label: &str) -> anyhow::Result<PathBuf> {
         }
     }
     bail!("{label} {:?} was not found on PATH", program.display())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Args;
+    use clap::Parser;
+
+    const ARGS_CHILD: &str = "SF_TEST_NODE_ARGS_CHILD";
+
+    fn parse(extra: &[&str]) -> Result<Args, clap::Error> {
+        let mut argv = vec![
+            "sf-node",
+            "--url",
+            "ws://127.0.0.1:8080/v1/node/connect",
+            "--state-dir",
+            "/tmp/sf-node-test",
+        ];
+        argv.extend_from_slice(extra);
+        Args::try_parse_from(argv)
+    }
+
+    fn run_child(test_name: &str, mode: &str, env_value: Option<&str>) {
+        let exe = std::env::current_exe().expect("current test executable");
+        let mut command = std::process::Command::new(exe);
+        command
+            .arg("--exact")
+            .arg(test_name)
+            .env(ARGS_CHILD, mode)
+            .env_remove("SF_NODE_FREE_PAGE_REPORTING");
+        if let Some(value) = env_value {
+            command.env("SF_NODE_FREE_PAGE_REPORTING", value);
+        }
+        let output = command.output().expect("run child test process");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "child test {test_name} failed:\n{stdout}\n{stderr}"
+        );
+    }
+
+    #[test]
+    fn free_page_reporting_option_parses_true_false_and_defaults_on() {
+        if std::env::var(ARGS_CHILD).as_deref() == Ok("cli") {
+            assert!(parse(&[]).expect("default parses").free_page_reporting);
+            assert!(
+                parse(&["--free-page-reporting", "true"])
+                    .expect("true parses")
+                    .free_page_reporting
+            );
+            assert!(
+                !parse(&["--free-page-reporting", "false"])
+                    .expect("false parses")
+                    .free_page_reporting
+            );
+            assert!(parse(&["--free-page-reporting", "maybe"]).is_err());
+            return;
+        }
+        run_child(
+            "tests::free_page_reporting_option_parses_true_false_and_defaults_on",
+            "cli",
+            None,
+        );
+    }
+
+    #[test]
+    fn free_page_reporting_option_reads_environment_variable() {
+        match std::env::var(ARGS_CHILD).as_deref() {
+            Ok("env-true") => {
+                assert!(parse(&[]).expect("env true parses").free_page_reporting);
+                return;
+            }
+            Ok("env-false") => {
+                assert!(!parse(&[]).expect("env false parses").free_page_reporting);
+                assert!(
+                    parse(&["--free-page-reporting", "true"])
+                        .expect("cli overrides env")
+                        .free_page_reporting
+                );
+                return;
+            }
+            _ => {}
+        }
+        run_child(
+            "tests::free_page_reporting_option_reads_environment_variable",
+            "env-true",
+            Some("true"),
+        );
+        run_child(
+            "tests::free_page_reporting_option_reads_environment_variable",
+            "env-false",
+            Some("false"),
+        );
+    }
 }

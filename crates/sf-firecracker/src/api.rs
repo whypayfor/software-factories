@@ -48,8 +48,8 @@ pub struct MachineConfig {
     pub track_dirty_pages: Option<bool>,
 }
 
-/// Balloon device configuration sent to `PUT /balloon`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+/// Balloon device configuration sent to `PUT /balloon` and returned by `GET /balloon`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Balloon {
     /// Target balloon size in MiB.
     pub amount_mib: u32,
@@ -261,6 +261,12 @@ impl FirecrackerApi {
         let body = encode_json(balloon)?;
         self.send(Method::PUT, "/balloon", Some(body)).await?;
         Ok(())
+    }
+
+    /// Fetches the balloon device configuration.
+    pub async fn get_balloon(&self) -> Result<Balloon, ApiError> {
+        let body = self.send(Method::GET, "/balloon", None).await?;
+        serde_json::from_slice(&body).map_err(ApiError::Decode)
     }
 
     /// Starts the microVM.
@@ -655,6 +661,31 @@ mod tests {
                 "free_page_reporting": true
             }),
         );
+        server.finish().await;
+    }
+
+    #[tokio::test]
+    async fn get_balloon_decodes_response() {
+        let mut server = MockServer::start(
+            StatusCode::OK,
+            r#"{"amount_mib":0,"deflate_on_oom":false,"free_page_reporting":true}"#,
+        )
+        .await;
+        let api = FirecrackerApi::new(server.path.clone());
+        let balloon = api.get_balloon().await.expect("balloon decoded");
+        assert_eq!(
+            balloon,
+            Balloon {
+                amount_mib: 0,
+                deflate_on_oom: false,
+                free_page_reporting: true,
+            }
+        );
+        let request = server.next_request().await;
+        assert_eq!(request.method, Method::GET);
+        assert_eq!(request.path, "/balloon");
+        assert_eq!(request.host.as_deref(), Some("localhost"));
+        assert!(request.body.is_empty());
         server.finish().await;
     }
 

@@ -176,7 +176,7 @@ fn firecracker_harness() -> Option<FcHarness> {
         state_dir: state.path.join("vms"),
         resize2fs_bin: None,
         e2fsck_bin: None,
-        free_page_reporting: false,
+        free_page_reporting: true,
     };
     Some(FcHarness { state, config })
 }
