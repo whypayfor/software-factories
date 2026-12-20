@@ -369,3 +369,41 @@ Across the three runs, all 30 of the 2 GiB post-resume prompts and all 3 of the 
 - **Concurrent 2 GiB suspension.** The ten 2 GiB suspend durations (26.565–26.704 s) are a concurrent batch writing 20 GiB of memory files at once, not isolated one-computer suspends; the single 8 GiB computer took 3.764 s.
 - **Product issue on concurrent wake.** The published 9 / 10 wake result and the separate 5 / 10 reproduction are a product failure in the concurrent wake path (`run.failed` from OpenCode inside the resumed guests), not a timeout in the benchmark probe: the failed runs produced `run.failed` with HTTP 202, the computers were `running` with `computer.resumed` audits, and the fake provider never saw those prompts. The single-computer gated test passes because it wakes one computer at a time.
 - **Fake provider and images.** No real model or API key was used, and the guest image was the prebuilt `.sf/guest` linked for this checkout with the hashes above; the node warned that the guest agent version was `0.0.0+c3a73c5` against node `0.0.0+cea481c`. The memory benchmark, kill tests and earlier baseline results were not rerun. The results JSON uses repo-relative paths and contains no secrets.
+
+## Free page reporting and reclaim (#278)
+
+Measured on 2026-12-20 between 13:01:19 UTC and 14:11:06 UTC on revision `b39166f4568d864a6084099fbf3025410aa42b08` with the issue #278 changes in the working tree, including the rebuilt `sf` and `sf-node` release binaries. The raw output is [`bench/scale/results/2026-12-20-reclaim.json`](../../bench/scale/results/2026-12-20-reclaim.json); every number below comes from that file or from the configuration recorded in it.
+
+This run measured Part 4 of [09-recovery-and-suspend.md](09-recovery-and-suspend.md): the Firecracker virtio-balloon free page reporting feature added behind the off-by-default node flag `--free-page-reporting`, compared with the same node without the flag.
+
+### Hardware and configuration
+
+- **Host:** NixOS 27.05 (Axolotl), host kernel Linux 6.18.66; 13th Gen Intel(R) Core(TM) i5-13500, `nproc` 12 usable CPUs and `os.cpu_count()` 20 online logical CPUs; 31.09 GiB total RAM.
+- **Firecracker:** v1.18.0.
+- **Guest image:** `/home/t3/whypayfor/software-factories/.sf/guest`, Linux 6.1.194, kernel SHA-256 `bd5a9e387316661ffbe4fe37c016856c7d9e03123a6842b3e88d2b9d2ce325f9`; `rootfs.ext4` 571,473,920 bytes, SHA-256 `ce7cd8bf2eea3cab30449dadf54de679e429a20096f5695d8f9706a8c31f31b3`; `agent.ext4` 1,548,746,752 bytes, SHA-256 `5469072d1c75ade3e130456af6517f7601da55c0cf550347cff0f3ce5ebbda73`; `sf-guest` SHA-256 `a4988cbb5bd8cb95e1af5f0f456e86c553a5f24425b401da95b664670c95db5c`.
+- **Stacks:** two sequential `bench/scale/scale.py --mode reclaim --settle-secs 300` stacks, one node without `--free-page-reporting` and one node with it, each on a fresh database under `.sf/bench-278` with node capacity `--vcpus 512 --memory-mib 262144 --disk-gib 2048` and the default suspend busy window (60 s, 3,000 ms). Each stack started the local fake provider but no session, prompt, model or API key was used; the workload ran directly through the guest exec WebSocket as root shell commands.
+- **Computers:** one persistent 2,048 MiB computer at a time, with 2 vCPUs and a 10 GiB disk, created through `POST /v1/projects/default/computers` and destroyed after each measurement. Each configuration ran 3 times; each run measured a computer without `drop_caches` and then a second computer that ran `echo 3 > /proc/sys/vm/drop_caches` after settling and immediately before the idle limit was lowered to 1 s for suspension.
+- **Workload:** phase 1 wrote a 960 MiB file to the guest's `/tmp` tmpfs (`dd`), held it while host PSS was sampled, and deleted it; 960 MiB was used because the 2 GiB guest's default 1,024 MiB tmpfs did not accept a 1,024 MiB file. Phase 2 wrote 8 files of 128 MiB each (1,024 MiB) to `/workspace` on the computer's disk with `dd`, ran `sync`, read and checksummed each with `sha256sum`, and deleted them. Only shell tools present in the default guest image were used.
+- **Measurements:** Firecracker PSS is the `Pss` field of `/proc/<pid>/smaps_rollup`, read 1 s after the computer became running, immediately after phase 1's file was written, immediately after the workload ended, and after the 300 s settle. Firecracker CPU seconds is the `utime + stime` delta from `/proc/<pid>/stat` across the three exec calls (phase 1 allocate, free and phase 2); workload wall time is the host elapsed time across the same calls. Snapshot size is `st_size` and `st_blocks * 512` of the single `snap-1.mem` file after suspension, taken through the control plane's idle suspender and `computer.suspended` audit as in the suspend measurement.
+
+### Results
+
+Each cell is the mean across 3 runs with the minimum–maximum range in parentheses unless noted.
+
+| Free page reporting | `drop_caches` before suspend | PSS idle after boot | PSS while workload holds memory | PSS settled after 300 s | Firecracker CPU over workload | Workload wall time | Snapshot memory apparent / allocated |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| off | no | 87.1 MiB (85.6–89.6) | 1,058.1 MiB (1,057.8–1,058.8) | 1,154.7 MiB (1,150.7–1,161.2) | 4.073 s (3.960–4.270) | 3.817 s (3.736–3.880) | 2,048.0 / 2,048.0 MiB |
+| off | yes | 83.8 MiB (82.3–85.7) | 1,055.6 MiB (1,054.1–1,057.6) | 1,149.9 MiB (1,149.1–1,150.7) | 4.160 s (4.030–4.340) | 3.905 s (3.726–4.157) | 2,048.0 / 2,048.0 MiB |
+| on | no | 84.7 MiB (84.5–85.1) | 1,056.6 MiB (1,055.7–1,057.2) | 84.8 MiB (26.6–122.5) | 4.410 s (4.190–4.660) | 4.186 s (4.017–4.409) | 2,048.0 / 2,048.0 MiB |
+| on | yes | 85.2 MiB (84.1–85.9) | 1,057.4 MiB (1,055.9–1,058.6) | 120.5 MiB (115.8–129.8) | 4.147 s (3.950–4.260) | 3.854 s (3.725–3.923) | 2,048.0 / 2,048.0 MiB |
+
+The vmstate file was 25,828–25,984 bytes apparent and 28,672 bytes allocated in every suspend. The settled PSS without `drop_caches` was 1,154.7 MiB with reporting off and 84.8 MiB with reporting on (a 92.7% reduction); with `drop_caches` it was 1,149.9 MiB off and 120.5 MiB on (an 89.5% reduction). Snapshot memory file apparent and allocated sizes did not change at all: every full snapshot was a fully allocated 2,048.0 MiB file of guest memory.
+
+The rule is **not met**: reporting lowered settled PSS by more than 25% (92.7% and 89.5%) but did not reduce snapshot allocated size (0%), and Firecracker CPU over the workload rose by 8.3% in the mean without `drop_caches` (4.073 s to 4.410 s; p50 3.990 s to 4.380 s) and was 0.3% lower in the mean with `drop_caches` (4.160 s to 4.147 s; p50 4.110 s to 4.230 s), so the under-1% extra-CPU condition did not hold across both configurations.
+
+### Caveats specific to this run
+
+- **Short workload and CPU noise.** The synthetic workload completed in about 3.8–4.2 s, so the page-reporting kernel work after freeing the 960 MiB tmpfs file is a large fraction of the measured Firecracker CPU time, and the per-run CPU readings varied by up to about 0.3 s even within one configuration. The `drop_caches` mean CPU difference is within that noise and its p50 was higher with reporting, not lower.
+- **Shared host load and limits.** Before every computer start the script waited for 1-minute load <= 6.00 and `MemAvailable` >= 8.00 GiB, up to 30 minutes; all 12 starts had recorded load between 2.39 and 5.96 and `MemAvailable` between 15.58 and 17.21 GiB before start and at least 15.54 GiB after start. One wait occurred before run 3 with `drop_caches` of the off configuration, and another before run 2 with `drop_caches` of the on configuration; both resolved within the recorded limits. Only one 2,048 MiB computer was running at any time, and no Firecracker process, state directory or database from the run remained.
+- **Interpretation of one run.** One run with reporting on and no `drop_caches` settled at 26.6 MiB PSS, below the 84.5 MiB idle PSS for that run; the other two settled at 105.3 and 122.5 MiB. The table reports the mean and the full range rather than hiding that spread.
+- **No real model or key.** The fake provider was started because the scale script stack expects it, but no session was created and no prompt or model call was made; no real API key was used. The results JSON uses an absolute guest directory path and contains no secrets.

@@ -48,7 +48,7 @@ use sha2::{Digest as _, Sha256};
 
 use crate::{
     api::{
-        BackendType, BootSource as ApiBootSource, Drive, FirecrackerApi, InstanceState,
+        BackendType, Balloon, BootSource as ApiBootSource, Drive, FirecrackerApi, InstanceState,
         MachineConfig, MemoryBackend, SnapshotCreate, SnapshotLoad, SnapshotType, Vsock,
     },
     disk::{self, DiskResize},
@@ -91,6 +91,8 @@ pub struct FirecrackerConfig {
     pub resize2fs_bin: Option<PathBuf>,
     /// Path to `e2fsck`, looked up on `PATH` when `None`.
     pub e2fsck_bin: Option<PathBuf>,
+    /// Whether cold boots configure virtio-balloon free page reporting.
+    pub free_page_reporting: bool,
 }
 
 /// A `ComputeBackend` that runs each computer as a Firecracker microVM.
@@ -716,6 +718,15 @@ impl FirecrackerBackend {
         })
         .await
         .map_err(|error| StartFailure::Other(format!("put vsock failed: {error}")))?;
+        if self.inner.config.free_page_reporting {
+            api.put_balloon(&Balloon {
+                amount_mib: 0,
+                deflate_on_oom: false,
+                free_page_reporting: true,
+            })
+            .await
+            .map_err(|error| StartFailure::Other(format!("put balloon failed: {error}")))?;
+        }
         api.start_instance()
             .await
             .map_err(|error| StartFailure::Other(format!("start instance failed: {error}")))?;
@@ -2423,6 +2434,7 @@ mod tests {
             state_dir,
             resize2fs_bin: None,
             e2fsck_bin: None,
+            free_page_reporting: false,
         };
         (config, id, computer_dir)
     }
@@ -2504,6 +2516,7 @@ mod tests {
             state_dir: root.path.join("state"),
             resize2fs_bin: None,
             e2fsck_bin: None,
+            free_page_reporting: false,
         };
         let backend = FirecrackerBackend::new(config).expect("create backend");
         assert!(backend.capabilities().memory_snapshot);

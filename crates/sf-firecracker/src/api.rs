@@ -48,6 +48,17 @@ pub struct MachineConfig {
     pub track_dirty_pages: Option<bool>,
 }
 
+/// Balloon device configuration sent to `PUT /balloon`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Balloon {
+    /// Target balloon size in MiB.
+    pub amount_mib: u32,
+    /// Whether the balloon deflates when the guest is out of memory.
+    pub deflate_on_oom: bool,
+    /// Whether free page reporting is enabled.
+    pub free_page_reporting: bool,
+}
+
 /// Boot source sent to `PUT /boot-source`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct BootSource {
@@ -242,6 +253,13 @@ impl FirecrackerApi {
     pub async fn put_vsock(&self, vsock: &Vsock) -> Result<(), ApiError> {
         let body = encode_json(vsock)?;
         self.send(Method::PUT, "/vsock", Some(body)).await?;
+        Ok(())
+    }
+
+    /// Creates the balloon device before the microVM starts.
+    pub async fn put_balloon(&self, balloon: &Balloon) -> Result<(), ApiError> {
+        let body = encode_json(balloon)?;
+        self.send(Method::PUT, "/balloon", Some(body)).await?;
         Ok(())
     }
 
@@ -610,6 +628,31 @@ mod tests {
             json!({
                 "guest_cid": 3,
                 "uds_path": "/run/vsock.sock"
+            }),
+        );
+        server.finish().await;
+    }
+
+    #[tokio::test]
+    async fn put_balloon_sends_put_with_free_page_reporting() {
+        let mut server = MockServer::start(StatusCode::NO_CONTENT, "").await;
+        let api = FirecrackerApi::new(server.path.clone());
+        api.put_balloon(&Balloon {
+            amount_mib: 0,
+            deflate_on_oom: false,
+            free_page_reporting: true,
+        })
+        .await
+        .expect("balloon accepted");
+        let request = server.next_request().await;
+        assert_request(
+            &request,
+            Method::PUT,
+            "/balloon",
+            json!({
+                "amount_mib": 0,
+                "deflate_on_oom": false,
+                "free_page_reporting": true
             }),
         );
         server.finish().await;

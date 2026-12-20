@@ -1,0 +1,1018 @@
+{
+  "started_at": "2026-12-20T13:01:19Z",
+  "arguments": {
+    "mode": "reclaim",
+    "run_dir": ".sf/bench-278",
+    "db": "sf_bench_278",
+    "start_port": 19980,
+    "guest_dir": "/home/t3/whypayfor/software-factories/.sf/guest",
+    "targets": [
+      1,
+      10,
+      25,
+      50
+    ],
+    "min_available_gib": 8.0,
+    "scenarios": [
+      "control_plane",
+      "node",
+      "firecracker_idle",
+      "firecracker_midturn"
+    ],
+    "settle_secs": 300.0,
+    "max_start_concurrency": 2,
+    "max_live_microvms": 50,
+    "max_load_average_before_measurement": 4.0,
+    "max_load_average_before_session_start": 6.0,
+    "load_settle_wait_seconds": 60.0,
+    "lock_path": "sf-scale-213.lock"
+  },
+  "metadata": {
+    "date_utc": "2026-12-20T13:01:19Z",
+    "git_revision": "b39166f4568d864a6084099fbf3025410aa42b08",
+    "git_status_porcelain": "M bench/scale/scale.py\n M crates/sf-firecracker/src/api.rs\n M crates/sf-firecracker/src/backend.rs\n M crates/sf-firecracker/tests/boot.rs\n M crates/sf-node/src/main.rs\n M crates/sf-server/tests/firecracker_e2e.rs\n M docs/configuration.md\n?? bench/scale/results/2026-12-20-reclaim.json",
+    "sf_binary_sha256": "9eb63a578a6b068113d33e53760ba0359812be3efaa152b4e5fdd6b334048bc9",
+    "sf_node_binary_sha256": "84995602243748d6e170246b146e635586b9ad07522534e9090d907896772f44",
+    "host": {
+      "cpu_model": "13th Gen Intel(R) Core(TM) i5-13500",
+      "cpu_count_python": 20,
+      "nproc": 12,
+      "os": "NixOS 27.05 (Axolotl)",
+      "kernel": "6.18.66",
+      "kernel_full": "Linux nixos 6.18.66 #1-NixOS SMP PREEMPT_DYNAMIC @1796039645 x86_64 ",
+      "mem_total_bytes": 33379389440,
+      "mem_total_gib": 31.086978912353516,
+      "firecracker_version": "Firecracker v1.18.0"
+    },
+    "guest": {
+      "directory": "/home/t3/whypayfor/software-factories/.sf/guest",
+      "kernel_path": "/home/t3/whypayfor/software-factories/.sf/guest/vmlinux",
+      "kernel_sha256": "bd5a9e387316661ffbe4fe37c016856c7d9e03123a6842b3e88d2b9d2ce325f9",
+      "guest_kernel_version": "Linux version 6.1.194 (nixbld@localhost) (gcc (GCC) 16.2.0, GNU ld (GNU Binutils) 2.46) #1-NixOS SMP PREEMPT_DYNAMIC Sun Dec  6 00:01:12 UTC 2026",
+      "rootfs_sha256": "ce7cd8bf2eea3cab30449dadf54de679e429a20096f5695d8f9706a8c31f31b3",
+      "rootfs_bytes": 571473920,
+      "agent_image_sha256": "5469072d1c75ade3e130456af6517f7601da55c0cf550347cff0f3ce5ebbda73",
+      "agent_image_bytes": 1548746752,
+      "guest_bin_sha256": "a4988cbb5bd8cb95e1af5f0f456e86c553a5f24425b401da95b664670c95db5c"
+    }
+  },
+  "reclaim": {
+    "config": {
+      "resources": {
+        "vcpus": 2,
+        "memory_mib": 2048,
+        "disk_gib": 10
+      },
+      "runs_per_configuration": 3,
+      "computers_per_run": 2,
+      "settle_secs": 300.0,
+      "workload": {
+        "anonymous_tmpfs_mib": 960,
+        "file_count": 8,
+        "file_mib": 128,
+        "anonymous_allocate_command": "dd if=/dev/zero of=/tmp/sf-reclaim-anon.bin bs=1M count=960 2>/dev/null",
+        "anonymous_free_command": "rm -f /tmp/sf-reclaim-anon.bin",
+        "file_command": "set -e\nmkdir -p /workspace\ni=0\nwhile [ \"$i\" -lt 8 ]; do\n  dd if=/dev/zero of=\"/workspace/sf-reclaim-$i.bin\" bs=1M count=128 2>/dev/null\n  i=$((i + 1))\ndone\nsync\ni=0\nwhile [ \"$i\" -lt 8 ]; do\n  sha256sum \"/workspace/sf-reclaim-$i.bin\" >/dev/null\n  i=$((i + 1))\ndone\nrm -f /workspace/sf-reclaim-*.bin",
+        "drop_caches_command": "echo 3 > /proc/sys/vm/drop_caches"
+      },
+      "poll_interval_seconds": 0.1,
+      "max_load_average": 6.0,
+      "min_available_gib": 8.0,
+      "host_ready_timeout_seconds": 1800.0,
+      "node_capacity": {
+        "vcpus": 512,
+        "memory_mib": 262144,
+        "disk_gib": 2048
+      }
+    },
+    "configurations": {
+      "without_free_page_reporting": {
+        "free_page_reporting": false,
+        "runs": [
+          {
+            "configuration": "without_free_page_reporting",
+            "run": 1,
+            "drop_caches_before_suspend": false,
+            "computer_id": "cmp_01a2938ae0ab71aabaa0b0694336d1f5",
+            "resources": {
+              "vcpus": 2,
+              "memory_mib": 2048,
+              "disk_gib": 10
+            },
+            "load_average_before_start": {
+              "1min": 5.38,
+              "5min": 6.0,
+              "15min": 4.55,
+              "running": "7/3825"
+            },
+            "mem_available_before_start_gib": 15.70987319946289,
+            "start_seconds": 1.9623649580171332,
+            "mem_available_after_start_gib": 15.748798370361328,
+            "firecracker_pid": 2325255,
+            "pss": {
+              "idle_after_boot_bytes": 90137600,
+              "while_workload_holds_memory_bytes": 1109158912,
+              "after_workload_bytes": 1207166976,
+              "settled_bytes": 1208151040
+            },
+            "workload": {
+              "wall_seconds": 3.8804349600104615,
+              "firecracker_cpu_seconds": 4.2700000000000005,
+              "phase1_allocate_seconds": 0.6073863490018994,
+              "phase1_free_seconds": 0.042241460003424436,
+              "phase2_file_seconds": 3.2208492800127715,
+              "phase1_allocate_exit_code": 0,
+              "phase1_free_exit_code": 0,
+              "phase2_file_exit_code": 0,
+              "anonymous_tmpfs_mib": 960,
+              "file_count": 8,
+              "file_mib": 128
+            },
+            "settle_seconds": 300.0000628089765,
+            "drop_caches_exit_code": null,
+            "suspend": {
+              "idle_suspend_secs": 1,
+              "seconds_from_idle_limit_to_suspended": 4.139566329016816,
+              "duration_ms": 975,
+              "idle_secs": 303,
+              "mem_file": "snap-1.mem",
+              "mem_apparent_bytes": 2147483648,
+              "mem_allocated_bytes": 2147487744,
+              "vmstate_file": "snap-1.vmstate",
+              "vmstate_apparent_bytes": 25828,
+              "vmstate_allocated_bytes": 28672
+            }
+          },
+          {
+            "configuration": "without_free_page_reporting",
+            "run": 1,
+            "drop_caches_before_suspend": true,
+            "computer_id": "cmp_01a2938fa0807506b70ba642965c19b2",
+            "resources": {
+              "vcpus": 2,
+              "memory_mib": 2048,
+              "disk_gib": 10
+            },
+            "load_average_before_start": {
+              "1min": 3.35,
+              "5min": 4.39,
+              "15min": 4.25,
+              "running": "3/3809"
+            },
+            "mem_available_before_start_gib": 16.888835906982422,
+            "start_seconds": 1.12819707399467,
+            "mem_available_after_start_gib": 16.838199615478516,
+            "firecracker_pid": 2334513,
+            "pss": {
+              "idle_after_boot_bytes": 89857024,
+              "while_workload_holds_memory_bytes": 1108954112,
+              "after_workload_bytes": 1206594560,
+              "settled_bytes": 1206575104
+            },
+            "workload": {
+              "wall_seconds": 3.726452929957304,
+              "firecracker_cpu_seconds": 4.03,
+              "phase1_allocate_seconds": 0.5303289890289307,
+              "phase1_free_seconds": 0.08219454594654962,
+              "phase2_file_seconds": 3.1025078000384383,
+              "phase1_allocate_exit_code": 0,
+              "phase1_free_exit_code": 0,
+              "phase2_file_exit_code": 0,
+              "anonymous_tmpfs_mib": 960,
+              "file_count": 8,
+              "file_mib": 128
+            },
+            "settle_seconds": 300.0000716749928,
+            "drop_caches_exit_code": 0,
+            "suspend": {
+              "idle_suspend_secs": 1,
+              "seconds_from_idle_limit_to_suspended": 8.51716214400949,
+              "duration_ms": 4534,
+              "idle_secs": 3,
+              "mem_file": "snap-1.mem",
+              "mem_apparent_bytes": 2147483648,
+              "mem_allocated_bytes": 2147487744,
+              "vmstate_file": "snap-1.vmstate",
+              "vmstate_apparent_bytes": 25828,
+              "vmstate_allocated_bytes": 28672
+            }
+          },
+          {
+            "configuration": "without_free_page_reporting",
+            "run": 2,
+            "drop_caches_before_suspend": false,
+            "computer_id": "cmp_01a293946dbb755587453515506149f3",
+            "resources": {
+              "vcpus": 2,
+              "memory_mib": 2048,
+              "disk_gib": 10
+            },
+            "load_average_before_start": {
+              "1min": 2.4,
+              "5min": 3.03,
+              "15min": 3.69,
+              "running": "2/3812"
+            },
+            "mem_available_before_start_gib": 17.05455780029297,
+            "start_seconds": 0.9561152899987064,
+            "mem_available_after_start_gib": 17.05915069580078,
+            "firecracker_pid": 2343329,
+            "pss": {
+              "idle_after_boot_bytes": 89805824,
+              "while_workload_holds_memory_bytes": 1109226496,
+              "after_workload_bytes": 1207390208,
+              "settled_bytes": 1206561792
+            },
+            "workload": {
+              "wall_seconds": 3.735502508992795,
+              "firecracker_cpu_seconds": 3.9899999999999998,
+              "phase1_allocate_seconds": 0.5402104259701446,
+              "phase1_free_seconds": 0.08538521896116436,
+              "phase2_file_seconds": 3.1019472560146824,
+              "phase1_allocate_exit_code": 0,
+              "phase1_free_exit_code": 0,
+              "phase2_file_exit_code": 0,
+              "anonymous_tmpfs_mib": 960,
+              "file_count": 8,
+              "file_mib": 128
+            },
+            "settle_seconds": 300.0000543820206,
+            "drop_caches_exit_code": null,
+            "suspend": {
+              "idle_suspend_secs": 1,
+              "seconds_from_idle_limit_to_suspended": 6.20461802801583,
+              "duration_ms": 2083,
+              "idle_secs": 303,
+              "mem_file": "snap-1.mem",
+              "mem_apparent_bytes": 2147483648,
+              "mem_allocated_bytes": 2147487744,
+              "vmstate_file": "snap-1.vmstate",
+              "vmstate_apparent_bytes": 25764,
+              "vmstate_allocated_bytes": 28672
+            }
+          },
+          {
+            "configuration": "without_free_page_reporting",
+            "run": 2,
+            "drop_caches_before_suspend": true,
+            "computer_id": "cmp_01a29399310e7045a60683a13027e050",
+            "resources": {
+              "vcpus": 2,
+              "memory_mib": 2048,
+              "disk_gib": 10
+            },
+            "load_average_before_start": {
+              "1min": 2.51,
+              "5min": 2.39,
+              "15min": 3.17,
+              "running": "3/3808"
+            },
+            "mem_available_before_start_gib": 15.580215454101562,
+            "start_seconds": 1.1442179199657403,
+            "mem_available_after_start_gib": 15.5439453125,
+            "firecracker_pid": 2352020,
+            "pss": {
+              "idle_after_boot_bytes": 87350272,
+              "while_workload_holds_memory_bytes": 1106455552,
+              "after_workload_bytes": 1205083136,
+              "settled_bytes": 1205689344
+            },
+            "workload": {
+              "wall_seconds": 4.15650627395371,
+              "firecracker_cpu_seconds": 4.11,
+              "phase1_allocate_seconds": 0.5632770699448884,
+              "phase1_free_seconds": 0.049518133979290724,
+              "phase2_file_seconds": 3.5277604819857515,
+              "phase1_allocate_exit_code": 0,
+              "phase1_free_exit_code": 0,
+              "phase2_file_exit_code": 0,
+              "anonymous_tmpfs_mib": 960,
+              "file_count": 8,
+              "file_mib": 128
+            },
+            "settle_seconds": 300.00006140302867,
+            "drop_caches_exit_code": 0,
+            "suspend": {
+              "idle_suspend_secs": 1,
+              "seconds_from_idle_limit_to_suspended": 4.346433925034944,
+              "duration_ms": 953,
+              "idle_secs": 3,
+              "mem_file": "snap-1.mem",
+              "mem_apparent_bytes": 2147483648,
+              "mem_allocated_bytes": 2147487744,
+              "vmstate_file": "snap-1.vmstate",
+              "vmstate_apparent_bytes": 25764,
+              "vmstate_allocated_bytes": 28672
+            }
+          },
+          {
+            "configuration": "without_free_page_reporting",
+            "run": 3,
+            "drop_caches_before_suspend": false,
+            "computer_id": "cmp_01a2939defde7404a2a6f061d0217aa2",
+            "resources": {
+              "vcpus": 2,
+              "memory_mib": 2048,
+              "disk_gib": 10
+            },
+            "load_average_before_start": {
+              "1min": 2.39,
+              "5min": 2.41,
+              "15min": 2.96,
+              "running": "5/3850"
+            },
+            "mem_available_before_start_gib": 15.785545349121094,
+            "start_seconds": 0.9245954289799556,
+            "mem_available_after_start_gib": 15.841686248779297,
+            "firecracker_pid": 2361580,
+            "pss": {
+              "idle_after_boot_bytes": 93968384,
+              "while_workload_holds_memory_bytes": 1110260736,
+              "after_workload_bytes": 1217660928,
+              "settled_bytes": 1217635328
+            },
+            "workload": {
+              "wall_seconds": 3.8353484889958054,
+              "firecracker_cpu_seconds": 3.9600000000000004,
+              "phase1_allocate_seconds": 0.5614136849762872,
+              "phase1_free_seconds": 0.08151434600586072,
+              "phase2_file_seconds": 3.1842442699708045,
+              "phase1_allocate_exit_code": 0,
+              "phase1_free_exit_code": 0,
+              "phase2_file_exit_code": 0,
+              "anonymous_tmpfs_mib": 960,
+              "file_count": 8,
+              "file_mib": 128
+            },
+            "settle_seconds": 300.00007748400094,
+            "drop_caches_exit_code": null,
+            "suspend": {
+              "idle_suspend_secs": 1,
+              "seconds_from_idle_limit_to_suspended": 8.808357152971439,
+              "duration_ms": 4604,
+              "idle_secs": 304,
+              "mem_file": "snap-1.mem",
+              "mem_apparent_bytes": 2147483648,
+              "mem_allocated_bytes": 2147487744,
+              "vmstate_file": "snap-1.vmstate",
+              "vmstate_apparent_bytes": 25828,
+              "vmstate_allocated_bytes": 28672
+            }
+          },
+          {
+            "configuration": "without_free_page_reporting",
+            "run": 3,
+            "drop_caches_before_suspend": true,
+            "computer_id": "cmp_01a293a58cb2729788c3dc7ada8db56e",
+            "resources": {
+              "vcpus": 2,
+              "memory_mib": 2048,
+              "disk_gib": 10
+            },
+            "load_average_before_start": {
+              "1min": 5.96,
+              "5min": 5.89,
+              "15min": 4.49,
+              "running": "4/3734"
+            },
+            "mem_available_before_start_gib": 15.861618041992188,
+            "start_seconds": 1.0381244610180147,
+            "mem_available_after_start_gib": 15.94674301147461,
+            "firecracker_pid": 2402355,
+            "pss": {
+              "idle_after_boot_bytes": 86329344,
+              "while_workload_holds_memory_bytes": 1105340416,
+              "after_workload_bytes": 1204911104,
+              "settled_bytes": 1204880384
+            },
+            "workload": {
+              "wall_seconds": 3.8313062499510124,
+              "firecracker_cpu_seconds": 4.34,
+              "phase1_allocate_seconds": 0.5662246139836498,
+              "phase1_free_seconds": 0.04333813296398148,
+              "phase2_file_seconds": 3.2122775620082393,
+              "phase1_allocate_exit_code": 0,
+              "phase1_free_exit_code": 0,
+              "phase2_file_exit_code": 0,
+              "anonymous_tmpfs_mib": 960,
+              "file_count": 8,
+              "file_mib": 128
+            },
+            "settle_seconds": 300.0000676290365,
+            "drop_caches_exit_code": 0,
+            "suspend": {
+              "idle_suspend_secs": 1,
+              "seconds_from_idle_limit_to_suspended": 6.635341177985538,
+              "duration_ms": 1860,
+              "idle_secs": 4,
+              "mem_file": "snap-1.mem",
+              "mem_apparent_bytes": 2147483648,
+              "mem_allocated_bytes": 2147487744,
+              "vmstate_file": "snap-1.vmstate",
+              "vmstate_apparent_bytes": 25828,
+              "vmstate_allocated_bytes": 28672
+            }
+          }
+        ],
+        "load_average_before_start": {
+          "1min": 5.38,
+          "5min": 6.0,
+          "15min": 4.55,
+          "running": "5/3780"
+        },
+        "mem_available_before_start_gib": 15.771766662597656,
+        "summary": {
+          "no_drop_caches": {
+            "count": 3,
+            "pss_idle_after_boot_bytes": {
+              "count": 3,
+              "min": 89805824.0,
+              "p50": 90137600.0,
+              "p95": 93968384.0,
+              "max": 93968384.0,
+              "mean": 91303936.0
+            },
+            "pss_while_workload_holds_memory_bytes": {
+              "count": 3,
+              "min": 1109158912.0,
+              "p50": 1109226496.0,
+              "p95": 1110260736.0,
+              "max": 1110260736.0,
+              "mean": 1109548714.6666667
+            },
+            "pss_settled_bytes": {
+              "count": 3,
+              "min": 1206561792.0,
+              "p50": 1208151040.0,
+              "p95": 1217635328.0,
+              "max": 1217635328.0,
+              "mean": 1210782720.0
+            },
+            "firecracker_cpu_seconds": {
+              "count": 3,
+              "min": 3.9600000000000004,
+              "p50": 3.9899999999999998,
+              "p95": 4.2700000000000005,
+              "max": 4.2700000000000005,
+              "mean": 4.073333333333333
+            },
+            "workload_wall_seconds": {
+              "count": 3,
+              "min": 3.735502508992795,
+              "p50": 3.8353484889958054,
+              "p95": 3.8804349600104615,
+              "max": 3.8804349600104615,
+              "mean": 3.8170953193330206
+            },
+            "snapshot_mem_apparent_bytes": {
+              "count": 3,
+              "min": 2147483648.0,
+              "p50": 2147483648.0,
+              "p95": 2147483648.0,
+              "max": 2147483648.0,
+              "mean": 2147483648.0
+            },
+            "snapshot_mem_allocated_bytes": {
+              "count": 3,
+              "min": 2147487744.0,
+              "p50": 2147487744.0,
+              "p95": 2147487744.0,
+              "max": 2147487744.0,
+              "mean": 2147487744.0
+            }
+          },
+          "drop_caches_before_suspend": {
+            "count": 3,
+            "pss_idle_after_boot_bytes": {
+              "count": 3,
+              "min": 86329344.0,
+              "p50": 87350272.0,
+              "p95": 89857024.0,
+              "max": 89857024.0,
+              "mean": 87845546.66666667
+            },
+            "pss_while_workload_holds_memory_bytes": {
+              "count": 3,
+              "min": 1105340416.0,
+              "p50": 1106455552.0,
+              "p95": 1108954112.0,
+              "max": 1108954112.0,
+              "mean": 1106916693.3333333
+            },
+            "pss_settled_bytes": {
+              "count": 3,
+              "min": 1204880384.0,
+              "p50": 1205689344.0,
+              "p95": 1206575104.0,
+              "max": 1206575104.0,
+              "mean": 1205714944.0
+            },
+            "firecracker_cpu_seconds": {
+              "count": 3,
+              "min": 4.03,
+              "p50": 4.11,
+              "p95": 4.34,
+              "max": 4.34,
+              "mean": 4.16
+            },
+            "workload_wall_seconds": {
+              "count": 3,
+              "min": 3.726452929957304,
+              "p50": 3.8313062499510124,
+              "p95": 4.15650627395371,
+              "max": 4.15650627395371,
+              "mean": 3.904755151287342
+            },
+            "snapshot_mem_apparent_bytes": {
+              "count": 3,
+              "min": 2147483648.0,
+              "p50": 2147483648.0,
+              "p95": 2147483648.0,
+              "max": 2147483648.0,
+              "mean": 2147483648.0
+            },
+            "snapshot_mem_allocated_bytes": {
+              "count": 3,
+              "min": 2147487744.0,
+              "p50": 2147487744.0,
+              "p95": 2147487744.0,
+              "max": 2147487744.0,
+              "mean": 2147487744.0
+            }
+          }
+        }
+      },
+      "with_free_page_reporting": {
+        "free_page_reporting": true,
+        "runs": [
+          {
+            "configuration": "with_free_page_reporting",
+            "run": 1,
+            "drop_caches_before_suspend": false,
+            "computer_id": "cmp_01a293aae8cb73eda17966543068c42e",
+            "resources": {
+              "vcpus": 2,
+              "memory_mib": 2048,
+              "disk_gib": 10
+            },
+            "load_average_before_start": {
+              "1min": 5.92,
+              "5min": 5.95,
+              "15min": 4.92,
+              "running": "6/3874"
+            },
+            "mem_available_before_start_gib": 15.69033432006836,
+            "start_seconds": 2.272170970973093,
+            "mem_available_after_start_gib": 15.754188537597656,
+            "firecracker_pid": 2419285,
+            "pss": {
+              "idle_after_boot_bytes": 88574976,
+              "while_workload_holds_memory_bytes": 1108519936,
+              "after_workload_bytes": 1206374400,
+              "settled_bytes": 128473088
+            },
+            "workload": {
+              "wall_seconds": 4.4090878189890645,
+              "firecracker_cpu_seconds": 4.66,
+              "phase1_allocate_seconds": 0.5752268339856528,
+              "phase1_free_seconds": 0.04280784499133006,
+              "phase2_file_seconds": 3.7845264970092103,
+              "phase1_allocate_exit_code": 0,
+              "phase1_free_exit_code": 0,
+              "phase2_file_exit_code": 0,
+              "anonymous_tmpfs_mib": 960,
+              "file_count": 8,
+              "file_mib": 128
+            },
+            "settle_seconds": 300.0000713679474,
+            "drop_caches_exit_code": null,
+            "suspend": {
+              "idle_suspend_secs": 1,
+              "seconds_from_idle_limit_to_suspended": 3.9420334739843383,
+              "duration_ms": 1702,
+              "idle_secs": 302,
+              "mem_file": "snap-1.mem",
+              "mem_apparent_bytes": 2147483648,
+              "mem_allocated_bytes": 2147487744,
+              "vmstate_file": "snap-1.vmstate",
+              "vmstate_apparent_bytes": 25984,
+              "vmstate_allocated_bytes": 28672
+            }
+          },
+          {
+            "configuration": "with_free_page_reporting",
+            "run": 1,
+            "drop_caches_before_suspend": true,
+            "computer_id": "cmp_01a293afab4377a4ac58d8668d02d505",
+            "resources": {
+              "vcpus": 2,
+              "memory_mib": 2048,
+              "disk_gib": 10
+            },
+            "load_average_before_start": {
+              "1min": 2.77,
+              "5min": 4.03,
+              "15min": 4.41,
+              "running": "7/3795"
+            },
+            "mem_available_before_start_gib": 16.713722229003906,
+            "start_seconds": 1.0930878180079162,
+            "mem_available_after_start_gib": 16.49298095703125,
+            "firecracker_pid": 2429168,
+            "pss": {
+              "idle_after_boot_bytes": 88208384,
+              "while_workload_holds_memory_bytes": 1107215360,
+              "after_workload_bytes": 1205429248,
+              "settled_bytes": 121520128
+            },
+            "workload": {
+              "wall_seconds": 3.915592817007564,
+              "firecracker_cpu_seconds": 4.26,
+              "phase1_allocate_seconds": 0.5618348469724879,
+              "phase1_free_seconds": 0.09498351003276184,
+              "phase2_file_seconds": 3.247464760032017,
+              "phase1_allocate_exit_code": 0,
+              "phase1_free_exit_code": 0,
+              "phase2_file_exit_code": 0,
+              "anonymous_tmpfs_mib": 960,
+              "file_count": 8,
+              "file_mib": 128
+            },
+            "settle_seconds": 300.000073231,
+            "drop_caches_exit_code": 0,
+            "suspend": {
+              "idle_suspend_secs": 1,
+              "seconds_from_idle_limit_to_suspended": 5.396031283016782,
+              "duration_ms": 1520,
+              "idle_secs": 3,
+              "mem_file": "snap-1.mem",
+              "mem_apparent_bytes": 2147483648,
+              "mem_allocated_bytes": 2147487744,
+              "vmstate_file": "snap-1.vmstate",
+              "vmstate_apparent_bytes": 25984,
+              "vmstate_allocated_bytes": 28672
+            }
+          },
+          {
+            "configuration": "with_free_page_reporting",
+            "run": 2,
+            "drop_caches_before_suspend": false,
+            "computer_id": "cmp_01a293b46d20719e9a3491be62a1a771",
+            "resources": {
+              "vcpus": 2,
+              "memory_mib": 2048,
+              "disk_gib": 10
+            },
+            "load_average_before_start": {
+              "1min": 5.71,
+              "5min": 4.76,
+              "15min": 4.63,
+              "running": "8/3926"
+            },
+            "mem_available_before_start_gib": 16.842025756835938,
+            "start_seconds": 1.2337684759986587,
+            "mem_available_after_start_gib": 16.887283325195312,
+            "firecracker_pid": 2449889,
+            "pss": {
+              "idle_after_boot_bytes": 88576000,
+              "while_workload_holds_memory_bytes": 1107030016,
+              "after_workload_bytes": 1204489216,
+              "settled_bytes": 110450688
+            },
+            "workload": {
+              "wall_seconds": 4.130920210969634,
+              "firecracker_cpu_seconds": 4.38,
+              "phase1_allocate_seconds": 0.567980698950123,
+              "phase1_free_seconds": 0.11092777299927548,
+              "phase2_file_seconds": 3.441636967996601,
+              "phase1_allocate_exit_code": 0,
+              "phase1_free_exit_code": 0,
+              "phase2_file_exit_code": 0,
+              "anonymous_tmpfs_mib": 960,
+              "file_count": 8,
+              "file_mib": 128
+            },
+            "settle_seconds": 300.000074325013,
+            "drop_caches_exit_code": null,
+            "suspend": {
+              "idle_suspend_secs": 1,
+              "seconds_from_idle_limit_to_suspended": 4.592163405031897,
+              "duration_ms": 1280,
+              "idle_secs": 303,
+              "mem_file": "snap-1.mem",
+              "mem_apparent_bytes": 2147483648,
+              "mem_allocated_bytes": 2147487744,
+              "vmstate_file": "snap-1.vmstate",
+              "vmstate_apparent_bytes": 25920,
+              "vmstate_allocated_bytes": 28672
+            }
+          },
+          {
+            "configuration": "with_free_page_reporting",
+            "run": 2,
+            "drop_caches_before_suspend": true,
+            "computer_id": "cmp_01a293bc615d74559e5424856e1e085f",
+            "resources": {
+              "vcpus": 2,
+              "memory_mib": 2048,
+              "disk_gib": 10
+            },
+            "load_average_before_start": {
+              "1min": 5.8,
+              "5min": 6.68,
+              "15min": 5.62,
+              "running": "2/4109"
+            },
+            "mem_available_before_start_gib": 16.519542694091797,
+            "start_seconds": 0.94429149501957,
+            "mem_available_after_start_gib": 16.628559112548828,
+            "firecracker_pid": 2481195,
+            "pss": {
+              "idle_after_boot_bytes": 89918464,
+              "while_workload_holds_memory_bytes": 1108967424,
+              "after_workload_bytes": 1206325248,
+              "settled_bytes": 136123392
+            },
+            "workload": {
+              "wall_seconds": 3.7246421260060742,
+              "firecracker_cpu_seconds": 3.95,
+              "phase1_allocate_seconds": 0.5395184209919535,
+              "phase1_free_seconds": 0.08353808202082291,
+              "phase2_file_seconds": 3.0935492139542475,
+              "phase1_allocate_exit_code": 0,
+              "phase1_free_exit_code": 0,
+              "phase2_file_exit_code": 0,
+              "anonymous_tmpfs_mib": 960,
+              "file_count": 8,
+              "file_mib": 128
+            },
+            "settle_seconds": 300.0000677690259,
+            "drop_caches_exit_code": 0,
+            "suspend": {
+              "idle_suspend_secs": 1,
+              "seconds_from_idle_limit_to_suspended": 6.877593723998871,
+              "duration_ms": 2670,
+              "idle_secs": 4,
+              "mem_file": "snap-1.mem",
+              "mem_apparent_bytes": 2147483648,
+              "mem_allocated_bytes": 2147487744,
+              "vmstate_file": "snap-1.vmstate",
+              "vmstate_apparent_bytes": 25984,
+              "vmstate_allocated_bytes": 28672
+            }
+          },
+          {
+            "configuration": "with_free_page_reporting",
+            "run": 3,
+            "drop_caches_before_suspend": false,
+            "computer_id": "cmp_01a293c127df742593894551d1331a17",
+            "resources": {
+              "vcpus": 2,
+              "memory_mib": 2048,
+              "disk_gib": 10
+            },
+            "load_average_before_start": {
+              "1min": 5.19,
+              "5min": 5.81,
+              "15min": 5.55,
+              "running": "6/4271"
+            },
+            "mem_available_before_start_gib": 16.165027618408203,
+            "start_seconds": 1.2162043430143967,
+            "mem_available_after_start_gib": 15.995235443115234,
+            "firecracker_pid": 2500596,
+            "pss": {
+              "idle_after_boot_bytes": 89192448,
+              "while_workload_holds_memory_bytes": 1108350976,
+              "after_workload_bytes": 1232681984,
+              "settled_bytes": 27852800
+            },
+            "workload": {
+              "wall_seconds": 4.016653388971463,
+              "firecracker_cpu_seconds": 4.19,
+              "phase1_allocate_seconds": 0.588291511987336,
+              "phase1_free_seconds": 0.04857295303372666,
+              "phase2_file_seconds": 3.3621496239793487,
+              "phase1_allocate_exit_code": 0,
+              "phase1_free_exit_code": 0,
+              "phase2_file_exit_code": 0,
+              "anonymous_tmpfs_mib": 960,
+              "file_count": 8,
+              "file_mib": 128
+            },
+            "settle_seconds": 300.00263924204046,
+            "drop_caches_exit_code": null,
+            "suspend": {
+              "idle_suspend_secs": 1,
+              "seconds_from_idle_limit_to_suspended": 5.6222214389708824,
+              "duration_ms": 1985,
+              "idle_secs": 303,
+              "mem_file": "snap-1.mem",
+              "mem_apparent_bytes": 2147483648,
+              "mem_allocated_bytes": 2147487744,
+              "vmstate_file": "snap-1.vmstate",
+              "vmstate_apparent_bytes": 25920,
+              "vmstate_allocated_bytes": 28672
+            }
+          },
+          {
+            "configuration": "with_free_page_reporting",
+            "run": 3,
+            "drop_caches_before_suspend": true,
+            "computer_id": "cmp_01a293c5eb8e7679bd226380f1237962",
+            "resources": {
+              "vcpus": 2,
+              "memory_mib": 2048,
+              "disk_gib": 10
+            },
+            "load_average_before_start": {
+              "1min": 5.19,
+              "5min": 5.68,
+              "15min": 5.59,
+              "running": "4/4085"
+            },
+            "mem_available_before_start_gib": 17.213279724121094,
+            "start_seconds": 1.2608956369804218,
+            "mem_available_after_start_gib": 17.14346694946289,
+            "firecracker_pid": 2521255,
+            "pss": {
+              "idle_after_boot_bytes": 90038272,
+              "while_workload_holds_memory_bytes": 1110012928,
+              "after_workload_bytes": 1209479168,
+              "settled_bytes": 121387008
+            },
+            "workload": {
+              "wall_seconds": 3.9229750580270775,
+              "firecracker_cpu_seconds": 4.23,
+              "phase1_allocate_seconds": 0.5810883809463121,
+              "phase1_free_seconds": 0.09333270200295374,
+              "phase2_file_seconds": 3.238802737032529,
+              "phase1_allocate_exit_code": 0,
+              "phase1_free_exit_code": 0,
+              "phase2_file_exit_code": 0,
+              "anonymous_tmpfs_mib": 960,
+              "file_count": 8,
+              "file_mib": 128
+            },
+            "settle_seconds": 300.000065773027,
+            "drop_caches_exit_code": 0,
+            "suspend": {
+              "idle_suspend_secs": 1,
+              "seconds_from_idle_limit_to_suspended": 6.827752048964612,
+              "duration_ms": 3343,
+              "idle_secs": 3,
+              "mem_file": "snap-1.mem",
+              "mem_apparent_bytes": 2147483648,
+              "mem_allocated_bytes": 2147487744,
+              "vmstate_file": "snap-1.vmstate",
+              "vmstate_apparent_bytes": 25920,
+              "vmstate_allocated_bytes": 28672
+            }
+          }
+        ],
+        "load_average_before_start": {
+          "1min": 5.92,
+          "5min": 5.95,
+          "15min": 4.92,
+          "running": "4/3831"
+        },
+        "mem_available_before_start_gib": 15.726753234863281,
+        "summary": {
+          "no_drop_caches": {
+            "count": 3,
+            "pss_idle_after_boot_bytes": {
+              "count": 3,
+              "min": 88574976.0,
+              "p50": 88576000.0,
+              "p95": 89192448.0,
+              "max": 89192448.0,
+              "mean": 88781141.33333333
+            },
+            "pss_while_workload_holds_memory_bytes": {
+              "count": 3,
+              "min": 1107030016.0,
+              "p50": 1108350976.0,
+              "p95": 1108519936.0,
+              "max": 1108519936.0,
+              "mean": 1107966976.0
+            },
+            "pss_settled_bytes": {
+              "count": 3,
+              "min": 27852800.0,
+              "p50": 110450688.0,
+              "p95": 128473088.0,
+              "max": 128473088.0,
+              "mean": 88925525.33333333
+            },
+            "firecracker_cpu_seconds": {
+              "count": 3,
+              "min": 4.19,
+              "p50": 4.38,
+              "p95": 4.66,
+              "max": 4.66,
+              "mean": 4.41
+            },
+            "workload_wall_seconds": {
+              "count": 3,
+              "min": 4.016653388971463,
+              "p50": 4.130920210969634,
+              "p95": 4.4090878189890645,
+              "max": 4.4090878189890645,
+              "mean": 4.185553806310054
+            },
+            "snapshot_mem_apparent_bytes": {
+              "count": 3,
+              "min": 2147483648.0,
+              "p50": 2147483648.0,
+              "p95": 2147483648.0,
+              "max": 2147483648.0,
+              "mean": 2147483648.0
+            },
+            "snapshot_mem_allocated_bytes": {
+              "count": 3,
+              "min": 2147487744.0,
+              "p50": 2147487744.0,
+              "p95": 2147487744.0,
+              "max": 2147487744.0,
+              "mean": 2147487744.0
+            }
+          },
+          "drop_caches_before_suspend": {
+            "count": 3,
+            "pss_idle_after_boot_bytes": {
+              "count": 3,
+              "min": 88208384.0,
+              "p50": 89918464.0,
+              "p95": 90038272.0,
+              "max": 90038272.0,
+              "mean": 89388373.33333333
+            },
+            "pss_while_workload_holds_memory_bytes": {
+              "count": 3,
+              "min": 1107215360.0,
+              "p50": 1108967424.0,
+              "p95": 1110012928.0,
+              "max": 1110012928.0,
+              "mean": 1108731904.0
+            },
+            "pss_settled_bytes": {
+              "count": 3,
+              "min": 121387008.0,
+              "p50": 121520128.0,
+              "p95": 136123392.0,
+              "max": 136123392.0,
+              "mean": 126343509.33333333
+            },
+            "firecracker_cpu_seconds": {
+              "count": 3,
+              "min": 3.95,
+              "p50": 4.23,
+              "p95": 4.26,
+              "max": 4.26,
+              "mean": 4.146666666666667
+            },
+            "workload_wall_seconds": {
+              "count": 3,
+              "min": 3.7246421260060742,
+              "p50": 3.915592817007564,
+              "p95": 3.9229750580270775,
+              "max": 3.9229750580270775,
+              "mean": 3.8544033336802386
+            },
+            "snapshot_mem_apparent_bytes": {
+              "count": 3,
+              "min": 2147483648.0,
+              "p50": 2147483648.0,
+              "p95": 2147483648.0,
+              "max": 2147483648.0,
+              "mean": 2147483648.0
+            },
+            "snapshot_mem_allocated_bytes": {
+              "count": 3,
+              "min": 2147487744.0,
+              "p50": 2147487744.0,
+              "p95": 2147487744.0,
+              "max": 2147487744.0,
+              "mean": 2147487744.0
+            }
+          }
+        }
+      }
+    },
+    "comparison": {
+      "no_drop_caches": {
+        "settled_pss_reduction_fraction": 0.9265553398934094,
+        "snapshot_allocated_reduction_fraction": 0.0,
+        "firecracker_cpu_increase_fraction": 0.08265139116202952,
+        "meets_rule": false
+      },
+      "drop_caches_before_suspend": {
+        "settled_pss_reduction_fraction": 0.8952127864367473,
+        "snapshot_allocated_reduction_fraction": 0.0,
+        "firecracker_cpu_increase_fraction": -0.0032051282051280654,
+        "meets_rule": true
+      }
+    }
+  },
+  "finished_at": "2026-12-20T14:11:06Z"
+}
