@@ -167,7 +167,12 @@ impl ScheduleRunner {
             {
                 Ok(Some(_)) => fired += 1,
                 Ok(None) | Err(GoalError::NotFound) => {}
-                Err(error) => return Err(error),
+                Err(error) => warn!(
+                    schedule_id = %entry.schedule_id,
+                    goal_id = %entry.goal_id,
+                    error = %error,
+                    "schedule firing failed"
+                ),
             }
         }
         Ok(fired)

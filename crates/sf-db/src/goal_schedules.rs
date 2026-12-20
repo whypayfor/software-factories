@@ -1233,12 +1233,18 @@ impl GoalScheduleStore {
         if !schedule.enabled {
             return Ok(());
         }
-        let misses = if outcome == ScheduleOutcome::Delivered {
-            0
-        } else {
-            schedule.consecutive_misses.saturating_add(1)
+        let misses = match outcome {
+            ScheduleOutcome::Delivered => 0,
+            ScheduleOutcome::SkippedGoalInactive => schedule.consecutive_misses,
+            ScheduleOutcome::SkippedPending
+            | ScheduleOutcome::SkippedBudget
+            | ScheduleOutcome::Failed => schedule.consecutive_misses.saturating_add(1),
         };
-        if outcome != ScheduleOutcome::Delivered && misses >= 5 {
+        if !matches!(
+            outcome,
+            ScheduleOutcome::Delivered | ScheduleOutcome::SkippedGoalInactive
+        ) && misses >= 5
+        {
             sqlx::query(
                 "UPDATE goal_schedules
                  SET enabled = false,

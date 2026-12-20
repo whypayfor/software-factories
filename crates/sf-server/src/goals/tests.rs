@@ -3278,6 +3278,19 @@ async fn budget_paused_and_archive_follow_goal_rules() {
     let paused_runs = store.list_runs(paused_id, 10).await.expect("runs");
     assert_eq!(paused_runs[0].outcome, ScheduleOutcome::SkippedGoalInactive);
     assert!(wakeup_texts(&env, paused_goal, "schedule").await.is_empty());
+    for index in 1..6 {
+        let at = now + Duration::minutes(index);
+        set_next_run_at(&env, paused_id, at - Duration::seconds(1)).await;
+        assert_eq!(runner.run_once_at(at).await.expect("paused fire"), 1);
+    }
+    let paused_record = store
+        .get(env.org, paused_goal, paused_id)
+        .await
+        .expect("gets")
+        .expect("exists");
+    assert!(paused_record.enabled);
+    assert_eq!(paused_record.consecutive_misses, 0);
+    assert!(paused_record.next_run_at.is_some());
 
     let archived_goal = create_goal(
         &env,
@@ -3357,7 +3370,7 @@ async fn five_misses_disable_repeated_failures_and_enabling_clears_state() {
         "PATCH",
         &format!("/v1/goals/{goal}"),
         Some(&env.owner_key),
-        Some(&json!({"status": "paused"})),
+        Some(&json!({"max_cost_micros": 0})),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -3378,7 +3391,7 @@ async fn five_misses_disable_repeated_failures_and_enabling_clears_state() {
         "PATCH",
         &format!("/v1/goals/{goal}"),
         Some(&env.owner_key),
-        Some(&json!({"status": "active"})),
+        Some(&json!({"max_cost_micros": null})),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -3400,7 +3413,7 @@ async fn five_misses_disable_repeated_failures_and_enabling_clears_state() {
         "PATCH",
         &format!("/v1/goals/{goal}"),
         Some(&env.owner_key),
-        Some(&json!({"status": "paused"})),
+        Some(&json!({"max_cost_micros": 0})),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
