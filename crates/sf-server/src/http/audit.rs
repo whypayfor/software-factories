@@ -638,7 +638,8 @@ mod tests {
         authz::Principal,
         compute::{ComputerState, StopMode},
         ids::{
-            ApprovalId, ComputerId, NodeId, OrgId, PoolId, ProviderId, RunId, SessionId, UserId,
+            ApprovalId, ComputerId, GoalId, NodeId, OrgId, PoolId, ProviderId, RunId, SessionId,
+            UserId,
         },
         session::{
             EventBody, NewSessionEvent, SessionStatus, StopReason, TokenUsage, ToolKind, ToolStatus,
@@ -4407,6 +4408,165 @@ mod tests {
                         goal_id,
                         vec!["schedule_id", "reason"],
                         Some("api_key"),
+                        Some(org),
+                    ),
+                )
+            }
+            AuditAction::GithubIssueCreated => {
+                let fake = FakeServer::start().await;
+                link_audit_fake_github(env, &fake, 7301).await;
+                fake.fake
+                    .add_repository("acme/audit-repo", 903, "main", &["feature"]);
+                let goal_id_text = env.create_private_goal("Audit issue created").await;
+                let goal_id: GoalId = goal_id_text.parse().expect("goal id parses");
+                let session = env
+                    .env
+                    .create_session(
+                        env.env.org,
+                        env.env.project,
+                        env.env.owner_user,
+                        "Issue audit",
+                    )
+                    .await;
+                crate::github::issues::create_issue(
+                    &env.env.state,
+                    env.env.org,
+                    goal_id,
+                    crate::github::issues::CreateIssueInput {
+                        repository: "acme/audit-repo".to_owned(),
+                        title: "Audit issue".to_owned(),
+                        body: Some("Body".to_owned()),
+                        labels: Vec::new(),
+                    },
+                    session.id,
+                    None,
+                    AuditActor::Agent(session.id),
+                    &AuditContext::default(),
+                )
+                .await
+                .expect("creates issue");
+                (
+                    db,
+                    expected(
+                        AuditActor::Agent(session.id),
+                        goal_id_text,
+                        vec!["repository", "number", "url", "goal"],
+                        None,
+                        Some(org),
+                    ),
+                )
+            }
+            AuditAction::GithubIssueCommented => {
+                let fake = FakeServer::start().await;
+                link_audit_fake_github(env, &fake, 7302).await;
+                fake.fake
+                    .add_repository("acme/audit-repo", 904, "main", &["feature"]);
+                let goal_id_text = env.create_private_goal("Audit issue commented").await;
+                let goal_id: GoalId = goal_id_text.parse().expect("goal id parses");
+                let session = env
+                    .env
+                    .create_session(
+                        env.env.org,
+                        env.env.project,
+                        env.env.owner_user,
+                        "Issue audit",
+                    )
+                    .await;
+                let issue = crate::github::issues::create_issue(
+                    &env.env.state,
+                    env.env.org,
+                    goal_id,
+                    crate::github::issues::CreateIssueInput {
+                        repository: "acme/audit-repo".to_owned(),
+                        title: "Audit issue".to_owned(),
+                        body: None,
+                        labels: Vec::new(),
+                    },
+                    session.id,
+                    None,
+                    AuditActor::Agent(session.id),
+                    &AuditContext::default(),
+                )
+                .await
+                .expect("creates issue");
+                crate::github::issues::comment_on_issue(
+                    &env.env.state,
+                    env.env.org,
+                    goal_id,
+                    crate::github::issues::CommentIssueInput {
+                        repository: "acme/audit-repo".to_owned(),
+                        number: issue.number,
+                        body: "Audit comment".to_owned(),
+                    },
+                    session.id,
+                    None,
+                    AuditActor::Agent(session.id),
+                    &AuditContext::default(),
+                )
+                .await
+                .expect("comments on issue");
+                (
+                    db,
+                    expected(
+                        AuditActor::Agent(session.id),
+                        goal_id_text,
+                        vec!["repository", "number", "url", "goal"],
+                        None,
+                        Some(org),
+                    ),
+                )
+            }
+            AuditAction::GithubIssueRefused => {
+                sqlx::query("DELETE FROM github_installations")
+                    .execute(env.env.db.pool())
+                    .await
+                    .expect("clears installations");
+                sqlx::query("DELETE FROM github_app")
+                    .execute(env.env.db.pool())
+                    .await
+                    .expect("clears app");
+                let goal_id_text = env.create_private_goal("Audit issue refused").await;
+                let goal_id: GoalId = goal_id_text.parse().expect("goal id parses");
+                let session = env
+                    .env
+                    .create_session(
+                        env.env.org,
+                        env.env.project,
+                        env.env.owner_user,
+                        "Issue audit",
+                    )
+                    .await;
+                let error = crate::github::issues::create_issue(
+                    &env.env.state,
+                    env.env.org,
+                    goal_id,
+                    crate::github::issues::CreateIssueInput {
+                        repository: "acme/audit-repo".to_owned(),
+                        title: "Audit issue".to_owned(),
+                        body: None,
+                        labels: Vec::new(),
+                    },
+                    session.id,
+                    None,
+                    AuditActor::Agent(session.id),
+                    &AuditContext::default(),
+                )
+                .await
+                .expect_err("refuses without installation");
+                assert!(matches!(
+                    error,
+                    crate::github::issues::IssueError::Refused {
+                        reason: "no_installation",
+                        ..
+                    }
+                ));
+                (
+                    db,
+                    expected(
+                        AuditActor::Agent(session.id),
+                        goal_id_text,
+                        vec!["reason", "repository"],
+                        None,
                         Some(org),
                     ),
                 )

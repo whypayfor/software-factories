@@ -348,6 +348,7 @@ pub(super) async fn create_app_manifest(
         "default_permissions": {
             "contents": "write",
             "pull_requests": "write",
+            "issues": "write",
             "checks": "read",
             "statuses": "read",
             "members": "read",
@@ -1203,6 +1204,7 @@ mod tests {
                 "default_permissions": {
                     "contents": "write",
                     "pull_requests": "write",
+                    "issues": "write",
                     "checks": "read",
                     "statuses": "read",
                     "members": "read",

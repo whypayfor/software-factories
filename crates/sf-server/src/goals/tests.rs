@@ -40,7 +40,7 @@ use crate::{
     },
     github::{
         TEST_PRIVATE_KEY_PEM,
-        fake::{FakeInstallation, FakeServer},
+        fake::{FakeInstallation, FakeIssueOutcome, FakeServer},
     },
     http::test_support::{RouteEnv, request, send_json, test_env},
     nodes::{NodeEvents, hub::LinkOutgoing},
@@ -396,6 +396,8 @@ async fn endpoint_refuses_bad_tokens_and_lists_role_tools_after_initialize() {
         vec![
             "board_read",
             "pull_request_open",
+            "issue_create",
+            "issue_comment",
             "task_create",
             "task_update",
             "agent_start",
@@ -421,6 +423,8 @@ async fn endpoint_refuses_bad_tokens_and_lists_role_tools_after_initialize() {
         vec![
             "board_read",
             "pull_request_open",
+            "issue_create",
+            "issue_comment",
             "task_report",
             "ask_orchestrator",
         ]
@@ -2875,6 +2879,696 @@ async fn pull_request_open_tool_defaults_agent_task_and_board_read_lists_it() {
         pull["url"],
         format!("{}/acme/tool-repo/pull/1", fake.base_url)
     );
+}
+
+async fn link_issue_github(
+    env: &RouteEnv,
+    fake: &FakeServer,
+    suspended: bool,
+    issues_permission: bool,
+) {
+    let mut installation = FakeInstallation::org(7301, 601, "acme-tools", None);
+    if !issues_permission {
+        installation = installation.without_issues_permission();
+    }
+    fake.fake.add_installation(installation);
+    env.state
+        .github_store()
+        .create_app_audited(
+            NewGithubApp {
+                app_id: 9301,
+                slug: "software-factory".to_owned(),
+                client_id: "Iv1.test-client".to_owned(),
+                bot_user_id: 9302,
+                web_url: fake.base_url.clone(),
+                api_url: format!("{}/api/v3", fake.base_url),
+                private_key: TEST_PRIVATE_KEY_PEM.to_owned(),
+                client_secret: "client-secret".to_owned(),
+                webhook_secret: "webhook-secret".to_owned(),
+                webhooks_enabled: false,
+                created_by: env.owner_user,
+            },
+            AuditActor::System,
+            &AuditContext::default(),
+        )
+        .await
+        .expect("creates app");
+    env.state
+        .github_store()
+        .link_installation_audited(
+            NewGithubInstallation {
+                installation_id: 7301,
+                org_id: env.org,
+                account_id: 601,
+                account_login: "acme-tools".to_owned(),
+                account_kind: GithubAccountKind::Organization,
+                suspended_at: suspended.then(OffsetDateTime::now_utc),
+                linked_by: env.owner_user,
+            },
+            AuditActor::System,
+            &AuditContext::default(),
+        )
+        .await
+        .expect("links installation");
+}
+
+async fn seed_goal_issue(
+    env: &RouteEnv,
+    goal: GoalId,
+    session: SessionId,
+    kind: &str,
+    number: i32,
+    created_at: OffsetDateTime,
+) {
+    sqlx::query(
+        "INSERT INTO goal_github_issues
+         (org_id, goal_id, session_id, task_id, kind, repository, number, url, title, created_at)
+         VALUES ($1, $2, $3, NULL, $4, 'acme/tool-repo', $5, $6, 'Seeded', $7)",
+    )
+    .bind(env.org.as_uuid())
+    .bind(goal.as_uuid())
+    .bind(session.as_uuid())
+    .bind(kind)
+    .bind(number)
+    .bind(format!("https://github.com/acme/tool-repo/issues/{number}"))
+    .bind(created_at)
+    .execute(env.db.pool())
+    .await
+    .expect("seeds goal github issue row");
+}
+
+#[tokio::test]
+async fn issue_tools_create_and_comment_with_scoped_tokens_rows_and_audit() {
+    let Some(env) = test_env().await else { return };
+    let fake = FakeServer::start().await;
+    link_issue_github(&env, &fake, false, true).await;
+    fake.fake
+        .add_repository("acme/tool-repo", 902, "main", &["feature"]);
+    fake.fake.set_token_responses(vec![
+        ("ghs-read-one".to_owned(), "2026-12-17T01:00:00Z".to_owned()),
+        (
+            "ghs-issue-one".to_owned(),
+            "2026-12-17T01:00:00Z".to_owned(),
+        ),
+        ("ghs-read-two".to_owned(), "2026-12-17T01:00:00Z".to_owned()),
+        (
+            "ghs-issue-two".to_owned(),
+            "2026-12-17T01:00:00Z".to_owned(),
+        ),
+    ]);
+    let goal = create_goal(
+        &env,
+        json!({"name": "Issue tools", "visibility": "private"}),
+    )
+    .await;
+    create_task(&env, goal, json!({"title": "Watch nightly"})).await;
+    let task = task_id(&env, goal, 1).await;
+    let agent = insert_goal_session(&env, goal, "agent", SessionStatus::Idle, Some(task)).await;
+    let orchestrator =
+        insert_goal_session(&env, goal, "orchestrator", SessionStatus::Idle, None).await;
+    let state = mcp_state(&env);
+    let agent_token = valid_token(agent);
+    let orchestrator_token = valid_token(orchestrator);
+
+    let (is_error, text) = tool_call(
+        &state,
+        &agent_token,
+        "issue_create",
+        json!({
+            "repository": "acme/tool-repo",
+            "title": "Nightly build failed",
+            "body": "Job 42 failed",
+            "labels": ["ci", "nightly"],
+        }),
+    )
+    .await;
+    assert!(!is_error, "error was {text}");
+    let issue_url = format!("{}/acme/tool-repo/issues/1", fake.base_url);
+    assert_eq!(text, format!("created issue acme/tool-repo#1: {issue_url}"));
+    let requests = fake.fake.issue_requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0]["title"], "Nightly build failed");
+    assert_eq!(requests[0]["body"], "Job 42 failed");
+    assert_eq!(requests[0]["labels"], json!(["ci", "nightly"]));
+    let token_requests = fake.fake.access_token_requests();
+    assert_eq!(token_requests.len(), 2, "{token_requests:?}");
+    assert_eq!(
+        token_requests[1],
+        json!({
+            "repositories": ["tool-repo"],
+            "permissions": {"issues": "write"},
+        })
+    );
+    let rows = sqlx::query(
+        "SELECT kind, number, url, title, task_id, session_id
+         FROM goal_github_issues
+         WHERE goal_id = $1",
+    )
+    .bind(goal.as_uuid())
+    .fetch_all(env.db.pool())
+    .await
+    .expect("reads issue rows");
+    assert_eq!(rows.len(), 1);
+    let row = &rows[0];
+    assert_eq!(row.try_get::<String, _>("kind").expect("kind"), "issue");
+    assert_eq!(row.try_get::<i32, _>("number").expect("number"), 1);
+    assert_eq!(row.try_get::<String, _>("url").expect("url"), issue_url);
+    assert_eq!(
+        row.try_get::<Option<String>, _>("title")
+            .expect("title")
+            .as_deref(),
+        Some("Nightly build failed")
+    );
+    assert_eq!(
+        row.try_get::<Option<Uuid>, _>("task_id").expect("task id"),
+        Some(task.as_uuid())
+    );
+    assert_eq!(
+        row.try_get::<Option<Uuid>, _>("session_id")
+            .expect("session id"),
+        Some(agent.as_uuid())
+    );
+    let (actor_kind, actor_session) =
+        audit_actor(&env, "github.issue_created", &goal.to_string()).await;
+    assert_eq!(actor_kind, "agent");
+    assert_eq!(actor_session, Some(agent.as_uuid()));
+    let detail: Value = sqlx::query_scalar(
+        "SELECT detail FROM audit_events
+         WHERE action = 'github.issue_created' AND target = $1
+         ORDER BY id DESC LIMIT 1",
+    )
+    .bind(goal.to_string())
+    .fetch_one(env.db.pool())
+    .await
+    .expect("reads issue audit detail");
+    assert_eq!(detail["repository"], "acme/tool-repo");
+    assert_eq!(detail["number"], 1);
+    assert_eq!(detail["url"], issue_url);
+    assert_eq!(detail["goal"], goal.to_string());
+    assert_eq!(detail["task"], 1);
+    let created_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_events WHERE action = 'github.issue_created'",
+    )
+    .fetch_one(env.db.pool())
+    .await
+    .expect("counts created audit");
+    assert_eq!(created_count, 1);
+
+    let (is_error, text) = tool_call(
+        &state,
+        &orchestrator_token,
+        "issue_create",
+        json!({
+            "repository": "acme/tool-repo",
+            "title": "Release blocked",
+            "body": "Please look",
+            "labels": ["release"],
+        }),
+    )
+    .await;
+    assert!(!is_error, "error was {text}");
+    let second_url = format!("{}/acme/tool-repo/issues/2", fake.base_url);
+    assert_eq!(
+        text,
+        format!("created issue acme/tool-repo#2: {second_url}")
+    );
+    let token_requests = fake.fake.access_token_requests();
+    assert_eq!(token_requests.len(), 4, "{token_requests:?}");
+    assert_eq!(
+        token_requests[3],
+        json!({
+            "repositories": ["tool-repo"],
+            "permissions": {"issues": "write"},
+        })
+    );
+    let row_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM goal_github_issues WHERE goal_id = $1 AND kind = 'issue'",
+    )
+    .bind(goal.as_uuid())
+    .fetch_one(env.db.pool())
+    .await
+    .expect("counts issue rows");
+    assert_eq!(row_count, 2);
+    let (actor_kind, actor_session) =
+        audit_actor(&env, "github.issue_created", &goal.to_string()).await;
+    assert_eq!(actor_kind, "agent");
+    assert_eq!(actor_session, Some(orchestrator.as_uuid()));
+    let created_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_events WHERE action = 'github.issue_created'",
+    )
+    .fetch_one(env.db.pool())
+    .await
+    .expect("counts created audit");
+    assert_eq!(created_count, 2);
+    let latest_detail: Value = sqlx::query_scalar(
+        "SELECT detail FROM audit_events
+         WHERE action = 'github.issue_created' AND target = $1
+         ORDER BY id DESC LIMIT 1",
+    )
+    .bind(goal.to_string())
+    .fetch_one(env.db.pool())
+    .await
+    .expect("reads latest issue audit detail");
+    assert!(latest_detail.get("task").is_none(), "{latest_detail}");
+
+    let (is_error, text) = tool_call(
+        &state,
+        &agent_token,
+        "issue_comment",
+        json!({
+            "repository": "acme/tool-repo",
+            "number": 1,
+            "body": "Still failing",
+        }),
+    )
+    .await;
+    assert!(!is_error, "error was {text}");
+    let comment = fake
+        .fake
+        .comments()
+        .into_iter()
+        .next()
+        .expect("comment stored");
+    assert_eq!(text, comment.url);
+    assert_eq!(comment.repository, "acme/tool-repo");
+    assert_eq!(comment.number, 1);
+    assert_eq!(comment.body, "Still failing");
+    assert_eq!(fake.fake.comment_requests()[0]["body"], "Still failing");
+    let comment_row: (String, i32, String, Option<String>) = sqlx::query_as(
+        "SELECT kind, number, url, title
+         FROM goal_github_issues
+         WHERE goal_id = $1 AND kind = 'comment'",
+    )
+    .bind(goal.as_uuid())
+    .fetch_one(env.db.pool())
+    .await
+    .expect("reads comment row");
+    assert_eq!(comment_row.0, "comment");
+    assert_eq!(comment_row.1, 1);
+    assert_eq!(comment_row.2, comment.url);
+    assert_eq!(comment_row.3, None);
+    let (actor_kind, actor_session) =
+        audit_actor(&env, "github.issue_commented", &goal.to_string()).await;
+    assert_eq!(actor_kind, "agent");
+    assert_eq!(actor_session, Some(agent.as_uuid()));
+    let comment_detail: Value = sqlx::query_scalar(
+        "SELECT detail FROM audit_events
+         WHERE action = 'github.issue_commented' AND target = $1
+         ORDER BY id DESC LIMIT 1",
+    )
+    .bind(goal.to_string())
+    .fetch_one(env.db.pool())
+    .await
+    .expect("reads comment audit detail");
+    assert_eq!(comment_detail["repository"], "acme/tool-repo");
+    assert_eq!(comment_detail["number"], 1);
+    assert_eq!(comment_detail["url"], comment.url);
+    assert_eq!(comment_detail["goal"], goal.to_string());
+    assert_eq!(comment_detail["task"], 1);
+    let token_requests = fake.fake.access_token_requests();
+    assert_eq!(token_requests.len(), 6, "{token_requests:?}");
+    assert_eq!(
+        token_requests[5],
+        json!({
+            "repositories": ["tool-repo"],
+            "permissions": {"issues": "write"},
+        })
+    );
+
+    fake.fake.add_open_pull_request(
+        "acme/tool-repo",
+        7,
+        "feature",
+        "main",
+        "Existing pull request",
+    );
+    let (is_error, text) = tool_call(
+        &state,
+        &orchestrator_token,
+        "issue_comment",
+        json!({
+            "repository": "acme/tool-repo",
+            "number": 7,
+            "body": "Linked from the goal",
+        }),
+    )
+    .await;
+    assert!(!is_error, "error was {text}");
+    let pull_comment = fake
+        .fake
+        .comments()
+        .into_iter()
+        .find(|comment| comment.number == 7)
+        .expect("pull comment stored");
+    assert_eq!(text, pull_comment.url);
+    let comment_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM goal_github_issues WHERE goal_id = $1 AND kind = 'comment'",
+    )
+    .bind(goal.as_uuid())
+    .fetch_one(env.db.pool())
+    .await
+    .expect("counts comment rows");
+    assert_eq!(comment_count, 2);
+
+    let audit_rows: Vec<String> =
+        sqlx::query_scalar("SELECT row_to_json(a)::text FROM audit_events a")
+            .fetch_all(env.db.pool())
+            .await
+            .expect("reads audit");
+    assert!(
+        audit_rows
+            .iter()
+            .any(|row| row.contains("github.issue_created"))
+    );
+    assert!(
+        audit_rows
+            .iter()
+            .any(|row| row.contains("github.issue_commented"))
+    );
+    for row in audit_rows {
+        assert!(!row.contains("ghs-issue-one"), "leaked: {row}");
+        assert!(!row.contains("ghs-issue-two"), "leaked: {row}");
+    }
+    assert!(!text.contains("ghs-issue-two"));
+
+    let token_count = fake.fake.access_token_requests().len();
+    let comment_requests = fake.fake.comment_requests().len();
+    let (is_error, text) = tool_call(
+        &state,
+        &agent_token,
+        "issue_comment",
+        json!({
+            "repository": "acme/tool-repo",
+            "number": 1,
+            "body": "",
+        }),
+    )
+    .await;
+    assert!(is_error);
+    assert!(text.contains("body must not be empty"), "text was {text}");
+    assert_eq!(fake.fake.access_token_requests().len(), token_count);
+    assert_eq!(fake.fake.comment_requests().len(), comment_requests);
+}
+
+#[tokio::test]
+async fn issue_tool_refusals_return_reasons_and_are_audited() {
+    let Some(env) = test_env().await else { return };
+    let fake = FakeServer::start().await;
+    let goal = create_goal(
+        &env,
+        json!({"name": "Issue refusals", "visibility": "private"}),
+    )
+    .await;
+    let orchestrator =
+        insert_goal_session(&env, goal, "orchestrator", SessionStatus::Idle, None).await;
+    let state = mcp_state(&env);
+    let token = valid_token(orchestrator);
+    let input = json!({
+        "repository": "acme/tool-repo",
+        "title": "Report",
+    });
+
+    let (is_error, text) = tool_call(&state, &token, "issue_create", input.clone()).await;
+    assert!(is_error);
+    assert!(
+        text.contains("no linked GitHub installation"),
+        "text was {text}"
+    );
+
+    link_issue_github(&env, &fake, true, false).await;
+    let (is_error, text) = tool_call(&state, &token, "issue_create", input.clone()).await;
+    assert!(is_error);
+    assert!(
+        text.contains("installation is suspended"),
+        "text was {text}"
+    );
+
+    sqlx::query("UPDATE github_installations SET suspended_at = NULL")
+        .execute(env.db.pool())
+        .await
+        .expect("unsuspends installation");
+    fake.fake
+        .add_repository("acme/tool-repo", 902, "main", &["feature"]);
+    let (is_error, text) = tool_call(
+        &state,
+        &token,
+        "issue_create",
+        json!({"repository": "acme/other", "title": "Uncovered"}),
+    )
+    .await;
+    assert!(is_error);
+    assert!(
+        text.contains("does not cover this repository"),
+        "text was {text}"
+    );
+
+    let (is_error, text) = tool_call(&state, &token, "issue_create", input).await;
+    assert!(is_error);
+    assert!(
+        text.contains("does not have the issues permission"),
+        "text was {text}"
+    );
+    assert!(text.contains("Issues: read and write"), "text was {text}");
+    assert!(
+        text.contains("an instance admin must add"),
+        "text was {text}"
+    );
+
+    let reasons: Vec<String> = sqlx::query_scalar(
+        "SELECT detail->>'reason' FROM audit_events
+         WHERE action = 'github.issue_refused'
+         ORDER BY id ASC",
+    )
+    .fetch_all(env.db.pool())
+    .await
+    .expect("reads refusal audit");
+    assert_eq!(
+        reasons,
+        vec![
+            "no_installation",
+            "installation_suspended",
+            "repository_not_covered",
+            "issues_permission_missing",
+        ]
+    );
+    let refused_detail: Value = sqlx::query_scalar(
+        "SELECT detail FROM audit_events
+         WHERE action = 'github.issue_refused'
+         ORDER BY id DESC LIMIT 1",
+    )
+    .fetch_one(env.db.pool())
+    .await
+    .expect("reads refusal detail");
+    assert_eq!(
+        refused_detail,
+        json!({"reason": "issues_permission_missing", "repository": "acme/tool-repo"})
+    );
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM goal_github_issues")
+        .fetch_one(env.db.pool())
+        .await
+        .expect("counts rows");
+    assert_eq!(rows, 0);
+    assert!(fake.fake.issues().is_empty());
+    assert!(fake.fake.issue_requests().is_empty());
+}
+
+#[tokio::test]
+async fn issue_and_comment_limits_count_only_rows_within_24_hours() {
+    let Some(env) = test_env().await else { return };
+    let fake = FakeServer::start().await;
+    link_issue_github(&env, &fake, false, true).await;
+    fake.fake
+        .add_repository("acme/tool-repo", 902, "main", &["feature"]);
+    let goal = create_goal(
+        &env,
+        json!({"name": "Issue limits", "visibility": "private"}),
+    )
+    .await;
+    let agent = insert_goal_session(&env, goal, "agent", SessionStatus::Idle, None).await;
+    let state = mcp_state(&env);
+    let token = valid_token(agent);
+    let now = OffsetDateTime::now_utc();
+    for number in 0..19 {
+        seed_goal_issue(&env, goal, agent, "issue", number, now - Duration::hours(1)).await;
+    }
+    for number in 100..103 {
+        seed_goal_issue(
+            &env,
+            goal,
+            agent,
+            "issue",
+            number,
+            now - Duration::hours(25),
+        )
+        .await;
+    }
+    let (is_error, text) = tool_call(
+        &state,
+        &token,
+        "issue_create",
+        json!({"repository": "acme/tool-repo", "title": "Twentieth issue"}),
+    )
+    .await;
+    assert!(!is_error, "error was {text}");
+    assert!(
+        text.starts_with("created issue acme/tool-repo#1:"),
+        "text was {text}"
+    );
+    let (is_error, text) = tool_call(
+        &state,
+        &token,
+        "issue_create",
+        json!({"repository": "acme/tool-repo", "title": "Twenty-first issue"}),
+    )
+    .await;
+    assert!(is_error);
+    assert!(text.contains("20"), "text was {text}");
+    assert!(text.contains("issues"), "text was {text}");
+    let issue_reason: String = sqlx::query_scalar(
+        "SELECT detail->>'reason' FROM audit_events
+         WHERE action = 'github.issue_refused'
+         ORDER BY id DESC LIMIT 1",
+    )
+    .fetch_one(env.db.pool())
+    .await
+    .expect("reads issue limit audit");
+    assert_eq!(issue_reason, "issue_limit_reached");
+    assert_eq!(fake.fake.issue_requests().len(), 1);
+
+    for number in 0..99 {
+        seed_goal_issue(
+            &env,
+            goal,
+            agent,
+            "comment",
+            number,
+            now - Duration::hours(1),
+        )
+        .await;
+    }
+    for number in 100..102 {
+        seed_goal_issue(
+            &env,
+            goal,
+            agent,
+            "comment",
+            number,
+            now - Duration::hours(25),
+        )
+        .await;
+    }
+    let (is_error, text) = tool_call(
+        &state,
+        &token,
+        "issue_comment",
+        json!({"repository": "acme/tool-repo", "number": 1, "body": "Hundredth comment"}),
+    )
+    .await;
+    assert!(!is_error, "error was {text}");
+    let (is_error, text) = tool_call(
+        &state,
+        &token,
+        "issue_comment",
+        json!({"repository": "acme/tool-repo", "number": 1, "body": "Hundred first comment"}),
+    )
+    .await;
+    assert!(is_error);
+    assert!(text.contains("100"), "text was {text}");
+    assert!(text.contains("comments"), "text was {text}");
+    let comment_reason: String = sqlx::query_scalar(
+        "SELECT detail->>'reason' FROM audit_events
+         WHERE action = 'github.issue_refused'
+         ORDER BY id DESC LIMIT 1",
+    )
+    .fetch_one(env.db.pool())
+    .await
+    .expect("reads comment limit audit");
+    assert_eq!(comment_reason, "comment_limit_reached");
+    assert_eq!(fake.fake.comment_requests().len(), 1);
+}
+
+#[tokio::test]
+async fn issue_github_failures_map_to_refused_or_unknown_without_records() {
+    let Some(env) = test_env().await else { return };
+    let fake = FakeServer::start().await;
+    link_issue_github(&env, &fake, false, true).await;
+    fake.fake
+        .add_repository("acme/tool-repo", 902, "main", &["feature"]);
+    let goal = create_goal(
+        &env,
+        json!({"name": "Issue failures", "visibility": "private"}),
+    )
+    .await;
+    let agent = insert_goal_session(&env, goal, "agent", SessionStatus::Idle, None).await;
+    let state = mcp_state(&env);
+    let token = valid_token(agent);
+    let unknown_sentence = "could not reach GitHub; the issue may or may not exist, check the repository before retrying";
+
+    fake.fake.queue_issue_outcome(FakeIssueOutcome::Refuse {
+        status: 422,
+        message: "Validation Failed: title is too long".to_owned(),
+    });
+    let (is_error, text) = tool_call(
+        &state,
+        &token,
+        "issue_create",
+        json!({"repository": "acme/tool-repo", "title": "Refused issue"}),
+    )
+    .await;
+    assert!(is_error);
+    assert_eq!(
+        text,
+        "GitHub refused to create the issue: Validation Failed: title is too long"
+    );
+
+    fake.fake.queue_issue_outcome(FakeIssueOutcome::ServerError);
+    let (is_error, text) = tool_call(
+        &state,
+        &token,
+        "issue_create",
+        json!({"repository": "acme/tool-repo", "title": "Server error issue"}),
+    )
+    .await;
+    assert!(is_error);
+    assert_eq!(text, unknown_sentence);
+    assert!(fake.fake.issues().is_empty());
+
+    fake.fake.add_open_pull_request(
+        "acme/tool-repo",
+        5,
+        "feature",
+        "main",
+        "Existing pull request",
+    );
+    fake.fake
+        .queue_comment_outcome(FakeIssueOutcome::ServerError);
+    let (is_error, text) = tool_call(
+        &state,
+        &token,
+        "issue_comment",
+        json!({"repository": "acme/tool-repo", "number": 5, "body": "hello"}),
+    )
+    .await;
+    assert!(is_error);
+    assert_eq!(text, unknown_sentence);
+    fake.fake.queue_comment_outcome(FakeIssueOutcome::Refuse {
+        status: 404,
+        message: "Not Found".to_owned(),
+    });
+    let (is_error, text) = tool_call(
+        &state,
+        &token,
+        "issue_comment",
+        json!({"repository": "acme/tool-repo", "number": 5, "body": "hello"}),
+    )
+    .await;
+    assert!(is_error);
+    assert_eq!(text, "GitHub refused to comment on the issue: Not Found");
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM goal_github_issues")
+        .fetch_one(env.db.pool())
+        .await
+        .expect("counts rows");
+    assert_eq!(rows, 0);
 }
 
 #[tokio::test]

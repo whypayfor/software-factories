@@ -151,6 +151,38 @@ pub enum PullRequestRequestError {
     Invalid(&'static str),
 }
 
+/// An issue returned by the REST API.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GithubIssue {
+    /// Issue number within the repository.
+    pub number: i32,
+    /// Web URL.
+    pub url: String,
+    /// Title.
+    pub title: String,
+}
+
+/// An issue comment returned by the REST API.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GithubIssueComment {
+    /// Web URL.
+    pub url: String,
+}
+
+/// How a create-issue or create-comment call failed.
+#[derive(Debug, thiserror::Error)]
+pub enum IssueRequestError {
+    /// The request may have been applied, but its result is not known.
+    #[error("github request outcome is unknown: {0}")]
+    Unknown(String),
+    /// GitHub definitely refused the request.
+    #[error("{message}")]
+    Refused {
+        /// GitHub's message.
+        message: String,
+    },
+}
+
 /// A GitHub App installation as reported by GitHub.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstallationInfo {
@@ -315,6 +347,18 @@ struct RawPullRef {
     ref_name: String,
     #[serde(default)]
     sha: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawIssue {
+    number: i32,
+    html_url: String,
+    title: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawIssueComment {
+    html_url: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -755,6 +799,96 @@ impl GithubClient {
         .await
     }
 
+    /// Mints an installation token limited to one repository and issue writes.
+    ///
+    /// `repository` may be `owner/name` or a bare name; GitHub accepts only the
+    /// bare name here and answers 422 to an owner-qualified one.
+    pub async fn create_issue_token(
+        &self,
+        app_jwt: &str,
+        installation_id: i64,
+        repository: &str,
+    ) -> Result<InstallationAccessToken, GithubError> {
+        let name = repository
+            .rsplit_once('/')
+            .map_or(repository, |(_, name)| name);
+        self.mint_installation_token(
+            app_jwt,
+            installation_id,
+            serde_json::json!({
+                "repositories": [name],
+                "permissions": {"issues": "write"},
+            }),
+        )
+        .await
+    }
+
+    /// Creates an issue and classifies the outcome.
+    pub async fn create_issue(
+        &self,
+        token: &str,
+        owner: &str,
+        repo: &str,
+        title: &str,
+        body: Option<&str>,
+        labels: &[String],
+    ) -> Result<GithubIssue, IssueRequestError> {
+        let url = join_url(&self.api_url, &["repos", owner, repo, "issues"])
+            .map_err(|_| IssueRequestError::Unknown("invalid github url".to_owned()))?;
+        let mut payload = serde_json::json!({
+            "title": title,
+            "labels": labels,
+        });
+        if let Some(body) = body {
+            payload["body"] = serde_json::json!(body);
+        }
+        let request = self
+            .request(Method::POST, url)
+            .bearer_auth(token)
+            .timeout(pr_request_timeout())
+            .json(&payload)
+            .build()
+            .map_err(|_| IssueRequestError::Unknown("invalid github request".to_owned()))?;
+        let response = send_issue_request(self.http.execute(request)).await?;
+        let raw: RawIssue = response.json().await.map_err(|_| {
+            IssueRequestError::Unknown("invalid github response after create".to_owned())
+        })?;
+        Ok(GithubIssue {
+            number: raw.number,
+            url: raw.html_url,
+            title: raw.title,
+        })
+    }
+
+    /// Posts a comment on an issue or pull request and classifies the outcome.
+    pub async fn create_issue_comment(
+        &self,
+        token: &str,
+        owner: &str,
+        repo: &str,
+        number: i32,
+        body: &str,
+    ) -> Result<GithubIssueComment, IssueRequestError> {
+        let number = number.to_string();
+        let url = join_url(
+            &self.api_url,
+            &["repos", owner, repo, "issues", &number, "comments"],
+        )
+        .map_err(|_| IssueRequestError::Unknown("invalid github url".to_owned()))?;
+        let request = self
+            .request(Method::POST, url)
+            .bearer_auth(token)
+            .timeout(pr_request_timeout())
+            .json(&serde_json::json!({"body": body}))
+            .build()
+            .map_err(|_| IssueRequestError::Unknown("invalid github request".to_owned()))?;
+        let response = send_issue_request(self.http.execute(request)).await?;
+        let raw: RawIssueComment = response.json().await.map_err(|_| {
+            IssueRequestError::Unknown("invalid github response after create".to_owned())
+        })?;
+        Ok(GithubIssueComment { url: raw.html_url })
+    }
+
     /// Mints an installation token with read-only contents, pull requests, checks and statuses.
     pub async fn create_read_installation_token(
         &self,
@@ -908,6 +1042,28 @@ async fn send_json<T: DeserializeOwned>(
         .json::<T>()
         .await
         .map_err(|_| GithubError::InvalidResponse("invalid json"))
+}
+
+async fn send_issue_request(
+    request: impl std::future::Future<Output = Result<reqwest::Response, reqwest::Error>>,
+) -> Result<reqwest::Response, IssueRequestError> {
+    let response = request
+        .await
+        .map_err(|error| IssueRequestError::Unknown(error.to_string()))?;
+    let status = response.status();
+    if status.is_success() {
+        return Ok(response);
+    }
+    let text = response.text().await.unwrap_or_default();
+    if status.is_server_error() {
+        return Err(IssueRequestError::Unknown(format!(
+            "github returned status {}",
+            status.as_u16()
+        )));
+    }
+    let message = github_error_message(&text)
+        .unwrap_or_else(|| format!("github returned status {}", status.as_u16()));
+    Err(IssueRequestError::Refused { message })
 }
 
 fn pull_request_from_raw(raw: RawPullRequest) -> GithubPullRequest {

@@ -81,10 +81,47 @@ fn pull_request_open_tool() -> Value {
     })
 }
 
+fn issue_create_tool() -> Value {
+    json!({
+        "name": "issue_create",
+        "description": "Create a GitHub issue for something a person must see.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "repository": {"type": "string"},
+                "title": {"type": "string"},
+                "body": {"type": "string"},
+                "labels": {"type": "array", "items": {"type": "string"}},
+            },
+            "required": ["repository", "title"],
+            "additionalProperties": false,
+        },
+    })
+}
+
+fn issue_comment_tool() -> Value {
+    json!({
+        "name": "issue_comment",
+        "description": "Comment on a GitHub issue or pull request for something a person must see.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "repository": {"type": "string"},
+                "number": {"type": "integer"},
+                "body": {"type": "string"},
+            },
+            "required": ["repository", "number", "body"],
+            "additionalProperties": false,
+        },
+    })
+}
+
 fn orchestrator_tools() -> Vec<Value> {
     vec![
         board_read_tool(),
         pull_request_open_tool(),
+        issue_create_tool(),
+        issue_comment_tool(),
         json!({
             "name": "task_create",
             "description": "Create a task on the goal board.",
@@ -220,6 +257,8 @@ fn agent_tools() -> Vec<Value> {
     vec![
         board_read_tool(),
         pull_request_open_tool(),
+        issue_create_tool(),
+        issue_comment_tool(),
         json!({
             "name": "task_report",
             "description": "Report the status and result of your own task.",
@@ -345,6 +384,28 @@ fn optional_i32_vec(args: &Map<String, Value>, name: &str) -> Result<Option<Vec<
         }
         Some(_) => Err(ToolError::Failed(format!(
             "{name} must be an array of integers"
+        ))),
+    }
+}
+
+fn optional_string_vec(
+    args: &Map<String, Value>,
+    name: &str,
+) -> Result<Option<Vec<String>>, ToolError> {
+    match args.get(name) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Array(items)) => {
+            let mut values = Vec::with_capacity(items.len());
+            for item in items {
+                let value = item.as_str().ok_or_else(|| {
+                    ToolError::Failed(format!("{name} must be an array of strings"))
+                })?;
+                values.push(value.to_owned());
+            }
+            Ok(Some(values))
+        }
+        Some(_) => Err(ToolError::Failed(format!(
+            "{name} must be an array of strings"
         ))),
     }
 }
@@ -879,6 +940,97 @@ async fn pull_request_open(
     Ok(text)
 }
 
+async fn issue_create(
+    state: &AppState,
+    caller: &ToolCaller,
+    args: &Map<String, Value>,
+) -> Result<String, ToolError> {
+    let repository = required_string(args, "repository")?;
+    let title = required_string(args, "title")?;
+    let body = optional_string(args, "body")?;
+    let labels = optional_string_vec(args, "labels")?.unwrap_or_default();
+    let record = crate::github::issues::create_issue(
+        state,
+        caller.org,
+        caller.goal.id,
+        crate::github::issues::CreateIssueInput {
+            repository,
+            title,
+            body,
+            labels,
+        },
+        caller.session_id,
+        caller.task_id,
+        AuditActor::Agent(caller.session_id),
+        &context_for(caller),
+    )
+    .await
+    .map_err(|error| match error {
+        crate::github::issues::IssueError::Refused { message, .. } => {
+            ToolError::Failed(format!("cannot create issue: {message}"))
+        }
+        crate::github::issues::IssueError::GithubRefused { message } => {
+            ToolError::Failed(format!("GitHub refused to create the issue: {message}"))
+        }
+        crate::github::issues::IssueError::UnknownOutcome => {
+            ToolError::Failed(crate::github::issues::unknown_outcome_message().to_owned())
+        }
+        crate::github::issues::IssueError::BadRequest(message)
+        | crate::github::issues::IssueError::Conflict(message) => ToolError::Failed(message),
+        crate::github::issues::IssueError::Github(message) => {
+            ToolError::Failed(format!("could not reach GitHub: {message}"))
+        }
+        crate::github::issues::IssueError::Store(error) => ToolError::Failed(error.to_string()),
+    })?;
+    Ok(format!(
+        "created issue {}#{}: {}",
+        record.repository, record.number, record.url
+    ))
+}
+
+async fn issue_comment(
+    state: &AppState,
+    caller: &ToolCaller,
+    args: &Map<String, Value>,
+) -> Result<String, ToolError> {
+    let repository = required_string(args, "repository")?;
+    let number = required_i32(args, "number")?;
+    let body = required_string(args, "body")?;
+    let record = crate::github::issues::comment_on_issue(
+        state,
+        caller.org,
+        caller.goal.id,
+        crate::github::issues::CommentIssueInput {
+            repository,
+            number,
+            body,
+        },
+        caller.session_id,
+        caller.task_id,
+        AuditActor::Agent(caller.session_id),
+        &context_for(caller),
+    )
+    .await
+    .map_err(|error| match error {
+        crate::github::issues::IssueError::Refused { message, .. } => {
+            ToolError::Failed(format!("cannot comment on issue: {message}"))
+        }
+        crate::github::issues::IssueError::GithubRefused { message } => {
+            ToolError::Failed(format!("GitHub refused to comment on the issue: {message}"))
+        }
+        crate::github::issues::IssueError::UnknownOutcome => {
+            ToolError::Failed(crate::github::issues::unknown_outcome_message().to_owned())
+        }
+        crate::github::issues::IssueError::BadRequest(message)
+        | crate::github::issues::IssueError::Conflict(message) => ToolError::Failed(message),
+        crate::github::issues::IssueError::Github(message) => {
+            ToolError::Failed(format!("could not reach GitHub: {message}"))
+        }
+        crate::github::issues::IssueError::Store(error) => ToolError::Failed(error.to_string()),
+    })?;
+    Ok(record.url)
+}
+
 fn rfc3339(at: time::OffsetDateTime) -> Option<String> {
     at.format(&time::format_description::well_known::Rfc3339)
         .ok()
@@ -1036,6 +1188,8 @@ pub(crate) async fn call(
     match name {
         "board_read" => board_read(state, caller).await,
         "pull_request_open" => pull_request_open(state, caller, &args).await,
+        "issue_create" => issue_create(state, caller, &args).await,
+        "issue_comment" => issue_comment(state, caller, &args).await,
         "task_create" => task_create(state, caller, &args).await,
         "task_update" => task_update(state, caller, &args).await,
         "agent_start" => agent_start(state, caller, &args).await,

@@ -50,6 +50,14 @@ struct FakeState {
     pull_request_outcomes: VecDeque<FakePullRequestOutcome>,
     pull_request_requests: Vec<Value>,
     next_pull_number: i32,
+    issues: Vec<FakeIssue>,
+    issue_outcomes: VecDeque<FakeIssueOutcome>,
+    issue_requests: Vec<Value>,
+    next_issue_number: i32,
+    comments: Vec<FakeComment>,
+    comment_outcomes: VecDeque<FakeIssueOutcome>,
+    comment_requests: Vec<Value>,
+    next_comment_id: i64,
     graphql_failures: VecDeque<u16>,
     graphql_rate: Option<(i64, i64, Option<i64>)>,
     base_url: String,
@@ -68,6 +76,39 @@ pub(crate) struct FakeInstallation {
     pub(crate) account_login: String,
     pub(crate) kind: GithubAccountKind,
     pub(crate) suspended_at: Option<String>,
+    pub(crate) issues_permission: bool,
+}
+
+/// An issue stored by the fake GitHub server.
+#[derive(Clone)]
+pub(crate) struct FakeIssue {
+    pub(crate) repository: String,
+    pub(crate) number: i32,
+    pub(crate) url: String,
+    pub(crate) title: String,
+    pub(crate) body: Option<String>,
+    pub(crate) labels: Vec<String>,
+}
+
+/// A comment stored by the fake GitHub server.
+#[derive(Clone)]
+pub(crate) struct FakeComment {
+    pub(crate) repository: String,
+    pub(crate) number: i32,
+    pub(crate) id: i64,
+    pub(crate) url: String,
+    pub(crate) body: String,
+}
+
+/// A scripted outcome for the next create-issue or comment call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum FakeIssueOutcome {
+    /// Create the issue or comment and return 201.
+    Success,
+    /// Refuse with the status and message without creating anything.
+    Refuse { status: u16, message: String },
+    /// Return a 500 without creating anything.
+    ServerError,
 }
 
 #[derive(Clone)]
@@ -179,6 +220,48 @@ impl FakeGithub {
             .expect("fake lock")
             .pull_request_outcomes
             .push_back(outcome);
+    }
+
+    /// Queues the outcome of the next create-issue call.
+    pub(crate) fn queue_issue_outcome(&self, outcome: FakeIssueOutcome) {
+        self.inner
+            .lock()
+            .expect("fake lock")
+            .issue_outcomes
+            .push_back(outcome);
+    }
+
+    /// Queues the outcome of the next create-issue-comment call.
+    pub(crate) fn queue_comment_outcome(&self, outcome: FakeIssueOutcome) {
+        self.inner
+            .lock()
+            .expect("fake lock")
+            .comment_outcomes
+            .push_back(outcome);
+    }
+
+    /// Returns all issues stored by the fake.
+    pub(crate) fn issues(&self) -> Vec<FakeIssue> {
+        self.inner.lock().expect("fake lock").issues.clone()
+    }
+
+    /// Returns the decoded bodies sent to create-issue endpoints.
+    pub(crate) fn issue_requests(&self) -> Vec<Value> {
+        self.inner.lock().expect("fake lock").issue_requests.clone()
+    }
+
+    /// Returns all comments stored by the fake.
+    pub(crate) fn comments(&self) -> Vec<FakeComment> {
+        self.inner.lock().expect("fake lock").comments.clone()
+    }
+
+    /// Returns the decoded bodies sent to create-comment endpoints.
+    pub(crate) fn comment_requests(&self) -> Vec<Value> {
+        self.inner
+            .lock()
+            .expect("fake lock")
+            .comment_requests
+            .clone()
     }
 
     /// Seeds an open pull request and returns its node id.
@@ -393,6 +476,7 @@ impl FakeInstallation {
             account_login: login.to_owned(),
             kind: GithubAccountKind::Organization,
             suspended_at: suspended_at.map(str::to_owned),
+            issues_permission: true,
         }
     }
 
@@ -404,7 +488,15 @@ impl FakeInstallation {
             account_login: login.to_owned(),
             kind: GithubAccountKind::User,
             suspended_at: None,
+            issues_permission: true,
         }
+    }
+
+    /// Marks the installation as lacking the App's issues permission.
+    #[must_use]
+    pub(crate) fn without_issues_permission(mut self) -> Self {
+        self.issues_permission = false;
+        self
     }
 }
 
@@ -677,6 +769,170 @@ async fn create_pull_request(
     }
 }
 
+fn create_stored_issue(state: &mut FakeState, owner: &str, repo: &str, body: &Value) -> FakeIssue {
+    let full_name = format!("{owner}/{repo}");
+    let number = state.next_issue_number.max(1);
+    state.next_issue_number = number + 1;
+    let base_url = if state.base_url.is_empty() {
+        "https://github.com".to_owned()
+    } else {
+        state.base_url.clone()
+    };
+    let labels = body["labels"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let issue = FakeIssue {
+        repository: full_name.clone(),
+        number,
+        url: format!("{base_url}/{full_name}/issues/{number}"),
+        title: body["title"].as_str().unwrap_or_default().to_owned(),
+        body: body["body"].as_str().map(str::to_owned),
+        labels,
+    };
+    state.issues.push(issue.clone());
+    issue
+}
+
+async fn create_issue(
+    State(fake): State<FakeGithub>,
+    Path((owner, repo)): Path<(String, String)>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> (StatusCode, Json<Value>) {
+    let full_name = format!("{owner}/{repo}");
+    fake.record(&format!("/api/v3/repos/{full_name}/issues"), &headers);
+    let outcome = {
+        let mut state = fake.inner.lock().expect("fake lock");
+        if !token_authorized(&state, &headers) {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({"message": "Bad credentials"})),
+            );
+        }
+        if !state.repository_details.contains_key(&full_name) {
+            return (StatusCode::NOT_FOUND, Json(json!({"message": "Not Found"})));
+        }
+        state.issue_requests.push(body.clone());
+        state
+            .issue_outcomes
+            .pop_front()
+            .unwrap_or(FakeIssueOutcome::Success)
+    };
+    match outcome {
+        FakeIssueOutcome::Success => {
+            let issue = {
+                let mut state = fake.inner.lock().expect("fake lock");
+                create_stored_issue(&mut state, &owner, &repo, &body)
+            };
+            (
+                StatusCode::CREATED,
+                Json(json!({
+                    "number": issue.number,
+                    "html_url": issue.url,
+                    "title": issue.title,
+                    "body": issue.body,
+                    "labels": issue.labels,
+                })),
+            )
+        }
+        FakeIssueOutcome::Refuse { status, message } => {
+            let status = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
+            (status, Json(json!({"message": message})))
+        }
+        FakeIssueOutcome::ServerError => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"message": "Server Error"})),
+        ),
+    }
+}
+
+async fn create_issue_comment(
+    State(fake): State<FakeGithub>,
+    Path((owner, repo, number)): Path<(String, String, i32)>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> (StatusCode, Json<Value>) {
+    let full_name = format!("{owner}/{repo}");
+    fake.record(
+        &format!("/api/v3/repos/{full_name}/issues/{number}/comments"),
+        &headers,
+    );
+    let outcome = {
+        let mut state = fake.inner.lock().expect("fake lock");
+        if !token_authorized(&state, &headers) {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({"message": "Bad credentials"})),
+            );
+        }
+        if !state.repository_details.contains_key(&full_name) {
+            return (StatusCode::NOT_FOUND, Json(json!({"message": "Not Found"})));
+        }
+        let issue_exists = state
+            .issues
+            .iter()
+            .any(|issue| issue.repository == full_name && issue.number == number);
+        let pull_exists = state
+            .pull_requests
+            .iter()
+            .any(|pull| pull.repository == full_name && pull.number == number);
+        if !issue_exists && !pull_exists {
+            return (StatusCode::NOT_FOUND, Json(json!({"message": "Not Found"})));
+        }
+        state.comment_requests.push(body.clone());
+        state
+            .comment_outcomes
+            .pop_front()
+            .unwrap_or(FakeIssueOutcome::Success)
+    };
+    match outcome {
+        FakeIssueOutcome::Success => {
+            let comment = {
+                let mut state = fake.inner.lock().expect("fake lock");
+                let id = state.next_comment_id.max(1);
+                state.next_comment_id = id + 1;
+                let base_url = if state.base_url.is_empty() {
+                    "https://github.com".to_owned()
+                } else {
+                    state.base_url.clone()
+                };
+                let comment = FakeComment {
+                    repository: full_name.clone(),
+                    number,
+                    id,
+                    url: format!("{base_url}/{full_name}/issues/{number}#issuecomment-{id}"),
+                    body: body["body"].as_str().unwrap_or_default().to_owned(),
+                };
+                state.comments.push(comment.clone());
+                comment
+            };
+            (
+                StatusCode::CREATED,
+                Json(json!({
+                    "id": comment.id,
+                    "html_url": comment.url,
+                    "body": comment.body,
+                })),
+            )
+        }
+        FakeIssueOutcome::Refuse { status, message } => {
+            let status = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
+            (status, Json(json!({"message": message})))
+        }
+        FakeIssueOutcome::ServerError => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"message": "Server Error"})),
+        ),
+    }
+}
+
 async fn graphql(
     State(fake): State<FakeGithub>,
     headers: HeaderMap,
@@ -927,18 +1183,33 @@ fn fake_router(fake: FakeGithub) -> Router {
                 ),
             );
         }
-        let block = {
+        let requests_issues = body
+            .get("permissions")
+            .and_then(|permissions| permissions.get("issues"))
+            .is_some();
+        let (block, missing_issues_permission) = {
             let mut state = fake.inner.lock().expect("fake lock");
             state.access_token_requests.push(body);
             let block = state.block_next_token;
             if block {
                 state.block_next_token = false;
             }
-            block
+            let missing = requests_issues
+                && state
+                    .installations
+                    .get(&id)
+                    .is_some_and(|installation| !installation.issues_permission);
+            (block, missing)
         };
         if block {
             fake.token_started.notify_one();
             fake.token_release.notified().await;
+        }
+        if missing_issues_permission {
+            return (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(json!({"message": "The app does not have the issues permission"})),
+            );
         }
         let failure = {
             let mut state = fake.inner.lock().expect("fake lock");
@@ -1074,6 +1345,11 @@ fn fake_router(fake: FakeGithub) -> Router {
         .route(
             "/repos/{owner}/{repo}/pulls",
             get(list_pull_requests).post(create_pull_request),
+        )
+        .route("/repos/{owner}/{repo}/issues", post(create_issue))
+        .route(
+            "/repos/{owner}/{repo}/issues/{number}/comments",
+            post(create_issue_comment),
         )
         .with_state(fake.clone());
     Router::new()

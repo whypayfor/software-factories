@@ -278,6 +278,12 @@ pub enum AuditAction {
     PullRequestOutcomeUnknown,
     /// An unknown pull request outcome was reconciled against GitHub.
     PullRequestReconciled,
+    /// A goal created a GitHub issue.
+    GithubIssueCreated,
+    /// A goal commented on a GitHub issue or pull request.
+    GithubIssueCommented,
+    /// A request to create or comment on a GitHub issue was refused.
+    GithubIssueRefused,
 }
 
 impl AuditAction {
@@ -382,6 +388,9 @@ impl AuditAction {
         Self::PullRequestOpenRefused,
         Self::PullRequestOutcomeUnknown,
         Self::PullRequestReconciled,
+        Self::GithubIssueCreated,
+        Self::GithubIssueCommented,
+        Self::GithubIssueRefused,
     ];
 
     /// The stored `area.verb` string.
@@ -487,6 +496,9 @@ impl AuditAction {
             Self::PullRequestOpenRefused => "pull_request.open_refused",
             Self::PullRequestOutcomeUnknown => "pull_request.outcome_unknown",
             Self::PullRequestReconciled => "pull_request.reconciled",
+            Self::GithubIssueCreated => "github.issue_created",
+            Self::GithubIssueCommented => "github.issue_commented",
+            Self::GithubIssueRefused => "github.issue_refused",
         }
     }
 }
