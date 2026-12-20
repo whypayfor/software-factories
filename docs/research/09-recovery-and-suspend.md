@@ -524,6 +524,8 @@ After Part 3 an idle computer costs no host memory once it suspends. A balloon w
 
 So free page reporting, the one feature that needs no controller, is worth enabling only if measurement shows it cuts post-workload memory or snapshot size enough, at a small CPU cost. Inflate/deflate targets and hinting are not worth it now.
 
+**Decided (2026-12-20):** free page reporting is on by default. On the 5-minute workload Firecracker CPU rose 0.004% and wall time 0.57%, while settled host memory for a 2 GiB computer fell from 1,255 MiB to 318 MiB, and snapshots keep the balloon state the computer booted with (decision 38, [08](08-scale-baseline.md), "Free page reporting and reclaim with a long workload").
+
 ### What to measure to decide
 
 Run within the 08 safety limits, with a cheap model and the benchmark task set from `bench/`:
