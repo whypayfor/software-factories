@@ -156,6 +156,41 @@ fn normalize_http_origin(raw: &str) -> Result<String, ApiError> {
     Ok(parsed.origin().ascii_serialization())
 }
 
+/// Reports whether GitHub could reach an origin over the public internet.
+///
+/// GitHub refuses an App manifest whose webhook URL is on a loopback or
+/// private address, even when the webhook is inactive.
+fn origin_is_public(origin: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(origin) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    match host.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(address)) => {
+            !(address.is_loopback()
+                || address.is_private()
+                || address.is_link_local()
+                || address.is_unspecified())
+        }
+        Ok(std::net::IpAddr::V6(address)) => {
+            !(address.is_loopback()
+                || address.is_unspecified()
+                || address.is_unique_local()
+                || address.is_unicast_link_local())
+        }
+        Err(_) => {
+            let domain = host.trim_end_matches('.').to_ascii_lowercase();
+            domain.contains('.')
+                && !domain.ends_with(".localhost")
+                && !domain.ends_with(".local")
+                && !domain.ends_with(".internal")
+        }
+    }
+}
+
 fn normalize_github_org(raw: Option<&str>) -> Result<Option<String>, ApiError> {
     let Some(raw) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
         return Ok(None);
@@ -303,23 +338,13 @@ pub(super) async fn create_app_manifest(
         Some(org) => format!("{web_url}/organizations/{org}/settings/apps/new"),
         None => format!("{web_url}/settings/apps/new"),
     };
-    let manifest = json!({
+    let mut manifest = json!({
         "name": name,
         "url": origin,
         "public": request.public.unwrap_or(false),
         "redirect_url": format!("{origin}/settings/github/app-callback"),
         "callback_urls": [format!("{origin}/settings/github/callback")],
         "request_oauth_on_install": true,
-        "hook_attributes": {
-            "url": format!("{origin}/v1/github/webhook"),
-            "active": false,
-        },
-        "default_events": [
-            "pull_request",
-            "pull_request_review",
-            "check_suite",
-            "status",
-        ],
         "default_permissions": {
             "contents": "write",
             "pull_requests": "write",
@@ -328,6 +353,18 @@ pub(super) async fn create_app_manifest(
             "members": "read",
         },
     });
+    if origin_is_public(&origin) {
+        manifest["hook_attributes"] = json!({
+            "url": format!("{origin}/v1/github/webhook"),
+            "active": false,
+        });
+        manifest["default_events"] = json!([
+            "pull_request",
+            "pull_request_review",
+            "check_suite",
+            "status"
+        ]);
+    }
     Ok(Json(ManifestResponse {
         post_url,
         manifest,
@@ -866,6 +903,7 @@ pub(super) async fn unlink_installation(
 
 #[cfg(test)]
 mod tests {
+    use super::origin_is_public;
     use axum::http::StatusCode;
     use serde_json::{Value, json};
     use sf_core::{
@@ -1008,6 +1046,60 @@ mod tests {
                 recorded.path
             );
         }
+    }
+
+    #[test]
+    fn only_public_origins_get_a_webhook_in_the_manifest() {
+        for origin in [
+            "https://sf.example.com",
+            "http://8.8.8.8:8080",
+            "https://[2606:4700::1111]",
+        ] {
+            assert!(origin_is_public(origin), "{origin}");
+        }
+        for origin in [
+            "http://127.0.0.1:18080",
+            "http://localhost:8080",
+            "http://app.localhost",
+            "http://192.168.1.132:8080",
+            "http://10.0.0.5",
+            "http://169.254.1.1",
+            "http://[::1]:8080",
+            "http://[fd00::1]",
+            "http://factory.local",
+            "http://factory",
+        ] {
+            assert!(!origin_is_public(origin), "{origin}");
+        }
+    }
+
+    #[tokio::test]
+    async fn manifest_for_a_local_origin_has_no_webhook_or_events() {
+        let Some(env) = test_env().await else { return };
+        let fake = FakeServer::start().await;
+        let (_, instance_key) =
+            make_user(&env, "instance@example.com", BuiltinRole::Owner, true).await;
+        let body = json!({
+            "name": "Software Factory",
+            "origin": "http://127.0.0.1:18080",
+            "web_url": fake.base_url,
+        });
+        let (status, manifest) = send_json(
+            &env.state,
+            "POST",
+            "/v1/github/app/manifest",
+            Some(&instance_key),
+            Some(&body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "response was {manifest}");
+        let manifest = &manifest["manifest"];
+        assert!(manifest.get("hook_attributes").is_none());
+        assert!(manifest.get("default_events").is_none());
+        assert_eq!(
+            manifest["redirect_url"],
+            "http://127.0.0.1:18080/settings/github/app-callback"
+        );
     }
 
     #[tokio::test]
