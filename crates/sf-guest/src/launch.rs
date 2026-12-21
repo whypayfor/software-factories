@@ -147,33 +147,11 @@ pub fn agent_command_with_tools(
         let mut servers = serde_json::Map::new();
         if goal_tools {
             let url = format!("{}/goal/mcp", gateway_url.trim_end_matches('/'));
-            servers.insert(
-                "goal".to_string(),
-                serde_json::json!({
-                    "type": "remote",
-                    "url": url,
-                    "oauth": false,
-                    "codemode": false,
-                    "headers": {
-                        "Authorization": format!("Bearer {gateway_token}"),
-                    },
-                }),
-            );
+            servers.insert("goal".to_string(), mcp_server_entry(url, gateway_token));
         }
         if memory_tools {
             let url = format!("{}/memory/mcp", gateway_url.trim_end_matches('/'));
-            servers.insert(
-                "memory".to_string(),
-                serde_json::json!({
-                    "type": "remote",
-                    "url": url,
-                    "oauth": false,
-                    "codemode": false,
-                    "headers": {
-                        "Authorization": format!("Bearer {gateway_token}"),
-                    },
-                }),
-            );
+            servers.insert("memory".to_string(), mcp_server_entry(url, gateway_token));
         }
         config["mcp"] = serde_json::json!({"servers": servers});
     }
@@ -183,6 +161,7 @@ pub fn agent_command_with_tools(
         serde_json::to_string(&config)?,
     );
     env.insert("GIT_TERMINAL_PROMPT".to_string(), "0".to_string());
+    env.insert("OPENCODE_DISABLE_MODELS_FETCH".to_string(), "1".to_string());
 
     let mut program = "opencode".to_string();
     let mut args = vec!["acp".to_string()];
@@ -205,6 +184,23 @@ pub fn agent_command_with_tools(
     }
 
     Ok(AgentCommand { program, args, env })
+}
+
+fn mcp_server_entry(url: String, gateway_token: &str) -> serde_json::Value {
+    serde_json::json!({
+        "type": "remote",
+        "url": url,
+        "oauth": false,
+        "codemode": false,
+        "protocol": "legacy",
+        "timeout": {
+            "startup": 500,
+            "catalog": 500,
+        },
+        "headers": {
+            "Authorization": format!("Bearer {gateway_token}"),
+        },
+    })
 }
 
 #[cfg(test)]
@@ -339,6 +335,11 @@ mod tests {
                         "url": "http://127.0.0.1:8080/gateway/goal/mcp",
                         "oauth": false,
                         "codemode": false,
+                        "protocol": "legacy",
+                        "timeout": {
+                            "startup": 500,
+                            "catalog": 500,
+                        },
                         "headers": {
                             "Authorization": "Bearer secret-token",
                         },
@@ -391,6 +392,11 @@ mod tests {
                         "url": "http://127.0.0.1:8080/gateway/memory/mcp",
                         "oauth": false,
                         "codemode": false,
+                        "protocol": "legacy",
+                        "timeout": {
+                            "startup": 500,
+                            "catalog": 500,
+                        },
                         "headers": {
                             "Authorization": "Bearer secret-token",
                         },
@@ -424,6 +430,11 @@ mod tests {
                         "url": "http://127.0.0.1:8080/gateway/goal/mcp",
                         "oauth": false,
                         "codemode": false,
+                        "protocol": "legacy",
+                        "timeout": {
+                            "startup": 500,
+                            "catalog": 500,
+                        },
                         "headers": {
                             "Authorization": "Bearer secret-token",
                         },
@@ -433,6 +444,11 @@ mod tests {
                         "url": "http://127.0.0.1:8080/gateway/memory/mcp",
                         "oauth": false,
                         "codemode": false,
+                        "protocol": "legacy",
+                        "timeout": {
+                            "startup": 500,
+                            "catalog": 500,
+                        },
                         "headers": {
                             "Authorization": "Bearer secret-token",
                         },
@@ -508,6 +524,26 @@ mod tests {
         assert_eq!(
             command.env.get("GIT_TERMINAL_PROMPT").map(String::as_str),
             Some("0")
+        );
+    }
+
+    #[test]
+    fn agent_command_disables_opencode_model_catalog_fetch() {
+        let command = agent_command(
+            "opencode",
+            "test/model",
+            "http://127.0.0.1:8080/gateway",
+            "secret-token",
+            GatewayApi::OpenAiChat,
+            None,
+        )
+        .expect("opencode command builds");
+        assert_eq!(
+            command
+                .env
+                .get("OPENCODE_DISABLE_MODELS_FETCH")
+                .map(String::as_str),
+            Some("1")
         );
     }
 }
