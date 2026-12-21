@@ -1184,3 +1184,32 @@ export interface UpdateGoalScheduleRequest {
   webhook?: boolean
   github?: GithubTrigger | null
 }
+
+export type MemoryScope = 'user' | 'org'
+
+export interface MemoryAuthor {
+  id: string
+  name: string
+}
+
+export interface MemoryRecord {
+  id: string
+  scope: MemoryScope
+  text: string
+  author: MemoryAuthor | null
+  source_session_id: string | null
+  created_at: string
+  updated_at: string
+}
+
+export interface MemoryListQuery {
+  q?: string
+  limit?: number
+  before?: string
+}
+
+export interface MemorySettings {
+  instance_enabled: boolean
+  organisation_enabled: boolean
+  enabled: boolean
+}

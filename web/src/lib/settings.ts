@@ -1,6 +1,7 @@
 import {
   Bot,
   Box,
+  Brain,
   Cloud,
   GitBranch,
   KeyRound,
@@ -18,7 +19,9 @@ import type { Whoami } from '../types'
 export type SettingsPageId =
   | 'appearance'
   | 'api-keys'
+  | 'memories'
   | 'people'
+  | 'organisation-memories'
   | 'providers'
   | 'models'
   | 'audit'
@@ -28,6 +31,7 @@ export type SettingsPageId =
   | 'nodes'
   | 'github'
   | 'voice'
+  | 'instance-memories'
 
 export type SettingsGroupId = 'you' | 'organisation' | 'instance'
 
@@ -56,6 +60,9 @@ export const SETTINGS_PERMISSIONS = {
   poolsManage: 'pools.manage',
   apiKeysManageAll: 'api_keys.manage_all',
   apiKeysManageOwn: 'api_keys.manage_own',
+  memoriesView: 'memories.view',
+  memoriesManageOwn: 'memories.manage_own',
+  memoriesManageAll: 'memories.manage_all',
 } as const
 
 export function hasPermission(
@@ -74,6 +81,10 @@ export function canSeeSettingsPage(
     case 'appearance':
     case 'api-keys':
       return true
+    case 'memories':
+      return whoami.user !== null
+    case 'organisation-memories':
+      return hasPermission(whoami, SETTINGS_PERMISSIONS.memoriesView)
     case 'people':
       return hasPermission(whoami, SETTINGS_PERMISSIONS.membersView)
     case 'providers':
@@ -97,6 +108,7 @@ export function canSeeSettingsPage(
         hasPermission(whoami, SETTINGS_PERMISSIONS.poolsView)
       )
     case 'voice':
+    case 'instance-memories':
       return whoami.instance_admin === true
   }
 }
@@ -104,14 +116,18 @@ export function canSeeSettingsPage(
 export function settingsGroups(
   whoami: Whoami | null | undefined,
 ): SettingsNavGroup[] {
+  const you: SettingsNavItem[] = [
+    { id: 'appearance', label: 'Appearance', icon: Palette },
+    { id: 'api-keys', label: 'API keys', icon: KeyRound },
+  ]
+  if (canSeeSettingsPage(whoami, 'memories')) {
+    you.push({ id: 'memories', label: 'Memories', icon: Brain })
+  }
   const groups: SettingsNavGroup[] = [
     {
       id: 'you',
       label: 'You',
-      items: [
-        { id: 'appearance', label: 'Appearance', icon: Palette },
-        { id: 'api-keys', label: 'API keys', icon: KeyRound },
-      ],
+      items: you,
     },
   ]
   const organisation: SettingsNavItem[] = []
@@ -123,6 +139,13 @@ export function settingsGroups(
   }
   if (canSeeSettingsPage(whoami, 'secrets')) {
     organisation.push({ id: 'secrets', label: 'Secrets', icon: Lock })
+  }
+  if (canSeeSettingsPage(whoami, 'organisation-memories')) {
+    organisation.push({
+      id: 'organisation-memories',
+      label: 'Memories',
+      icon: Brain,
+    })
   }
   if (canSeeSettingsPage(whoami, 'models')) {
     organisation.push({ id: 'models', label: 'Models', icon: Box })
@@ -161,6 +184,13 @@ export function settingsGroups(
   if (canSeeSettingsPage(whoami, 'voice')) {
     instance.push({ id: 'voice', label: 'Voice dictation', icon: Mic })
   }
+  if (canSeeSettingsPage(whoami, 'instance-memories')) {
+    instance.push({
+      id: 'instance-memories',
+      label: 'Memories',
+      icon: Brain,
+    })
+  }
   if (instance.length > 0) {
     groups.push({
       id: 'instance',
@@ -194,7 +224,9 @@ export function settingsPageForPath(
   switch (rest) {
     case 'appearance':
     case 'api-keys':
+    case 'memories':
     case 'people':
+    case 'organisation-memories':
     case 'providers':
     case 'models':
     case 'audit':
@@ -204,6 +236,7 @@ export function settingsPageForPath(
     case 'nodes':
     case 'github':
     case 'voice':
+    case 'instance-memories':
       return rest
     default:
       return null
