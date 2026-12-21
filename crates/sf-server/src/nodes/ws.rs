@@ -114,6 +114,28 @@ async fn handle_socket(socket: WebSocket, hub: NodeHub) {
     let events = hub.events();
     let (record, secret) = match auth {
         NodeAuth::JoinToken { token } => {
+            let personal = match registry.join_token_is_personal(&token).await {
+                Ok(personal) => personal,
+                Err(error) => {
+                    warn!(error = %error, "failed to inspect node join token");
+                    reject(&mut sender, "registration failed").await;
+                    return;
+                }
+            };
+            if personal {
+                match registry.personal_nodes_enabled().await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        reject(&mut sender, "personal nodes are disabled").await;
+                        return;
+                    }
+                    Err(error) => {
+                        warn!(error = %error, "failed to read personal nodes setting");
+                        reject(&mut sender, "registration failed").await;
+                        return;
+                    }
+                }
+            }
             let secret = generate_secret();
             let secret_sha256 = sha256_bytes(&secret);
             match registry
@@ -139,8 +161,8 @@ async fn handle_socket(socket: WebSocket, hub: NodeHub) {
         }
         NodeAuth::Credential { node_id, secret } => {
             let secret_sha256 = sha256_bytes(&secret);
-            match registry.authenticate(node_id, secret_sha256, &hello).await {
-                Ok(Some(record)) => (record, None),
+            let record = match registry.authenticate(node_id, secret_sha256, &hello).await {
+                Ok(Some(record)) => record,
                 Ok(None) => {
                     reject(&mut sender, "invalid credentials").await;
                     return;
@@ -150,7 +172,22 @@ async fn handle_socket(socket: WebSocket, hub: NodeHub) {
                     reject(&mut sender, "registration failed").await;
                     return;
                 }
+            };
+            if record.owner_user_id.is_some() {
+                match registry.personal_nodes_enabled().await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        reject(&mut sender, "personal nodes are disabled").await;
+                        return;
+                    }
+                    Err(error) => {
+                        warn!(node_id = %node_id, error = %error, "failed to read personal nodes setting");
+                        reject(&mut sender, "registration failed").await;
+                        return;
+                    }
+                }
             }
+            (record, None)
         }
     };
 
@@ -394,7 +431,7 @@ mod tests {
     use futures::{SinkExt, StreamExt};
     use sf_core::{
         compute::{Arch, BackendCapabilities, ComputerState, IsolationLevel, StopMode},
-        ids::{ComputerId, NodeId, PoolId, SessionId},
+        ids::{ComputerId, NodeId, PoolId, SessionId, UserId},
         session::{EventBody, NewSessionEvent},
     };
     use sf_proto::{
@@ -822,6 +859,59 @@ mod tests {
         assert_eq!(recv_rejected(&mut wrong).await, "invalid credentials");
         expect_closed(&mut wrong).await;
         assert!(env.hub.is_connected(node_id));
+    }
+
+    #[tokio::test]
+    async fn personal_node_is_refused_when_disabled() {
+        let env = start_env(30).await;
+        let pool = PoolId::new();
+        let owner = UserId::new();
+        env.registry.add_personal_join_token(
+            "personal-token",
+            pool,
+            owner,
+            OffsetDateTime::now_utc() + time::Duration::seconds(60),
+        );
+        env.registry.set_personal_nodes_enabled(false);
+        let mut rejected = connect(&env.url).await;
+        send_node(
+            &mut rejected,
+            &hello(
+                NodeAuth::JoinToken {
+                    token: "personal-token".into(),
+                },
+                PROTOCOL_VERSION,
+            ),
+        )
+        .await;
+        assert_eq!(
+            recv_rejected(&mut rejected).await,
+            "personal nodes are disabled"
+        );
+        expect_closed(&mut rejected).await;
+        assert!(env.registry.list().await.expect("list succeeds").is_empty());
+
+        env.registry.set_personal_nodes_enabled(true);
+        let (first, node_id, secret) = join(&env, "personal-token").await;
+        let nodes = env.registry.list().await.expect("list succeeds");
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].owner_user_id, Some(owner));
+        assert_eq!(nodes[0].pool_id, pool);
+        drop(first);
+        wait_for(|| env.events.offline_nodes().contains(&node_id)).await;
+
+        env.registry.set_personal_nodes_enabled(false);
+        let mut credential = connect(&env.url).await;
+        send_node(
+            &mut credential,
+            &hello(NodeAuth::Credential { node_id, secret }, PROTOCOL_VERSION),
+        )
+        .await;
+        assert_eq!(
+            recv_rejected(&mut credential).await,
+            "personal nodes are disabled"
+        );
+        expect_closed(&mut credential).await;
     }
 
     #[tokio::test]

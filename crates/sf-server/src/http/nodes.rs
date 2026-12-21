@@ -6,13 +6,13 @@ use axum::{
     Json,
     body::Bytes,
     extract::{Path, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode, header},
 };
 use serde::{Deserialize, Serialize};
 use sf_core::{
-    authz::Permission,
+    authz::{Permission, Principal},
     compute::Arch,
-    ids::{NodeId, OrgId, PoolId},
+    ids::{NodeId, OrgId, PoolId, UserId},
 };
 use sf_db::{AuditAction, AuditActor};
 use sf_proto::node::Capacity;
@@ -52,6 +52,13 @@ struct NodeResponse {
     capacity: Capacity,
     labels: BTreeMap<String, String>,
     live_computers: i64,
+    owner: Option<NodeOwnerResponse>,
+}
+
+#[derive(Serialize)]
+struct NodeOwnerResponse {
+    id: UserId,
+    email: String,
 }
 
 #[derive(Serialize)]
@@ -73,6 +80,24 @@ pub(super) struct CreatedJoinTokenResponse {
     created_at: OffsetDateTime,
     #[serde(with = "time::serde::rfc3339")]
     expires_at: OffsetDateTime,
+    url: String,
+}
+
+pub(super) fn node_link_url(headers: &HeaderMap) -> String {
+    let scheme = headers
+        .get("x-forwarded-proto")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("http");
+    let ws_scheme = if scheme.eq_ignore_ascii_case("https") {
+        "wss"
+    } else {
+        "ws"
+    };
+    let host = headers
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("localhost");
+    format!("{ws_scheme}://{host}/v1/node/connect")
 }
 
 #[derive(Serialize)]
@@ -99,7 +124,7 @@ async fn load_pool(
         .parse::<PoolId>()
         .map_err(|_| ApiError::BadRequest("invalid pool id".to_owned()))?;
     let pool = state.pools.get_pool(id).await?.ok_or(ApiError::NotFound)?;
-    if matches!(pool.org_id, Some(owner) if owner != org) {
+    if matches!(pool.org_id, Some(owner) if owner != org) || pool.owner_user_id.is_some() {
         return Err(ApiError::NotFound);
     }
     Ok((org, pool))
@@ -133,9 +158,13 @@ pub(super) async fn list(
 ) -> Result<Json<NodesResponse>, ApiError> {
     auth.require(Permission::PoolsView, None)?;
     let org = auth.0.org.ok_or(ApiError::NotFound)?;
+    let viewer = match auth.0.principal {
+        Principal::User(id) => Some(id),
+        Principal::ServiceAccount(_) => None,
+    };
     let pools = state
         .pools
-        .list_pools_with_nodes(org)
+        .list_pools_with_nodes(org, viewer, auth.0.instance_admin)
         .await?
         .into_iter()
         .map(|pool| PoolResponse {
@@ -159,6 +188,10 @@ pub(super) async fn list(
                     capacity: node.capacity,
                     labels: node.labels,
                     live_computers: node.live_computers,
+                    owner: node.owner.map(|owner| NodeOwnerResponse {
+                        id: owner.id,
+                        email: owner.email,
+                    }),
                 })
                 .collect(),
         })
@@ -199,6 +232,7 @@ pub(super) async fn create_join_token(
     State(state): State<AppState>,
     auth: Auth,
     Path(raw_id): Path<String>,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Result<(StatusCode, Json<CreatedJoinTokenResponse>), ApiError> {
     let (_, pool) = load_pool(&state, &auth, &raw_id).await?;
@@ -238,6 +272,7 @@ pub(super) async fn create_join_token(
             token: created.token,
             created_at: created.created_at,
             expires_at: created.expires_at,
+            url: node_link_url(&headers),
         }),
     ))
 }
@@ -454,6 +489,7 @@ mod tests {
         );
         assert_eq!(node["labels"], json!({"name": "builder-1", "region": "eu"}));
         assert_eq!(node["live_computers"], 1);
+        assert_eq!(node["owner"], Value::Null);
 
         let shared = pools
             .iter()

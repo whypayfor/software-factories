@@ -6,16 +6,18 @@ use async_trait::async_trait;
 use serde::{Serialize, Serializer};
 use sf_core::{
     compute::BackendCapabilities,
-    ids::{NodeId, OrgId, PoolId},
+    ids::{NodeId, OrgId, PoolId, UserId},
     store::{StoreError, StoreResult},
 };
-use sf_db::{AuditAction, AuditActor, AuditContext, AuditLog, Db, pool::store_error};
+use sf_db::{
+    AuditAction, AuditActor, AuditContext, AuditLog, Db, InstanceSettingsStore, pool::store_error,
+};
 use sf_proto::node::Capacity;
-use sqlx::{Row, postgres::PgRow};
+use sqlx::{Postgres, Row, Transaction, postgres::PgRow};
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
-use crate::nodes::registry::{NodeHello, NodeRecord, NodeRegistry, sha256_bytes};
+use crate::nodes::registry::{NodeHello, NodeRecord, NodeRegistry, NodeStatus, sha256_bytes};
 
 trait StoreExt<T> {
     fn store(self) -> StoreResult<T>;
@@ -82,6 +84,15 @@ pub struct PoolSummary {
     pub nodes: Vec<NodeSummary>,
 }
 
+/// The owner of a personal node.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeOwner {
+    /// User id.
+    pub id: UserId,
+    /// User email address.
+    pub email: String,
+}
+
 /// One node in a pool as listed by the management API.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodeSummary {
@@ -103,6 +114,8 @@ pub struct NodeSummary {
     pub labels: BTreeMap<String, String>,
     /// Number of computers on the node that are neither destroyed nor failed.
     pub live_computers: i64,
+    /// Owner of the node's personal pool, or `None` for a shared node.
+    pub owner: Option<NodeOwner>,
 }
 
 /// A pool row with its owning org.
@@ -114,6 +127,32 @@ pub struct PoolRecord {
     pub org_id: Option<OrgId>,
     /// Pool name.
     pub name: String,
+    /// Owner of a personal pool, or `None` for a shared pool.
+    pub owner_user_id: Option<UserId>,
+}
+
+/// A user's personal pool in one organisation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PersonalPoolRecord {
+    /// Pool identity.
+    pub id: PoolId,
+    /// Whether the owner prefers this pool over shared capacity.
+    pub preferred: bool,
+}
+
+/// The newest node in a personal pool.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PersonalNodeSummary {
+    /// Node identity.
+    pub id: NodeId,
+    /// Connection status.
+    pub status: NodeStatus,
+    /// Last recorded heartbeat.
+    pub last_heartbeat_at: Option<OffsetDateTime>,
+    /// Node agent build version.
+    pub agent_version: String,
+    /// Current capacity reported by the node.
+    pub capacity: Capacity,
 }
 
 /// A newly issued one-time join token and its metadata.
@@ -148,7 +187,16 @@ fn from_json<T: serde::de::DeserializeOwned>(value: serde_json::Value) -> StoreR
     serde_json::from_value(value).map_err(|err| StoreError::Backend(Box::new(err)))
 }
 
-fn node_from_row(row: &PgRow) -> StoreResult<NodeRecord> {
+#[derive(Debug, thiserror::Error)]
+#[error("unknown node status: {0}")]
+struct UnknownNodeStatus(String);
+
+fn node_status_from_str(value: &str) -> StoreResult<NodeStatus> {
+    NodeStatus::parse(value)
+        .ok_or_else(|| StoreError::Backend(Box::new(UnknownNodeStatus(value.to_owned()))))
+}
+
+fn node_from_row(row: &PgRow, owner_user_id: Option<UserId>) -> StoreResult<NodeRecord> {
     let node_id = NodeId::from_uuid(row.try_get::<Uuid, _>("id").store()?);
     let pool_id = PoolId::from_uuid(row.try_get::<Uuid, _>("pool_id").store()?);
     let agent_version: String = row.try_get("agent_version").store()?;
@@ -164,6 +212,7 @@ fn node_from_row(row: &PgRow) -> StoreResult<NodeRecord> {
     Ok(NodeRecord {
         node_id,
         pool_id,
+        owner_user_id,
         agent_version,
         capabilities,
         capacity,
@@ -171,6 +220,30 @@ fn node_from_row(row: &PgRow) -> StoreResult<NodeRecord> {
         online: status == "online",
         last_heartbeat_at,
     })
+}
+
+async fn ensure_personal_pool_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    org: OrgId,
+    owner: UserId,
+) -> StoreResult<PoolId> {
+    let id = PoolId::new();
+    let name = format!("personal-{owner}");
+    let pool: Uuid = sqlx::query_scalar(
+        "INSERT INTO pools (id, org_id, name, owner_user_id)
+         VALUES ($1, $2, $3, $4)
+         ON CONFLICT (org_id, owner_user_id) WHERE owner_user_id IS NOT NULL
+         DO UPDATE SET owner_user_id = EXCLUDED.owner_user_id
+         RETURNING id",
+    )
+    .bind(id.as_uuid())
+    .bind(org.as_uuid())
+    .bind(name)
+    .bind(owner.as_uuid())
+    .fetch_one(&mut **tx)
+    .await
+    .store()?;
+    Ok(PoolId::from_uuid(pool))
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -209,13 +282,14 @@ impl PgNodeRegistry {
         Ok(id)
     }
 
-    /// Returns the org's default pool: its oldest pool, else the oldest
+    /// Returns the org's default shared pool: its oldest pool, else the oldest
     /// instance-level pool.
     pub async fn default_pool_for_org(&self, org: OrgId) -> StoreResult<Option<PoolId>> {
         let row = sqlx::query(
             "SELECT id
              FROM pools
-             WHERE org_id = $1 OR org_id IS NULL
+             WHERE owner_user_id IS NULL
+               AND (org_id = $1 OR org_id IS NULL)
              ORDER BY CASE WHEN org_id = $1 THEN 0 ELSE 1 END, created_at ASC, id ASC
              LIMIT 1",
         )
@@ -225,6 +299,261 @@ impl PgNodeRegistry {
         .store()?;
         row.map(|row| row.try_get::<Uuid, _>("id").map(PoolId::from_uuid).store())
             .transpose()
+    }
+
+    /// Returns `owner`'s personal pool in `org`, creating it when missing.
+    pub async fn ensure_personal_pool(&self, org: OrgId, owner: UserId) -> StoreResult<PoolId> {
+        let mut tx = self.db.pool().begin().await.store()?;
+        let pool_id = ensure_personal_pool_tx(&mut tx, org, owner).await?;
+        tx.commit().await.store()?;
+        Ok(pool_id)
+    }
+
+    /// Returns `owner`'s personal pool in `org`, when one exists.
+    pub async fn personal_pool(
+        &self,
+        org: OrgId,
+        owner: UserId,
+    ) -> StoreResult<Option<PersonalPoolRecord>> {
+        let row: Option<(Uuid, bool)> = sqlx::query_as(
+            "SELECT id, preferred
+             FROM pools
+             WHERE org_id = $1 AND owner_user_id = $2",
+        )
+        .bind(org.as_uuid())
+        .bind(owner.as_uuid())
+        .fetch_optional(self.db.pool())
+        .await
+        .store()?;
+        Ok(row.map(|(id, preferred)| PersonalPoolRecord {
+            id: PoolId::from_uuid(id),
+            preferred,
+        }))
+    }
+
+    /// Returns the newest node in `pool`, when any node is registered.
+    pub async fn newest_personal_node(
+        &self,
+        pool: PoolId,
+    ) -> StoreResult<Option<PersonalNodeSummary>> {
+        let row = sqlx::query(
+            "SELECT id, status, last_heartbeat_at, agent_version, capacity
+             FROM nodes
+             WHERE pool_id = $1
+             ORDER BY created_at DESC, id DESC
+             LIMIT 1",
+        )
+        .bind(pool.as_uuid())
+        .fetch_optional(self.db.pool())
+        .await
+        .store()?;
+        row.as_ref()
+            .map(|row| {
+                let status_value: String = row.try_get("status").store()?;
+                Ok(PersonalNodeSummary {
+                    id: NodeId::from_uuid(row.try_get::<Uuid, _>("id").store()?),
+                    status: node_status_from_str(&status_value)?,
+                    last_heartbeat_at: row.try_get("last_heartbeat_at").store()?,
+                    agent_version: row.try_get("agent_version").store()?,
+                    capacity: from_json(row.try_get::<serde_json::Value, _>("capacity").store()?)?,
+                })
+            })
+            .transpose()
+    }
+
+    /// Issues a one-time join token for `owner`'s personal pool in `org`.
+    ///
+    /// Creates the personal pool when missing and invalidates unused earlier
+    /// tokens for that pool.
+    pub async fn create_personal_join_token_audited(
+        &self,
+        org: OrgId,
+        owner: UserId,
+        ttl: Duration,
+        actor: AuditActor,
+        context: &AuditContext,
+    ) -> StoreResult<CreatedJoinToken> {
+        let id = JoinTokenId::new();
+        let mut bytes = [0_u8; 32];
+        rand::fill(&mut bytes);
+        let token = hex::encode(bytes);
+        let token_sha256 = sha256_bytes(&token).to_vec();
+        let expires_at = OffsetDateTime::now_utc() + ttl;
+        let mut tx = self.db.pool().begin().await.store()?;
+        let pool_id = ensure_personal_pool_tx(&mut tx, org, owner).await?;
+        sqlx::query(
+            "UPDATE node_join_tokens
+             SET used_at = now()
+             WHERE pool_id = $1 AND used_at IS NULL",
+        )
+        .bind(pool_id.as_uuid())
+        .execute(&mut *tx)
+        .await
+        .store()?;
+        let row = sqlx::query(
+            "INSERT INTO node_join_tokens (id, pool_id, token_sha256, expires_at)
+             VALUES ($1, $2, $3, $4)
+             RETURNING created_at",
+        )
+        .bind(id.as_uuid())
+        .bind(pool_id.as_uuid())
+        .bind(token_sha256)
+        .bind(expires_at)
+        .fetch_one(&mut *tx)
+        .await
+        .store()?;
+        let created_at: OffsetDateTime = row.try_get("created_at").store()?;
+        AuditLog::new(self.db.clone())
+            .record(
+                &mut tx,
+                Some(org),
+                actor,
+                AuditAction::PersonalNodeJoinTokenCreated,
+                &owner.to_string(),
+                serde_json::json!({
+                    "pool_id": pool_id.to_string(),
+                    "ttl_seconds": ttl.whole_seconds(),
+                }),
+                context,
+            )
+            .await?;
+        tx.commit().await.store()?;
+        Ok(CreatedJoinToken {
+            id,
+            token,
+            created_at,
+            expires_at,
+        })
+    }
+
+    /// Sets whether `owner` prefers their personal pool and audits a change.
+    ///
+    /// Returns `None` when the owner has no personal pool in `org`. Writes no
+    /// audit row when the stored value already matches.
+    pub async fn set_personal_preferred_audited(
+        &self,
+        org: OrgId,
+        owner: UserId,
+        preferred: bool,
+        actor: AuditActor,
+        context: &AuditContext,
+    ) -> StoreResult<Option<bool>> {
+        let mut tx = self.db.pool().begin().await.store()?;
+        let row = sqlx::query(
+            "SELECT id, preferred
+             FROM pools
+             WHERE org_id = $1 AND owner_user_id = $2
+             FOR UPDATE",
+        )
+        .bind(org.as_uuid())
+        .bind(owner.as_uuid())
+        .fetch_optional(&mut *tx)
+        .await
+        .store()?;
+        let Some(row) = row else {
+            tx.commit().await.store()?;
+            return Ok(None);
+        };
+        let pool_id = PoolId::from_uuid(row.try_get::<Uuid, _>("id").store()?);
+        let current: bool = row.try_get("preferred").store()?;
+        if current == preferred {
+            tx.commit().await.store()?;
+            return Ok(Some(preferred));
+        }
+        sqlx::query("UPDATE pools SET preferred = $2 WHERE id = $1")
+            .bind(pool_id.as_uuid())
+            .bind(preferred)
+            .execute(&mut *tx)
+            .await
+            .store()?;
+        AuditLog::new(self.db.clone())
+            .record(
+                &mut tx,
+                Some(org),
+                actor,
+                AuditAction::PersonalNodePreferenceUpdated,
+                &owner.to_string(),
+                serde_json::json!({
+                    "pool_id": pool_id.to_string(),
+                    "preferred": preferred,
+                }),
+                context,
+            )
+            .await?;
+        tx.commit().await.store()?;
+        Ok(Some(preferred))
+    }
+
+    /// Lists the ids of every node in `pool`, oldest first.
+    pub async fn list_nodes_in_pool(&self, pool: PoolId) -> StoreResult<Vec<NodeId>> {
+        let rows = sqlx::query(
+            "SELECT id
+             FROM nodes
+             WHERE pool_id = $1
+             ORDER BY created_at ASC, id ASC",
+        )
+        .bind(pool.as_uuid())
+        .fetch_all(self.db.pool())
+        .await
+        .store()?;
+        rows.iter()
+            .map(|row| Ok(NodeId::from_uuid(row.try_get::<Uuid, _>("id").store()?)))
+            .collect()
+    }
+
+    /// Deletes `owner`'s personal pool and its nodes and audits the removal.
+    ///
+    /// Returns `None` when the owner has no personal pool in `org`.
+    pub async fn delete_personal_pool_audited(
+        &self,
+        org: OrgId,
+        owner: UserId,
+        actor: AuditActor,
+        context: &AuditContext,
+    ) -> StoreResult<Option<PoolId>> {
+        let mut tx = self.db.pool().begin().await.store()?;
+        let pool: Option<Uuid> = sqlx::query_scalar(
+            "SELECT id
+             FROM pools
+             WHERE org_id = $1 AND owner_user_id = $2
+             FOR UPDATE",
+        )
+        .bind(org.as_uuid())
+        .bind(owner.as_uuid())
+        .fetch_optional(&mut *tx)
+        .await
+        .store()?;
+        let Some(pool) = pool else {
+            tx.commit().await.store()?;
+            return Ok(None);
+        };
+        let pool_id = PoolId::from_uuid(pool);
+        let nodes: i64 = sqlx::query_scalar("SELECT count(*) FROM nodes WHERE pool_id = $1")
+            .bind(pool_id.as_uuid())
+            .fetch_one(&mut *tx)
+            .await
+            .store()?;
+        sqlx::query("DELETE FROM pools WHERE id = $1")
+            .bind(pool_id.as_uuid())
+            .execute(&mut *tx)
+            .await
+            .store()?;
+        AuditLog::new(self.db.clone())
+            .record(
+                &mut tx,
+                Some(org),
+                actor,
+                AuditAction::PersonalNodeRemoved,
+                &owner.to_string(),
+                serde_json::json!({
+                    "pool_id": pool_id.to_string(),
+                    "nodes_removed": nodes,
+                }),
+                context,
+            )
+            .await?;
+        tx.commit().await.store()?;
+        Ok(Some(pool_id))
     }
 
     /// Issues a one-time join token for `pool` that expires after `ttl`.
@@ -310,7 +639,7 @@ impl PgNodeRegistry {
 
     /// Returns a pool with its owning org, or `None` when it does not exist.
     pub async fn get_pool(&self, pool: PoolId) -> StoreResult<Option<PoolRecord>> {
-        let row = sqlx::query("SELECT id, org_id, name FROM pools WHERE id = $1")
+        let row = sqlx::query("SELECT id, org_id, name, owner_user_id FROM pools WHERE id = $1")
             .bind(pool.as_uuid())
             .fetch_optional(self.db.pool())
             .await
@@ -320,19 +649,29 @@ impl PgNodeRegistry {
                 let id = PoolId::from_uuid(row.try_get::<Uuid, _>("id").store()?);
                 let org_id: Option<Uuid> = row.try_get("org_id").store()?;
                 let name: String = row.try_get("name").store()?;
+                let owner_user_id: Option<Uuid> = row.try_get("owner_user_id").store()?;
                 Ok(PoolRecord {
                     id,
                     org_id: org_id.map(OrgId::from_uuid),
                     name,
+                    owner_user_id: owner_user_id.map(UserId::from_uuid),
                 })
             })
             .transpose()
     }
 
     /// Lists the org's pools and instance-wide pools with their nodes.
-    pub async fn list_pools_with_nodes(&self, org: OrgId) -> StoreResult<Vec<PoolSummary>> {
+    ///
+    /// Personal pools are visible to their owner and to instance admins.
+    pub async fn list_pools_with_nodes(
+        &self,
+        org: OrgId,
+        viewer: Option<UserId>,
+        instance_admin: bool,
+    ) -> StoreResult<Vec<PoolSummary>> {
         let rows = sqlx::query(
             "SELECT p.id AS pool_id, p.org_id AS pool_org_id, p.name AS pool_name,
+                    p.owner_user_id AS pool_owner_id, owner.email AS pool_owner_email,
                     n.id AS node_id, n.agent_version, n.capabilities, n.capacity, n.labels,
                     n.status, n.last_heartbeat_at,
                     (SELECT count(*)
@@ -340,11 +679,15 @@ impl PgNodeRegistry {
                      WHERE c.node_id = n.id
                        AND c.state NOT IN ('destroyed', 'failed')) AS live_computers
              FROM pools p
+             LEFT JOIN users owner ON owner.id = p.owner_user_id
              LEFT JOIN nodes n ON n.pool_id = p.id
-             WHERE p.org_id = $1 OR p.org_id IS NULL
+             WHERE (p.org_id = $1 OR p.org_id IS NULL)
+               AND (p.owner_user_id IS NULL OR $2 OR p.owner_user_id = $3)
              ORDER BY p.created_at ASC, p.id ASC, n.created_at ASC, n.id ASC",
         )
         .bind(org.as_uuid())
+        .bind(instance_admin)
+        .bind(viewer.map(|id| id.as_uuid()))
         .fetch_all(self.db.pool())
         .await
         .store()?;
@@ -371,6 +714,15 @@ impl PgNodeRegistry {
                 .cloned()
                 .unwrap_or_else(|| node_id.to_string());
             let status: String = row.try_get("status").store()?;
+            let owner_id: Option<Uuid> = row.try_get("pool_owner_id").store()?;
+            let owner_email: Option<String> = row.try_get("pool_owner_email").store()?;
+            let owner = match (owner_id, owner_email) {
+                (Some(id), Some(email)) => Some(NodeOwner {
+                    id: UserId::from_uuid(id),
+                    email,
+                }),
+                _ => None,
+            };
             let summary = NodeSummary {
                 id: node_id,
                 name,
@@ -387,6 +739,7 @@ impl PgNodeRegistry {
                     .try_get::<Option<i64>, _>("live_computers")
                     .store()?
                     .unwrap_or(0),
+                owner,
             };
             if let Some(pool) = pools.last_mut() {
                 pool.nodes.push(summary);
@@ -430,10 +783,11 @@ impl NodeRegistry for PgNodeRegistry {
         let token_sha256 = sha256_bytes(token).to_vec();
         let mut tx = self.db.pool().begin().await.store()?;
         let token_row = sqlx::query(
-            "SELECT pool_id
-             FROM node_join_tokens
-             WHERE token_sha256 = $1 AND used_at IS NULL AND expires_at > now()
-             FOR UPDATE",
+            "SELECT t.pool_id, p.owner_user_id
+             FROM node_join_tokens t
+             JOIN pools p ON p.id = t.pool_id
+             WHERE t.token_sha256 = $1 AND t.used_at IS NULL AND t.expires_at > now()
+             FOR UPDATE OF t",
         )
         .bind(&token_sha256)
         .fetch_optional(&mut *tx)
@@ -443,6 +797,19 @@ impl NodeRegistry for PgNodeRegistry {
             return Ok(None);
         };
         let pool_id = PoolId::from_uuid(token_row.try_get::<Uuid, _>("pool_id").store()?);
+        let owner_user_id: Option<Uuid> = token_row.try_get("owner_user_id").store()?;
+        if owner_user_id.is_some() {
+            let personal_enabled: bool = sqlx::query_scalar(
+                "SELECT personal_nodes_enabled FROM instance_settings WHERE singleton",
+            )
+            .fetch_one(&mut *tx)
+            .await
+            .store()?;
+            if !personal_enabled {
+                tx.commit().await.store()?;
+                return Ok(None);
+            }
+        }
         sqlx::query("UPDATE node_join_tokens SET used_at = now() WHERE token_sha256 = $1")
             .bind(&token_sha256)
             .execute(&mut *tx)
@@ -468,7 +835,10 @@ impl NodeRegistry for PgNodeRegistry {
         .await
         .store()?;
         tx.commit().await.store()?;
-        Ok(Some(node_from_row(&row)?))
+        Ok(Some(node_from_row(
+            &row,
+            owner_user_id.map(UserId::from_uuid),
+        )?))
     }
 
     async fn authenticate(
@@ -477,11 +847,16 @@ impl NodeRegistry for PgNodeRegistry {
         secret_sha256: [u8; 32],
         hello: &NodeHello,
     ) -> StoreResult<Option<NodeRecord>> {
-        let stored = sqlx::query("SELECT secret_sha256 FROM nodes WHERE id = $1")
-            .bind(node_id.as_uuid())
-            .fetch_optional(self.db.pool())
-            .await
-            .store()?;
+        let stored = sqlx::query(
+            "SELECT n.secret_sha256, p.owner_user_id
+             FROM nodes n
+             JOIN pools p ON p.id = n.pool_id
+             WHERE n.id = $1",
+        )
+        .bind(node_id.as_uuid())
+        .fetch_optional(self.db.pool())
+        .await
+        .store()?;
         let Some(stored) = stored else {
             return Ok(None);
         };
@@ -489,6 +864,8 @@ impl NodeRegistry for PgNodeRegistry {
         if !constant_time_eq(&stored_secret, &secret_sha256) {
             return Ok(None);
         }
+        let owner_user_id: Option<Uuid> = stored.try_get("owner_user_id").store()?;
+        let owner_user_id = owner_user_id.map(UserId::from_uuid);
 
         let row = sqlx::query(
             "UPDATE nodes
@@ -505,7 +882,9 @@ impl NodeRegistry for PgNodeRegistry {
         .fetch_optional(self.db.pool())
         .await
         .store()?;
-        row.as_ref().map(node_from_row).transpose()
+        row.as_ref()
+            .map(|row| node_from_row(row, owner_user_id))
+            .transpose()
     }
 
     async fn set_online(&self, node_id: NodeId, online: bool) -> StoreResult<()> {
@@ -531,15 +910,46 @@ impl NodeRegistry for PgNodeRegistry {
 
     async fn list(&self) -> StoreResult<Vec<NodeRecord>> {
         let rows = sqlx::query(
-            "SELECT id, pool_id, agent_version, capabilities, capacity, labels, status,
-                    last_heartbeat_at
-             FROM nodes
-             ORDER BY id ASC",
+            "SELECT n.id, n.pool_id, p.owner_user_id, n.agent_version, n.capabilities,
+                    n.capacity, n.labels, n.status, n.last_heartbeat_at
+             FROM nodes n
+             JOIN pools p ON p.id = n.pool_id
+             ORDER BY n.id ASC",
         )
         .fetch_all(self.db.pool())
         .await
         .store()?;
-        rows.iter().map(node_from_row).collect()
+        rows.iter()
+            .map(|row| {
+                let owner_user_id: Option<Uuid> = row.try_get("owner_user_id").store()?;
+                node_from_row(row, owner_user_id.map(UserId::from_uuid))
+            })
+            .collect()
+    }
+
+    async fn personal_nodes_enabled(&self) -> StoreResult<bool> {
+        InstanceSettingsStore::new(self.db.clone())
+            .personal_nodes_enabled()
+            .await
+    }
+
+    async fn join_token_is_personal(&self, token: &str) -> StoreResult<bool> {
+        let token_sha256 = sha256_bytes(token).to_vec();
+        sqlx::query_scalar(
+            "SELECT EXISTS (
+                 SELECT 1
+                 FROM node_join_tokens t
+                 JOIN pools p ON p.id = t.pool_id
+                 WHERE t.token_sha256 = $1
+                   AND t.used_at IS NULL
+                   AND t.expires_at > now()
+                   AND p.owner_user_id IS NOT NULL
+             )",
+        )
+        .bind(token_sha256)
+        .fetch_one(self.db.pool())
+        .await
+        .store()
     }
 }
 
@@ -640,6 +1050,10 @@ mod tests {
             .create_org("globex", "Globex")
             .await
             .expect("creates globex");
+        let user = tenancy
+            .create_user("personal-default@example.com", "Personal", false)
+            .await
+            .expect("creates user");
         assert_eq!(
             registry
                 .default_pool_for_org(acme.id)
@@ -647,6 +1061,10 @@ mod tests {
                 .expect("reads default pool"),
             None
         );
+        let personal_pool = registry
+            .ensure_personal_pool(acme.id, user.id)
+            .await
+            .expect("creates personal pool");
 
         let old_instance = registry
             .create_pool(None, "shared-old")
@@ -666,6 +1084,7 @@ mod tests {
             .expect("creates newer org pool");
         let base = OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(1_700_000_000);
         for (id, offset) in [
+            (personal_pool, -10),
             (old_instance, 0),
             (new_instance, 10),
             (org_pool, 20),

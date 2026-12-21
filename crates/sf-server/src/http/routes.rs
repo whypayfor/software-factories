@@ -10,8 +10,8 @@ use sf_core::{authz::Principal, ids::OrgId};
 
 use super::{
     AppState, api_keys, audit, auth::Auth, computers, error::ApiError, exec, files, github,
-    goal_files, goals, inbox, invites, login, members, memories, minions, models, nodes, projects,
-    providers, secrets, service_accounts, sessions, setup, teams, voice,
+    goal_files, goals, inbox, invites, login, members, memories, minions, models, nodes,
+    personal_nodes, projects, providers, secrets, service_accounts, sessions, setup, teams, voice,
 };
 
 #[path = "hooks.rs"]
@@ -37,6 +37,20 @@ pub(super) fn router(state: AppState) -> Router {
         .route(
             "/v1/instance/memories",
             put(memories::set_instance_settings),
+        )
+        .route(
+            "/v1/instance/personal-nodes",
+            get(personal_nodes::get_instance_setting).put(personal_nodes::set_instance_setting),
+        )
+        .route(
+            "/v1/me/personal-node",
+            get(personal_nodes::get_personal_node)
+                .put(personal_nodes::set_preferred)
+                .delete(personal_nodes::remove_personal_node),
+        )
+        .route(
+            "/v1/me/personal-node/join-token",
+            post(personal_nodes::create_join_token),
         )
         .route(
             "/v1/memories",

@@ -589,7 +589,6 @@ impl NodeHub {
     }
 
     /// Closes the active connection for `node`, if any.
-    #[cfg(test)]
     pub(crate) fn disconnect_node(&self, node: NodeId) -> bool {
         let removed = {
             let mut connections = lock(&self.connections);
