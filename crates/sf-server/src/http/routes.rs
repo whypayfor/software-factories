@@ -10,8 +10,8 @@ use sf_core::{authz::Principal, ids::OrgId};
 
 use super::{
     AppState, api_keys, audit, auth::Auth, computers, error::ApiError, exec, files, github,
-    goal_files, goals, inbox, invites, login, members, minions, models, nodes, projects, providers,
-    secrets, service_accounts, sessions, setup, teams, voice,
+    goal_files, goals, inbox, invites, login, members, memories, minions, models, nodes, projects,
+    providers, secrets, service_accounts, sessions, setup, teams, voice,
 };
 
 #[path = "hooks.rs"]
@@ -34,6 +34,31 @@ pub(super) fn router(state: AppState) -> Router {
         .route("/v1/models", get(models::list))
         .route("/v1/voice", get(voice::get))
         .route("/v1/instance/voice", put(voice::set_instance))
+        .route(
+            "/v1/instance/memories",
+            put(memories::set_instance_settings),
+        )
+        .route(
+            "/v1/memories",
+            get(memories::list_personal).post(memories::create_personal),
+        )
+        .route("/v1/memories/settings", get(memories::get_settings))
+        .route(
+            "/v1/memories/{id}",
+            axum::routing::patch(memories::update_personal).delete(memories::delete_personal),
+        )
+        .route(
+            "/v1/organisation/memories",
+            get(memories::list_org).post(memories::create_org),
+        )
+        .route(
+            "/v1/organisation/memories/settings",
+            put(memories::set_org_settings),
+        )
+        .route(
+            "/v1/organisation/memories/{id}",
+            axum::routing::patch(memories::update_org).delete(memories::delete_org),
+        )
         .route(
             "/v1/voice/model/{revision}/{file}",
             get(voice::model).head(voice::model_head),

@@ -4617,6 +4617,132 @@ mod tests {
                     ),
                 )
             }
+            AuditAction::MemoryCreated => {
+                let (status, body) = send_json(
+                    &env.env.state,
+                    "POST",
+                    "/v1/memories",
+                    Some(&env.env.owner_key),
+                    Some(&json!({"text": "Audit created memory"})),
+                )
+                .await;
+                assert_eq!(status, StatusCode::CREATED, "response was {body}");
+                let id = body["id"].as_str().expect("memory id").to_owned();
+                (
+                    db,
+                    expected(
+                        AuditActor::User(owner),
+                        id,
+                        vec!["memory_id", "scope"],
+                        Some("api_key"),
+                        Some(org),
+                    ),
+                )
+            }
+            AuditAction::MemoryUpdated => {
+                let (status, created) = send_json(
+                    &env.env.state,
+                    "POST",
+                    "/v1/memories",
+                    Some(&env.env.owner_key),
+                    Some(&json!({"text": "Audit updated memory before"})),
+                )
+                .await;
+                assert_eq!(status, StatusCode::CREATED, "response was {created}");
+                let id = created["id"].as_str().expect("memory id").to_owned();
+                let (status, body) = send_json(
+                    &env.env.state,
+                    "PATCH",
+                    &format!("/v1/memories/{id}"),
+                    Some(&env.env.owner_key),
+                    Some(&json!({"text": "Audit updated memory after"})),
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK, "response was {body}");
+                (
+                    db,
+                    expected(
+                        AuditActor::User(owner),
+                        id,
+                        vec!["memory_id", "scope"],
+                        Some("api_key"),
+                        Some(org),
+                    ),
+                )
+            }
+            AuditAction::MemoryDeleted => {
+                let (status, created) = send_json(
+                    &env.env.state,
+                    "POST",
+                    "/v1/memories",
+                    Some(&env.env.owner_key),
+                    Some(&json!({"text": "Audit deleted memory"})),
+                )
+                .await;
+                assert_eq!(status, StatusCode::CREATED, "response was {created}");
+                let id = created["id"].as_str().expect("memory id").to_owned();
+                let (status, body) = send_json(
+                    &env.env.state,
+                    "DELETE",
+                    &format!("/v1/memories/{id}"),
+                    Some(&env.env.owner_key),
+                    None,
+                )
+                .await;
+                assert_eq!(status, StatusCode::NO_CONTENT, "response was {body}");
+                (
+                    db,
+                    expected(
+                        AuditActor::User(owner),
+                        id,
+                        vec!["memory_id", "scope"],
+                        Some("api_key"),
+                        Some(org),
+                    ),
+                )
+            }
+            AuditAction::MemoriesOrganisationSettingUpdated => {
+                let (status, body) = send_json(
+                    &env.env.state,
+                    "PUT",
+                    "/v1/organisation/memories/settings",
+                    Some(&env.env.owner_key),
+                    Some(&json!({"enabled": false})),
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK, "response was {body}");
+                (
+                    db,
+                    expected(
+                        AuditActor::User(owner),
+                        org.to_string(),
+                        vec!["enabled"],
+                        Some("api_key"),
+                        Some(org),
+                    ),
+                )
+            }
+            AuditAction::InstanceMemoriesUpdated => {
+                let (status, body) = send_json(
+                    &env.env.state,
+                    "PUT",
+                    "/v1/instance/memories",
+                    Some(&env.instance_admin_key),
+                    Some(&json!({"enabled": false})),
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK, "response was {body}");
+                (
+                    db,
+                    expected(
+                        AuditActor::User(instance_admin),
+                        "instance".to_owned(),
+                        vec!["enabled"],
+                        Some("api_key"),
+                        None,
+                    ),
+                )
+            }
             AuditAction::InstanceVoiceUpdated => {
                 let (status, body) = send_json(
                     &env.env.state,
