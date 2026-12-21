@@ -34,7 +34,7 @@ export function AppShell({ slug, children }: AppShellProps) {
   const whoamiQuery = useWhoami()
   const user = whoamiQuery.data?.user ?? null
   const organisation = whoamiQuery.data?.org_name ?? orgName ?? ''
-  const identity = accountIdentityLabel(user)
+  const identity = whoamiQuery.isSuccess ? accountIdentityLabel(user) : ''
   const navigate = useNavigate()
   const pathname = useRouterState({
     select: (state) => state.location.pathname,
