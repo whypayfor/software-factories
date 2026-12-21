@@ -15,7 +15,9 @@ pub(crate) fn keyring_account(instance: &InstanceUrl) -> String {
 /// Stores instance tokens in the Windows Credential Manager.
 #[cfg(windows)]
 #[derive(Default)]
-pub(crate) struct KeyringCredentialStore;
+pub(crate) struct KeyringCredentialStore {
+    _private: (),
+}
 
 #[cfg(windows)]
 impl KeyringCredentialStore {
