@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from 'vitest'
 import {
   dictationSupported,
+  dictationVisible,
+  formatModelSize,
   getTranscriber,
   insertAtSelection,
   resampleTo16kMono,
@@ -76,6 +78,39 @@ describe('insertAtSelection', () => {
       text: 'hello world',
       cursor: 11,
     })
+  })
+})
+
+describe('dictation visibility', () => {
+  it('shows only when supported, enabled and installed', () => {
+    const cases = [
+      [false, false, false, false],
+      [false, false, true, false],
+      [false, true, false, false],
+      [false, true, true, false],
+      [true, false, false, false],
+      [true, false, true, false],
+      [true, true, false, false],
+      [true, true, true, true],
+    ] as const
+    for (const [supported, enabled, installed, expected] of cases) {
+      expect(
+        dictationVisible(supported, { enabled, installed }),
+      ).toBe(expected)
+    }
+  })
+
+  it('stays hidden before the server responds and when the request fails', () => {
+    expect(dictationVisible(true, undefined)).toBe(false)
+    expect(dictationVisible(true, null)).toBe(false)
+  })
+})
+
+describe('formatModelSize', () => {
+  it('formats bytes as rounded decimal megabytes', () => {
+    expect(formatModelSize(660024212)).toBe('660 MB')
+    expect(formatModelSize(636386400)).toBe('636 MB')
+    expect(formatModelSize(0)).toBe('0 MB')
   })
 })
 

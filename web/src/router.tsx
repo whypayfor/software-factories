@@ -45,6 +45,7 @@ import { SessionPage } from './pages/SessionPage'
 import { SettingsPage } from './pages/SettingsPage'
 import { SignInPage } from './pages/SignInPage'
 import { TerminalPage } from './pages/TerminalPage'
+import { VoiceDictationPage } from './pages/VoiceDictationPage'
 
 function AuthGate() {
   const { apiKey } = useAuth()
@@ -251,6 +252,12 @@ const githubProjectRoute = createRoute({
   component: GithubSettingsPage,
 })
 
+const voiceSettingsRoute = createRoute({
+  getParentRoute: () => projectRoute,
+  path: '/settings/voice',
+  component: VoiceDictationPage,
+})
+
 const integrationsProjectRoute = createRoute({
   getParentRoute: () => projectRoute,
   path: '/settings/integrations',
@@ -303,6 +310,7 @@ const routeTree = rootRoute.addChildren([
     secretsRoute,
     nodesRoute,
     githubProjectRoute,
+    voiceSettingsRoute,
     integrationsProjectRoute,
     moreRoute,
     computersRoute,

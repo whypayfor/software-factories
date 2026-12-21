@@ -1,3 +1,5 @@
+import type { VoiceStatus } from '../types'
+
 const TARGET_SAMPLE_RATE = 16000
 
 /** Transcribes mono 16 kHz audio into text. */
@@ -12,6 +14,19 @@ export interface Transcriber {
 export function getTranscriber(): Transcriber | null {
   if (typeof window === 'undefined') return null
   return window.__SF_DICTATION__ ?? null
+}
+
+/** Reports whether a speech model is listed as installed and enabled. */
+export function dictationVisible(
+  supported: boolean,
+  status: Pick<VoiceStatus, 'enabled' | 'installed'> | null | undefined,
+): boolean {
+  return supported && status?.enabled === true && status.installed === true
+}
+
+/** Formats a model byte count as decimal megabytes. */
+export function formatModelSize(totalBytes: number): string {
+  return `${Math.round(totalBytes / 1_000_000)} MB`
 }
 
 /** Reports whether the browser and page can record and transcribe dictation. */

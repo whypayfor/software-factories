@@ -9,6 +9,37 @@ function stack(): StackConfig {
   return config
 }
 
+const voiceModel = {
+  id: 'parakeet-tdt-0.6b-v3-int8',
+  name: 'Parakeet TDT 0.6B v3',
+  revision: '2b137ccbd5ba5421c1e1391a227af0ab94a9beb5',
+  license: 'CC-BY-4.0',
+  attribution:
+    'NVIDIA Parakeet TDT 0.6B v3, licensed under CC BY 4.0; ONNX export by istupakov',
+  total_bytes: 660024212,
+  files: [
+    {
+      name: 'encoder-model.int8.onnx',
+      bytes: 636386400,
+      sha256: 'f'.repeat(64),
+      path: '/v1/voice/model/2b137ccbd5ba5421c1e1391a227af0ab94a9beb5/encoder-model.int8.onnx',
+    },
+  ],
+}
+
+async function mockVoiceStatus(
+  page: Page,
+  status: { enabled: boolean; installed: boolean },
+): Promise<void> {
+  await page.route('**/v1/voice', async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ ...status, model: voiceModel }),
+    })
+  })
+}
+
 interface DictationWindow extends Window {
   __SF_DICTATION__?: {
     transcribe: (
@@ -184,6 +215,7 @@ test.describe('dictation in the web UI', () => {
     const stamp = Date.now()
     const sessionId = await createSession(request, `Dictation session ${stamp}`)
     const goalId = await createGoal(request, `Dictation goal ${stamp}`)
+    await mockVoiceStatus(page, { enabled: true, installed: true })
     await installStub(page, sentence)
     await signInWithApiKey(page)
 
@@ -235,6 +267,7 @@ test.describe('dictation in the web UI', () => {
     const plainContext = await browser.newContext()
     try {
       const plainPage = await plainContext.newPage()
+      await mockVoiceStatus(plainPage, { enabled: true, installed: true })
       await signInWithApiKey(plainPage)
       await plainPage.goto(`${cfg.baseURL}/p/default/sessions/${sessionId}`)
       const plainPrompt = plainPage.getByLabel('Prompt')
@@ -260,6 +293,7 @@ test.describe('dictation in the web UI', () => {
     const cfg = stack()
     const stamp = Date.now()
     const goalId = await createGoal(request, `Cancel goal ${stamp}`)
+    await mockVoiceStatus(page, { enabled: true, installed: true })
     await installStub(page, 'this text must not be inserted')
     await signInWithApiKey(page)
     await page.goto(`${cfg.baseURL}/p/default/goals/${goalId}`)
@@ -282,5 +316,39 @@ test.describe('dictation in the web UI', () => {
       return target.__dictationTranscribeCalls?.() ?? 0
     })
     expect(calls).toBe(0)
+  })
+
+  test('hides the microphone when the server reports not installed or disabled', async ({
+    browser,
+    request,
+  }) => {
+    const cfg = stack()
+    const stamp = Date.now()
+    const goalId = await createGoal(request, `Voice visibility goal ${stamp}`)
+    const cases = [
+      { enabled: true, installed: false },
+      { enabled: false, installed: true },
+    ]
+    for (const status of cases) {
+      const context = await browser.newContext()
+      try {
+        const casePage = await context.newPage()
+        await installStub(casePage, 'this text must not be inserted')
+        await mockVoiceStatus(casePage, status)
+        await signInWithApiKey(casePage)
+        const voiceResponse = casePage.waitForResponse((response) => {
+          return new URL(response.url()).pathname === '/v1/voice'
+        })
+        await casePage.goto(`${cfg.baseURL}/p/default/goals/${goalId}`)
+        await voiceResponse
+        const composer = casePage.getByLabel('Message the orchestrator')
+        await expect(composer).toBeEnabled()
+        await expect(
+          casePage.getByRole('button', { name: 'Dictate' }),
+        ).toHaveCount(0)
+      } finally {
+        await context.close()
+      }
+    }
   })
 })

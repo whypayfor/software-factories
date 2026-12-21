@@ -79,6 +79,7 @@ import type {
   UpdateMinionRequest,
   UpdateProviderRequest,
   UpdateSecretRequest,
+  VoiceStatus,
   Whoami,
 } from './types'
 
@@ -1455,6 +1456,20 @@ export function listAuditEvents(
 
 export function getGithubStatus(apiKey: string): Promise<GithubStatus> {
   return request<GithubStatus>(apiKey, '/v1/github')
+}
+
+export function getVoice(apiKey: string): Promise<VoiceStatus> {
+  return request<VoiceStatus>(apiKey, '/v1/voice')
+}
+
+export function setVoiceEnabled(
+  apiKey: string,
+  enabled: boolean,
+): Promise<VoiceStatus> {
+  return request<VoiceStatus>(apiKey, '/v1/instance/voice', {
+    method: 'PUT',
+    body: JSON.stringify({ enabled }),
+  })
 }
 
 export function listGithubRepositories(
