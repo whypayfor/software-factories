@@ -49,6 +49,9 @@ import type {
   LoginRequest,
   LoginResponse,
   Member,
+  MemoryListQuery,
+  MemoryRecord,
+  MemorySettings,
   MinionCandidates,
   MinionRecord,
   ModelInfo,
@@ -1535,4 +1538,130 @@ export function removeGithubApp(apiKey: string): Promise<void> {
 
 export function verifyAudit(apiKey: string): Promise<AuditVerifyResponse> {
   return request<AuditVerifyResponse>(apiKey, '/v1/audit/verify')
+}
+
+function memoryListPath(base: string, query: MemoryListQuery): string {
+  const params = new URLSearchParams()
+  if (query.q) params.set('q', query.q)
+  if (query.limit !== undefined) params.set('limit', String(query.limit))
+  if (query.before) params.set('before', query.before)
+  const search = params.toString()
+  return search ? `${base}?${search}` : base
+}
+
+async function listMemoriesAt(
+  apiKey: string,
+  base: string,
+  query: MemoryListQuery,
+): Promise<MemoryRecord[]> {
+  const body = await request<{ memories: MemoryRecord[] }>(
+    apiKey,
+    memoryListPath(base, query),
+  )
+  return body.memories
+}
+
+export function listPersonalMemories(
+  apiKey: string,
+  query: MemoryListQuery = {},
+): Promise<MemoryRecord[]> {
+  return listMemoriesAt(apiKey, '/v1/memories', query)
+}
+
+export function createPersonalMemory(
+  apiKey: string,
+  text: string,
+): Promise<MemoryRecord> {
+  return request<MemoryRecord>(apiKey, '/v1/memories', {
+    method: 'POST',
+    body: JSON.stringify({ text }),
+  })
+}
+
+export function updatePersonalMemory(
+  apiKey: string,
+  memoryId: string,
+  text: string,
+): Promise<MemoryRecord> {
+  return request<MemoryRecord>(
+    apiKey,
+    `/v1/memories/${encodeURIComponent(memoryId)}`,
+    { method: 'PATCH', body: JSON.stringify({ text }) },
+  )
+}
+
+export function deletePersonalMemory(
+  apiKey: string,
+  memoryId: string,
+): Promise<void> {
+  return request<void>(
+    apiKey,
+    `/v1/memories/${encodeURIComponent(memoryId)}`,
+    { method: 'DELETE' },
+  )
+}
+
+export function listOrganisationMemories(
+  apiKey: string,
+  query: MemoryListQuery = {},
+): Promise<MemoryRecord[]> {
+  return listMemoriesAt(apiKey, '/v1/organisation/memories', query)
+}
+
+export function createOrganisationMemory(
+  apiKey: string,
+  text: string,
+): Promise<MemoryRecord> {
+  return request<MemoryRecord>(apiKey, '/v1/organisation/memories', {
+    method: 'POST',
+    body: JSON.stringify({ text }),
+  })
+}
+
+export function updateOrganisationMemory(
+  apiKey: string,
+  memoryId: string,
+  text: string,
+): Promise<MemoryRecord> {
+  return request<MemoryRecord>(
+    apiKey,
+    `/v1/organisation/memories/${encodeURIComponent(memoryId)}`,
+    { method: 'PATCH', body: JSON.stringify({ text }) },
+  )
+}
+
+export function deleteOrganisationMemory(
+  apiKey: string,
+  memoryId: string,
+): Promise<void> {
+  return request<void>(
+    apiKey,
+    `/v1/organisation/memories/${encodeURIComponent(memoryId)}`,
+    { method: 'DELETE' },
+  )
+}
+
+export function getMemorySettings(apiKey: string): Promise<MemorySettings> {
+  return request<MemorySettings>(apiKey, '/v1/memories/settings')
+}
+
+export function setOrganisationMemoriesEnabled(
+  apiKey: string,
+  enabled: boolean,
+): Promise<MemorySettings> {
+  return request<MemorySettings>(
+    apiKey,
+    '/v1/organisation/memories/settings',
+    { method: 'PUT', body: JSON.stringify({ enabled }) },
+  )
+}
+
+export function setInstanceMemoriesEnabled(
+  apiKey: string,
+  enabled: boolean,
+): Promise<MemorySettings> {
+  return request<MemorySettings>(apiKey, '/v1/instance/memories', {
+    method: 'PUT',
+    body: JSON.stringify({ enabled }),
+  })
 }

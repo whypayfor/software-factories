@@ -32,11 +32,14 @@ import {
   IntegrationsPage,
   IntegrationsRootPage,
 } from './pages/IntegrationsPage'
+import { InstanceMemoriesPage } from './pages/InstanceMemoriesPage'
+import { MemoriesPage } from './pages/MemoriesPage'
 import { MinionPage } from './pages/MinionPage'
 import { MinionsPage } from './pages/MinionsPage'
 import { ModelsPage } from './pages/ModelsPage'
 import { MorePage } from './pages/MorePage'
 import { NodesPage } from './pages/NodesPage'
+import { OrganisationMemoriesPage } from './pages/OrganisationMemoriesPage'
 import { PeoplePage } from './pages/PeoplePage'
 import { ProjectLayout } from './pages/ProjectLayout'
 import { ProvidersPage } from './pages/ProvidersPage'
@@ -198,6 +201,24 @@ const apiKeysRoute = createRoute({
   component: ApiKeysPage,
 })
 
+const memoriesRoute = createRoute({
+  getParentRoute: () => projectRoute,
+  path: '/settings/memories',
+  component: MemoriesPage,
+})
+
+const organisationMemoriesRoute = createRoute({
+  getParentRoute: () => projectRoute,
+  path: '/settings/organisation-memories',
+  component: OrganisationMemoriesPage,
+})
+
+const instanceMemoriesRoute = createRoute({
+  getParentRoute: () => projectRoute,
+  path: '/settings/instance-memories',
+  component: InstanceMemoriesPage,
+})
+
 const peopleRoute = createRoute({
   getParentRoute: () => projectRoute,
   path: '/settings/people',
@@ -301,6 +322,9 @@ const routeTree = rootRoute.addChildren([
     settingsRoute,
     settingsAppearanceRoute,
     apiKeysRoute,
+    memoriesRoute,
+    organisationMemoriesRoute,
+    instanceMemoriesRoute,
     peopleRoute,
     providersRoute,
     modelsRoute,

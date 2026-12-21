@@ -17,11 +17,23 @@ function whoami(
     principal: { kind: 'user', id: 'usr_1' },
     org: 'org_1',
     org_name: orgName,
-    user: null,
+    user: { email: 'user@example.com', name: 'User' },
     instance_admin: instanceAdmin,
     permissions,
   }
 }
+
+const serviceAccountWhoami = (
+  permissions: string[],
+  instanceAdmin = false,
+): Whoami => ({
+  principal: { kind: 'service_account', id: 'sva_1' },
+  org: 'org_1',
+  org_name: 'Acme',
+  user: null,
+  instance_admin: instanceAdmin,
+  permissions,
+})
 
 const ownerPermissions = [
   'api_keys.manage_all',
@@ -30,6 +42,9 @@ const ownerPermissions = [
   'github.manage',
   'members.manage',
   'members.view',
+  'memories.manage_all',
+  'memories.manage_own',
+  'memories.view',
   'pools.manage',
   'pools.view',
   'providers.manage',
@@ -43,6 +58,9 @@ const adminPermissions = [
   'github.manage',
   'members.manage',
   'members.view',
+  'memories.manage_all',
+  'memories.manage_own',
+  'memories.view',
   'pools.manage',
   'pools.view',
   'providers.manage',
@@ -52,6 +70,8 @@ const adminPermissions = [
 
 const memberPermissions = [
   'api_keys.manage_own',
+  'memories.manage_own',
+  'memories.view',
   'pools.view',
   'sessions.create',
   'sessions.view_own',
@@ -59,6 +79,7 @@ const memberPermissions = [
 
 const viewerPermissions = [
   'members.view',
+  'memories.view',
   'pools.view',
   'sessions.view_all',
   'sessions.view_own',
@@ -80,11 +101,13 @@ describe('settings navigation permissions', () => {
     expect(groups[0]?.items.map((item) => item.id)).toEqual([
       'appearance',
       'api-keys',
+      'memories',
     ])
     expect(groups[1]?.items.map((item) => item.id)).toEqual([
       'people',
       'minions',
       'secrets',
+      'organisation-memories',
       'models',
       'integrations',
       'audit',
@@ -107,9 +130,11 @@ describe('settings navigation permissions', () => {
     expect(items.map((item) => item.id)).toEqual([
       'appearance',
       'api-keys',
+      'memories',
       'people',
       'minions',
       'secrets',
+      'organisation-memories',
       'models',
       'integrations',
       'audit',
@@ -117,6 +142,7 @@ describe('settings navigation permissions', () => {
       'nodes',
       'github',
       'voice',
+      'instance-memories',
     ])
     for (const item of items) {
       expect(item.icon).toBeDefined()
@@ -134,6 +160,7 @@ describe('settings navigation permissions', () => {
       'people',
       'minions',
       'secrets',
+      'organisation-memories',
       'models',
       'integrations',
     ])
@@ -155,6 +182,7 @@ describe('settings navigation permissions', () => {
     expect(groups[1]?.items.map((item) => item.id)).toEqual([
       'minions',
       'secrets',
+      'organisation-memories',
       'integrations',
     ])
     expect(groups[2]?.items.map((item) => item.id)).toEqual(['nodes'])
@@ -168,6 +196,9 @@ describe('settings navigation permissions', () => {
     expect(canSeeSettingsPage(member, 'secrets')).toBe(true)
     expect(canSeeSettingsPage(member, 'nodes')).toBe(true)
     expect(canSeeSettingsPage(member, 'voice')).toBe(false)
+    expect(canSeeSettingsPage(member, 'memories')).toBe(true)
+    expect(canSeeSettingsPage(member, 'organisation-memories')).toBe(true)
+    expect(canSeeSettingsPage(member, 'instance-memories')).toBe(false)
   })
 
   it('shows People and nodes to a viewer', () => {
@@ -182,6 +213,7 @@ describe('settings navigation permissions', () => {
       'people',
       'minions',
       'secrets',
+      'organisation-memories',
       'integrations',
     ])
     expect(groups[2]?.items.map((item) => item.id)).toEqual(['nodes'])
@@ -189,6 +221,8 @@ describe('settings navigation permissions', () => {
     expect(canSeeSettingsPage(viewer, 'integrations')).toBe(true)
     expect(canSeeSettingsPage(viewer, 'audit')).toBe(false)
     expect(canSeeSettingsPage(viewer, 'github')).toBe(false)
+    expect(canSeeSettingsPage(viewer, 'memories')).toBe(true)
+    expect(canSeeSettingsPage(viewer, 'organisation-memories')).toBe(true)
   })
 
   it('shows GitHub and voice under Instance only to instance admins', () => {
@@ -198,14 +232,19 @@ describe('settings navigation permissions', () => {
       'nodes',
       'github',
       'voice',
+      'instance-memories',
     ])
     expect(canSeeSettingsPage(whoami(ownerPermissions, true), 'voice')).toBe(
       true,
     )
+    expect(
+      canSeeSettingsPage(whoami(ownerPermissions, true), 'instance-memories'),
+    ).toBe(true)
     expect(admin[1]?.items.map((item) => item.id)).toEqual([
       'people',
       'minions',
       'secrets',
+      'organisation-memories',
       'models',
       'integrations',
       'audit',
@@ -223,9 +262,16 @@ describe('settings navigation permissions', () => {
         'voice',
       ),
     ).toBe(false)
+    expect(
+      canSeeSettingsPage(
+        whoami([...memberPermissions, 'instance.manage'], false),
+        'instance-memories',
+      ),
+    ).toBe(false)
     expect(instanceManager[1]?.items.map((item) => item.id)).toEqual([
       'minions',
       'secrets',
+      'organisation-memories',
       'integrations',
     ])
   })
@@ -239,6 +285,28 @@ describe('settings navigation permissions', () => {
       'integrations',
     ])
     expect(settingsGroups(null).map((group) => group.id)).toEqual(['you'])
+  })
+
+  it('hides personal memories for a service account and shows organisation memories with the view permission', () => {
+    const account = serviceAccountWhoami(ownerPermissions, true)
+    expect(canSeeSettingsPage(account, 'memories')).toBe(false)
+    expect(canSeeSettingsPage(account, 'organisation-memories')).toBe(true)
+    const groups = settingsGroups(account)
+    expect(groups[0]?.items.map((item) => item.id)).toEqual([
+      'appearance',
+      'api-keys',
+    ])
+    expect(groups[1]?.items.map((item) => item.id)).toContain(
+      'organisation-memories',
+    )
+    expect(groups[2]?.items.map((item) => item.id)).toContain(
+      'instance-memories',
+    )
+    expect(
+      settingsGroups(serviceAccountWhoami(['memories.manage_own']))[1]?.items.map(
+        (item) => item.id,
+      ),
+    ).toEqual(['minions', 'secrets', 'integrations'])
   })
 })
 
@@ -268,6 +336,22 @@ describe('settings routing helpers', () => {
     )
     expect(settingsPageForPath('web', '/p/web/settings/voice')).toBe('voice')
     expect(settingsPath('web', 'voice')).toBe('/p/web/settings/voice')
+    expect(settingsPageForPath('web', '/p/web/settings/memories')).toBe(
+      'memories',
+    )
+    expect(
+      settingsPageForPath('web', '/p/web/settings/organisation-memories'),
+    ).toBe('organisation-memories')
+    expect(
+      settingsPageForPath('web', '/p/web/settings/instance-memories'),
+    ).toBe('instance-memories')
+    expect(settingsPath('web', 'memories')).toBe('/p/web/settings/memories')
+    expect(settingsPath('web', 'organisation-memories')).toBe(
+      '/p/web/settings/organisation-memories',
+    )
+    expect(settingsPath('web', 'instance-memories')).toBe(
+      '/p/web/settings/instance-memories',
+    )
     expect(settingsPageForPath('web', '/settings/github')).toBe('github')
     expect(settingsPath('web', 'github')).toBe('/settings/github')
     expect(settingsPath('web', 'integrations')).toBe('/settings/integrations')
