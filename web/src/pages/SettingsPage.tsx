@@ -1,6 +1,8 @@
+import { useEffect, useState } from 'react'
 import { useAppearance } from '../appearance'
 import { Dither } from '../components/Dither'
 import { Brand } from '../components/Logo'
+import { Button } from '../components/ui/button'
 import {
   Card,
   CardContent,
@@ -16,7 +18,10 @@ import {
   type AppearanceMode,
   type DitherLevel,
 } from '../lib/appearance'
+import { formatModelSize } from '../lib/dictation'
 import { cn } from '../lib/utils'
+import { modelCached, removeModel } from '../lib/voiceModel'
+import { useVoiceStatus } from '../hooks/useVoiceStatus'
 
 const MODE_LABELS: Record<AppearanceMode, string> = {
   system: 'System',
@@ -33,6 +38,43 @@ const DITHER_LABELS: Record<DitherLevel, string> = {
 
 export function SettingsPage() {
   const { appearance, setMode, setTone, setDither } = useAppearance()
+  const voiceQuery = useVoiceStatus()
+  const voice = voiceQuery.data
+  const voiceInstalled =
+    voice?.enabled === true && voice.installed === true
+  const modelKey = voice
+    ? `${voice.model.id}:${voice.model.revision}`
+    : null
+  const [downloadedKey, setDownloadedKey] = useState<string | null>(null)
+  const [removing, setRemoving] = useState(false)
+  const downloaded =
+    voiceInstalled && modelKey !== null && downloadedKey === modelKey
+
+  useEffect(() => {
+    if (!voiceInstalled || !voice || modelKey === null) return
+    let active = true
+    void modelCached(voice.model).then(
+      (cached) => {
+        if (active) setDownloadedKey(cached ? modelKey : null)
+      },
+      () => {
+        if (active) setDownloadedKey(null)
+      },
+    )
+    return () => {
+      active = false
+    }
+  }, [voice, voiceInstalled, modelKey])
+
+  async function handleRemove(): Promise<void> {
+    setRemoving(true)
+    try {
+      await removeModel()
+      setDownloadedKey(null)
+    } finally {
+      setRemoving(false)
+    }
+  }
 
   return (
     <div className="space-y-5">
@@ -145,6 +187,38 @@ export function SettingsPage() {
           </div>
         </CardContent>
       </Card>
+
+      {voiceInstalled && voice ? (
+        <Card>
+          <CardHeader>
+            <CardTitle className="text-[13px]">
+              Voice dictation on this device
+            </CardTitle>
+          </CardHeader>
+          <CardContent className="flex flex-wrap items-center justify-between gap-3 text-[12px]">
+            {downloaded ? (
+              <>
+                <span>
+                  {`Speech model downloaded (${formatModelSize(voice.model.total_bytes)})`}
+                </span>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={removing}
+                  onClick={() => {
+                    void handleRemove()
+                  }}
+                >
+                  Remove
+                </Button>
+              </>
+            ) : (
+              <span className="text-mut">Speech model not downloaded</span>
+            )}
+          </CardContent>
+        </Card>
+      ) : null}
     </div>
   )
 }

@@ -1,11 +1,15 @@
-import { useEffect, useRef, type RefObject } from 'react'
+import { useEffect, useRef, useState, type RefObject } from 'react'
+import { useAuth } from '../auth'
 import { useDictation } from '../hooks/useDictation'
 import { useVoiceStatus } from '../hooks/useVoiceStatus'
 import {
   dictationSupported,
   dictationVisible,
+  hasDictationStub,
   insertAtSelection,
 } from '../lib/dictation'
+import { modelCached } from '../lib/voiceModel'
+import { DownloadModelCard } from './DownloadModelCard'
 import { Button } from './ui/button'
 
 interface DictationButtonProps {
@@ -58,8 +62,11 @@ export function DictationButton({
   disabled = false,
   onError,
 }: DictationButtonProps) {
-  const dictation = useDictation()
+  const { apiKey } = useAuth()
   const voiceQuery = useVoiceStatus()
+  const dictation = useDictation(voiceQuery.data?.model ?? null)
+  const [showDownload, setShowDownload] = useState(false)
+  const checkingRef = useRef(false)
   const valueRef = useRef(value)
   const pendingCursorRef = useRef<number | null>(null)
 
@@ -130,8 +137,8 @@ export function DictationButton({
         type="button"
         variant="outline"
         size="icon"
-        aria-label="Transcribing"
-        title="Transcribing"
+        aria-label="Transcribing…"
+        title="Transcribing…"
         disabled
       >
         <span
@@ -140,6 +147,39 @@ export function DictationButton({
         />
       </Button>
     )
+  }
+
+  if (showDownload && voiceQuery.data) {
+    return (
+      <DownloadModelCard
+        model={voiceQuery.data.model}
+        apiKey={apiKey ?? ''}
+        onCancel={() => setShowDownload(false)}
+        onDownloaded={() => {
+          setShowDownload(false)
+          void dictation.start()
+        }}
+      />
+    )
+  }
+
+  async function handleStart() {
+    if (checkingRef.current) return
+    const model = voiceQuery.data?.model
+    if (!model || hasDictationStub()) {
+      void dictation.start()
+      return
+    }
+    checkingRef.current = true
+    try {
+      if (await modelCached(model)) {
+        void dictation.start()
+      } else {
+        setShowDownload(true)
+      }
+    } finally {
+      checkingRef.current = false
+    }
   }
 
   return (
@@ -151,7 +191,7 @@ export function DictationButton({
       title="Dictate"
       disabled={disabled}
       onClick={() => {
-        void dictation.start()
+        void handleStart()
       }}
     >
       <MicrophoneIcon />

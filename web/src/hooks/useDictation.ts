@@ -3,6 +3,7 @@ import {
   getTranscriber,
   resampleTo16kMono,
 } from '../lib/dictation'
+import type { VoiceModel } from '../types'
 
 const MAX_RECORDING_MS = 5 * 60 * 1000
 const PROCESSOR_BUFFER_SIZE = 4096
@@ -45,7 +46,9 @@ function concatChunks(chunks: Float32Array[]): Float32Array {
 }
 
 /** Records microphone audio in memory and transcribes it on stop. */
-export function useDictation(): DictationController {
+export function useDictation(
+  model?: VoiceModel | null,
+): DictationController {
   const [state, setState] = useState<DictationState>('idle')
   const [error, setError] = useState<string | null>(null)
   const [elapsedSeconds, setElapsedSeconds] = useState(0)
@@ -113,17 +116,21 @@ export function useDictation(): DictationController {
       if (transcriber === null) throw new Error('transcriber unavailable')
       const samples = concatChunks(chunks)
       const resampled = resampleTo16kMono([samples], sampleRate)
-      const text = await transcriber.transcribe(resampled, 16000)
+      const text = await transcriber.transcribe(
+        resampled,
+        16000,
+        model ?? undefined,
+      )
       if (generation !== generationRef.current) return null
       setDictationState('idle')
       return text
     } catch {
       if (generation !== generationRef.current) return null
-      setError('Could not transcribe the recording')
+      setError('Could not transcribe the recording.')
       setDictationState('error')
       return null
     }
-  }, [clearTimers, releaseMedia, setDictationState])
+  }, [clearTimers, model, releaseMedia, setDictationState])
 
   const start = useCallback(async () => {
     if (
@@ -134,7 +141,7 @@ export function useDictation(): DictationController {
       return
     }
     if (getTranscriber() === null) {
-      setError('Could not transcribe the recording')
+      setError('Could not transcribe the recording.')
       setDictationState('error')
       return
     }

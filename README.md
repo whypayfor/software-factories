@@ -21,6 +21,7 @@ Start with the [quickstart](docs/quickstart.md). Every flag and environment vari
 - [Quickstart](docs/quickstart.md)
 - [Configuration reference](docs/configuration.md)
 - [Research](docs/research/)
+- [Third-party licences](THIRD_PARTY_LICENSES.md)
 
 ## Licence
 
