@@ -36,6 +36,7 @@ use crate::{
         router as api_router,
         web::{self, WebSource},
     },
+    memories::{MemoryMcpState, router as memory_router},
     nodes::{HubConfig, NodeHub, router as node_router},
     pg::{PgAuthenticator, PgGatewayBackend, PgNodeRegistry},
 };
@@ -483,10 +484,13 @@ pub async fn build(config: ServerConfig) -> Result<Server, AppError> {
     );
     let schedule_runner = ScheduleRunner::new(state.clone());
     let github_event_poller = GithubEventPoller::new(state.clone());
+    let memory_state = MemoryMcpState::new(state.clone(), Arc::clone(&signer));
     let goal_state = GoalMcpState::new(state.clone(), signer);
     let router = api_router(state).merge(node_router(hub)).nest(
         "/gateway",
-        gateway_router(gateway_state).merge(goal_router(goal_state)),
+        gateway_router(gateway_state)
+            .merge(goal_router(goal_state))
+            .merge(memory_router(memory_state)),
     );
     let web_source = WebSource::select(config.web_dir);
     let web_description = web_source

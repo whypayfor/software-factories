@@ -7,6 +7,7 @@ pub mod control;
 pub mod github;
 pub mod goals;
 pub mod http;
+pub mod memories;
 pub mod nodes;
 pub mod pg;
 pub mod voice;

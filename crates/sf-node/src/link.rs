@@ -2465,6 +2465,7 @@ mod tests {
                     cwd: "/workspace".to_owned(),
                     instructions: "node-link-instructions-188".to_owned(),
                     goal_tools: false,
+                    memory_tools: false,
                     resume: false,
                     next_local_seq: 0,
                 },
@@ -2495,6 +2496,7 @@ mod tests {
                     cwd: "/workspace".to_owned(),
                     instructions: "node-link-instructions-188".to_owned(),
                     goal_tools: false,
+                    memory_tools: false,
                     resume: false,
                     next_local_seq: 0,
                 }
@@ -2603,6 +2605,7 @@ mod tests {
                     cwd: "/workspace".to_owned(),
                     instructions: String::new(),
                     goal_tools: false,
+                    memory_tools: false,
                     resume: false,
                     next_local_seq: 0,
                 },

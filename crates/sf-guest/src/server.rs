@@ -437,6 +437,7 @@ async fn handle_request(
             cwd,
             instructions,
             goal_tools,
+            memory_tools,
             resume,
             next_local_seq,
         } => {
@@ -450,6 +451,7 @@ async fn handle_request(
                 cwd,
                 instructions,
                 goal_tools,
+                memory_tools,
                 resume,
                 next_local_seq,
             };
@@ -1273,6 +1275,7 @@ mod tests {
                 cwd: "/tmp".into(),
                 instructions: String::new(),
                 goal_tools: false,
+                memory_tools: false,
                 resume: false,
                 next_local_seq: 0,
             })
@@ -1337,6 +1340,7 @@ mod tests {
                 cwd: target_text.clone(),
                 instructions: String::new(),
                 goal_tools: false,
+                memory_tools: false,
                 resume: false,
                 next_local_seq: 0,
             })
@@ -1583,6 +1587,7 @@ mod tests {
                     cwd: cwd.into(),
                     instructions: instructions.into(),
                     goal_tools: false,
+                    memory_tools: false,
                     resume,
                     next_local_seq,
                 })
@@ -2817,6 +2822,7 @@ mod tests {
                     cwd: "/tmp".into(),
                     instructions: String::new(),
                     goal_tools: false,
+                    memory_tools: false,
                     resume: false,
                     next_local_seq: 0,
                 })
@@ -2865,6 +2871,7 @@ mod tests {
                     cwd: "/tmp".into(),
                     instructions: String::new(),
                     goal_tools: false,
+                    memory_tools: false,
                     resume: false,
                     next_local_seq: 0,
                 })
@@ -3157,6 +3164,7 @@ mod tests {
                     cwd: "/tmp".into(),
                     instructions: String::new(),
                     goal_tools: false,
+                    memory_tools: false,
                     resume: true,
                     next_local_seq: 0,
                 })
@@ -3203,6 +3211,7 @@ mod tests {
                     cwd: "/tmp".into(),
                     instructions: String::new(),
                     goal_tools: false,
+                    memory_tools: false,
                     resume: true,
                     next_local_seq: 0,
                 })
@@ -3252,6 +3261,7 @@ mod tests {
                     cwd: "/tmp".into(),
                     instructions: String::new(),
                     goal_tools: false,
+                    memory_tools: false,
                     resume: true,
                     next_local_seq: 0,
                 })

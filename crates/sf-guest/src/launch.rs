@@ -64,13 +64,14 @@ pub fn agent_command(
     gateway_api: GatewayApi,
     instructions: Option<&Path>,
 ) -> Result<AgentCommand, LaunchError> {
-    agent_command_with_goal_tools(
+    agent_command_with_tools(
         agent,
         model,
         gateway_url,
         gateway_token,
         gateway_api,
         instructions,
+        false,
         false,
     )
 }
@@ -84,6 +85,30 @@ pub fn agent_command_with_goal_tools(
     gateway_api: GatewayApi,
     instructions: Option<&Path>,
     goal_tools: bool,
+) -> Result<AgentCommand, LaunchError> {
+    agent_command_with_tools(
+        agent,
+        model,
+        gateway_url,
+        gateway_token,
+        gateway_api,
+        instructions,
+        goal_tools,
+        false,
+    )
+}
+
+/// Builds the command that launches `agent`, optionally adding the goal and memory MCP servers.
+#[allow(clippy::too_many_arguments)]
+pub fn agent_command_with_tools(
+    agent: &str,
+    model: &str,
+    gateway_url: &str,
+    gateway_token: &str,
+    gateway_api: GatewayApi,
+    instructions: Option<&Path>,
+    goal_tools: bool,
+    memory_tools: bool,
 ) -> Result<AgentCommand, LaunchError> {
     if agent != "opencode" {
         return Err(LaunchError::UnknownAgent(agent.to_string()));
@@ -118,21 +143,23 @@ pub fn agent_command_with_goal_tools(
     if let Some(path) = instructions {
         config["instructions"] = serde_json::json!([path.to_string_lossy()]);
     }
-    if goal_tools {
-        let url = format!("{}/goal/mcp", gateway_url.trim_end_matches('/'));
-        config["mcp"] = serde_json::json!({
-            "servers": {
-                "goal": {
-                    "type": "remote",
-                    "url": url,
-                    "oauth": false,
-                    "codemode": false,
-                    "headers": {
-                        "Authorization": format!("Bearer {gateway_token}"),
-                    },
-                },
-            },
-        });
+    if goal_tools || memory_tools {
+        let mut servers = serde_json::Map::new();
+        if goal_tools {
+            let url = format!("{}/goal/mcp", gateway_url.trim_end_matches('/'));
+            servers.insert(
+                "goal".to_string(),
+                mcp_server_entry(url, gateway_token, GOAL_MCP_TIMEOUT_MS),
+            );
+        }
+        if memory_tools {
+            let url = format!("{}/memory/mcp", gateway_url.trim_end_matches('/'));
+            servers.insert(
+                "memory".to_string(),
+                mcp_server_entry(url, gateway_token, MEMORY_MCP_TIMEOUT_MS),
+            );
+        }
+        config["mcp"] = serde_json::json!({"servers": servers});
     }
     let mut env = BTreeMap::new();
     env.insert(
@@ -140,6 +167,7 @@ pub fn agent_command_with_goal_tools(
         serde_json::to_string(&config)?,
     );
     env.insert("GIT_TERMINAL_PROMPT".to_string(), "0".to_string());
+    env.insert("OPENCODE_DISABLE_MODELS_FETCH".to_string(), "1".to_string());
 
     let mut program = "opencode".to_string();
     let mut args = vec!["acp".to_string()];
@@ -162,6 +190,28 @@ pub fn agent_command_with_goal_tools(
     }
 
     Ok(AgentCommand { program, args, env })
+}
+
+/// How long OpenCode waits for the goal tools, which a goal session cannot work without.
+const GOAL_MCP_TIMEOUT_MS: u64 = 10_000;
+/// How long OpenCode waits for the memory tools before going on without them.
+const MEMORY_MCP_TIMEOUT_MS: u64 = 1_500;
+
+fn mcp_server_entry(url: String, gateway_token: &str, timeout_ms: u64) -> serde_json::Value {
+    serde_json::json!({
+        "type": "remote",
+        "url": url,
+        "oauth": false,
+        "codemode": false,
+        "protocol": "legacy",
+        "timeout": {
+            "startup": timeout_ms,
+            "catalog": timeout_ms,
+        },
+        "headers": {
+            "Authorization": format!("Bearer {gateway_token}"),
+        },
+    })
 }
 
 #[cfg(test)]
@@ -296,6 +346,11 @@ mod tests {
                         "url": "http://127.0.0.1:8080/gateway/goal/mcp",
                         "oauth": false,
                         "codemode": false,
+                        "protocol": "legacy",
+                        "timeout": {
+                            "startup": 10000,
+                            "catalog": 10000,
+                        },
                         "headers": {
                             "Authorization": "Bearer secret-token",
                         },
@@ -314,6 +369,115 @@ mod tests {
         )
         .expect("opencode command builds");
         let raw = without_tools
+            .env
+            .get("OPENCODE_CONFIG_CONTENT")
+            .expect("config is set");
+        let config: serde_json::Value = serde_json::from_str(raw).expect("config is json");
+        assert!(config.get("mcp").is_none());
+    }
+
+    #[test]
+    fn opencode_command_adds_memory_mcp_server_only_when_memory_tools_is_set() {
+        let with_memory = agent_command_with_tools(
+            "opencode",
+            "test/model",
+            "http://127.0.0.1:8080/gateway",
+            "secret-token",
+            GatewayApi::OpenAiChat,
+            None,
+            false,
+            true,
+        )
+        .expect("opencode command builds");
+        let raw = with_memory
+            .env
+            .get("OPENCODE_CONFIG_CONTENT")
+            .expect("config is set");
+        let config: serde_json::Value = serde_json::from_str(raw).expect("config is json");
+        assert_eq!(
+            config["mcp"],
+            serde_json::json!({
+                "servers": {
+                    "memory": {
+                        "type": "remote",
+                        "url": "http://127.0.0.1:8080/gateway/memory/mcp",
+                        "oauth": false,
+                        "codemode": false,
+                        "protocol": "legacy",
+                        "timeout": {
+                            "startup": 1500,
+                            "catalog": 1500,
+                        },
+                        "headers": {
+                            "Authorization": "Bearer secret-token",
+                        },
+                    },
+                },
+            })
+        );
+
+        let both = agent_command_with_tools(
+            "opencode",
+            "test/model",
+            "http://127.0.0.1:8080/gateway",
+            "secret-token",
+            GatewayApi::OpenAiChat,
+            None,
+            true,
+            true,
+        )
+        .expect("opencode command builds");
+        let raw = both
+            .env
+            .get("OPENCODE_CONFIG_CONTENT")
+            .expect("config is set");
+        let config: serde_json::Value = serde_json::from_str(raw).expect("config is json");
+        assert_eq!(
+            config["mcp"],
+            serde_json::json!({
+                "servers": {
+                    "goal": {
+                        "type": "remote",
+                        "url": "http://127.0.0.1:8080/gateway/goal/mcp",
+                        "oauth": false,
+                        "codemode": false,
+                        "protocol": "legacy",
+                        "timeout": {
+                            "startup": 10000,
+                            "catalog": 10000,
+                        },
+                        "headers": {
+                            "Authorization": "Bearer secret-token",
+                        },
+                    },
+                    "memory": {
+                        "type": "remote",
+                        "url": "http://127.0.0.1:8080/gateway/memory/mcp",
+                        "oauth": false,
+                        "codemode": false,
+                        "protocol": "legacy",
+                        "timeout": {
+                            "startup": 1500,
+                            "catalog": 1500,
+                        },
+                        "headers": {
+                            "Authorization": "Bearer secret-token",
+                        },
+                    },
+                },
+            })
+        );
+
+        let without = agent_command(
+            "opencode",
+            "test/model",
+            "http://127.0.0.1:8080/gateway",
+            "secret-token",
+            GatewayApi::OpenAiChat,
+            None,
+        )
+        .expect("opencode command builds");
+        let raw = without
             .env
             .get("OPENCODE_CONFIG_CONTENT")
             .expect("config is set");
@@ -371,6 +535,26 @@ mod tests {
         assert_eq!(
             command.env.get("GIT_TERMINAL_PROMPT").map(String::as_str),
             Some("0")
+        );
+    }
+
+    #[test]
+    fn agent_command_disables_opencode_model_catalog_fetch() {
+        let command = agent_command(
+            "opencode",
+            "test/model",
+            "http://127.0.0.1:8080/gateway",
+            "secret-token",
+            GatewayApi::OpenAiChat,
+            None,
+        )
+        .expect("opencode command builds");
+        assert_eq!(
+            command
+                .env
+                .get("OPENCODE_DISABLE_MODELS_FETCH")
+                .map(String::as_str),
+            Some("1")
         );
     }
 }

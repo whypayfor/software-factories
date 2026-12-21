@@ -2387,6 +2387,7 @@ async fn development_image_starts_a_session_with_agent_from_agent_image() {
                 cwd: "/workspace".to_owned(),
                 instructions: "always verify changes before finishing.".to_owned(),
                 goal_tools: false,
+                memory_tools: false,
                 resume: false,
                 next_local_seq: 0,
             },
@@ -3316,6 +3317,7 @@ async fn guest_resumes_opencode_session_in_microvm_after_computer_restart() {
             cwd: "/workspace".to_owned(),
             instructions: String::new(),
             goal_tools: false,
+            memory_tools: false,
             resume: true,
             next_local_seq: 1,
         })
