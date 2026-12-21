@@ -1597,4 +1597,168 @@ test.describe('goals web UI', () => {
     }
   })
 
+  test('goal schedules: webhook URL dialog, rotation, URL run and Both choice', async ({
+    page,
+    request,
+  }) => {
+    const cfg = stack()
+    await waitForSetupNode(request)
+    await ensureProvider(request)
+    await signInWithApiKey(page)
+    const minion = await defaultMinion(request)
+    let goalId = ''
+    try {
+      const created = await request.post(
+        `${cfg.baseURL}/v1/projects/default/goals`,
+        {
+          headers: authHeaders(),
+          data: {
+            name: 'Webhook release goal',
+            visibility: 'shared',
+            minion: minion.id,
+            orchestrator_model: cfg.model,
+          },
+        },
+      )
+      expect(created.status(), await created.text()).toBe(201)
+      goalId = ((await created.json()) as { id: string }).id
+
+      await page.goto(`${cfg.baseURL}/p/default/goals/${goalId}`)
+      await expect(
+        page.getByRole('heading', {
+          name: 'Webhook release goal',
+          exact: true,
+        }),
+      ).toBeVisible()
+      await page.getByRole('tab', { name: 'Schedules' }).click()
+      await page.getByRole('button', { name: 'New schedule' }).click()
+      await page.getByLabel('Title', { exact: true }).fill('Deploy hook')
+      await page.getByLabel('When', { exact: true }).selectOption('webhook')
+      await expect(
+        page.getByLabel('Schedule', { exact: true }),
+      ).toHaveCount(0)
+      await expect(
+        page.getByText(
+          'This instance is not reachable from the internet, so only systems on the same network can call the URL.',
+        ),
+      ).toBeVisible()
+      await page.getByLabel('Prompt', { exact: true }).fill('Deploy the site')
+      await page.getByRole('button', { name: 'Create schedule' }).click()
+
+      const urlDialog = page.getByRole('dialog', { name: 'Schedule URL' })
+      await expect(urlDialog).toBeVisible()
+      const oldUrl = await urlDialog.getByLabel('URL', { exact: true }).inputValue()
+      expect(oldUrl.startsWith(`${cfg.baseURL}/v1/hooks/`)).toBe(true)
+      await expect(
+        urlDialog.getByText(
+          `curl -X POST -d '{"text":"hello"}' ${oldUrl}`,
+        ),
+      ).toBeVisible()
+      await expect(
+        urlDialog.getByText(
+          'This URL is shown once. Anyone who has it can trigger this schedule. If you lose it, generate a new one.',
+        ),
+      ).toBeVisible()
+      await expect(urlDialog.getByRole('button', { name: 'Cancel' })).toHaveCount(0)
+      await expect(urlDialog.getByRole('button', { name: 'Close' })).toHaveCount(0)
+      await urlDialog.getByRole('button', { name: 'Done' }).click()
+      await expect(urlDialog).toHaveCount(0)
+
+      const stored = await page.evaluate(() => JSON.stringify(window.localStorage))
+      expect(stored).not.toContain('/v1/hooks/')
+
+      const hookRow = page
+        .locator('li[data-schedule-id]')
+        .filter({ hasText: 'Deploy hook' })
+      await expect(hookRow).toBeVisible()
+      await expect(hookRow).toContainText('When its URL is called')
+      await expect(hookRow.getByText('URL', { exact: true })).toBeVisible()
+
+      await hookRow.getByRole('button', { name: 'New URL' }).click()
+      const rotateConfirm = page.getByRole('dialog', {
+        name: 'Generate a new URL?',
+      })
+      await expect(rotateConfirm).toBeVisible()
+      await expect(rotateConfirm).toContainText('The current URL stops working')
+      await rotateConfirm.getByRole('button', { name: 'New URL' }).click()
+      const newUrlDialog = page.getByRole('dialog', { name: 'Schedule URL' })
+      await expect(newUrlDialog).toBeVisible()
+      const newUrl = await newUrlDialog
+        .getByLabel('URL', { exact: true })
+        .inputValue()
+      expect(newUrl).not.toBe(oldUrl)
+      await newUrlDialog.getByRole('button', { name: 'Done' }).click()
+      await expect(newUrlDialog).toHaveCount(0)
+
+      const oldResponse = await request.post(oldUrl, {
+        data: { text: 'hello' },
+      })
+      expect(oldResponse.status(), await oldResponse.text()).toBe(404)
+      const newResponse = await request.post(newUrl, {
+        data: { text: 'hello' },
+      })
+      expect(newResponse.status(), await newResponse.text()).toBe(202)
+
+      await page.reload()
+      await expect(
+        page.getByRole('heading', {
+          name: 'Webhook release goal',
+          exact: true,
+        }),
+      ).toBeVisible()
+      await page.getByRole('tab', { name: 'Schedules' }).click()
+      const refreshedRow = page
+        .locator('li[data-schedule-id]')
+        .filter({ hasText: 'Deploy hook' })
+      await expect(refreshedRow).toBeVisible()
+      await refreshedRow
+        .getByRole('button', { name: 'Deploy hook', exact: true })
+        .click()
+      const urlRun = refreshedRow
+        .locator('ul li')
+        .filter({ hasText: 'Sent to the orchestrator' })
+        .first()
+      await expect(urlRun).toBeVisible({ timeout: 60_000 })
+      await expect(urlRun).toContainText('URL')
+
+      await page.getByRole('button', { name: 'New schedule' }).click()
+      await page.getByLabel('Title', { exact: true }).fill('Cron and URL')
+      await page.getByLabel('Prompt', { exact: true }).fill('Nightly check')
+      await page.getByRole('button', { name: 'Create schedule' }).click()
+      await expect(page.getByRole('dialog', { name: 'Schedule URL' })).toHaveCount(0)
+      const cronRow = page
+        .locator('li[data-schedule-id]')
+        .filter({ hasText: 'Cron and URL' })
+      await expect(cronRow).toBeVisible()
+      await expect(
+        cronRow.getByRole('button', { name: 'New URL' }),
+      ).toHaveCount(0)
+
+      await cronRow.getByRole('button', { name: 'Edit', exact: true }).click()
+      await cronRow.getByLabel('When', { exact: true }).selectOption('both')
+      await expect(cronRow.getByLabel('Schedule', { exact: true })).toBeVisible()
+      await cronRow.getByRole('button', { name: 'Save schedule' }).click()
+      const bothDialog = page.getByRole('dialog', { name: 'Schedule URL' })
+      await expect(bothDialog).toBeVisible()
+      await bothDialog.getByRole('button', { name: 'Done' }).click()
+      await expect(bothDialog).toHaveCount(0)
+      await expect(cronRow.getByText('URL', { exact: true })).toBeVisible()
+      await expect(
+        cronRow.getByRole('button', { name: 'New URL' }),
+      ).toBeVisible()
+
+      await cronRow.getByRole('button', { name: 'Edit', exact: true }).click()
+      await expect(cronRow.getByLabel('When', { exact: true })).toHaveValue('both')
+      await cronRow.getByRole('button', { name: 'Save schedule' }).click()
+      await expect(
+        cronRow.getByRole('button', { name: 'Save schedule' }),
+      ).toHaveCount(0)
+      await expect(page.getByRole('dialog', { name: 'Schedule URL' })).toHaveCount(0)
+    } finally {
+      if (goalId) {
+        await cleanupGoalAgents(request, goalId)
+      }
+    }
+  })
+
 })

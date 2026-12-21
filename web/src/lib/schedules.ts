@@ -28,6 +28,108 @@ export const SCHEDULE_PRESET_OPTIONS: readonly SchedulePresetOption[] = [
   { value: 'custom', label: 'Custom cron' },
 ]
 
+export type ScheduleWhen = 'schedule' | 'webhook' | 'both'
+
+export interface ScheduleWhenOption {
+  value: ScheduleWhen
+  label: string
+}
+
+export const SCHEDULE_WHEN_OPTIONS: readonly ScheduleWhenOption[] = [
+  { value: 'schedule', label: 'On a schedule' },
+  { value: 'webhook', label: 'When a URL is called' },
+  { value: 'both', label: 'Both' },
+]
+
+export interface ScheduleWhenRequest {
+  cron: string | null
+  webhook: boolean
+}
+
+export function scheduleWhenFromSchedule(
+  schedule: Pick<GoalSchedule, 'cron' | 'webhook_enabled'> | null,
+): ScheduleWhen {
+  if (!schedule) return 'schedule'
+  if (schedule.cron === null) return 'webhook'
+  return schedule.webhook_enabled ? 'both' : 'schedule'
+}
+
+export function scheduleWhenRequest(
+  when: ScheduleWhen,
+  cron: string,
+): ScheduleWhenRequest {
+  switch (when) {
+    case 'schedule':
+      return { cron, webhook: false }
+    case 'webhook':
+      return { cron: null, webhook: true }
+    case 'both':
+      return { cron, webhook: true }
+  }
+}
+
+export function scheduleWebhookUrl(
+  origin: string,
+  webhookPath: string,
+): string {
+  return `${origin.replace(/\/$/, '')}${webhookPath}`
+}
+
+export function scheduleWebhookCurlExample(url: string): string {
+  return `curl -X POST -d '{"text":"hello"}' ${url}`
+}
+
+export const PRIVATE_ORIGIN_NOTE =
+  'This instance is not reachable from the internet, so only systems on the same network can call the URL.'
+
+function isPrivateHostname(rawHostname: string): boolean {
+  const hostname = rawHostname
+    .toLowerCase()
+    .replace(/^\[|\]$/g, '')
+    .replace(/\.$/, '')
+  if (
+    hostname === 'localhost' ||
+    hostname.endsWith('.localhost') ||
+    hostname.endsWith('.local')
+  ) {
+    return true
+  }
+  if (hostname === '::' || hostname === '::1') return true
+  const ipv4 = hostname.split('.')
+  if (
+    ipv4.length === 4 &&
+    ipv4.every((part) => /^\d{1,3}$/.test(part) && Number(part) <= 255)
+  ) {
+    const first = Number(ipv4[0])
+    const second = Number(ipv4[1])
+    if (first === 127 || first === 10 || first === 0) return true
+    if (first === 172 && second >= 16 && second <= 31) return true
+    if (first === 192 && second === 168) return true
+    if (first === 169 && second === 254) return true
+    if (first === 100 && second >= 64 && second <= 127) return true
+    return false
+  }
+  if (hostname.includes(':')) {
+    const firstGroup = hostname.split(':')[0] ?? ''
+    if (/^f[cd][0-9a-f]{0,2}$/.test(firstGroup)) return true
+    if (/^fe[89ab][0-9a-f]?$/.test(firstGroup)) return true
+  }
+  return false
+}
+
+export function isPrivateOrigin(origin: string): boolean {
+  const trimmed = origin.trim()
+  if (trimmed === '') return false
+  const candidate = trimmed.includes('://') ? trimmed : `http://${trimmed}`
+  let hostname: string
+  try {
+    hostname = new URL(candidate).hostname
+  } catch {
+    return false
+  }
+  return isPrivateHostname(hostname)
+}
+
 export const SCHEDULE_WEEKDAYS = [
   'Sunday',
   'Monday',
@@ -201,7 +303,7 @@ export function cronInWords(cron: string): string | null {
 }
 
 export function scheduleRecurrenceLabel(cron: string | null): string {
-  if (cron === null) return 'Webhook only'
+  if (cron === null) return 'URL only'
   const trimmed = cron.trim()
   const words = cronInWords(trimmed)
   return words ? `${words} · ${trimmed}` : trimmed
@@ -416,7 +518,7 @@ export function scheduleTriggerLabel(trigger: GoalScheduleTrigger): string {
     case 'manual':
       return 'Manual'
     case 'webhook':
-      return 'Webhook'
+      return 'URL'
   }
 }
 

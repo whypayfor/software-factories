@@ -1322,6 +1322,18 @@ export function updateGoalSchedule(
   )
 }
 
+export function rotateGoalScheduleWebhook(
+  apiKey: string,
+  goalId: string,
+  scheduleId: string,
+): Promise<GoalSchedule> {
+  return request<GoalSchedule>(
+    apiKey,
+    `/v1/goals/${encodeURIComponent(goalId)}/schedules/${encodeURIComponent(scheduleId)}/webhook/rotate`,
+    { method: 'POST' },
+  )
+}
+
 export function deleteGoalSchedule(
   apiKey: string,
   goalId: string,

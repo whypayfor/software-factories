@@ -3,6 +3,7 @@ import {
   canChangeGoalSchedules,
   cronInWords,
   formatUtcDateTime,
+  isPrivateOrigin,
   localToUtcTime,
   parseScheduledMessage,
   parseScheduleTime,
@@ -14,6 +15,10 @@ import {
   schedulePresetFromCron,
   scheduleRecurrenceLabel,
   scheduleTriggerLabel,
+  scheduleWebhookCurlExample,
+  scheduleWebhookUrl,
+  scheduleWhenFromSchedule,
+  scheduleWhenRequest,
   type SchedulePresetState,
 } from './schedules'
 import type { Goal, GoalMember, Whoami } from '../types'
@@ -228,6 +233,7 @@ describe('schedule wording', () => {
   it('names the trigger', () => {
     expect(scheduleTriggerLabel('schedule')).toBe('Scheduled')
     expect(scheduleTriggerLabel('manual')).toBe('Manual')
+    expect(scheduleTriggerLabel('webhook')).toBe('URL')
   })
 
   it('credits the creator by you, name or orchestrator', () => {
@@ -291,6 +297,63 @@ describe('schedule wording', () => {
     expect(formatUtcDateTime('2026-12-21T09:00:00Z')).toBe(
       '2026-12-21 09:00 UTC',
     )
+  })
+})
+
+describe('schedule webhook choices', () => {
+  it('builds the request body for each choice', () => {
+    expect(scheduleWhenRequest('schedule', '0 9 * * *')).toEqual({
+      cron: '0 9 * * *',
+      webhook: false,
+    })
+    expect(scheduleWhenRequest('webhook', '0 9 * * *')).toEqual({
+      cron: null,
+      webhook: true,
+    })
+    expect(scheduleWhenRequest('both', '0 9 * * *')).toEqual({
+      cron: '0 9 * * *',
+      webhook: true,
+    })
+  })
+
+  it('reads the choice back from an existing schedule', () => {
+    expect(
+      scheduleWhenFromSchedule({ cron: '0 9 * * *', webhook_enabled: false }),
+    ).toBe('schedule')
+    expect(
+      scheduleWhenFromSchedule({ cron: '0 9 * * *', webhook_enabled: true }),
+    ).toBe('both')
+    expect(
+      scheduleWhenFromSchedule({ cron: null, webhook_enabled: true }),
+    ).toBe('webhook')
+    expect(scheduleWhenFromSchedule(null)).toBe('schedule')
+  })
+
+  it('builds the full URL and curl example', () => {
+    const url = scheduleWebhookUrl(
+      'https://buttons.example.com',
+      '/v1/hooks/abc',
+    )
+    expect(url).toBe('https://buttons.example.com/v1/hooks/abc')
+    expect(scheduleWebhookCurlExample(url)).toBe(
+      `curl -X POST -d '{"text":"hello"}' https://buttons.example.com/v1/hooks/abc`,
+    )
+  })
+
+  it('detects loopback and private origins', () => {
+    expect(isPrivateOrigin('http://127.0.0.1:3000')).toBe(true)
+    expect(isPrivateOrigin('http://127.4.5.6')).toBe(true)
+    expect(isPrivateOrigin('http://10.0.0.8')).toBe(true)
+    expect(isPrivateOrigin('http://10.255.1.2')).toBe(true)
+    expect(isPrivateOrigin('http://192.168.1.20:8080')).toBe(true)
+    expect(isPrivateOrigin('http://172.16.0.1')).toBe(true)
+    expect(isPrivateOrigin('http://172.31.255.1')).toBe(true)
+    expect(isPrivateOrigin('http://localhost:5173')).toBe(true)
+    expect(isPrivateOrigin('http://printer.local')).toBe(true)
+    expect(isPrivateOrigin('http://[::1]:5173')).toBe(true)
+    expect(isPrivateOrigin('https://example.com')).toBe(false)
+    expect(isPrivateOrigin('http://172.32.0.1')).toBe(false)
+    expect(isPrivateOrigin('http://notlocal.example')).toBe(false)
   })
 })
 
