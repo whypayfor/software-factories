@@ -5,6 +5,10 @@ import {
 } from '../lib/chatTranscript'
 import type { ToolCallItem } from '../lib/transcript'
 import { toolCallPath } from '../lib/changes'
+import {
+  describeMemoryToolCall,
+  type MemoryToolDisplay,
+} from '../lib/memories'
 import { formatCost } from '../lib/money'
 import { cn } from '../lib/utils'
 import { DiffView } from './DiffView'
@@ -24,6 +28,7 @@ interface ChatTranscriptProps {
   onOpenFile: (path: string) => void
   onDecide: (approvalId: string, allowed: boolean) => void
   compactToolLabel?: (call: ToolCallItem) => string | null
+  projectSlug?: string
 }
 
 function principalLabel(principal: Principal): string {
@@ -55,17 +60,149 @@ function statusClass(status: ToolCallItem['status']): string {
   }
 }
 
+function currentPathSlug(): string | null {
+  if (typeof window === 'undefined') return null
+  const match = /^\/p\/([^/]+)(?:\/|$)/.exec(window.location.pathname)
+  return match?.[1] ?? null
+}
+
+function MemoryToolCallRow({
+  call,
+  display,
+  expanded,
+  onToggle,
+  memoriesHref,
+}: {
+  call: ToolCallItem
+  display: MemoryToolDisplay
+  expanded: boolean
+  onToggle: () => void
+  memoriesHref: string
+}) {
+  const mark = (
+    <span className={cn('shrink-0', statusClass(call.status))}>
+      {statusMark(call.status)}
+    </span>
+  )
+  if (display.kind === 'memory_save') {
+    const body = display.error ?? display.preview
+    return (
+      <div data-tool-call-id={call.toolCallId} className="space-y-1">
+        <div className="flex min-w-0 items-center gap-2 rounded-[4px] border border-line bg-panel px-2.5 py-1 font-mono text-[11px]">
+          {mark}
+          <span className="min-w-0 flex-1 truncate" title={display.title}>
+            {display.title}
+          </span>
+          <a
+            href={memoriesHref}
+            className="shrink-0 font-sans text-[10px] text-mut underline-offset-2 outline-none hover:text-fg hover:underline focus-visible:ring-1 focus-visible:ring-acc"
+          >
+            Memories
+          </a>
+        </div>
+        {body ? (
+          <p
+            className={cn(
+              'pl-5 text-[12px] break-words whitespace-pre-wrap',
+              display.error ? 'text-bad' : 'text-mut',
+            )}
+          >
+            {body}
+          </p>
+        ) : null}
+      </div>
+    )
+  }
+  const hasEntries = display.entries.length > 0
+  const titleRow = (
+    <div className="flex min-w-0 items-center gap-2 rounded-[4px] border border-line bg-panel px-2.5 py-1 font-mono text-[11px]">
+      {mark}
+      <span className="min-w-0 flex-1 truncate" title={display.title}>
+        {display.title}
+      </span>
+      {hasEntries ? (
+        <span aria-hidden="true" className="shrink-0 text-[10px] text-mut">
+          {expanded ? '▾' : '▸'}
+        </span>
+      ) : null}
+    </div>
+  )
+  const body = display.error ?? display.summary
+  return (
+    <div data-tool-call-id={call.toolCallId} className="space-y-1">
+      {hasEntries ? (
+        <button
+          type="button"
+          aria-expanded={expanded}
+          onClick={onToggle}
+          className="block w-full text-left outline-none focus-visible:ring-1 focus-visible:ring-acc"
+        >
+          {titleRow}
+        </button>
+      ) : (
+        titleRow
+      )}
+      {body ? (
+        <p
+          className={cn(
+            'pl-5 text-[12px] break-words whitespace-pre-wrap',
+            display.error ? 'text-bad' : 'text-mut',
+          )}
+        >
+          {body}
+        </p>
+      ) : null}
+      {hasEntries && expanded ? (
+        <ul className="ml-1.5 space-y-1 border-l border-line pl-3">
+          {display.entries.map((entry, index) => (
+            <li
+              key={`${call.toolCallId}-${index}`}
+              className="text-[12px] break-words whitespace-pre-wrap"
+            >
+              <span className="mr-2 font-mono text-[10px] text-mut">
+                {entry.label}
+              </span>
+              <span>{entry.text}</span>
+            </li>
+          ))}
+        </ul>
+      ) : null}
+    </div>
+  )
+}
+
 function ToolCallRow({
   call,
   expanded,
   onToggle,
   onOpenFile,
+  memoriesHref,
 }: {
   call: ToolCallItem
   expanded: boolean
   onToggle: () => void
   onOpenFile: (path: string) => void
+  memoriesHref: string
 }) {
+  const memory = describeMemoryToolCall({
+    name: call.name ?? call.title,
+    title: call.title,
+    status: call.status,
+    input: call.input,
+    output: call.output,
+  })
+  if (memory) {
+    return (
+      <MemoryToolCallRow
+        call={call}
+        display={memory}
+        expanded={expanded}
+        onToggle={onToggle}
+        memoriesHref={memoriesHref}
+      />
+    )
+  }
+
   const hasOutput = Boolean(call.output || call.outputBlob)
   const path = toolCallPath(call)
   const title = call.title || call.toolKind
@@ -175,7 +312,9 @@ export function ChatTranscript({
   onOpenFile,
   onDecide,
   compactToolLabel,
+  projectSlug,
 }: ChatTranscriptProps) {
+  const memoriesHref = `/p/${projectSlug ?? currentPathSlug() ?? 'default'}/settings/memories`
   if (entries.length === 0) {
     return (
       <p className="py-8 text-center text-[12px] text-mut">
@@ -231,6 +370,7 @@ export function ChatTranscript({
                         expanded={expandedCalls[call.toolCallId] === true}
                         onToggle={() => onToggleCall(call.toolCallId)}
                         onOpenFile={onOpenFile}
+                        memoriesHref={memoriesHref}
                       />
                     )
                   }
@@ -281,6 +421,7 @@ export function ChatTranscript({
                     expanded={expandedCalls[call.toolCallId] === true}
                     onToggle={() => onToggleCall(call.toolCallId)}
                     onOpenFile={onOpenFile}
+                    memoriesHref={memoriesHref}
                   />
                 ))}
               </div>
