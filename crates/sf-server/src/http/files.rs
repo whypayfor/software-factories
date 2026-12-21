@@ -931,12 +931,19 @@ mod tests {
                 .await
                 .expect("create command succeeds");
             assert_eq!(outcome, CommandOutcome::Ok);
-            self.env
-                .state
-                .computers
-                .set_state(id, &ComputerState::Running)
-                .await
-                .expect("sets running");
+            wait_until(
+                || async {
+                    self.env
+                        .state
+                        .computers
+                        .get(id)
+                        .await
+                        .expect("gets computer")
+                        .is_some_and(|row| row.state == ComputerState::Running)
+                },
+                WAIT_TIMEOUT,
+            )
+            .await;
             id
         }
 

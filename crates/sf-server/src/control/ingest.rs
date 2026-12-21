@@ -25,10 +25,13 @@ use sf_proto::{
     node::{Command, CommandOutcome, ComputerReport, ErrorCode, SecretUse, TunnelTarget},
 };
 use time::OffsetDateTime;
-use tracing::warn;
+use tracing::{debug, warn};
 
 use crate::{
-    control::{CRASHED_RUN_ERROR, SecretDeliverer, orchestrator::SESSION_START_QUEUE},
+    control::{
+        CRASHED_RUN_ERROR, SecretDeliverer, orchestrator::SESSION_START_QUEUE,
+        pending_responses_for_session, record_approval_resolution,
+    },
     github::rules::gitconfig_content,
     nodes::{NodeEvents, NodeHub, TunnelEvent},
 };
@@ -363,38 +366,24 @@ impl ControlEvents {
         session: SessionId,
         status: SessionStatus,
         reason: Option<String>,
+        finished_run: Option<RunId>,
     ) {
-        match self.sessions.end_when_idle(session).await {
+        match self
+            .sessions
+            .end_idle_session(session, status, reason.as_deref(), finished_run)
+            .await
+        {
             Ok(true) => {}
             Ok(false) => return,
             Err(error) => {
-                warn!(session_id = %session, error = %error, "failed to read session end_when_idle");
-                return;
-            }
-        }
-        match self.sessions.has_pending_prompt(session).await {
-            Ok(true) => return,
-            Ok(false) => {}
-            Err(error) => {
-                warn!(session_id = %session, error = %error, "failed to check pending prompts");
-                return;
-            }
-        }
-        match self.sessions.get(session).await {
-            Ok(Some(row)) if !row.status.is_terminal() => {}
-            Ok(_) => return,
-            Err(error) => {
-                warn!(session_id = %session, error = %error, "failed to load session before ending");
+                warn!(session_id = %session, error = %error, "failed to end idle session");
                 return;
             }
         }
         let event = NewSessionEvent {
             run_id: None,
             ts: OffsetDateTime::now_utc(),
-            body: EventBody::SessionEnded {
-                status,
-                reason: reason.clone(),
-            },
+            body: EventBody::SessionEnded { status, reason },
         };
         match self.event_store.append(session, vec![event]).await {
             Ok(stored) => {
@@ -405,13 +394,6 @@ impl ControlEvents {
                         .await
                 {
                     warn!(session_id = %session, error = %error, "failed to publish session end");
-                }
-                if let Err(error) = self
-                    .sessions
-                    .set_status_ended(session, status, reason.as_deref())
-                    .await
-                {
-                    warn!(session_id = %session, error = %error, "failed to mark session ended");
                 }
                 self.forget_session(session);
             }
@@ -625,6 +607,14 @@ impl ControlEvents {
         if matches!(computer.state, ComputerState::Failed { .. })
             && report.state == ComputerState::Destroyed
         {
+            return;
+        }
+        if report.state == ComputerState::Suspended && computer.state == ComputerState::Creating {
+            debug!(
+                node_id = %node,
+                computer_id = %computer_id,
+                "ignoring suspended report while computer is resuming"
+            );
             return;
         }
         if let Err(error) = self.computers.set_state(computer_id, &report.state).await {
@@ -1169,6 +1159,23 @@ impl NodeEvents for ControlEvents {
             self.maybe_append_session_resumed(session, first_local_seq, events.len())
                 .await;
         }
+        for pending in pending_responses_for_session(session) {
+            if let Err(error) = record_approval_resolution(
+                &self.sessions,
+                self.event_store.as_ref(),
+                self.event_bus.as_ref(),
+                &pending,
+            )
+            .await
+            {
+                warn!(
+                    node_id = %node,
+                    session_id = %session,
+                    error = %error,
+                    "failed to record approval resolution"
+                );
+            }
+        }
         let append_result = self
             .event_store
             .append_from_guest(session, first_local_seq, events)
@@ -1214,12 +1221,16 @@ impl NodeEvents for ControlEvents {
                                 turn_failure = None;
                             }
                             EventBody::RunCompleted { .. } => {
-                                idle_end = Some((SessionStatus::Completed, None));
+                                idle_end = Some((SessionStatus::Completed, None, event.run_id));
                                 turn_finished = true;
                                 turn_failure = None;
                             }
                             EventBody::RunFailed { error } => {
-                                idle_end = Some((SessionStatus::Failed, Some(error.clone())));
+                                idle_end = Some((
+                                    SessionStatus::Failed,
+                                    Some(error.clone()),
+                                    event.run_id,
+                                ));
                                 turn_finished = true;
                                 turn_failure = Some(error.clone());
                             }
@@ -1265,8 +1276,9 @@ impl NodeEvents for ControlEvents {
                             }
                         }
                     }
-                    if let Some((status, reason)) = idle_end {
-                        self.maybe_end_idle_session(session, status, reason).await;
+                    if let Some((status, reason, finished_run)) = idle_end {
+                        self.maybe_end_idle_session(session, status, reason, finished_run)
+                            .await;
                     }
                     if turn_finished
                         && let Err(error) = self
@@ -1501,11 +1513,11 @@ mod tests {
         ids::{ApprovalId, NodeId, UserId},
         memory::MemoryEventBus,
         session::{Channel, EventBody, NewSessionEvent, Role, SessionStatus, StopReason},
-        store::{BusMessage, EventBus, EventStore},
+        store::{BusMessage, EventBus, EventStore, JobQueue},
     };
     use sf_db::{
-        Computers, Db, InboxKind, PgEventStore, Sessions, insert_test_node, insert_test_pool,
-        test_db,
+        Computers, Db, InboxKind, PgEventStore, PgJobQueue, Sessions, insert_test_node,
+        insert_test_pool, test_db,
     };
     use sf_proto::{
         SessionEnvironment,
@@ -3301,6 +3313,201 @@ mod tests {
         assert_eq!(row.state, failed);
 
         node.stop().await.expect("node stops");
+    }
+
+    #[tokio::test]
+    async fn end_when_idle_keeps_session_open_while_prompt_job_is_claimed() {
+        let Some(db) = test_db().await else { return };
+        let env = setup(db, Duration::from_millis(200)).await;
+        let (org, project, user) = fixtures(&env.db).await;
+        let session = create_session(&env.db, org, project, user).await;
+        let node = host_session(&env, org, project, user, session.id).await;
+        assert!(
+            env.sessions
+                .set_end_when_idle(session.id, true)
+                .await
+                .expect("sets end_when_idle")
+        );
+        assert!(
+            env.sessions
+                .set_status(session.id, SessionStatus::Idle)
+                .await
+                .expect("marks idle")
+        );
+        let jobs = PgJobQueue::new(env.db.clone());
+        jobs.enqueue(
+            "session_prompt",
+            serde_json::json!({
+                "session_id": session.id,
+                "run_id": sf_core::ids::RunId::new(),
+                "text": "tool",
+            }),
+            None,
+        )
+        .await
+        .expect("enqueues prompt");
+        let claimed = jobs
+            .claim("session_prompt", 60)
+            .await
+            .expect("claims prompt")
+            .expect("prompt job exists");
+        assert_eq!(claimed.queue, "session_prompt");
+
+        let completed = event(EventBody::RunCompleted {
+            stop_reason: StopReason::EndTurn,
+        });
+        let ack = env
+            .events
+            .session_events(node, session.id, 1, vec![completed])
+            .await;
+        assert_eq!(ack, Some(1));
+
+        let row = env
+            .sessions
+            .get(session.id)
+            .await
+            .expect("gets session")
+            .expect("session exists");
+        assert_eq!(row.status, SessionStatus::Idle);
+        let stored = env.store.read(session.id, 0, 10).await.expect("reads");
+        assert_eq!(stored.len(), 1, "events were {stored:?}");
+        assert!(matches!(
+            stored[0].body,
+            EventBody::RunCompleted {
+                stop_reason: StopReason::EndTurn
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn end_when_idle_ends_session_when_only_the_finished_runs_job_remains() {
+        let Some(db) = test_db().await else { return };
+        let env = setup(db, Duration::from_millis(200)).await;
+        let (org, project, user) = fixtures(&env.db).await;
+        let session = create_session(&env.db, org, project, user).await;
+        let node = host_session(&env, org, project, user, session.id).await;
+        assert!(
+            env.sessions
+                .set_end_when_idle(session.id, true)
+                .await
+                .expect("sets end_when_idle")
+        );
+        assert!(
+            env.sessions
+                .set_status(session.id, SessionStatus::Idle)
+                .await
+                .expect("marks idle")
+        );
+        let finished_run = sf_core::ids::RunId::new();
+        let jobs = PgJobQueue::new(env.db.clone());
+        jobs.enqueue(
+            "session_prompt",
+            serde_json::json!({
+                "session_id": session.id,
+                "run_id": finished_run,
+                "text": "tool",
+            }),
+            None,
+        )
+        .await
+        .expect("enqueues prompt");
+        let claimed = jobs
+            .claim("session_prompt", 60)
+            .await
+            .expect("claims prompt")
+            .expect("prompt job exists");
+        assert_eq!(claimed.queue, "session_prompt");
+
+        let completed = NewSessionEvent {
+            run_id: Some(finished_run),
+            ts: OffsetDateTime::UNIX_EPOCH,
+            body: EventBody::RunCompleted {
+                stop_reason: StopReason::EndTurn,
+            },
+        };
+        let ack = env
+            .events
+            .session_events(node, session.id, 1, vec![completed])
+            .await;
+        assert_eq!(ack, Some(1));
+
+        let row = env
+            .sessions
+            .get(session.id)
+            .await
+            .expect("gets session")
+            .expect("session exists");
+        assert_eq!(row.status, SessionStatus::Completed);
+        let stored = env.store.read(session.id, 0, 10).await.expect("reads");
+        assert!(
+            stored
+                .iter()
+                .any(|event| matches!(event.body, EventBody::SessionEnded { .. })),
+            "events were {stored:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn suspended_report_during_resume_does_not_regress_creating_computer() {
+        let Some(db) = test_db().await else { return };
+        let env = setup(db, Duration::from_millis(200)).await;
+        let (org, project, user) = fixtures(&env.db).await;
+        let pool = insert_test_pool(&env.db, Some(org)).await;
+        let computer = create_computer(&env.db, pool, org, project, user, test_spec()).await;
+        let node = assign_to_node(&env, pool, computer.id).await;
+        assert!(
+            env.computers
+                .set_state(computer.id, &ComputerState::Running)
+                .await
+                .expect("sets running")
+        );
+        assert!(
+            env.computers
+                .set_state(computer.id, &ComputerState::Suspended)
+                .await
+                .expect("sets suspended")
+        );
+        assert!(
+            env.computers
+                .begin_resume(computer.id)
+                .await
+                .expect("begins resume")
+        );
+
+        env.events
+            .computer_state(
+                node,
+                ComputerReport {
+                    computer_id: computer.id,
+                    state: ComputerState::Suspended,
+                },
+            )
+            .await;
+
+        let row = env
+            .computers
+            .get(computer.id)
+            .await
+            .expect("gets computer")
+            .expect("computer exists");
+        assert_eq!(row.state, ComputerState::Creating);
+
+        env.events
+            .computer_state(
+                node,
+                ComputerReport {
+                    computer_id: computer.id,
+                    state: ComputerState::Running,
+                },
+            )
+            .await;
+        let row = env
+            .computers
+            .get(computer.id)
+            .await
+            .expect("gets computer")
+            .expect("computer exists");
+        assert_eq!(row.state, ComputerState::Running);
     }
 
     #[tokio::test]

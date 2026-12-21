@@ -7,7 +7,8 @@ use sf_core::{
     authz::Principal,
     compute::{BootSource, ComputerSpec},
     ids::{
-        ApprovalId, ArtifactId, ComputerId, OrgId, ProjectId, ServiceAccountId, SessionId, UserId,
+        ApprovalId, ArtifactId, ComputerId, OrgId, ProjectId, RunId, ServiceAccountId, SessionId,
+        UserId,
     },
     policy::Policy,
     session::{ArtifactKind, Session, SessionStatus},
@@ -540,7 +541,18 @@ impl Sessions {
     /// terminal status sets `ended_at` once. Returns whether a row was
     /// updated.
     pub async fn set_status(&self, id: SessionId, status: SessionStatus) -> StoreResult<bool> {
-        self.set_status_inner(id, status, None).await
+        self.set_status_inner(id, status, None, None, None).await
+    }
+
+    /// Updates a session's status only when it is currently `from`.
+    pub async fn set_status_from(
+        &self,
+        id: SessionId,
+        from: SessionStatus,
+        status: SessionStatus,
+    ) -> StoreResult<bool> {
+        self.set_status_inner(id, status, None, Some(from), None)
+            .await
     }
 
     /// Updates a session's status and records the ending reason.
@@ -550,7 +562,23 @@ impl Sessions {
         status: SessionStatus,
         reason: Option<&str>,
     ) -> StoreResult<bool> {
-        self.set_status_inner(id, status, reason).await
+        self.set_status_inner(id, status, reason, None, None).await
+    }
+
+    /// Ends an idle session configured to end when idle if no other prompt job remains.
+    ///
+    /// Prompt jobs are counted whether queued or currently leased, except the
+    /// job of `finished_run`: that prompt has already run, and its job may
+    /// not have been removed yet. Returns whether the session was ended.
+    pub async fn end_idle_session(
+        &self,
+        id: SessionId,
+        status: SessionStatus,
+        reason: Option<&str>,
+        finished_run: Option<RunId>,
+    ) -> StoreResult<bool> {
+        self.set_status_inner(id, status, reason, None, Some(finished_run))
+            .await
     }
 
     /// Moves an idle session to `running` for one prompt, returning whether it won.
@@ -603,6 +631,8 @@ impl Sessions {
         id: SessionId,
         status: SessionStatus,
         reason: Option<&str>,
+        only_from: Option<SessionStatus>,
+        idle_end: Option<Option<RunId>>,
     ) -> StoreResult<bool> {
         let mut tx = self.db.pool().begin().await.store()?;
         let row = sqlx::query(
@@ -620,11 +650,30 @@ impl Sessions {
                  END
              WHERE id = $1
                AND status NOT IN ('completed', 'cancelled', 'failed')
+               AND ($4::text IS NULL OR status = $4::text)
+               AND (
+                   NOT $5
+                   OR (
+                       status = 'idle'
+                       AND end_when_idle
+                       AND NOT EXISTS (
+                           SELECT 1
+                           FROM jobs
+                           WHERE queue = 'session_prompt'
+                             AND payload->>'session_id' = $6
+                             AND ($7::text IS NULL OR payload->>'run_id' IS DISTINCT FROM $7)
+                       )
+                   )
+               )
              RETURNING org_id, computer_id, goal_id, goal_role, goal_task_id",
         )
         .bind(id.as_uuid())
         .bind(session_status_as_str(status))
         .bind(status.is_terminal())
+        .bind(only_from.map(session_status_as_str))
+        .bind(idle_end.is_some())
+        .bind(id.to_string())
+        .bind(idle_end.flatten().map(|run| run.to_string()))
         .fetch_optional(&mut *tx)
         .await
         .store()?;

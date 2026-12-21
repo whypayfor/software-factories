@@ -35,7 +35,8 @@ use crate::{
 };
 
 use super::{
-    COMPUTER_RESTART_QUEUE, RESTART_LIMIT_REASON, SecretDeliverer,
+    COMPUTER_RESTART_QUEUE, RESTART_LIMIT_REASON, SecretDeliverer, begin_approval_response,
+    finish_approval_response, record_approval_resolution,
     wake::{WAKE_POLL_INTERVAL, WAKE_TIMEOUT, WakeTrigger},
 };
 
@@ -774,6 +775,11 @@ impl SessionOrchestrator {
         if !self.hub.is_connected(node_id) {
             return Err(OrchestratorError::NotRunning);
         }
+        let mut audit_context = context.clone();
+        audit_context.session_id = Some(session);
+        audit_context.computer_id = stored.computer_id;
+        let pending =
+            begin_approval_response(session, approval, allowed, decided_by, &audit_context);
         let outcome = self
             .hub
             .send_command(
@@ -786,36 +792,26 @@ impl SessionOrchestrator {
                 COMMAND_TIMEOUT,
             )
             .await
-            .map_err(map_hub_error)?;
-        command_outcome(outcome)?;
-        let mut audit_context = context.clone();
-        audit_context.session_id = Some(session);
-        audit_context.computer_id = stored.computer_id;
-        if !self
-            .sessions
-            .decide_approval_audited(approval, allowed, decided_by, &audit_context)
-            .await?
-        {
+            .map_err(map_hub_error);
+        let delivered = match outcome {
+            Ok(outcome) => command_outcome(outcome),
+            Err(error) => Err(error),
+        };
+        if let Err(error) = delivered {
+            finish_approval_response(session, approval);
+            return Err(error);
+        }
+        let recorded = record_approval_resolution(
+            &self.sessions,
+            self.event_store.as_ref(),
+            self.event_bus.as_ref(),
+            &pending,
+        )
+        .await;
+        finish_approval_response(session, approval);
+        if !recorded? {
             return Err(OrchestratorError::NotFound);
         }
-        let event = NewSessionEvent {
-            run_id: None,
-            ts: OffsetDateTime::now_utc(),
-            body: EventBody::ApprovalResolved {
-                approval_id: approval,
-                allowed,
-                decided_by: Principal::User(decided_by),
-            },
-        };
-        let stored_events = self.event_store.append(session, vec![event]).await?;
-        if let Some(last) = stored_events.last() {
-            self.event_bus
-                .publish(session, BusMessage::Appended { last_seq: last.seq })
-                .await?;
-        }
-        self.sessions
-            .set_status(session, SessionStatus::Running)
-            .await?;
         Ok(())
     }
 
@@ -1521,10 +1517,14 @@ mod tests {
             BackendCapabilities, ComputerSpec, ComputerState, EgressDefault, IsolationLevel,
             Resources, Retention, SnapshotInfo, StopMode,
         },
-        ids::{ApprovalId, ComputerId, NodeId, OrgId, ProjectId, SessionId, SnapshotId, UserId},
+        ids::{
+            ApprovalId, ComputerId, NodeId, OrgId, ProjectId, RunId, SessionId, SnapshotId, UserId,
+        },
         memory::MemoryEventBus,
         policy::Policy,
-        session::{Channel, EventBody, Role, SessionEvent, SessionStatus, StopReason},
+        session::{
+            Channel, EventBody, NewSessionEvent, Role, SessionEvent, SessionStatus, StopReason,
+        },
         store::{EventBus, EventStore, JobQueue},
     };
     use sf_db::{
@@ -2810,6 +2810,105 @@ mod tests {
         ));
 
         node.stop().await.expect("node stops");
+    }
+
+    #[tokio::test]
+    async fn approval_resolving_before_run_completion_keeps_events_ordered_and_session_idle() {
+        let Some(db) = test_db().await else { return };
+        let (org, project, user) = fixtures(&db).await;
+        let env = TestEnv::start(db, Some(org)).await;
+        let pool = insert_test_pool(&env.db, Some(org)).await;
+        let node_id = insert_test_node(&env.db, pool).await;
+        let computer = create_computer(&env.db, pool, org, project, user, test_spec()).await;
+        assert!(
+            env.computers
+                .assign_node(computer.id, node_id)
+                .await
+                .expect("assigns node")
+        );
+        assert!(
+            env.computers
+                .set_state(computer.id, &ComputerState::Running)
+                .await
+                .expect("sets running")
+        );
+        let session = create_session(&env.db, org, project, user).await;
+        assert!(
+            env.sessions
+                .attach_computer(session.id, computer.id)
+                .await
+                .expect("attaches computer")
+        );
+        assert!(
+            env.sessions
+                .set_status(session.id, SessionStatus::AwaitingApproval)
+                .await
+                .expect("marks awaiting approval")
+        );
+        let approval = ApprovalId::new();
+        env.sessions
+            .record_approval(session.id, approval, "Delete file")
+            .await
+            .expect("records approval");
+        let (connection_id, mut rx, cancel) = env.hub.connect(node_id);
+        let orchestrator = Arc::clone(&env.orchestrator);
+        let respond = tokio::spawn(async move {
+            orchestrator
+                .respond_approval(session.id, approval, true, user)
+                .await
+        });
+        let command_id = loop {
+            let outgoing = tokio::time::timeout(WAIT_TIMEOUT, rx.recv())
+                .await
+                .expect("node command timeout")
+                .expect("node connection open");
+            if let LinkOutgoing::Message(ControlMessage::Command {
+                command_id,
+                command:
+                    Command::RespondApproval {
+                        session_id,
+                        approval_id,
+                        allowed,
+                    },
+            }) = outgoing
+            {
+                assert_eq!(session_id, session.id);
+                assert_eq!(approval_id, approval);
+                assert!(allowed);
+                break command_id;
+            }
+        };
+        let completed = NewSessionEvent {
+            run_id: Some(RunId::new()),
+            ts: OffsetDateTime::now_utc(),
+            body: EventBody::RunCompleted {
+                stop_reason: StopReason::EndTurn,
+            },
+        };
+        let ack = env
+            .events
+            .session_events(node_id, session.id, 1, vec![completed])
+            .await;
+        assert_eq!(ack, Some(1));
+        env.hub
+            .complete_command(node_id, connection_id, command_id, CommandOutcome::Ok);
+        respond
+            .await
+            .expect("respond task joins")
+            .expect("responds to approval");
+
+        let events = env.events(session.id).await;
+        let resolved = events
+            .iter()
+            .position(|event| matches!(event.body, EventBody::ApprovalResolved { .. }))
+            .expect("approval resolved");
+        let completed = events
+            .iter()
+            .position(|event| matches!(event.body, EventBody::RunCompleted { .. }))
+            .expect("run completed");
+        assert!(resolved < completed, "events were {events:?}");
+        assert_eq!(env.status(session.id).await, SessionStatus::Idle);
+        cancel.cancel();
     }
 
     #[tokio::test]

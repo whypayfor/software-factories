@@ -13,12 +13,21 @@ pub mod wake;
 
 use std::{
     collections::HashMap,
-    sync::{Mutex, OnceLock},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
-use sf_core::ids::{ComputerId, JobId, NodeId};
-use sf_db::Db;
+use sf_core::{
+    authz::Principal,
+    ids::{ApprovalId, ComputerId, JobId, NodeId, SessionId, UserId},
+    session::{EventBody, NewSessionEvent, SessionStatus},
+    store::{BusMessage, EventBus, EventStore, StoreResult},
+};
+use sf_db::{AuditContext, Db, Sessions};
+use time::OffsetDateTime;
 use tokio::time::Instant;
 use tracing::warn;
 
@@ -56,6 +65,120 @@ pub(crate) fn node_within_loss_grace(node: NodeId) -> bool {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .get(&node)
         .is_some_and(|deadline| *deadline > Instant::now())
+}
+
+/// One approval response awaiting recording after delivery to a node.
+pub(crate) struct PendingApprovalResponse {
+    session_id: SessionId,
+    approval_id: ApprovalId,
+    allowed: bool,
+    decided_by: UserId,
+    context: AuditContext,
+    lock: tokio::sync::Mutex<()>,
+    recorded: AtomicBool,
+}
+
+type PendingApprovalMap = HashMap<(SessionId, ApprovalId), Arc<PendingApprovalResponse>>;
+
+static PENDING_APPROVALS: OnceLock<Mutex<PendingApprovalMap>> = OnceLock::new();
+
+fn pending_approvals() -> &'static Mutex<PendingApprovalMap> {
+    PENDING_APPROVALS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Registers an approval response before it is sent to the node.
+pub(crate) fn begin_approval_response(
+    session_id: SessionId,
+    approval_id: ApprovalId,
+    allowed: bool,
+    decided_by: UserId,
+    context: &AuditContext,
+) -> Arc<PendingApprovalResponse> {
+    let pending = Arc::new(PendingApprovalResponse {
+        session_id,
+        approval_id,
+        allowed,
+        decided_by,
+        context: context.clone(),
+        lock: tokio::sync::Mutex::new(()),
+        recorded: AtomicBool::new(false),
+    });
+    pending_approvals()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert((session_id, approval_id), Arc::clone(&pending));
+    pending
+}
+
+/// Removes a finished or failed approval response from the pending set.
+pub(crate) fn finish_approval_response(session_id: SessionId, approval_id: ApprovalId) {
+    pending_approvals()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&(session_id, approval_id));
+}
+
+/// Returns approval responses currently in flight for `session_id`.
+pub(crate) fn pending_responses_for_session(
+    session_id: SessionId,
+) -> Vec<Arc<PendingApprovalResponse>> {
+    pending_approvals()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .values()
+        .filter(|pending| pending.session_id == session_id)
+        .cloned()
+        .collect()
+}
+
+/// Records a delivered approval decision and appends its event at most once.
+pub(crate) async fn record_approval_resolution(
+    sessions: &Sessions,
+    event_store: &dyn EventStore,
+    event_bus: &dyn EventBus,
+    pending: &PendingApprovalResponse,
+) -> StoreResult<bool> {
+    let _guard = pending.lock.lock().await;
+    if pending.recorded.load(Ordering::Acquire) {
+        return Ok(true);
+    }
+    let decided = sessions
+        .decide_approval_audited(
+            pending.approval_id,
+            pending.allowed,
+            pending.decided_by,
+            &pending.context,
+        )
+        .await?;
+    if decided {
+        let event = NewSessionEvent {
+            run_id: None,
+            ts: OffsetDateTime::now_utc(),
+            body: EventBody::ApprovalResolved {
+                approval_id: pending.approval_id,
+                allowed: pending.allowed,
+                decided_by: Principal::User(pending.decided_by),
+            },
+        };
+        let stored = event_store.append(pending.session_id, vec![event]).await?;
+        if let Some(last) = stored.last() {
+            event_bus
+                .publish(
+                    pending.session_id,
+                    BusMessage::Appended { last_seq: last.seq },
+                )
+                .await?;
+        }
+        sessions
+            .set_status_from(
+                pending.session_id,
+                SessionStatus::AwaitingApproval,
+                SessionStatus::Running,
+            )
+            .await?;
+    }
+    pending.recorded.store(true, Ordering::Release);
+    Ok(decided)
 }
 
 /// Queues at most one waiting restart job for `computer_id`.
