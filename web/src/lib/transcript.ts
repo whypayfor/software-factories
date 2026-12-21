@@ -28,13 +28,25 @@ export interface ToolCallItem {
   id: string
   toolCallId: string
   title: string
+  name?: string | null
   toolKind: ToolKind
   status: ToolStatus
+  input?: unknown
   output: string | null
   outputBlob: string | null
   runId: string | null
   startedAt: string
   updatedAt: string
+}
+
+interface ToolCallPayloadFields {
+  title: string
+  kind: ToolKind
+  status: ToolStatus
+  output: string | null
+  output_blob: string | null
+  name?: unknown
+  input?: unknown
 }
 
 export interface PlanItem {
@@ -268,7 +280,10 @@ export function applyEvent(
       return { ...next, items }
     }
     case 'tool.call': {
-      const payload = event.payload
+      const payload = event.payload as typeof event.payload &
+        ToolCallPayloadFields
+      const name = typeof payload.name === 'string' ? payload.name : undefined
+      const hasInput = payload.input !== undefined
       const index = next.items.findIndex(
         (item) =>
           item.kind === 'tool_call' && item.toolCallId === payload.tool_call_id,
@@ -283,8 +298,10 @@ export function applyEvent(
               id: `tool-${payload.tool_call_id}`,
               toolCallId: payload.tool_call_id,
               title: payload.title,
+              ...(name !== undefined ? { name } : {}),
               toolKind: payload.kind,
               status: payload.status,
+              ...(hasInput ? { input: payload.input } : {}),
               output: payload.output,
               outputBlob: payload.output_blob,
               runId,
@@ -300,8 +317,10 @@ export function applyEvent(
         items[index] = {
           ...existing,
           title: payload.title || existing.title,
+          ...(name !== undefined ? { name } : {}),
           toolKind: payload.kind,
           status: payload.status,
+          ...(hasInput ? { input: payload.input } : {}),
           output: payload.output ?? existing.output,
           outputBlob: payload.output_blob ?? existing.outputBlob,
           runId: existing.runId ?? runId,
