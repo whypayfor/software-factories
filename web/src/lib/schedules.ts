@@ -1,4 +1,6 @@
 import type {
+  GithubEventKind,
+  GithubTrigger,
   Goal,
   GoalSchedule,
   GoalScheduleDisabledReason,
@@ -28,43 +30,99 @@ export const SCHEDULE_PRESET_OPTIONS: readonly SchedulePresetOption[] = [
   { value: 'custom', label: 'Custom cron' },
 ]
 
-export type ScheduleWhen = 'schedule' | 'webhook' | 'both'
+export type ScheduleWhenKind = 'schedule' | 'webhook' | 'github'
 
 export interface ScheduleWhenOption {
-  value: ScheduleWhen
+  value: ScheduleWhenKind
   label: string
 }
 
 export const SCHEDULE_WHEN_OPTIONS: readonly ScheduleWhenOption[] = [
   { value: 'schedule', label: 'On a schedule' },
   { value: 'webhook', label: 'When a URL is called' },
-  { value: 'both', label: 'Both' },
+  { value: 'github', label: 'When something happens on GitHub' },
 ]
+
+export interface ScheduleWhen {
+  schedule: boolean
+  webhook: boolean
+  github: boolean
+}
 
 export interface ScheduleWhenRequest {
   cron: string | null
   webhook: boolean
+  github: GithubTrigger | null
 }
 
 export function scheduleWhenFromSchedule(
-  schedule: Pick<GoalSchedule, 'cron' | 'webhook_enabled'> | null,
+  schedule:
+    | (Pick<GoalSchedule, 'cron' | 'webhook_enabled'> & {
+        github?: GithubTrigger | null
+      })
+    | null,
 ): ScheduleWhen {
-  if (!schedule) return 'schedule'
-  if (schedule.cron === null) return 'webhook'
-  return schedule.webhook_enabled ? 'both' : 'schedule'
+  if (!schedule) return { schedule: true, webhook: false, github: false }
+  return {
+    schedule: schedule.cron !== null,
+    webhook: schedule.webhook_enabled,
+    github: schedule.github !== null && schedule.github !== undefined,
+  }
 }
 
 export function scheduleWhenRequest(
   when: ScheduleWhen,
   cron: string,
+  github: GithubTrigger | null,
 ): ScheduleWhenRequest {
-  switch (when) {
-    case 'schedule':
-      return { cron, webhook: false }
-    case 'webhook':
-      return { cron: null, webhook: true }
-    case 'both':
-      return { cron, webhook: true }
+  return {
+    cron: when.schedule ? cron : null,
+    webhook: when.webhook,
+    github: when.github ? github : null,
+  }
+}
+
+export interface ScheduleGithubEventOption {
+  value: GithubEventKind
+  label: string
+}
+
+export const SCHEDULE_GITHUB_EVENT_OPTIONS: readonly ScheduleGithubEventOption[] = [
+  { value: 'issue_opened', label: 'An issue is opened' },
+  { value: 'pull_request_opened', label: 'A pull request is opened' },
+  { value: 'ci_failed', label: 'CI fails on the default branch' },
+]
+
+export function scheduleGithubEventLabel(event: GithubEventKind): string {
+  switch (event) {
+    case 'issue_opened':
+      return 'issue opened'
+    case 'pull_request_opened':
+      return 'pull request opened'
+    case 'ci_failed':
+      return 'CI failed'
+  }
+}
+
+export function scheduleGithubWhenText(
+  github: Pick<GithubTrigger, 'repository' | 'events'>,
+): string {
+  const events = github.events.map(scheduleGithubEventLabel).join(', ')
+  return events
+    ? `GitHub: ${github.repository} · ${events}`
+    : `GitHub: ${github.repository}`
+}
+
+export function scheduleGithubRefusalMessage(code: string): string | null {
+  switch (code) {
+    case 'no_installation':
+      return 'This organisation has not connected GitHub.'
+    case 'installation_suspended':
+      return 'The GitHub connection is suspended.'
+    case 'repository_not_covered':
+      return 'The GitHub connection does not cover that repository.'
+    default:
+      return null
   }
 }
 
@@ -302,11 +360,19 @@ export function cronInWords(cron: string): string | null {
   return null
 }
 
-export function scheduleRecurrenceLabel(cron: string | null): string {
-  if (cron === null) return 'URL only'
-  const trimmed = cron.trim()
-  const words = cronInWords(trimmed)
-  return words ? `${words} · ${trimmed}` : trimmed
+export function scheduleRecurrenceLabel(
+  cron: string | null,
+  webhookEnabled = false,
+  githubEnabled = false,
+): string {
+  if (cron !== null) {
+    const trimmed = cron.trim()
+    const words = cronInWords(trimmed)
+    return words ? `${words} · ${trimmed}` : trimmed
+  }
+  if (webhookEnabled && githubEnabled) return 'URL and GitHub'
+  if (githubEnabled) return 'GitHub only'
+  return 'URL only'
 }
 
 export interface SchedulePresetState {
@@ -519,6 +585,8 @@ export function scheduleTriggerLabel(trigger: GoalScheduleTrigger): string {
       return 'Manual'
     case 'webhook':
       return 'URL'
+    case 'github':
+      return 'GitHub'
   }
 }
 

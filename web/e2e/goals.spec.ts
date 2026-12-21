@@ -1,5 +1,6 @@
 import { mkdir, readFile } from 'node:fs/promises'
 import { test, expect, type APIRequestContext, type Page } from '@playwright/test'
+import { FakeGithubServer } from './fake-github'
 import { readStackConfig, skipReason, type StackConfig } from './stack-env'
 
 const skip = skipReason()
@@ -1633,7 +1634,10 @@ test.describe('goals web UI', () => {
       await page.getByRole('tab', { name: 'Schedules' }).click()
       await page.getByRole('button', { name: 'New schedule' }).click()
       await page.getByLabel('Title', { exact: true }).fill('Deploy hook')
-      await page.getByLabel('When', { exact: true }).selectOption('webhook')
+      await page.getByLabel('On a schedule', { exact: true }).uncheck()
+      await page
+        .getByLabel('When a URL is called', { exact: true })
+        .check()
       await expect(
         page.getByLabel('Schedule', { exact: true }),
       ).toHaveCount(0)
@@ -1735,7 +1739,9 @@ test.describe('goals web UI', () => {
       ).toHaveCount(0)
 
       await cronRow.getByRole('button', { name: 'Edit', exact: true }).click()
-      await cronRow.getByLabel('When', { exact: true }).selectOption('both')
+      await cronRow
+        .getByLabel('When a URL is called', { exact: true })
+        .check()
       await expect(cronRow.getByLabel('Schedule', { exact: true })).toBeVisible()
       await cronRow.getByRole('button', { name: 'Save schedule' }).click()
       const bothDialog = page.getByRole('dialog', { name: 'Schedule URL' })
@@ -1748,7 +1754,12 @@ test.describe('goals web UI', () => {
       ).toBeVisible()
 
       await cronRow.getByRole('button', { name: 'Edit', exact: true }).click()
-      await expect(cronRow.getByLabel('When', { exact: true })).toHaveValue('both')
+      await expect(
+        cronRow.getByLabel('On a schedule', { exact: true }),
+      ).toBeChecked()
+      await expect(
+        cronRow.getByLabel('When a URL is called', { exact: true }),
+      ).toBeChecked()
       await cronRow.getByRole('button', { name: 'Save schedule' }).click()
       await expect(
         cronRow.getByRole('button', { name: 'Save schedule' }),
@@ -1757,6 +1768,224 @@ test.describe('goals web UI', () => {
     } finally {
       if (goalId) {
         await cleanupGoalAgents(request, goalId)
+      }
+    }
+  })
+
+  test('goal schedules: GitHub event trigger controls and refusals', async ({
+    page,
+    request,
+  }) => {
+    const cfg = stack()
+    await waitForSetupNode(request)
+    await ensureProvider(request)
+    await signInWithApiKey(page)
+    const minion = await defaultMinion(request)
+    const fake = await FakeGithubServer.start()
+    fake.configureAdmin()
+    fake.addRepository('acme/site', 'main')
+    let goalId = ''
+    try {
+      const existingStatus = await request.get(`${cfg.baseURL}/v1/github`, {
+        headers: authHeaders(),
+      })
+      if (existingStatus.ok()) {
+        const status = (await existingStatus.json()) as {
+          app: unknown
+          installation: unknown
+        }
+        if (status.installation) {
+          await request.delete(`${cfg.baseURL}/v1/github/installation`, {
+            headers: authHeaders(),
+          })
+        }
+        if (status.app) {
+          await request.delete(`${cfg.baseURL}/v1/github/app`, {
+            headers: authHeaders(),
+          })
+        }
+      }
+
+      await page.goto(`${cfg.baseURL}/p/default/settings/github`)
+      await expect(
+        page.getByRole('heading', { name: 'GitHub', exact: true }),
+      ).toBeVisible()
+      await page.getByLabel('App name').fill('E2E Factory')
+      await page
+        .getByLabel('GitHub organisation (optional)')
+        .fill('acme-github')
+      await page.getByLabel('GitHub Enterprise Server').check()
+      await page.getByLabel('Host').fill(fake.baseUrl)
+      await page
+        .getByLabel('Other GitHub organisations may install it')
+        .check()
+      await page.getByRole('button', { name: 'Create on GitHub' }).click()
+      await expect(
+        page.getByRole('heading', { name: 'GitHub App created' }),
+      ).toBeVisible()
+      await page.goto(`${cfg.baseURL}/p/default/settings/integrations`)
+      await page.getByRole('button', { name: 'Install on GitHub' }).click()
+      await expect(
+        page.getByRole('heading', { name: 'GitHub installation linked' }),
+      ).toBeVisible()
+      const linked = await request.get(`${cfg.baseURL}/v1/github`, {
+        headers: authHeaders(),
+      })
+      expect(linked.status(), await linked.text()).toBe(200)
+      const linkedStatus = (await linked.json()) as { installation: unknown }
+      expect(linkedStatus.installation).not.toBeNull()
+
+      const created = await request.post(
+        `${cfg.baseURL}/v1/projects/default/goals`,
+        {
+          headers: authHeaders(),
+          data: {
+            name: 'GitHub trigger goal',
+            visibility: 'shared',
+            minion: minion.id,
+            orchestrator_model: cfg.model,
+          },
+        },
+      )
+      expect(created.status(), await created.text()).toBe(201)
+      goalId = ((await created.json()) as { id: string }).id
+
+      await page.goto(`${cfg.baseURL}/p/default/goals/${goalId}`)
+      await expect(
+        page.getByRole('heading', {
+          name: 'GitHub trigger goal',
+          exact: true,
+        }),
+      ).toBeVisible()
+      await page.getByRole('tab', { name: 'Schedules' }).click()
+      await page.getByRole('button', { name: 'New schedule' }).click()
+      await page.getByLabel('Title', { exact: true }).fill('Issue watcher')
+      await page
+        .getByLabel('Prompt', { exact: true })
+        .fill('Triage new issues')
+      await page.getByLabel('On a schedule', { exact: true }).uncheck()
+      await page
+        .getByLabel('When something happens on GitHub', { exact: true })
+        .check()
+      const repositorySelect = page.getByLabel('Repository', {
+        exact: true,
+      })
+      await expect(repositorySelect).toBeEnabled()
+      await expect(
+        page.getByText(
+          'Checked every two minutes. Only things that happen after you save will run this.',
+        ),
+      ).toBeVisible()
+      await repositorySelect.selectOption({ label: 'acme/site' })
+      await page.getByLabel('An issue is opened', { exact: true }).check()
+      await page
+        .getByLabel('CI fails on the default branch', { exact: true })
+        .check()
+      await page.getByRole('button', { name: 'Create schedule' }).click()
+
+      const row = page
+        .locator('li[data-schedule-id]')
+        .filter({ hasText: 'Issue watcher' })
+      await expect(row).toBeVisible()
+      await expect(row.getByText('GitHub', { exact: true })).toBeVisible()
+      await expect(row).toContainText('GitHub only')
+      await expect(row).toContainText(
+        'GitHub: site · issue opened, CI failed',
+      )
+
+      await row.getByRole('button', { name: 'Edit', exact: true }).click()
+      await expect(
+        row.getByLabel('When something happens on GitHub', {
+          exact: true,
+        }),
+      ).toBeChecked()
+      await row
+        .getByLabel('CI fails on the default branch', { exact: true })
+        .uncheck()
+      await row.getByRole('button', { name: 'Save schedule' }).click()
+      await expect(row).toContainText('GitHub: site · issue opened')
+      await expect(row).not.toContainText(
+        'GitHub: site · issue opened, CI failed',
+      )
+
+      await row.getByRole('button', { name: 'Edit', exact: true }).click()
+      await row.getByLabel('On a schedule', { exact: true }).check()
+      await expect(
+        row.getByLabel('Schedule', { exact: true }),
+      ).toBeVisible()
+      await row
+        .getByLabel('When something happens on GitHub', { exact: true })
+        .uncheck()
+      await expect(
+        row.getByLabel('Repository', { exact: true }),
+      ).toHaveCount(0)
+      await row.getByRole('button', { name: 'Save schedule' }).click()
+      await expect(row).not.toContainText('GitHub only')
+      await expect(row.getByText('GitHub', { exact: true })).toHaveCount(0)
+      await expect(row).toContainText('Next run')
+
+      await row.getByRole('button', { name: 'Edit', exact: true }).click()
+      await row.getByLabel('On a schedule', { exact: true }).uncheck()
+      await expect(
+        row.getByText('Choose at least one.', { exact: true }),
+      ).toBeVisible()
+      await expect(
+        row.getByRole('button', { name: 'Save schedule' }),
+      ).toBeDisabled()
+      await row.getByRole('button', { name: 'Cancel' }).click()
+
+      await page.getByRole('button', { name: 'New schedule' }).click()
+      await page.getByLabel('Title', { exact: true }).fill('Covered check')
+      await page.getByLabel('Prompt', { exact: true }).fill('Track CI')
+      await page.getByLabel('On a schedule', { exact: true }).uncheck()
+      await page
+        .getByLabel('When something happens on GitHub', { exact: true })
+        .check()
+      const createRepository = page.getByLabel('Repository', {
+        exact: true,
+      })
+      await expect(createRepository).toBeEnabled()
+      await createRepository.selectOption({ label: 'acme/site' })
+      await page
+        .getByLabel('A pull request is opened', { exact: true })
+        .check()
+      await page.route(
+        `${cfg.baseURL}/v1/goals/${goalId}/schedules`,
+        async (route) => {
+          if (route.request().method() === 'POST') {
+            await route.fulfill({
+              status: 409,
+              contentType: 'application/json',
+              body: JSON.stringify({
+                error: {
+                  code: 'repository_not_covered',
+                  message:
+                    'the GitHub installation does not cover this repository',
+                },
+              }),
+            })
+            return
+          }
+          await route.continue()
+        },
+      )
+      await page.getByRole('button', { name: 'Create schedule' }).click()
+      await expect(
+        page.getByText(
+          'The GitHub connection does not cover that repository.',
+          { exact: true },
+        ),
+      ).toBeVisible()
+    } finally {
+      try {
+        if (goalId) {
+          await cleanupGoalAgents(request, goalId)
+        }
+        await request.delete(`${cfg.baseURL}/v1/github/app`, {
+          headers: authHeaders(),
+        })
+      } finally {
+        await fake.close()
       }
     }
   })

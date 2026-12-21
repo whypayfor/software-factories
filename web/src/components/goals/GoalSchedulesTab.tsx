@@ -1,8 +1,11 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { Link } from '@tanstack/react-router'
 import { useId, useState, type FormEvent } from 'react'
 import {
+  ApiError,
   createGoalSchedule,
   deleteGoalSchedule,
+  listGithubRepositories,
   listGoalSchedules,
   rotateGoalScheduleWebhook,
   runGoalSchedule,
@@ -13,6 +16,7 @@ import { formatDateTime, formatRelativeTime } from '../../lib/format'
 import { updateGoalErrorMessage } from '../../lib/goals'
 import {
   PRIVATE_ORIGIN_NOTE,
+  SCHEDULE_GITHUB_EVENT_OPTIONS,
   SCHEDULE_PRESET_OPTIONS,
   SCHEDULE_WEEKDAYS,
   SCHEDULE_WHEN_OPTIONS,
@@ -23,6 +27,8 @@ import {
   parseScheduleTime,
   scheduleCreatorLabel,
   scheduleDisabledReasonLabel,
+  scheduleGithubRefusalMessage,
+  scheduleGithubWhenText,
   scheduleOutcomeText,
   schedulePresetCron,
   schedulePresetFromCron,
@@ -35,9 +41,15 @@ import {
   type SchedulePresetKind,
   type SchedulePresetState,
   type ScheduleWhen,
+  type ScheduleWhenKind,
 } from '../../lib/schedules'
 import { cn } from '../../lib/utils'
-import type { Goal, GoalSchedule } from '../../types'
+import type {
+  GithubEventKind,
+  GithubTrigger,
+  Goal,
+  GoalSchedule,
+} from '../../types'
 import { ConfirmDialog, CopyButton } from '../people/peopleUi'
 import { Badge } from '../ui/badge'
 import { Button } from '../ui/button'
@@ -50,6 +62,25 @@ const SELECT_CLASS =
 
 const WEBHOOK_URL_ONCE_NOTE =
   'This URL is shown once. Anyone who has it can trigger this schedule. If you lose it, generate a new one.'
+
+const GITHUB_NO_REPOSITORIES_MESSAGE =
+  'No repositories are available. Connect GitHub in settings first.'
+
+const GITHUB_EVENT_NOTE =
+  'Checked every two minutes. Only things that happen after you save will run this.'
+
+function repositoryName(fullName: string): string {
+  const slash = fullName.indexOf('/')
+  return slash === -1 ? fullName : fullName.slice(slash + 1)
+}
+
+function orderedGithubEvents(
+  events: readonly GithubEventKind[],
+): GithubEventKind[] {
+  return SCHEDULE_GITHUB_EVENT_OPTIONS.map((option) => option.value).filter(
+    (event) => events.includes(event),
+  )
+}
 
 interface ScheduleUrlDialogProps {
   url: string
@@ -176,9 +207,16 @@ function ScheduleForm({
   const [weekday, setWeekday] = useState(initial.weekday)
   const [customCron, setCustomCron] = useState(initial.customCron)
   const [prompt, setPrompt] = useState(schedule?.prompt ?? '')
+  const [githubRepository, setGithubRepository] = useState(
+    schedule?.github?.repository ?? '',
+  )
+  const [githubEvents, setGithubEvents] = useState<GithubEventKind[]>(() =>
+    orderedGithubEvents(schedule?.github?.events ?? []),
+  )
   const [titleError, setTitleError] = useState<string | null>(null)
   const [cronError, setCronError] = useState<string | null>(null)
   const [promptError, setPromptError] = useState<string | null>(null)
+  const [githubError, setGithubError] = useState<string | null>(null)
   const [formError, setFormError] = useState<string | null>(null)
   const [webhookUrl, setWebhookUrl] = useState<string | null>(null)
   const privateOrigin = isPrivateOrigin(window.location.origin)
@@ -192,11 +230,35 @@ function ScheduleForm({
   }
   const effectiveCron = schedulePresetCron(presetState, offsetMinutesEast)
   const words = cronInWords(effectiveCron)
+  const repositoriesQuery = useQuery({
+    queryKey: ['github-repositories', apiKey],
+    queryFn: () => listGithubRepositories(apiKey ?? ''),
+    enabled: apiKey !== null && when.github,
+    retry: false,
+  })
+  const repositories = repositoriesQuery.data?.repositories ?? []
+  const repositoriesLoading = repositoriesQuery.isPending
+  const repositoriesUnavailable =
+    !repositoriesLoading &&
+    (repositoriesQuery.isError || repositories.length === 0)
+  const selectedRepositoryAvailable = repositories.some(
+    (repository) => repositoryName(repository.full_name) === githubRepository,
+  )
+  const githubTrigger: GithubTrigger | null =
+    when.github && selectedRepositoryAvailable && githubEvents.length > 0
+      ? {
+          repository: githubRepository,
+          events: orderedGithubEvents(githubEvents),
+        }
+      : null
+  const whenChosen = when.schedule || when.webhook || when.github
+  const githubReady =
+    !when.github || githubTrigger !== null
   const saveMutation = useMutation({
     mutationFn: () => {
       const body = {
         title: title.trim(),
-        ...scheduleWhenRequest(when, effectiveCron),
+        ...scheduleWhenRequest(when, effectiveCron, githubTrigger),
         prompt,
       }
       return schedule
@@ -207,6 +269,7 @@ function ScheduleForm({
       setTitleError(null)
       setCronError(null)
       setPromptError(null)
+      setGithubError(null)
       setFormError(null)
       void queryClient.invalidateQueries({
         queryKey: ['goal-schedules', apiKey, goal.id],
@@ -229,7 +292,16 @@ function ScheduleForm({
       setTitleError(null)
       setCronError(null)
       setPromptError(null)
+      setGithubError(null)
       setFormError(null)
+      const githubRefusal =
+        cause instanceof ApiError && cause.status === 409
+          ? scheduleGithubRefusalMessage(cause.code)
+          : null
+      if (githubRefusal) {
+        setGithubError(githubRefusal)
+        return
+      }
       switch (scheduleErrorField(message)) {
         case 'title':
           setTitleError(message)
@@ -246,13 +318,33 @@ function ScheduleForm({
       }
     },
   })
+  const saveDisabled =
+    saveMutation.isPending || !whenChosen || !githubReady
+
+  function setWhenChoice(choice: ScheduleWhenKind, checked: boolean) {
+    setWhen((current) => ({ ...current, [choice]: checked }))
+    setCronError(null)
+    setGithubError(null)
+    setFormError(null)
+  }
+
+  function toggleGithubEvent(event: GithubEventKind, checked: boolean) {
+    setGithubEvents((current) =>
+      checked
+        ? orderedGithubEvents([...current, event])
+        : current.filter((entry) => entry !== event),
+    )
+    setGithubError(null)
+    setFormError(null)
+  }
 
   function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (saveMutation.isPending) return
+    if (saveDisabled) return
     setTitleError(null)
     setCronError(null)
     setPromptError(null)
+    setGithubError(null)
     setFormError(null)
     saveMutation.mutate()
   }
@@ -279,30 +371,39 @@ function ScheduleForm({
           ) : null}
         </div>
 
-        <div className="space-y-1.5">
-          <Label htmlFor={`${idPrefix}-when`}>When</Label>
-          <select
-            id={`${idPrefix}-when`}
-            value={when}
-            onChange={(event) => {
-              setWhen(event.target.value as ScheduleWhen)
-              setCronError(null)
-              setFormError(null)
-            }}
-            className={SELECT_CLASS}
-          >
+        <fieldset className="min-w-0 space-y-1.5">
+          <legend className="font-mono text-[10px] font-medium tracking-[0.09em] text-mut uppercase">
+            When
+          </legend>
+          <div className="space-y-1">
             {SCHEDULE_WHEN_OPTIONS.map((option) => (
-              <option key={option.value} value={option.value}>
-                {option.label}
-              </option>
+              <label
+                key={option.value}
+                className="flex items-center gap-2 text-[12px] text-fg"
+              >
+                <input
+                  type="checkbox"
+                  checked={when[option.value]}
+                  onChange={(event) =>
+                    setWhenChoice(option.value, event.target.checked)
+                  }
+                  className="size-3.5 accent-[var(--acc)]"
+                />
+                <span>{option.label}</span>
+              </label>
             ))}
-          </select>
+          </div>
+          {!whenChosen ? (
+            <p className="text-[11px] text-bad" role="alert">
+              Choose at least one.
+            </p>
+          ) : null}
           {privateOrigin ? (
             <p className="text-[11px] text-mut">{PRIVATE_ORIGIN_NOTE}</p>
           ) : null}
-        </div>
+        </fieldset>
 
-        {when !== 'webhook' ? (
+        {when.schedule ? (
           <div className="space-y-1.5">
             <Label htmlFor={`${idPrefix}-preset`}>Schedule</Label>
             <select
@@ -396,6 +497,87 @@ function ScheduleForm({
           </div>
         ) : null}
 
+        {when.github ? (
+          <div className="space-y-3 rounded-[4px] border border-line bg-bg p-2.5">
+            <div className="space-y-1.5">
+              <Label htmlFor={`${idPrefix}-github-repository`}>
+                Repository
+              </Label>
+              <select
+                id={`${idPrefix}-github-repository`}
+                value={githubRepository}
+                disabled={repositoriesLoading || repositoriesUnavailable}
+                onChange={(event) => {
+                  setGithubRepository(event.target.value)
+                  setGithubError(null)
+                  setFormError(null)
+                }}
+                className={SELECT_CLASS}
+              >
+                <option value="">Choose a repository</option>
+                {repositories.map((repository) => (
+                  <option
+                    key={repository.full_name}
+                    value={repositoryName(repository.full_name)}
+                  >
+                    {repository.full_name}
+                  </option>
+                ))}
+              </select>
+              {repositoriesLoading ? (
+                <p className="text-[11px] text-mut">
+                  Loading repositories...
+                </p>
+              ) : null}
+              {repositoriesUnavailable ? (
+                <p className="text-[11px] text-mut">
+                  {GITHUB_NO_REPOSITORIES_MESSAGE}{' '}
+                  <Link
+                    to="/settings/github"
+                    className="text-acc underline-offset-2 hover:underline"
+                  >
+                    GitHub settings
+                  </Link>
+                </p>
+              ) : null}
+            </div>
+            <fieldset className="min-w-0 space-y-1.5">
+              <legend className="font-mono text-[10px] font-medium tracking-[0.09em] text-mut uppercase">
+                Events
+              </legend>
+              <div className="space-y-1">
+                {SCHEDULE_GITHUB_EVENT_OPTIONS.map((option) => (
+                  <label
+                    key={option.value}
+                    className="flex items-center gap-2 text-[12px] text-fg"
+                  >
+                    <input
+                      type="checkbox"
+                      checked={githubEvents.includes(option.value)}
+                      onChange={(event) =>
+                        toggleGithubEvent(option.value, event.target.checked)
+                      }
+                      className="size-3.5 accent-[var(--acc)]"
+                    />
+                    <span>{option.label}</span>
+                  </label>
+                ))}
+              </div>
+              {githubEvents.length === 0 ? (
+                <p className="text-[11px] text-bad" role="alert">
+                  Choose at least one event.
+                </p>
+              ) : null}
+            </fieldset>
+            <p className="text-[11px] text-mut">{GITHUB_EVENT_NOTE}</p>
+            {githubError ? (
+              <p className="text-[11px] text-bad" role="alert">
+                {githubError}
+              </p>
+            ) : null}
+          </div>
+        ) : null}
+
         <div className="space-y-1.5">
           <Label htmlFor={`${idPrefix}-prompt`}>Prompt</Label>
           <Textarea
@@ -423,7 +605,7 @@ function ScheduleForm({
         ) : null}
 
         <div className="flex flex-wrap gap-2">
-          <Button type="submit" size="sm" disabled={saveMutation.isPending}>
+          <Button type="submit" size="sm" disabled={saveDisabled}>
             {saveMutation.isPending
               ? schedule
                 ? 'Saving...'
@@ -714,14 +896,28 @@ export function GoalSchedulesTab({
                       {schedule.title}
                     </button>
                     <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 font-mono text-[10px] text-mut">
-                      <span>{scheduleRecurrenceLabel(schedule.cron)}</span>
+                      <span>
+                        {scheduleRecurrenceLabel(
+                          schedule.cron,
+                          schedule.webhook_enabled,
+                          schedule.github !== null,
+                        )}
+                      </span>
                       {schedule.webhook_enabled ? (
                         <Badge variant="outline">URL</Badge>
+                      ) : null}
+                      {schedule.github ? (
+                        <Badge variant="outline">GitHub</Badge>
+                      ) : null}
+                      {schedule.github ? (
+                        <span>{scheduleGithubWhenText(schedule.github)}</span>
                       ) : null}
                       {disabledLabel ? (
                         <span className="text-warn">{disabledLabel}</span>
                       ) : schedule.cron === null ? (
-                        <span>When its URL is called</span>
+                        schedule.webhook_enabled ? (
+                          <span>When its URL is called</span>
+                        ) : null
                       ) : schedule.next_run_at ? (
                         <span title={formatUtcDateTime(schedule.next_run_at)}>
                           Next run {formatDateTime(schedule.next_run_at)}
