@@ -4765,6 +4765,90 @@ mod tests {
                     ),
                 )
             }
+            AuditAction::PersonalNodeJoinTokenCreated => {
+                let (status, body) = send_json(
+                    &env.env.state,
+                    "POST",
+                    "/v1/me/personal-node/join-token",
+                    Some(&env.env.owner_key),
+                    None,
+                )
+                .await;
+                assert_eq!(status, StatusCode::CREATED, "response was {body}");
+                (
+                    db,
+                    expected(
+                        AuditActor::User(owner),
+                        owner.to_string(),
+                        vec!["pool_id", "ttl_seconds"],
+                        Some("api_key"),
+                        Some(org),
+                    ),
+                )
+            }
+            AuditAction::PersonalNodePreferenceUpdated => {
+                let (status, body) = send_json(
+                    &env.env.state,
+                    "PUT",
+                    "/v1/me/personal-node",
+                    Some(&env.env.owner_key),
+                    Some(&json!({"preferred": false})),
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK, "response was {body}");
+                (
+                    db,
+                    expected(
+                        AuditActor::User(owner),
+                        owner.to_string(),
+                        vec!["pool_id", "preferred"],
+                        Some("api_key"),
+                        Some(org),
+                    ),
+                )
+            }
+            AuditAction::PersonalNodeRemoved => {
+                let (status, body) = send_json(
+                    &env.env.state,
+                    "DELETE",
+                    "/v1/me/personal-node",
+                    Some(&env.env.owner_key),
+                    None,
+                )
+                .await;
+                assert_eq!(status, StatusCode::NO_CONTENT, "response was {body}");
+                (
+                    db,
+                    expected(
+                        AuditActor::User(owner),
+                        owner.to_string(),
+                        vec!["pool_id", "nodes_removed"],
+                        Some("api_key"),
+                        Some(org),
+                    ),
+                )
+            }
+            AuditAction::InstancePersonalNodesUpdated => {
+                let (status, body) = send_json(
+                    &env.env.state,
+                    "PUT",
+                    "/v1/instance/personal-nodes",
+                    Some(&env.instance_admin_key),
+                    Some(&json!({"enabled": false})),
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK, "response was {body}");
+                (
+                    db,
+                    expected(
+                        AuditActor::User(instance_admin),
+                        "instance".to_owned(),
+                        vec!["enabled"],
+                        Some("api_key"),
+                        None,
+                    ),
+                )
+            }
         }
     }
 

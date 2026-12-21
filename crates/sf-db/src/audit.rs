@@ -176,12 +176,20 @@ pub enum AuditAction {
     NodeDisconnected,
     /// A node's computers were reconciled on reconnect.
     NodeComputersReconciled,
+    /// A personal node join token was created.
+    PersonalNodeJoinTokenCreated,
+    /// A personal node preference was updated.
+    PersonalNodePreferenceUpdated,
+    /// A personal node and its pool were removed.
+    PersonalNodeRemoved,
     /// The instance was bootstrapped.
     InstanceBootstrapped,
     /// The instance's voice dictation setting was updated.
     InstanceVoiceUpdated,
     /// The instance's memories setting was updated.
     InstanceMemoriesUpdated,
+    /// The instance's personal nodes setting was updated.
+    InstancePersonalNodesUpdated,
     /// The audit log was read.
     AuditRead,
     /// The audit log was exported.
@@ -351,9 +359,13 @@ impl AuditAction {
         Self::NodeConnected,
         Self::NodeDisconnected,
         Self::NodeComputersReconciled,
+        Self::PersonalNodeJoinTokenCreated,
+        Self::PersonalNodePreferenceUpdated,
+        Self::PersonalNodeRemoved,
         Self::InstanceBootstrapped,
         Self::InstanceVoiceUpdated,
         Self::InstanceMemoriesUpdated,
+        Self::InstancePersonalNodesUpdated,
         Self::AuditRead,
         Self::AuditExported,
         Self::MemberInvited,
@@ -466,9 +478,13 @@ impl AuditAction {
             Self::NodeConnected => "node.connected",
             Self::NodeDisconnected => "node.disconnected",
             Self::NodeComputersReconciled => "node.computers_reconciled",
+            Self::PersonalNodeJoinTokenCreated => "personal_node.join_token_created",
+            Self::PersonalNodePreferenceUpdated => "personal_node.preference_updated",
+            Self::PersonalNodeRemoved => "personal_node.removed",
             Self::InstanceBootstrapped => "instance.bootstrapped",
             Self::InstanceVoiceUpdated => "instance.voice_updated",
             Self::InstanceMemoriesUpdated => "instance.memories_updated",
+            Self::InstancePersonalNodesUpdated => "instance.personal_nodes_updated",
             Self::AuditRead => "audit.read",
             Self::AuditExported => "audit.exported",
             Self::MemberInvited => "member.invited",

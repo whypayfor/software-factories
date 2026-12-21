@@ -183,9 +183,13 @@ sf audit verify
 | `node.connected` | node id | none. |
 | `node.disconnected` | node id | none. |
 | `node.computers_reconciled` | node id | `reported`, `failed`, `destroyed`, `updated` counts. |
+| `personal_node.join_token_created` | user id | `pool_id`, `ttl_seconds`. Never the token. |
+| `personal_node.preference_updated` | user id | `pool_id`, `preferred`. Written only when the value changes. |
+| `personal_node.removed` | user id | `pool_id`, `nodes_removed`. |
 | `instance.bootstrapped` | org id | `admin_email`, `org`, `project`. Never the API key or join token. |
 | `instance.voice_updated` | `instance` | `enabled`. Written only when the value changes. |
 | `instance.memories_updated` | `instance` | `enabled`. Written only when the value changes. |
+| `instance.personal_nodes_updated` | `instance` | `enabled`. Written only when the value changes. |
 | `audit.read` | org id | `filters`, `count`; for activity reads, `entity`. |
 | `audit.exported` | org id | `filters`, `format` (`jsonl`). |
 | `member.invited` | invite id | `email`, `role`. Never the invite token. |

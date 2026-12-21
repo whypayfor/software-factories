@@ -20,6 +20,7 @@ mod models;
 mod nodes;
 #[cfg(test)]
 mod org_tests;
+mod personal_nodes;
 mod projects;
 mod providers;
 mod routes;

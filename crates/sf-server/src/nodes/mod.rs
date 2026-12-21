@@ -6,5 +6,5 @@ pub mod registry;
 pub mod ws;
 
 pub use hub::{HubConfig, HubError, NodeEvents, NodeHub, Tunnel, TunnelEvent, TunnelHandle};
-pub use registry::{MemoryNodeRegistry, NodeHello, NodeRecord, NodeRegistry};
+pub use registry::{MemoryNodeRegistry, NodeHello, NodeRecord, NodeRegistry, NodeStatus};
 pub use ws::router;

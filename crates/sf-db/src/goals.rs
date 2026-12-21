@@ -3286,7 +3286,8 @@ async fn default_pool_for_org(
     let id: Option<Uuid> = sqlx::query_scalar(
         "SELECT id
          FROM pools
-         WHERE org_id = $1 OR org_id IS NULL
+         WHERE owner_user_id IS NULL
+           AND (org_id = $1 OR org_id IS NULL)
          ORDER BY CASE WHEN org_id = $1 THEN 0 ELSE 1 END, created_at ASC, id ASC
          LIMIT 1",
     )
