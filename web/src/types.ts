@@ -1119,7 +1119,17 @@ export type GoalScheduleDisabledReason =
 
 export type GoalScheduleCreatedVia = 'person' | 'orchestrator'
 
-export type GoalScheduleTrigger = 'schedule' | 'manual' | 'webhook'
+export type GoalScheduleTrigger = 'schedule' | 'manual' | 'webhook' | 'github'
+
+export type GithubEventKind =
+  | 'issue_opened'
+  | 'pull_request_opened'
+  | 'ci_failed'
+
+export interface GithubTrigger {
+  repository: string
+  events: GithubEventKind[]
+}
 
 export type GoalScheduleOutcome =
   | 'delivered'
@@ -1145,6 +1155,7 @@ export interface GoalSchedule {
   prompt: string
   cron: string | null
   webhook_enabled: boolean
+  github: GithubTrigger | null
   webhook_path?: string
   enabled: boolean
   disabled_reason: GoalScheduleDisabledReason | null
@@ -1161,6 +1172,7 @@ export interface CreateGoalScheduleRequest {
   title: string
   cron?: string | null
   webhook?: boolean
+  github?: GithubTrigger | null
   prompt: string
 }
 
@@ -1170,4 +1182,5 @@ export interface UpdateGoalScheduleRequest {
   prompt?: string
   enabled?: boolean
   webhook?: boolean
+  github?: GithubTrigger | null
 }

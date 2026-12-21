@@ -509,6 +509,32 @@ export class FakeGithubServer {
       return
     }
 
+    if (method === 'GET' && path === '/api/v3/installation/repositories') {
+      if (bearerToken(req) !== 'ghs-e2e-token') {
+        sendJson(res, 401, { message: 'Bad credentials' })
+        return
+      }
+      const page = Math.max(1, Number(url.searchParams.get('page') ?? '1') || 1)
+      const perPage = Math.max(
+        1,
+        Number(url.searchParams.get('per_page') ?? '100') || 100,
+      )
+      const repositories = [...this.repositories.entries()].map(
+        ([fullName, repository]) => ({
+          id: repository.id,
+          full_name: fullName,
+          default_branch: repository.defaultBranch,
+          private: true,
+        }),
+      )
+      const start = (page - 1) * perPage
+      sendJson(res, 200, {
+        total_count: repositories.length,
+        repositories: repositories.slice(start, start + perPage),
+      })
+      return
+    }
+
     const repoMatch = /^\/api\/v3\/repos\/([^/]+)\/([^/]+)$/.exec(path)
     if (method === 'GET' && repoMatch) {
       if (bearerToken(req) !== 'ghs-e2e-token') {

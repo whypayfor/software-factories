@@ -9,6 +9,8 @@ import {
   parseScheduleTime,
   scheduleCreatorLabel,
   scheduleDisabledReasonLabel,
+  scheduleGithubRefusalMessage,
+  scheduleGithubWhenText,
   scheduleOutcomeLabel,
   scheduleOutcomeText,
   schedulePresetCron,
@@ -21,7 +23,7 @@ import {
   scheduleWhenRequest,
   type SchedulePresetState,
 } from './schedules'
-import type { Goal, GoalMember, Whoami } from '../types'
+import type { GithubTrigger, Goal, GoalMember, Whoami } from '../types'
 
 function presetState(
   values: Partial<SchedulePresetState>,
@@ -97,6 +99,21 @@ describe('cron in words', () => {
       'Weekdays at 09:00 UTC · 0 9 * * 1-5',
     )
     expect(scheduleRecurrenceLabel('0 9 1 * 1')).toBe('0 9 1 * 1')
+  })
+
+  it('labels URL-only, GitHub-only and combined triggers', () => {
+    expect(scheduleRecurrenceLabel(null, true, false)).toBe('URL only')
+    expect(scheduleRecurrenceLabel(null, false, true)).toBe('GitHub only')
+    expect(scheduleRecurrenceLabel(null, true, true)).toBe('URL and GitHub')
+    expect(scheduleRecurrenceLabel('0 9 * * 1-5', true, false)).toBe(
+      'Weekdays at 09:00 UTC · 0 9 * * 1-5',
+    )
+    expect(scheduleRecurrenceLabel('0 9 * * 1-5', false, true)).toBe(
+      'Weekdays at 09:00 UTC · 0 9 * * 1-5',
+    )
+    expect(scheduleRecurrenceLabel('0 9 * * 1-5', true, true)).toBe(
+      'Weekdays at 09:00 UTC · 0 9 * * 1-5',
+    )
   })
 })
 
@@ -235,6 +252,35 @@ describe('schedule wording', () => {
     expect(scheduleTriggerLabel('schedule')).toBe('Scheduled')
     expect(scheduleTriggerLabel('manual')).toBe('Manual')
     expect(scheduleTriggerLabel('webhook')).toBe('URL')
+    expect(scheduleTriggerLabel('github')).toBe('GitHub')
+  })
+
+  it('describes a GitHub trigger with its repository and events', () => {
+    expect(
+      scheduleGithubWhenText({
+        repository: 'repo',
+        events: ['issue_opened', 'ci_failed'],
+      }),
+    ).toBe('GitHub: repo · issue opened, CI failed')
+    expect(
+      scheduleGithubWhenText({
+        repository: 'site',
+        events: ['pull_request_opened'],
+      }),
+    ).toBe('GitHub: site · pull request opened')
+  })
+
+  it('gives a plain sentence for each GitHub refusal reason', () => {
+    expect(scheduleGithubRefusalMessage('no_installation')).toBe(
+      'This organisation has not connected GitHub.',
+    )
+    expect(scheduleGithubRefusalMessage('installation_suspended')).toBe(
+      'The GitHub connection is suspended.',
+    )
+    expect(scheduleGithubRefusalMessage('repository_not_covered')).toBe(
+      'The GitHub connection does not cover that repository.',
+    )
+    expect(scheduleGithubRefusalMessage('something_else')).toBeNull()
   })
 
   it('credits the creator by you, name or orchestrator', () => {
@@ -302,32 +348,121 @@ describe('schedule wording', () => {
 })
 
 describe('schedule webhook choices', () => {
-  it('builds the request body for each choice', () => {
-    expect(scheduleWhenRequest('schedule', '0 9 * * *')).toEqual({
-      cron: '0 9 * * *',
-      webhook: false,
-    })
-    expect(scheduleWhenRequest('webhook', '0 9 * * *')).toEqual({
-      cron: null,
-      webhook: true,
-    })
-    expect(scheduleWhenRequest('both', '0 9 * * *')).toEqual({
-      cron: '0 9 * * *',
-      webhook: true,
-    })
+  const trigger: GithubTrigger = {
+    repository: 'repo',
+    events: ['issue_opened', 'ci_failed'],
+  }
+
+  it('builds the request body for each combination', () => {
+    expect(
+      scheduleWhenRequest(
+        { schedule: true, webhook: false, github: false },
+        '0 9 * * *',
+        trigger,
+      ),
+    ).toEqual({ cron: '0 9 * * *', webhook: false, github: null })
+    expect(
+      scheduleWhenRequest(
+        { schedule: false, webhook: true, github: false },
+        '0 9 * * *',
+        trigger,
+      ),
+    ).toEqual({ cron: null, webhook: true, github: null })
+    expect(
+      scheduleWhenRequest(
+        { schedule: false, webhook: false, github: true },
+        '0 9 * * *',
+        trigger,
+      ),
+    ).toEqual({ cron: null, webhook: false, github: trigger })
+    expect(
+      scheduleWhenRequest(
+        { schedule: true, webhook: true, github: false },
+        '0 9 * * *',
+        trigger,
+      ),
+    ).toEqual({ cron: '0 9 * * *', webhook: true, github: null })
+    expect(
+      scheduleWhenRequest(
+        { schedule: true, webhook: false, github: true },
+        '0 9 * * *',
+        trigger,
+      ),
+    ).toEqual({ cron: '0 9 * * *', webhook: false, github: trigger })
+    expect(
+      scheduleWhenRequest(
+        { schedule: false, webhook: true, github: true },
+        '0 9 * * *',
+        trigger,
+      ),
+    ).toEqual({ cron: null, webhook: true, github: trigger })
+    expect(
+      scheduleWhenRequest(
+        { schedule: true, webhook: true, github: true },
+        '0 9 * * *',
+        trigger,
+      ),
+    ).toEqual({ cron: '0 9 * * *', webhook: true, github: trigger })
+    expect(
+      scheduleWhenRequest(
+        { schedule: false, webhook: false, github: false },
+        '0 9 * * *',
+        trigger,
+      ),
+    ).toEqual({ cron: null, webhook: false, github: null })
   })
 
-  it('reads the choice back from an existing schedule', () => {
+  it('sends github null when an edited schedule unticks GitHub', () => {
     expect(
-      scheduleWhenFromSchedule({ cron: '0 9 * * *', webhook_enabled: false }),
-    ).toBe('schedule')
+      scheduleWhenRequest(
+        { schedule: true, webhook: false, github: false },
+        '0 9 * * *',
+        trigger,
+      ),
+    ).toHaveProperty('github', null)
+  })
+
+  it('reads the boxes back from an existing schedule', () => {
+    expect(scheduleWhenFromSchedule(null)).toEqual({
+      schedule: true,
+      webhook: false,
+      github: false,
+    })
     expect(
-      scheduleWhenFromSchedule({ cron: '0 9 * * *', webhook_enabled: true }),
-    ).toBe('both')
+      scheduleWhenFromSchedule({
+        cron: '0 9 * * *',
+        webhook_enabled: false,
+        github: null,
+      }),
+    ).toEqual({ schedule: true, webhook: false, github: false })
     expect(
-      scheduleWhenFromSchedule({ cron: null, webhook_enabled: true }),
-    ).toBe('webhook')
-    expect(scheduleWhenFromSchedule(null)).toBe('schedule')
+      scheduleWhenFromSchedule({
+        cron: '0 9 * * *',
+        webhook_enabled: true,
+        github: null,
+      }),
+    ).toEqual({ schedule: true, webhook: true, github: false })
+    expect(
+      scheduleWhenFromSchedule({
+        cron: null,
+        webhook_enabled: true,
+        github: null,
+      }),
+    ).toEqual({ schedule: false, webhook: true, github: false })
+    expect(
+      scheduleWhenFromSchedule({
+        cron: null,
+        webhook_enabled: false,
+        github: trigger,
+      }),
+    ).toEqual({ schedule: false, webhook: false, github: true })
+    expect(
+      scheduleWhenFromSchedule({
+        cron: '0 9 * * *',
+        webhook_enabled: true,
+        github: trigger,
+      }),
+    ).toEqual({ schedule: true, webhook: true, github: true })
   })
 
   it('builds the full URL and curl example', () => {
