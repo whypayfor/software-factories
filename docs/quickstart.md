@@ -176,6 +176,16 @@ cd ..
 
 `pnpm build` writes `web/dist`. The server started with `--web-dir web/dist` serves it immediately. Open <http://127.0.0.1:8080/> in a browser, paste the API key printed by `sf server bootstrap` into the **API key** field and sign in. The UI lists projects, sessions and computers; a session page streams events.
 
+### Voice dictation (optional)
+
+To use dictation in the web UI, download the speech model files once at setup time. The download is about 660 MB:
+
+```sh
+sf server voice-model fetch
+```
+
+The files are installed under `.sf/data/voice/` (or the directory named by `--voice-model-dir` / `SF_VOICE_MODEL_DIR`). Once they are present, the microphone appears in the composer when dictation is enabled.
+
 ## Troubleshooting
 
 - **`/dev/kvm` permission denied.** Firecracker needs read and write access to `/dev/kvm`. Check with `ls -l /dev/kvm`. If your user is not allowed to use it, add the user to the `kvm` group (or otherwise grant access), then start a new login session and retry `sf-node`.

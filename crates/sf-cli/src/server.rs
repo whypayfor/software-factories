@@ -10,7 +10,10 @@ use sf_db::{
     SecretKey, Tenancy,
 };
 use sf_server::app::{self, ServerConfig};
+use sf_server::voice;
 use tokio_util::sync::CancellationToken;
+
+use crate::voice_model;
 
 /// Subcommands of `sf server`.
 #[derive(Subcommand)]
@@ -29,6 +32,8 @@ pub enum ServerCommand {
     GrantCredit(GrantCreditArgs),
     /// Set a user's sign-in password
     SetPassword(SetPasswordArgs),
+    /// Download and verify the voice dictation model
+    VoiceModel(VoiceModelArgs),
 }
 
 /// Connection to the database.
@@ -256,6 +261,50 @@ pub struct SetPasswordArgs {
     password_env: String,
 }
 
+/// Arguments of `sf server voice-model`.
+#[derive(Args)]
+pub struct VoiceModelArgs {
+    #[command(subcommand)]
+    command: VoiceModelCommand,
+}
+
+/// Subcommands of `sf server voice-model`.
+#[derive(Subcommand)]
+pub enum VoiceModelCommand {
+    /// Download and verify the speech model files
+    Fetch(VoiceModelFetchArgs),
+    /// Check the installed speech model files
+    Verify(VoiceModelVerifyArgs),
+}
+
+/// Directory options shared by `sf server voice-model` commands.
+#[derive(Args)]
+pub struct VoiceModelDirArgs {
+    /// Directory for artifacts and large tool output
+    #[arg(long, env = "SF_DATA_DIR", default_value = ".sf/data")]
+    data_dir: PathBuf,
+    /// Directory holding voice model files instead of <data-dir>/voice
+    #[arg(long, env = "SF_VOICE_MODEL_DIR")]
+    voice_model_dir: Option<PathBuf>,
+}
+
+/// Arguments of `sf server voice-model fetch`.
+#[derive(Args)]
+pub struct VoiceModelFetchArgs {
+    #[command(flatten)]
+    dirs: VoiceModelDirArgs,
+    /// Base URL to download from; defaults to the pinned Hugging Face revision
+    #[arg(long, env = "SF_VOICE_MODEL_SOURCE")]
+    source: Option<String>,
+}
+
+/// Arguments of `sf server voice-model verify`.
+#[derive(Args)]
+pub struct VoiceModelVerifyArgs {
+    #[command(flatten)]
+    dirs: VoiceModelDirArgs,
+}
+
 async fn connect(args: &DatabaseArgs) -> anyhow::Result<Db> {
     let db = Db::connect(&args.database_url, 5)
         .await
@@ -467,6 +516,32 @@ pub async fn run(command: ServerCommand) -> anyhow::Result<()> {
             println!("password set for {}", args.email);
             Ok(())
         }
+        ServerCommand::VoiceModel(args) => match args.command {
+            VoiceModelCommand::Fetch(args) => {
+                let (voice_dir, direct) = voice_destination(&args.dirs);
+                let manifest = voice::pinned();
+                let source = args
+                    .source
+                    .unwrap_or_else(|| voice_model::default_source(manifest));
+                voice_model::fetch(manifest, &voice_dir, direct, &source).await?;
+                Ok(())
+            }
+            VoiceModelCommand::Verify(args) => {
+                let (voice_dir, direct) = voice_destination(&args.dirs);
+                let manifest = voice::pinned();
+                if !voice_model::verify(manifest, &voice_dir, direct).await? {
+                    bail!("voice model files are missing or invalid");
+                }
+                Ok(())
+            }
+        },
+    }
+}
+
+fn voice_destination(args: &VoiceModelDirArgs) -> (PathBuf, bool) {
+    match &args.voice_model_dir {
+        Some(dir) => (dir.clone(), true),
+        None => (args.data_dir.join("voice"), false),
     }
 }
 
