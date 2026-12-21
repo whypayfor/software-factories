@@ -48,6 +48,7 @@ The decisions behind this design are recorded in [decisions.md](decisions.md). T
 | `sf-node` | bin | Node agent. | `sf-core`, `sf-proto`, `sf-compute`, `sf-firecracker` |
 | `sf-guest` | bin | Guest agent. Statically linked (glibc). | `sf-core`, `sf-proto` |
 | `sf-cli` | bin `sf` | `sf server …` and the API client commands. | everything except `sf-guest` |
+| `sf-desktop-core` | lib | Desktop shell core: loopback proxy, saved instance list and credential store. | nothing internal |
 
 A crate must not depend on anything outside its "may depend on" column. `sf-guest` in particular stays small: it ships inside every computer.
 
