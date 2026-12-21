@@ -5569,6 +5569,46 @@ async fn github_first_pass_records_baseline_and_fires_nothing() {
 }
 
 #[tokio::test]
+async fn github_poller_reuses_one_read_token_across_passes() {
+    let Some(env) = test_env().await else { return };
+    let fake = FakeServer::start().await;
+    link_schedule_github(&env, &fake).await;
+    fake.fake
+        .add_repository("acme/repo", 950, "main", &["feature"]);
+    let goal = create_goal(
+        &env,
+        json!({
+            "name": "Token goal",
+            "visibility": "private",
+            "orchestrator_model": "test/model",
+        }),
+    )
+    .await;
+    insert_goal_session(&env, goal, "orchestrator", SessionStatus::Idle, None).await;
+    create_github_schedule(&env, goal, "Issues", "Check", "repo", &["issue_opened"]).await;
+    let before = fake.fake.access_token_requests().len();
+    fake.fake.set_token_responses(vec![(
+        "ghs_long_lived".to_owned(),
+        "2099-01-01T00:00:00Z".to_owned(),
+    )]);
+    let poller = schedule_github_poller(&env);
+    for _ in 0..3 {
+        assert_eq!(poller.poll_once().await.expect("polls"), 0);
+    }
+    let minted: Vec<Value> = fake
+        .fake
+        .access_token_requests()
+        .into_iter()
+        .skip(before)
+        .collect();
+    assert_eq!(minted.len(), 1, "requests were {minted:?}");
+    assert_eq!(
+        minted[0]["permissions"],
+        json!({"issues": "read", "pull_requests": "read", "checks": "read"})
+    );
+}
+
+#[tokio::test]
 async fn github_new_issue_and_pull_request_fire_their_schedules_once() {
     let Some(env) = test_env().await else { return };
     let fake = FakeServer::start().await;

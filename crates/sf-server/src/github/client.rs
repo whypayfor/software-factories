@@ -1016,6 +1016,26 @@ impl GithubClient {
         Ok(GithubIssueComment { url: raw.html_url })
     }
 
+    /// Mints an installation token that can read issues, pull requests and checks.
+    pub async fn create_event_read_token(
+        &self,
+        app_jwt: &str,
+        installation_id: i64,
+    ) -> Result<InstallationAccessToken, GithubError> {
+        self.mint_installation_token(
+            app_jwt,
+            installation_id,
+            serde_json::json!({
+                "permissions": {
+                    "issues": "read",
+                    "pull_requests": "read",
+                    "checks": "read",
+                }
+            }),
+        )
+        .await
+    }
+
     /// Mints an installation token with read-only contents, pull requests, checks and statuses.
     pub async fn create_read_installation_token(
         &self,

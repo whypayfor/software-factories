@@ -1,6 +1,10 @@
 //! Polling GitHub repository events for goal schedules.
 
-use std::time::Duration;
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex, PoisonError},
+    time::Duration,
+};
 
 use serde_json::json;
 use sf_core::{ids::OrgId, store::StoreError};
@@ -14,13 +18,16 @@ use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
 use super::{
-    client::{GithubCheckRun, GithubClient, GithubError},
+    client::{GithubCheckRun, GithubClient, GithubError, InstallationAccessToken},
     jwt::sign_app_jwt,
 };
 use crate::{audit::record_now, goals::ScheduleRunner, http::AppState};
 
 const POLL_INTERVAL: Duration = Duration::from_secs(120);
 const MAX_EVENTS_PER_PASS: usize = 5;
+const TOKEN_REFRESH_MARGIN: time::Duration = time::Duration::minutes(5);
+
+type TokenCache = Arc<Mutex<HashMap<i64, InstallationAccessToken>>>;
 
 /// Errors from resolving GitHub access or polling a schedule.
 #[derive(Debug, thiserror::Error)]
@@ -110,10 +117,9 @@ async fn record_token_issued(
         json!({
             "installation_id": installation_id,
             "permissions": {
-                "contents": "read",
+                "issues": "read",
                 "pull_requests": "read",
                 "checks": "read",
-                "statuses": "read",
             },
             "expires_at": expires,
         }),
@@ -156,6 +162,7 @@ async fn find_repository_by_name(
 
 async fn resolve_access(
     state: &AppState,
+    tokens: Option<&TokenCache>,
     org: OrgId,
     repository_name: &str,
     now: OffsetDateTime,
@@ -176,11 +183,32 @@ async fn resolve_access(
         .map_err(github_error)?;
     let app_jwt = sign_app_jwt(&credentials.private_key, &credentials.app.client_id, now)
         .map_err(|error| ScheduleGithubError::Github(error.to_string()))?;
-    let token = client
-        .create_read_installation_token(&app_jwt, installation.installation_id)
-        .await
-        .map_err(github_error)?;
-    record_token_issued(state, org, installation.installation_id, token.expires_at).await?;
+    let cached = tokens.and_then(|cache| {
+        cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&installation.installation_id)
+            .filter(|token| token.expires_at - now > TOKEN_REFRESH_MARGIN)
+            .cloned()
+    });
+    let token = match cached {
+        Some(token) => token,
+        None => {
+            let minted = client
+                .create_event_read_token(&app_jwt, installation.installation_id)
+                .await
+                .map_err(github_error)?;
+            record_token_issued(state, org, installation.installation_id, minted.expires_at)
+                .await?;
+            if let Some(cache) = tokens {
+                cache
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(installation.installation_id, minted.clone());
+            }
+            minted
+        }
+    };
     let repository = match client
         .get_repository(&token.token, &installation.account_login, repository_name)
         .await
@@ -210,7 +238,7 @@ pub(crate) async fn check_trigger_access(
     org: OrgId,
     repository: &str,
 ) -> Result<(), ScheduleGithubError> {
-    resolve_access(state, org, repository, OffsetDateTime::now_utc())
+    resolve_access(state, None, org, repository, OffsetDateTime::now_utc())
         .await
         .map(|_| ())
 }
@@ -262,6 +290,7 @@ fn failed_head(runs: &[GithubCheckRun]) -> Option<FailedHead> {
 pub(crate) struct GithubEventPoller {
     state: AppState,
     runner: ScheduleRunner,
+    tokens: TokenCache,
 }
 
 impl GithubEventPoller {
@@ -269,7 +298,11 @@ impl GithubEventPoller {
     #[must_use]
     pub(crate) fn new(state: AppState) -> Self {
         let runner = ScheduleRunner::new(state.clone());
-        Self { state, runner }
+        Self {
+            state,
+            runner,
+            tokens: TokenCache::default(),
+        }
     }
 
     fn store(&self) -> GoalScheduleStore {
@@ -290,11 +323,17 @@ impl GithubEventPoller {
                     reason,
                     "github schedule access refused"
                 ),
-                Err(ScheduleGithubError::Github(error)) => warn!(
-                    schedule_id = %schedule.schedule_id,
-                    error = %error,
-                    "github schedule poll failed"
-                ),
+                Err(ScheduleGithubError::Github(error)) => {
+                    self.tokens
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .clear();
+                    warn!(
+                        schedule_id = %schedule.schedule_id,
+                        error = %error,
+                        "github schedule poll failed"
+                    );
+                }
                 Err(ScheduleGithubError::Store(error)) => warn!(
                     schedule_id = %schedule.schedule_id,
                     error = %error,
@@ -310,7 +349,14 @@ impl GithubEventPoller {
         poll: &GithubSchedulePoll,
         now: OffsetDateTime,
     ) -> Result<usize, ScheduleGithubError> {
-        let access = resolve_access(&self.state, poll.org_id, &poll.github.repository, now).await?;
+        let access = resolve_access(
+            &self.state,
+            Some(&self.tokens),
+            poll.org_id,
+            &poll.github.repository,
+            now,
+        )
+        .await?;
         let store = self.store();
         let Some(cursor) = store.github_cursor(poll.schedule_id).await? else {
             let baseline = self.baseline(&access, poll, now).await?;
