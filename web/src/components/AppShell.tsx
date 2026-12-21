@@ -8,11 +8,13 @@ import {
   Target,
 } from 'lucide-react'
 import { useEffect, useMemo, useState, type ReactNode } from 'react'
-import { listProjects, listSessions } from '../api'
+import { listSessions } from '../api'
 import { useAuth } from '../auth'
 import { useInboxQuery } from '../hooks/useInboxQuery'
+import { useProjects } from '../hooks/useProjects'
 import { useWhoami } from '../hooks/useWhoami'
 import { blockingSessionIds } from '../lib/inbox'
+import { hasProjectChoice } from '../lib/projects'
 import { SETTINGS_RETURN_KEY } from '../lib/settings'
 import { cn } from '../lib/utils'
 import type { Project, Whoami } from '../types'
@@ -28,15 +30,6 @@ export function projectOptionLabel(
   project: Pick<Project, 'name' | 'slug'>,
 ): string {
   return project.name || project.slug
-}
-
-/** Reports whether the sidebar needs a project picker: only with a choice to make. */
-export function showProjectPicker(
-  projects: Pick<Project, 'slug'>[],
-  slug: string,
-): boolean {
-  if (projects.length > 1) return true
-  return projects.length === 1 && projects[0]?.slug !== slug
 }
 
 /** Returns the account button's first line for the signed-in principal. */
@@ -61,12 +54,7 @@ export function AppShell({ slug, children }: AppShellProps) {
     !pathname.endsWith('/goals/new')
   const [accountOpen, setAccountOpen] = useState(false)
 
-  const projectsQuery = useQuery({
-    queryKey: ['projects', apiKey],
-    queryFn: () => listProjects(apiKey ?? ''),
-    enabled: apiKey !== null,
-    staleTime: 30_000,
-  })
+  const projectsQuery = useProjects()
 
   const sessionsQuery = useQuery({
     queryKey: ['sessions', apiKey, slug],
@@ -132,7 +120,7 @@ export function AppShell({ slug, children }: AppShellProps) {
         </div>
 
         <div className="space-y-2 px-2 pb-2">
-          {showProjectPicker(projects, slug) ? (
+          {hasProjectChoice(projects, slug) ? (
           <div className="space-y-1">
             <label
               htmlFor="sidebar-project-picker"

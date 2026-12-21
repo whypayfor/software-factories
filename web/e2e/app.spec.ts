@@ -2169,7 +2169,7 @@ test.describe('web UI end to end', () => {
     }
   })
 
-  test('people teams project roles and invite validation and revoke', async ({
+  test('people teams roles and invite validation and revoke', async ({
     page,
   }) => {
     const cfg = stack()
@@ -2184,16 +2184,13 @@ test.describe('web UI end to end', () => {
     await page.getByRole('button', { name: 'Create team' }).click()
     const card = page.getByRole('group', { name: `Team ${teamName}` })
     await expect(card).toBeVisible()
-    await card.getByLabel(`Project for ${teamName}`).selectOption({ index: 1 })
     await card.getByLabel(`Role for ${teamName}`).selectOption('viewer')
-    await card.getByRole('button', { name: 'Add project role' }).click()
+    await card.getByRole('button', { name: 'Add role' }).click()
     await expect(
       card.getByRole('button', { name: /^Remove Viewer on / }),
     ).toBeVisible()
     await card.getByRole('button', { name: /^Remove Viewer on / }).click()
-    await expect(
-      card.getByText('No project roles for this team.'),
-    ).toBeVisible()
+    await expect(card.getByText('No role for this team.')).toBeVisible()
     await card.getByRole('button', { name: 'Delete' }).click()
     await page
       .getByRole('dialog', { name: 'Delete team?' })

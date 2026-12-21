@@ -50,8 +50,10 @@ import {
   type ComputerFormField,
   type ComputerFormValues,
 } from '../lib/computers'
+import { useProjects } from '../hooks/useProjects'
 import { useWhoami } from '../hooks/useWhoami'
 import { computerStateLabel, formatDateTime } from '../lib/format'
+import { currentProjectName, hasProjectChoice } from '../lib/projects'
 import { cn } from '../lib/utils'
 import type {
   ComputerResponse,
@@ -284,6 +286,9 @@ export function ComputersPage() {
   const params = useParams({ strict: false }) as { slug?: string }
   const slug = params.slug ?? ''
   const { apiKey } = useAuth()
+  const projectsQuery = useProjects()
+  const projects = projectsQuery.data ?? []
+  const projectChoice = hasProjectChoice(projects, slug)
   const whoamiQuery = useWhoami()
   const whoami = whoamiQuery.data
   const queryClient = useQueryClient()
@@ -530,7 +535,11 @@ export function ComputersPage() {
     <div className="space-y-5">
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
-          <div className="label-mono">Project</div>
+          {projectChoice ? (
+            <div className="label-mono">
+              {currentProjectName(projects, slug)}
+            </div>
+          ) : null}
           <h1 className="mt-1 text-2xl font-medium tracking-[-0.04em]">
             Computers
           </h1>
@@ -545,7 +554,8 @@ export function ComputersPage() {
               <div>
                 <CardTitle className="text-[15px]">New computer</CardTitle>
                 <CardDescription>
-                  Boot a microVM in this project's default pool.
+                  Boot a microVM in {projectChoice ? "this project's" : 'the'}{' '}
+                  default pool.
                 </CardDescription>
               </div>
               <Button variant="ghost" size="sm" onClick={closeForm}>

@@ -5,6 +5,7 @@ import { useAuth } from '../auth'
 import { Badge } from '../components/ui/badge'
 import { buttonVariants } from '../components/ui/button'
 import { Card, CardContent } from '../components/ui/card'
+import { useProjects } from '../hooks/useProjects'
 import {
   goalStatusVariant,
   goalTaskProgress,
@@ -12,12 +13,15 @@ import {
   goalWaitingCount,
 } from '../lib/goals'
 import { formatCost } from '../lib/money'
+import { currentProjectName, hasProjectChoice } from '../lib/projects'
 import { cn } from '../lib/utils'
 
 export function GoalsPage() {
   const params = useParams({ strict: false }) as { slug?: string }
   const slug = params.slug ?? ''
   const { apiKey } = useAuth()
+  const projectsQuery = useProjects()
+  const projects = projectsQuery.data ?? []
 
   const goalsQuery = useQuery({
     queryKey: ['goals', apiKey, slug],
@@ -39,7 +43,11 @@ export function GoalsPage() {
     <div className="space-y-5">
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
-          <div className="label-mono">Project</div>
+          {hasProjectChoice(projects, slug) ? (
+            <div className="label-mono">
+              {currentProjectName(projects, slug)}
+            </div>
+          ) : null}
           <h1 className="mt-1 text-2xl font-medium tracking-[-0.04em]">
             Goals
           </h1>
