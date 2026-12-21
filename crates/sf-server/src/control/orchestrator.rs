@@ -3553,14 +3553,16 @@ mod tests {
         assert_ne!(env.status(session.id).await, SessionStatus::Completed);
 
         env.drive_until(|| async {
+            let events = env.events(session.id).await;
             env.status(session.id).await == SessionStatus::Completed
-                && env
-                    .events(session.id)
-                    .await
+                && events
                     .iter()
                     .filter(|event| matches!(event.body, EventBody::RunCompleted { .. }))
                     .count()
                     == 2
+                && events
+                    .iter()
+                    .any(|event| matches!(event.body, EventBody::SessionEnded { .. }))
         })
         .await;
 
