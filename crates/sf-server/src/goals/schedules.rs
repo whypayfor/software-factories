@@ -4,8 +4,9 @@ use std::time::Duration;
 
 use sf_core::ids::{GoalId, OrgId};
 use sf_db::{
-    AuditActor, AuditContext, Db, GoalError, GoalScheduleRunRecord, GoalScheduleStore, GoalStatus,
-    ScheduleId, ScheduleTrigger, goal_schedules::ScheduleFireAttempt,
+    AuditActor, AuditContext, Db, GithubScheduleEvent, GoalError, GoalScheduleRunRecord,
+    GoalScheduleStore, GoalStatus, ScheduleId, ScheduleTrigger,
+    goal_schedules::ScheduleFireAttempt,
 };
 use time::OffsetDateTime;
 use tokio_util::sync::CancellationToken;
@@ -59,6 +60,7 @@ impl ScheduleRunner {
         GoalScheduleStore::new(self.db.clone())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn fire_one(
         &self,
         org: OrgId,
@@ -66,12 +68,15 @@ impl ScheduleRunner {
         schedule_id: ScheduleId,
         trigger: ScheduleTrigger,
         webhook_payload: Option<&[u8]>,
+        github_event: Option<&GithubScheduleEvent>,
         now: OffsetDateTime,
     ) -> Result<ScheduleFireAttempt, GoalError> {
         let Some(schedule) = self.store().get(org, goal_id, schedule_id).await? else {
             return Ok(match trigger {
                 ScheduleTrigger::Schedule => ScheduleFireAttempt::NotDue,
-                ScheduleTrigger::Manual | ScheduleTrigger::Webhook => ScheduleFireAttempt::NotFound,
+                ScheduleTrigger::Manual | ScheduleTrigger::Webhook | ScheduleTrigger::Github => {
+                    ScheduleFireAttempt::NotFound
+                }
             });
         };
         if trigger == ScheduleTrigger::Schedule
@@ -92,6 +97,14 @@ impl ScheduleRunner {
                 return Ok(ScheduleFireAttempt::RateLimited {
                     retry_after_seconds,
                 });
+            }
+        }
+        if trigger == ScheduleTrigger::Github {
+            if schedule.github.is_none() {
+                return Ok(ScheduleFireAttempt::NotFound);
+            }
+            if !schedule.enabled {
+                return Ok(ScheduleFireAttempt::Disabled);
             }
         }
         let actor = AuditActor::User(schedule.created_by);
@@ -134,6 +147,7 @@ impl ScheduleRunner {
                 schedule_id,
                 trigger,
                 webhook_payload,
+                github_event,
                 now,
                 orchestrator_start,
                 start_error,
@@ -179,6 +193,7 @@ impl ScheduleRunner {
                     entry.schedule_id,
                     ScheduleTrigger::Schedule,
                     None,
+                    None,
                     now,
                 )
                 .await
@@ -216,6 +231,7 @@ impl ScheduleRunner {
                 schedule_id,
                 ScheduleTrigger::Manual,
                 None,
+                None,
                 OffsetDateTime::now_utc(),
             )
             .await?
@@ -242,6 +258,27 @@ impl ScheduleRunner {
             schedule_id,
             ScheduleTrigger::Webhook,
             Some(payload),
+            None,
+            OffsetDateTime::now_utc(),
+        )
+        .await
+    }
+
+    /// Fires one schedule from a GitHub repository event.
+    pub async fn run_github(
+        &self,
+        org: OrgId,
+        goal_id: GoalId,
+        schedule_id: ScheduleId,
+        event: &GithubScheduleEvent,
+    ) -> Result<ScheduleFireAttempt, GoalError> {
+        self.fire_one(
+            org,
+            goal_id,
+            schedule_id,
+            ScheduleTrigger::Github,
+            None,
+            Some(event),
             OffsetDateTime::now_utc(),
         )
         .await

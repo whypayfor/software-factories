@@ -162,6 +162,36 @@ pub struct GithubIssue {
     pub title: String,
 }
 
+/// One issue or pull request returned by the repository issues listing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GithubIssueListItem {
+    /// Issue or pull request number.
+    pub number: i64,
+    /// Title.
+    pub title: String,
+    /// Author login.
+    pub author: String,
+    /// Web URL.
+    pub url: String,
+    /// Whether the entry is a pull request.
+    pub pull_request: bool,
+}
+
+/// One check run returned for a commit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GithubCheckRun {
+    /// Check run name.
+    pub name: String,
+    /// Lifecycle status, such as `completed` or `in_progress`.
+    pub status: String,
+    /// Conclusion when completed.
+    pub conclusion: Option<String>,
+    /// Web URL.
+    pub url: String,
+    /// Head commit SHA the check run ran on.
+    pub head_sha: String,
+}
+
 /// An issue comment returned by the REST API.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GithubIssueComment {
@@ -354,6 +384,38 @@ struct RawIssue {
     number: i32,
     html_url: String,
     title: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawIssueListItem {
+    number: i64,
+    title: String,
+    html_url: String,
+    #[serde(default)]
+    user: Option<RawUser>,
+    #[serde(default)]
+    pull_request: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawUser {
+    login: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawCheckRuns {
+    #[serde(default)]
+    check_runs: Vec<RawCheckRun>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawCheckRun {
+    name: String,
+    status: String,
+    #[serde(default)]
+    conclusion: Option<String>,
+    html_url: String,
+    head_sha: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -649,6 +711,71 @@ impl GithubClient {
             full_name: raw.full_name,
             default_branch: raw.default_branch,
         })
+    }
+
+    /// Lists recent issues and pull requests in a repository, newest first.
+    pub async fn list_repository_issues(
+        &self,
+        token: &str,
+        owner: &str,
+        repo: &str,
+    ) -> Result<Vec<GithubIssueListItem>, GithubError> {
+        let mut url = join_url(&self.api_url, &["repos", owner, repo, "issues"])?;
+        url.query_pairs_mut()
+            .append_pair("state", "all")
+            .append_pair("sort", "created")
+            .append_pair("direction", "desc")
+            .append_pair("per_page", "30");
+        let request = self
+            .request(Method::GET, url)
+            .bearer_auth(token)
+            .build()
+            .map_err(GithubError::Http)?;
+        let raws: Vec<RawIssueListItem> = send_json(self.http.execute(request)).await?;
+        Ok(raws
+            .into_iter()
+            .map(|raw| GithubIssueListItem {
+                number: raw.number,
+                title: raw.title,
+                author: raw
+                    .user
+                    .map_or_else(|| "ghost".to_owned(), |user| user.login),
+                url: raw.html_url,
+                pull_request: raw.pull_request.is_some(),
+            })
+            .collect())
+    }
+
+    /// Lists check runs for a branch, up to 100.
+    pub async fn list_check_runs(
+        &self,
+        token: &str,
+        owner: &str,
+        repo: &str,
+        branch: &str,
+    ) -> Result<Vec<GithubCheckRun>, GithubError> {
+        let mut url = join_url(
+            &self.api_url,
+            &["repos", owner, repo, "commits", branch, "check-runs"],
+        )?;
+        url.query_pairs_mut().append_pair("per_page", "100");
+        let request = self
+            .request(Method::GET, url)
+            .bearer_auth(token)
+            .build()
+            .map_err(GithubError::Http)?;
+        let raw: RawCheckRuns = send_json(self.http.execute(request)).await?;
+        Ok(raw
+            .check_runs
+            .into_iter()
+            .map(|run| GithubCheckRun {
+                name: run.name,
+                status: run.status,
+                conclusion: run.conclusion,
+                url: run.html_url,
+                head_sha: run.head_sha,
+            })
+            .collect())
     }
 
     /// Returns whether an installation token can read a branch from a repository.
