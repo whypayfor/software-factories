@@ -174,7 +174,7 @@ See [audit.md](audit.md) for the event shape and every recorded action.
 
 `sf server` subcommands run and set up the control plane. They do not need client configuration; the global client flags are accepted but ignored. `RUST_LOG` controls the tracing filter and defaults to `info`.
 
-`--database-url <DATABASE_URL>` (environment `SF_DATABASE_URL`) is required by every subcommand and connects to Postgres, running migrations first. `--secret-key <SECRET_KEY>` (environment `SF_SECRET_KEY`) is required by `run` and `add-provider`; it must be exactly 64 hexadecimal characters and encrypts provider credentials, secrets and the GitHub App's private key, client secret and webhook secret, and signs session tokens.
+`--database-url <DATABASE_URL>` (environment `SF_DATABASE_URL`) is required by every subcommand except `voice-model` and connects to Postgres, running migrations first. `--secret-key <SECRET_KEY>` (environment `SF_SECRET_KEY`) is required by `run` and `add-provider`; it must be exactly 64 hexadecimal characters and encrypts provider credentials, secrets and the GitHub App's private key, client secret and webhook secret, and signs session tokens.
 
 ### `sf server run`
 
@@ -265,6 +265,29 @@ Sets a user's sign-in password for email/password authentication (`POST /v1/auth
 | `--database-url <DATABASE_URL>` | `SF_DATABASE_URL` | — | Postgres connection URL. Required. |
 | `--email <EMAIL>` | — | — | Email of the user whose password to set. Required. |
 | `--password-env <PASSWORD_ENV>` | — | — | Name of the environment variable holding the password. Required; the password is never taken from the command line. |
+
+### `sf server voice-model`
+
+Downloads and verifies the pinned speech model files used for browser voice dictation. Neither command needs the database or secret key. By default files live under `<data-dir>/voice/<model-id>/<revision>/`; with `--voice-model-dir` or `SF_VOICE_MODEL_DIR` the manifest's files are read directly from that directory.
+
+#### `sf server voice-model fetch`
+
+Downloads each manifest file that is missing or invalid, checking its size and SHA-256. Each file is streamed to a `.part` file in the destination directory and renamed on success; redirects are followed, the connect timeout is 30 seconds, and a failed run exits non-zero leaving already verified files in place. Ends with `speech model installed in <directory>`.
+
+| Flag | Environment | Default | Description |
+|---|---|---|---|
+| `--data-dir <DATA_DIR>` | `SF_DATA_DIR` | `.sf/data` | Directory for artifacts and large tool output; the voice model lives under `<data-dir>/voice` unless `--voice-model-dir` is set. |
+| `--voice-model-dir <VOICE_MODEL_DIR>` | `SF_VOICE_MODEL_DIR` | `<data-dir>/voice` | Directory holding voice model files. With this flag or variable the manifest's files are downloaded directly into the directory. |
+| `--source <SOURCE>` | `SF_VOICE_MODEL_SOURCE` | `https://huggingface.co/<repository>/resolve/<revision>` | Base URL to download from; each file is fetched from `<source>/<file name>`. Only `http://` and `https://` are accepted. |
+
+#### `sf server voice-model verify`
+
+Hashes every manifest file in place and prints one line per file: `<name>: ok`, `<name>: missing`, `<name>: wrong size` or `<name>: wrong hash`. Exits non-zero unless all files are `ok`.
+
+| Flag | Environment | Default | Description |
+|---|---|---|---|
+| `--data-dir <DATA_DIR>` | `SF_DATA_DIR` | `.sf/data` | Directory for artifacts and large tool output; the voice model lives under `<data-dir>/voice` unless `--voice-model-dir` is set. |
+| `--voice-model-dir <VOICE_MODEL_DIR>` | `SF_VOICE_MODEL_DIR` | `<data-dir>/voice` | Directory holding voice model files. With this flag or variable the manifest's files are read directly from the directory. |
 
 ## `sf-node`
 

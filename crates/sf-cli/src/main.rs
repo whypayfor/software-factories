@@ -7,6 +7,7 @@ use std::{
 };
 
 mod server;
+mod voice_model;
 
 use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
 use sf_cli::{
