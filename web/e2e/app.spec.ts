@@ -573,9 +573,15 @@ test.describe('web UI end to end', () => {
     await expect(
       page.getByRole('heading', { name: 'What should we work on?' }),
     ).toBeVisible()
-    await expect(page.getByRole('button', { name: 'Account menu' })).toBeVisible()
+    await expect(page.getByLabel('Project')).toBeVisible()
+    const accountMenu = page.getByRole('button', { name: 'Account menu' })
+    await expect(accountMenu).toBeVisible()
+    await expect(accountMenu).toContainText(cfg.email)
+    await expect(accountMenu).toContainText('default')
 
-    await page.getByRole('button', { name: 'Account menu' }).click()
+    await accountMenu.click()
+    const menu = page.getByRole('button', { name: 'Sign out' }).locator('..')
+    await expect(menu).toContainText(cfg.email)
     await page.getByRole('button', { name: 'Sign out' }).click()
     await expect(page.getByRole('heading', { name: 'Sign in' })).toBeVisible()
     await expect(page.getByLabel('Email')).toBeVisible()
@@ -583,6 +589,24 @@ test.describe('web UI end to end', () => {
 
   test('api key sign in', async ({ page }) => {
     await signInWithApiKey(page)
+  })
+
+  test('sidebar shows service account when whoami has no user', async ({
+    page,
+  }) => {
+    await page.route('**/v1/whoami', async (route) => {
+      const response = await route.fetch()
+      const body = (await response.json()) as Record<string, unknown>
+      await route.fulfill({
+        status: response.status(),
+        contentType: 'application/json',
+        body: JSON.stringify({ ...body, user: null }),
+      })
+    })
+    await signInWithApiKey(page)
+    const accountMenu = page.getByRole('button', { name: 'Account menu' })
+    await expect(accountMenu).toContainText('Service account')
+    await expect(accountMenu).toContainText('default')
   })
 
   test('fresh stack checklist adds a provider and starts a chat from the composer', async ({

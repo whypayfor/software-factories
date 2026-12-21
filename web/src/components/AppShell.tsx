@@ -4,9 +4,11 @@ import { useEffect, useMemo, useState, type ReactNode } from 'react'
 import { listProjects, listSessions } from '../api'
 import { useAuth } from '../auth'
 import { useInboxQuery } from '../hooks/useInboxQuery'
+import { useWhoami } from '../hooks/useWhoami'
 import { blockingSessionIds } from '../lib/inbox'
 import { SETTINGS_RETURN_KEY } from '../lib/settings'
 import { cn } from '../lib/utils'
+import type { Project, Whoami } from '../types'
 import { Brand } from './Logo'
 
 interface AppShellProps {
@@ -14,8 +16,25 @@ interface AppShellProps {
   children: ReactNode
 }
 
+/** Returns the project picker option text, preferring the project name. */
+export function projectOptionLabel(
+  project: Pick<Project, 'name' | 'slug'>,
+): string {
+  return project.name || project.slug
+}
+
+/** Returns the account button's first line for the signed-in principal. */
+export function accountIdentityLabel(user: Whoami['user']): string {
+  if (!user) return 'Service account'
+  return user.name || user.email
+}
+
 export function AppShell({ slug, children }: AppShellProps) {
   const { apiKey, orgName, signOut } = useAuth()
+  const whoamiQuery = useWhoami()
+  const user = whoamiQuery.data?.user ?? null
+  const organisation = whoamiQuery.data?.org_name ?? orgName ?? ''
+  const identity = whoamiQuery.isSuccess ? accountIdentityLabel(user) : ''
   const navigate = useNavigate()
   const pathname = useRouterState({
     select: (state) => state.location.pathname,
@@ -97,28 +116,36 @@ export function AppShell({ slug, children }: AppShellProps) {
         </div>
 
         <div className="space-y-2 px-2 pb-2">
-          <select
-            aria-label="Project"
-            value={slug}
-            disabled={projectsQuery.isPending || projects.length === 0}
-            onChange={(event) => {
-              const nextSlug = event.target.value
-              void navigate({
-                to: '/p/$slug',
-                params: { slug: nextSlug },
-              })
-            }}
-            className="h-7 w-full min-w-0 rounded-[4px] border border-line bg-panel px-2 font-mono text-[10.5px] text-fg outline-none focus-visible:ring-1 focus-visible:ring-acc disabled:opacity-50"
-          >
-            {!hasCurrent && slug ? (
-              <option value={slug}>{slug}</option>
-            ) : null}
-            {projects.map((project) => (
-              <option key={project.id} value={project.slug}>
-                {project.name}
-              </option>
-            ))}
-          </select>
+          <div className="space-y-1">
+            <label
+              htmlFor="sidebar-project-picker"
+              className="label-mono block"
+            >
+              Project
+            </label>
+            <select
+              id="sidebar-project-picker"
+              value={slug}
+              disabled={projectsQuery.isPending || projects.length === 0}
+              onChange={(event) => {
+                const nextSlug = event.target.value
+                void navigate({
+                  to: '/p/$slug',
+                  params: { slug: nextSlug },
+                })
+              }}
+              className="h-7 w-full min-w-0 rounded-[4px] border border-line bg-panel px-2 font-mono text-[10.5px] text-fg outline-none focus-visible:ring-1 focus-visible:ring-acc disabled:opacity-50"
+            >
+              {!hasCurrent && slug ? (
+                <option value={slug}>{slug}</option>
+              ) : null}
+              {projects.map((project) => (
+                <option key={project.id} value={project.slug}>
+                  {projectOptionLabel(project)}
+                </option>
+              ))}
+            </select>
+          </div>
           <Link
             to="/p/$slug"
             params={{ slug }}
@@ -219,16 +246,36 @@ export function AppShell({ slug, children }: AppShellProps) {
             aria-label="Account menu"
             aria-expanded={accountOpen}
             onClick={() => setAccountOpen((open) => !open)}
-            className="flex w-full items-center justify-between rounded-[4px] px-2 py-1.5 text-left text-[12px] text-mut transition-colors hover:bg-panel2 hover:text-fg"
+            className="flex w-full items-center justify-between gap-2 rounded-[4px] px-2 py-1.5 text-left transition-colors hover:bg-panel2"
           >
-            <span className="min-w-0 truncate">{orgName ?? 'Account'}</span>
-            <span className="font-mono text-[10px]">▾</span>
+            <span className="min-w-0 flex-1">
+              <span
+                title={identity}
+                className="block truncate text-[12px] text-fg"
+              >
+                {identity}
+              </span>
+              {organisation ? (
+                <span
+                  title={organisation}
+                  className="block truncate text-[11px] text-mut"
+                >
+                  {organisation}
+                </span>
+              ) : null}
+            </span>
+            <span className="font-mono text-[10px] text-mut">▾</span>
           </button>
           {accountOpen ? (
             <div className="absolute right-2 bottom-full left-2 mb-1 rounded-[4px] border border-line bg-panel p-1">
-              <div className="truncate px-2 py-1 text-[11px] text-mut">
-                {orgName ?? 'Signed in'}
-              </div>
+              {user ? (
+                <div
+                  title={user.email}
+                  className="truncate px-2 py-1 text-[11px] text-mut"
+                >
+                  {user.email}
+                </div>
+              ) : null}
               <button
                 type="button"
                 onClick={() => {

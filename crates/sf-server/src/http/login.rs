@@ -301,6 +301,7 @@ mod tests {
                 "principal": {"kind": "user", "id": env.owner_user.to_string()},
                 "org": env.org.to_string(),
                 "org_name": "Acme",
+                "user": {"email": "owner@example.com", "name": "Owner"},
                 "instance_admin": false,
                 "permissions": sorted_permissions(BuiltinRole::Owner),
             })
@@ -490,6 +491,7 @@ mod tests {
                 "principal": {"kind": "user", "id": env.owner_user.to_string()},
                 "org": env.other_org.to_string(),
                 "org_name": "Globex",
+                "user": {"email": "owner@example.com", "name": "Owner"},
                 "instance_admin": false,
                 "permissions": sorted_permissions(BuiltinRole::Member),
             })
