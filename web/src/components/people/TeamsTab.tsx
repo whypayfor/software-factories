@@ -4,7 +4,6 @@ import {
   addTeamMember,
   createTeam,
   deleteTeam,
-  listProjects,
   listRoleBindings,
   removeRoleBinding,
   removeTeamMember,
@@ -12,6 +11,7 @@ import {
   setRoleBinding,
 } from '../../api'
 import { useAuth } from '../../auth'
+import { useProjects } from '../../hooks/useProjects'
 import {
   guardRailErrorMessage,
   grantableOrgRoles,
@@ -72,18 +72,19 @@ export function TeamsTab({
 
   const roleGrantable = grantableOrgRoles(callerRole)
 
-  const projectsQuery = useQuery({
-    queryKey: ['projects', apiKey],
-    queryFn: () => listProjects(apiKey ?? ''),
-    enabled: apiKey !== null,
-    staleTime: 30_000,
-  })
+  const projectsQuery = useProjects()
 
   const bindingsQuery = useQuery({
     queryKey: ['role-bindings', apiKey],
     queryFn: () => listRoleBindings(apiKey ?? ''),
     enabled: apiKey !== null,
   })
+
+  const projects = projectsQuery.data ?? []
+  const singleProject = projects.length === 1 ? projects[0] : null
+  const bindings = bindingsQuery.data ?? []
+  const projectName = (id: string) =>
+    projects.find((project) => project.id === id)?.name ?? id
 
   const invalidateTeamData = () => {
     void queryClient.invalidateQueries({ queryKey: ['teams', apiKey] })
@@ -224,7 +225,9 @@ export function TeamsTab({
           ? 'Only an Owner can grant the Owner role.'
           : affectsSelf
             ? 'You cannot raise your own role.'
-            : 'Could not set this project role.'
+            : singleProject
+              ? 'Could not set this role.'
+              : 'Could not set this project role.'
       setRoleErrors((current) => ({
         ...current,
         [variables.team.id]: guardRailErrorMessage(cause, fallback),
@@ -257,7 +260,9 @@ export function TeamsTab({
         ...current,
         [variables.teamId]: guardRailErrorMessage(
           cause,
-          'Could not remove this project role.',
+          singleProject
+            ? 'Could not remove this role.'
+            : 'Could not remove this project role.',
         ),
       }))
     },
@@ -283,16 +288,13 @@ export function TeamsTab({
     renameMutation.mutate({ teamId: team.id, name })
   }
 
-  const projects = projectsQuery.data ?? []
-  const bindings = bindingsQuery.data ?? []
-  const projectName = (id: string) =>
-    projects.find((project) => project.id === id)?.name ?? id
-
   return (
     <div className="space-y-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <p className="text-[12px] text-mut">
-          Group people so project roles can be granted to a whole team.
+          {singleProject
+            ? 'Group people so a role can be granted to a whole team.'
+            : 'Group people so project roles can be granted to a whole team.'}
         </p>
         {canManage && !newTeamOpen ? (
           <Button
@@ -564,21 +566,31 @@ export function TeamsTab({
                 </div>
 
                 <div className="min-w-0 space-y-2">
-                  <div className="label-mono">Project roles</div>
+                  <div className="label-mono">
+                    {singleProject ? 'Role' : 'Project roles'}
+                  </div>
                   {bindingsQuery.isPending ? (
-                    <p className="text-[11px] text-mut">Loading project roles...</p>
+                    <p className="text-[11px] text-mut">
+                      {singleProject
+                        ? 'Loading role...'
+                        : 'Loading project roles...'}
+                    </p>
                   ) : null}
                   {bindingsQuery.isError ? (
                     <p className="text-[11px] text-bad" role="alert">
                       {bindingsQuery.error instanceof Error
                         ? bindingsQuery.error.message
-                        : 'Failed to load project roles.'}
+                        : singleProject
+                          ? 'Failed to load role.'
+                          : 'Failed to load project roles.'}
                     </p>
                   ) : null}
                   {teamBindings.length === 0 &&
                   bindingsQuery.isSuccess ? (
                     <p className="text-[11px] text-mut">
-                      No project roles for this team.
+                      {singleProject
+                        ? 'No role for this team.'
+                        : 'No project roles for this team.'}
                     </p>
                   ) : null}
                   {teamBindings.length > 0 ? (
@@ -632,33 +644,35 @@ export function TeamsTab({
                   {canManage ? (
                     <div className="space-y-1.5">
                       <div className="flex flex-col gap-1.5 sm:flex-row sm:flex-wrap">
-                        <select
-                          aria-label={`Project for ${team.name}`}
-                          value={projectChoice}
-                          disabled={
-                            projects.length === 0 ||
-                            roleGrantable.length === 0 ||
-                            setBindingMutation.isPending
-                          }
-                          onChange={(event) =>
-                            setAddProjectChoice((current) => ({
-                              ...current,
-                              [team.id]: event.target.value,
-                            }))
-                          }
-                          className="h-7 w-full min-w-0 rounded-[3px] border border-line bg-panel px-1.5 font-mono text-[10.5px] text-fg outline-none focus-visible:ring-1 focus-visible:ring-acc disabled:opacity-50 sm:flex-1"
-                        >
-                          <option value="">
-                            {projects.length === 0
-                              ? 'No projects'
-                              : 'Choose a project'}
-                          </option>
-                          {projects.map((project) => (
-                            <option key={project.id} value={project.id}>
-                              {project.name}
+                        {singleProject ? null : (
+                          <select
+                            aria-label={`Project for ${team.name}`}
+                            value={projectChoice}
+                            disabled={
+                              projects.length === 0 ||
+                              roleGrantable.length === 0 ||
+                              setBindingMutation.isPending
+                            }
+                            onChange={(event) =>
+                              setAddProjectChoice((current) => ({
+                                ...current,
+                                [team.id]: event.target.value,
+                              }))
+                            }
+                            className="h-7 w-full min-w-0 rounded-[3px] border border-line bg-panel px-1.5 font-mono text-[10.5px] text-fg outline-none focus-visible:ring-1 focus-visible:ring-acc disabled:opacity-50 sm:flex-1"
+                          >
+                            <option value="">
+                              {projects.length === 0
+                                ? 'No projects'
+                                : 'Choose a project'}
                             </option>
-                          ))}
-                        </select>
+                            {projects.map((project) => (
+                              <option key={project.id} value={project.id}>
+                                {project.name || project.slug}
+                              </option>
+                            ))}
+                          </select>
+                        )}
                         <select
                           aria-label={`Role for ${team.name}`}
                           value={roleChoice}
@@ -686,19 +700,21 @@ export function TeamsTab({
                           size="sm"
                           className="w-full sm:w-auto"
                           disabled={
-                            projectChoice === '' ||
+                            (!singleProject && projectChoice === '') ||
                             roleGrantable.length === 0 ||
                             setBindingMutation.isPending
                           }
                           onClick={() =>
                             setBindingMutation.mutate({
                               team,
-                              projectId: projectChoice,
+                              projectId: singleProject
+                                ? singleProject.id
+                                : projectChoice,
                               role: roleChoice,
                             })
                           }
                         >
-                          Add project role
+                          {singleProject ? 'Add role' : 'Add project role'}
                         </Button>
                       </div>
                       {roleErrors[team.id] ? (

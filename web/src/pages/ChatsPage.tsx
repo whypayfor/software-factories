@@ -7,6 +7,7 @@ import { Badge } from '../components/ui/badge'
 import { buttonVariants } from '../components/ui/button'
 import { Input } from '../components/ui/input'
 import { Label } from '../components/ui/label'
+import { useProjects } from '../hooks/useProjects'
 import {
   CHAT_STATUSES,
   filterChats,
@@ -18,6 +19,7 @@ import {
   sessionStatusVariant,
 } from '../lib/format'
 import { formatCost } from '../lib/money'
+import { currentProjectName, hasProjectChoice } from '../lib/projects'
 import { cn } from '../lib/utils'
 import type { SessionStatus } from '../types'
 
@@ -33,6 +35,9 @@ export function ChatsPage() {
   const params = useParams({ strict: false }) as { slug?: string }
   const slug = params.slug ?? ''
   const { apiKey } = useAuth()
+  const projectsQuery = useProjects()
+  const projects = projectsQuery.data ?? []
+  const projectChoice = hasProjectChoice(projects, slug)
   const [status, setStatus] = useState<SessionStatus | 'all'>('all')
   const [query, setQuery] = useState('')
 
@@ -99,13 +104,17 @@ export function ChatsPage() {
     <div className="space-y-5">
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
-          <div className="label-mono">Project</div>
+          {projectChoice ? (
+            <div className="label-mono">
+              {currentProjectName(projects, slug)}
+            </div>
+          ) : null}
           <h1 className="mt-1 text-2xl font-medium tracking-[-0.04em]">
             Chats
           </h1>
           <p className="mt-1 text-[12px] text-mut">
-            Every chat in this project, with status, model, cost and last
-            activity.
+            Every chat{projectChoice ? ' in this project' : ''}, with status,
+            model, cost and last activity.
           </p>
         </div>
         <Link

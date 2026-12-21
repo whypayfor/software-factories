@@ -1,9 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import {
-  accountIdentityLabel,
-  projectOptionLabel,
-  showProjectPicker,
-} from './AppShell'
+import { accountIdentityLabel, projectOptionLabel } from './AppShell'
 
 describe('sidebar labels', () => {
   it('labels project options with the name or the slug', () => {
@@ -19,14 +15,5 @@ describe('sidebar labels', () => {
       accountIdentityLabel({ name: null, email: 'admin@example.com' }),
     ).toBe('admin@example.com')
     expect(accountIdentityLabel(null)).toBe('Service account')
-  })
-
-  it('shows the project picker only when there is a choice', () => {
-    expect(showProjectPicker([], 'default')).toBe(false)
-    expect(showProjectPicker([{ slug: 'default' }], 'default')).toBe(false)
-    expect(showProjectPicker([{ slug: 'default' }], 'other')).toBe(true)
-    expect(
-      showProjectPicker([{ slug: 'default' }, { slug: 'web' }], 'default'),
-    ).toBe(true)
   })
 })

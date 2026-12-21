@@ -346,7 +346,7 @@ export function MembersTab({
             </div>
 
             <div className="space-y-1.5">
-              <div className="label-mono">Projects</div>
+              <div className="label-mono">Access</div>
               {accessQuery.isPending ? (
                 <p className="text-[11px] text-mut">Loading access...</p>
               ) : null}
@@ -359,7 +359,7 @@ export function MembersTab({
               ) : null}
               {accessQuery.data ? (
                 accessQuery.data.projects.length === 0 ? (
-                  <p className="text-[11px] text-mut">No projects yet.</p>
+                  <p className="text-[11px] text-mut">No access yet.</p>
                 ) : (
                   <div className="divide-y divide-line border-y border-line">
                     {accessQuery.data.projects.map((project) => {

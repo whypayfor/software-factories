@@ -1,22 +1,16 @@
-import { useQuery } from '@tanstack/react-query'
 import { Link, useNavigate, useParams } from '@tanstack/react-router'
-import { listProjects } from '../api'
 import { useAuth } from '../auth'
 import { Button } from '../components/ui/button'
 import { Card, CardContent } from '../components/ui/card'
+import { useProjects } from '../hooks/useProjects'
+import { hasProjectChoice } from '../lib/projects'
 
 export function MorePage() {
   const params = useParams({ strict: false }) as { slug?: string }
   const slug = params.slug ?? ''
-  const { apiKey, orgName, signOut } = useAuth()
+  const { orgName, signOut } = useAuth()
   const navigate = useNavigate()
-
-  const projectsQuery = useQuery({
-    queryKey: ['projects', apiKey],
-    queryFn: () => listProjects(apiKey ?? ''),
-    enabled: apiKey !== null,
-    staleTime: 30_000,
-  })
+  const projectsQuery = useProjects()
 
   const projects = projectsQuery.data ?? []
   const hasCurrent = projects.some((project) => project.slug === slug)
@@ -28,33 +22,35 @@ export function MorePage() {
         <h1 className="mt-1 text-2xl font-medium tracking-[-0.04em]">More</h1>
       </div>
 
-      <Card>
-        <CardContent className="space-y-2 p-3">
-          <div className="label-mono">Project</div>
-          <select
-            aria-label="Project"
-            value={slug}
-            disabled={projectsQuery.isPending || projects.length === 0}
-            onChange={(event) => {
-              const nextSlug = event.target.value
-              void navigate({
-                to: '/p/$slug',
-                params: { slug: nextSlug },
-              })
-            }}
-            className="h-8 w-full min-w-0 rounded-[4px] border border-line bg-panel px-2 font-mono text-[11px] text-fg outline-none focus-visible:ring-1 focus-visible:ring-acc disabled:opacity-50"
-          >
-            {!hasCurrent && slug ? (
-              <option value={slug}>{slug}</option>
-            ) : null}
-            {projects.map((project) => (
-              <option key={project.id} value={project.slug}>
-                {project.name}
-              </option>
-            ))}
-          </select>
-        </CardContent>
-      </Card>
+      {hasProjectChoice(projects, slug) ? (
+        <Card>
+          <CardContent className="space-y-2 p-3">
+            <div className="label-mono">Project</div>
+            <select
+              aria-label="Project"
+              value={slug}
+              disabled={projectsQuery.isPending || projects.length === 0}
+              onChange={(event) => {
+                const nextSlug = event.target.value
+                void navigate({
+                  to: '/p/$slug',
+                  params: { slug: nextSlug },
+                })
+              }}
+              className="h-8 w-full min-w-0 rounded-[4px] border border-line bg-panel px-2 font-mono text-[11px] text-fg outline-none focus-visible:ring-1 focus-visible:ring-acc disabled:opacity-50"
+            >
+              {!hasCurrent && slug ? (
+                <option value={slug}>{slug}</option>
+              ) : null}
+              {projects.map((project) => (
+                <option key={project.id} value={project.slug}>
+                  {project.name || project.slug}
+                </option>
+              ))}
+            </select>
+          </CardContent>
+        </Card>
+      ) : null}
 
       <div className="space-y-2">
         <Link
