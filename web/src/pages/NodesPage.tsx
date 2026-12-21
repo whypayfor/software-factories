@@ -9,6 +9,7 @@ import { Button } from '../components/ui/button'
 import { Card, CardContent } from '../components/ui/card'
 import { Input } from '../components/ui/input'
 import { useWhoami } from '../hooks/useWhoami'
+import { instanceOrigin } from '../lib/desktop'
 import { formatDateTime, formatRelativeTime } from '../lib/format'
 import {
   canCreateJoinToken,
@@ -336,8 +337,7 @@ export function NodesPage() {
 
   const pools = nodesQuery.data?.pools ?? []
   const serverVersion = nodesQuery.data?.server_version ?? ''
-  const origin =
-    typeof window === 'undefined' ? '' : window.location.origin
+  const origin = instanceOrigin()
 
   return (
     <div className="space-y-5">

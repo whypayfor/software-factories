@@ -9,11 +9,13 @@ import {
 } from '@tanstack/react-router'
 import { useEffect } from 'react'
 import { useAuth } from './auth'
+import { desktopInfo, isDesktop } from './lib/desktop'
 import { AcceptInvitePage } from './pages/AcceptInvitePage'
 import { ApiKeysPage } from './pages/ApiKeysPage'
 import { AuditLogPage } from './pages/AuditLogPage'
 import { ChatsPage } from './pages/ChatsPage'
 import { ComputersPage } from './pages/ComputersPage'
+import { DesktopConnectPage } from './pages/DesktopConnectPage'
 import {
   GithubAppCallbackPage,
   GithubOAuthCallbackPage,
@@ -51,10 +53,16 @@ import { TerminalPage } from './pages/TerminalPage'
 import { VoiceDictationPage } from './pages/VoiceDictationPage'
 
 function AuthGate() {
-  const { apiKey } = useAuth()
+  const { apiKey, desktopConnect } = useAuth()
   const pathname = useRouterState({
     select: (state) => state.location.pathname,
   })
+  if (
+    isDesktop() &&
+    (desktopConnect || (desktopInfo()?.instanceUrl ?? '') === '')
+  ) {
+    return <DesktopConnectPage />
+  }
   if (pathname === '/accept-invite') return <Outlet />
   if (!apiKey) return <SignInPage />
   return <Outlet />
