@@ -7,6 +7,10 @@ const HASH_LIMIT_BYTES = 64 * 1024 * 1024
 export const VOICE_STORAGE_ERROR =
   'Not enough browser storage to download the speech model'
 
+/** Error message shown when the browser refuses to store the speech model. */
+export const VOICE_CACHE_WRITE_ERROR =
+  'This browser window could not store the speech model. Private windows often cannot; try a normal window.'
+
 type WorkerResetHandler = () => void
 
 let workerResetHandler: WorkerResetHandler | null = null
@@ -35,6 +39,11 @@ function isQuotaExceeded(cause: unknown): boolean {
   return (
     name === 'QuotaExceededError' || name === 'NS_ERROR_DOM_QUOTA_REACHED'
   )
+}
+
+function isCacheWriteFailure(cause: unknown): boolean {
+  if (typeof cause !== 'object' || cause === null) return false
+  return 'name' in cause && String(cause.name) === 'UnknownError'
 }
 
 function throwIfAborted(signal: AbortSignal | undefined): void {
@@ -231,6 +240,9 @@ export async function downloadModel(
     if (isQuotaExceeded(cause)) {
       throw new Error(VOICE_STORAGE_ERROR, { cause })
     }
+    if (isCacheWriteFailure(cause)) {
+      throw new Error(VOICE_CACHE_WRITE_ERROR, { cause })
+    }
     throw cause
   }
   const totalBytes = model.files.reduce((sum, file) => sum + file.bytes, 0)
@@ -290,6 +302,9 @@ export async function downloadModel(
       await cache.delete(file.path).catch(() => undefined)
       if (isQuotaExceeded(cause)) {
         throw new Error(VOICE_STORAGE_ERROR, { cause })
+      }
+      if (isCacheWriteFailure(cause)) {
+        throw new Error(VOICE_CACHE_WRITE_ERROR, { cause })
       }
       throw cause
     }

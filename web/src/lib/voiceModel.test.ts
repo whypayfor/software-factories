@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { VoiceModel, VoiceModelFile } from '../types'
 import {
+  VOICE_CACHE_WRITE_ERROR,
   VOICE_STORAGE_ERROR,
   downloadModel,
   modelCacheName,
@@ -26,6 +27,7 @@ class MemoryCache {
   constructor(
     private readonly options: {
       failWrites?: boolean
+      failWriteName?: string
     } = {},
   ) {}
 
@@ -37,7 +39,7 @@ class MemoryCache {
   async put(key: RequestInfo | URL, response: Response): Promise<void> {
     if (this.options.failWrites) {
       const error = new Error('quota exceeded')
-      error.name = 'QuotaExceededError'
+      error.name = this.options.failWriteName ?? 'QuotaExceededError'
       throw error
     }
     const body = await response.arrayBuffer()
@@ -59,7 +61,12 @@ class MemoryCache {
 class MemoryCacheStorage {
   readonly caches = new Map<string, MemoryCache>()
 
-  constructor(private readonly options: { failWrites?: boolean } = {}) {}
+  constructor(
+    private readonly options: {
+      failWrites?: boolean
+      failWriteName?: string
+    } = {},
+  ) {}
 
   async open(name: string): Promise<MemoryCache> {
     let cache = this.caches.get(name)
@@ -357,6 +364,20 @@ describe('downloadModel', () => {
     )
     await expect(downloadModel(model, 'key')).rejects.toThrow(
       VOICE_STORAGE_ERROR,
+    )
+  })
+
+  it('maps an unknown cache write failure to the cannot-store error', async () => {
+    vi.stubGlobal(
+      'caches',
+      new MemoryCacheStorage({ failWrites: true, failWriteName: 'UnknownError' }),
+    )
+    const model = makeModel()
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL) =>
+      responseFor(keyOf(input), model),
+    )
+    await expect(downloadModel(model, 'key')).rejects.toThrow(
+      VOICE_CACHE_WRITE_ERROR,
     )
   })
 

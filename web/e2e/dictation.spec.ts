@@ -266,7 +266,7 @@ test.describe('dictation in the web UI', () => {
     await expect(page.getByRole('button', { name: 'Dictate' })).toBeVisible()
   }
 
-  test('dictates into both composers, keeps drafts, sends nothing and hides without a transcriber', async ({
+  test('dictates into both composers, keeps drafts, sends nothing and hides without an installed model', async ({
     page,
     browser,
     request,
@@ -329,7 +329,7 @@ test.describe('dictation in the web UI', () => {
     const plainContext = await browser.newContext()
     try {
       const plainPage = await plainContext.newPage()
-      await mockVoiceStatus(plainPage, { enabled: true, installed: true })
+      await mockVoiceStatus(plainPage, { enabled: true, installed: false })
       await signInWithApiKey(plainPage)
       await plainPage.goto(`${cfg.baseURL}/p/default/sessions/${sessionId}`)
       const plainPrompt = plainPage.getByLabel('Prompt')
