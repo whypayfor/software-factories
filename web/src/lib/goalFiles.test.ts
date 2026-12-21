@@ -149,6 +149,7 @@ describe('goal file write access', () => {
       principal: { kind, id },
       org: 'org_1',
       org_name: null,
+      user: null,
       instance_admin: false,
       permissions,
     }

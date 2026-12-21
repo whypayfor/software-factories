@@ -269,6 +269,7 @@ mod tests {
                 "principal": principal,
                 "org": ctx.org.map(|org| org.to_string()),
                 "org_name": null,
+                "user": null,
                 "instance_admin": false,
                 "permissions": ["api_keys.manage_own", "members.view", "sessions.create"],
             })

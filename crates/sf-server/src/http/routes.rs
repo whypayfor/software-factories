@@ -262,10 +262,17 @@ async fn healthz() -> Json<HealthResponse> {
 }
 
 #[derive(Serialize)]
+struct WhoamiUser {
+    email: String,
+    name: Option<String>,
+}
+
+#[derive(Serialize)]
 struct WhoamiResponse {
     principal: Principal,
     org: Option<OrgId>,
     org_name: Option<String>,
+    user: Option<WhoamiUser>,
     instance_admin: bool,
     permissions: Vec<&'static str>,
 }
@@ -282,6 +289,17 @@ async fn whoami(
             .map_err(|error| ApiError::Internal(Box::new(error)))?,
         None => None,
     };
+    let user = match auth.0.principal {
+        Principal::User(user_id) => sqlx::query_as::<_, (String, Option<String>)>(
+            "SELECT email, display_name FROM users WHERE id = $1",
+        )
+        .bind(user_id.as_uuid())
+        .fetch_optional(state.db.pool())
+        .await
+        .map_err(|error| ApiError::Internal(Box::new(error)))?
+        .map(|(email, name)| WhoamiUser { email, name }),
+        Principal::ServiceAccount(_) => None,
+    };
     let mut permissions: Vec<&'static str> = auth
         .0
         .org_permissions
@@ -293,6 +311,7 @@ async fn whoami(
         principal: auth.0.principal,
         org: auth.0.org,
         org_name,
+        user,
         instance_admin: auth.0.instance_admin,
         permissions,
     }))

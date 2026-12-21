@@ -55,6 +55,7 @@ function whoami(
     principal,
     org: 'org_1',
     org_name: 'Org',
+    user: null,
     instance_admin: instanceAdmin,
     permissions,
   }

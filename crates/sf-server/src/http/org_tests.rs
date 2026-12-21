@@ -131,6 +131,18 @@ async fn create_and_accept_invite(
 }
 
 #[tokio::test]
+async fn whoami_returns_signed_in_user_email_and_name() {
+    let Some(env) = test_env().await else { return };
+    let (status, whoami) =
+        send_json(&env.state, "GET", "/v1/whoami", Some(&env.owner_key), None).await;
+    assert_eq!(status, StatusCode::OK, "response was {whoami}");
+    assert_eq!(
+        whoami["user"],
+        json!({"email": "owner@example.com", "name": "Owner"})
+    );
+}
+
+#[tokio::test]
 async fn member_routes_list_update_and_remove_with_audit() {
     let Some(env) = test_env().await else { return };
     let (status, body) =
@@ -1467,6 +1479,7 @@ async fn service_accounts_crud_keys_and_audit() {
         whoami["principal"],
         json!({"kind": "service_account", "id": account_id})
     );
+    assert!(whoami["user"].is_null());
 
     let (status, _) = send_json(
         &env.state,

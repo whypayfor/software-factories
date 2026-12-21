@@ -6,6 +6,7 @@ export interface Whoami {
   principal: Principal
   org: string | null
   org_name: string | null
+  user: { email: string; name: string | null } | null
   instance_admin: boolean
   permissions: string[]
 }
