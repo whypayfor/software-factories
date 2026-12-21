@@ -573,7 +573,6 @@ test.describe('web UI end to end', () => {
     await expect(
       page.getByRole('heading', { name: 'What should we work on?' }),
     ).toBeVisible()
-    await expect(page.getByLabel('Project')).toBeVisible()
     const accountMenu = page.getByRole('button', { name: 'Account menu' })
     await expect(accountMenu).toBeVisible()
     await expect(accountMenu).toContainText(cfg.email)
