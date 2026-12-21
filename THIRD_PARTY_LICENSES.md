@@ -1,5 +1,19 @@
 # Third-party licences and attributions
 
+## Tauri
+
+- **Versions:** tauri 2.13.1, tauri-build 2.8.1, tauri-cli 2.13.1, tauri-plugin-single-instance 2.5.5
+- **Licence:** Apache License 2.0 or MIT License
+- **Copyright:** Copyright (c) Tauri Contributors
+- **Source:** <https://github.com/tauri-apps/tauri> and <https://github.com/tauri-apps/plugins-workspace>
+
+## keyring
+
+- **Version:** 3.6.3
+- **Licence:** MIT License or Apache License 2.0
+- **Copyright:** Copyright (c) The keyring-rs Authors
+- **Source:** <https://github.com/hwchen/keyring-rs>
+
 ## lucide-react
 
 - **Version:** 1.94.0

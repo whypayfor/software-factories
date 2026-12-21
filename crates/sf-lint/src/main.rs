@@ -101,8 +101,11 @@ fn run() -> Result<ExitCode> {
     let mut results = Vec::new();
     for path in &files {
         let full = root.join(path);
-        let text = std::fs::read_to_string(&full)
-            .with_context(|| format!("failed to read {}", full.display()))?;
+        let bytes =
+            std::fs::read(&full).with_context(|| format!("failed to read {}", full.display()))?;
+        let Ok(text) = String::from_utf8(bytes) else {
+            continue;
+        };
         let source = SourceFile { path, text: &text };
         for rule in &selected {
             let findings = rule.check(&source, &config);

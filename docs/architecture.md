@@ -52,6 +52,8 @@ The decisions behind this design are recorded in [decisions.md](decisions.md). T
 
 A crate must not depend on anything outside its "may depend on" column. `sf-guest` in particular stays small: it ships inside every computer.
 
+The Windows desktop app lives in `apps/desktop/src-tauri` as a standalone Tauri 2 crate excluded from the root workspace, because Tauri needs system WebView libraries the Linux workspace build must not require. It starts `DesktopProxy` from `sf-desktop-core` over the bundled `web/dist` files, keeps instance tokens in the Windows Credential Manager under the `sf-desktop` service, and stores `instances.json` in the app data directory. The page runs behind the loopback proxy with no Tauri capabilities or commands; links outside the proxy origin open in the system browser. The desktop app is unsigned for now and built by `.github/workflows/desktop.yml` into an NSIS installer.
+
 ## Tenancy and access
 
 `Instance → Org → Project`. An org is the tenant and billing boundary. Projects own environments, secrets and sessions. Teams are groups of members used for role bindings and budgets; they are not a nesting level.

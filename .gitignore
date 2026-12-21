@@ -1,4 +1,6 @@
 /target
+/apps/desktop/src-tauri/target
+/apps/desktop/src-tauri/gen
 /.direnv
 /result
 /.sf
