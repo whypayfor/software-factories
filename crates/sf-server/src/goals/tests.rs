@@ -1642,8 +1642,9 @@ async fn first_message_starts_orchestrator_with_brief_identity_and_goal_tools() 
     assert_eq!(
         instructions,
         format!(
-            "{ORCHESTRATOR_BRIEF}\n\nMINION-INSTR\n\n{}",
-            crate::goals::GOAL_FILES_INSTRUCTIONS
+            "{ORCHESTRATOR_BRIEF}\n\nMINION-INSTR\n\n{}\n\n{}",
+            crate::goals::GOAL_FILES_INSTRUCTIONS,
+            crate::memories::MEMORY_TOOLS_INSTRUCTIONS
         )
     );
 

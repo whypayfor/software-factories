@@ -439,6 +439,9 @@ pub enum Command {
         /// Whether the agent may use the goal board tools.
         #[serde(default)]
         goal_tools: bool,
+        /// Whether the agent may use the memory tools.
+        #[serde(default)]
+        memory_tools: bool,
         /// Whether to resume the session's existing ACP conversation.
         #[serde(default)]
         resume: bool,
@@ -590,6 +593,7 @@ mod tests {
             cwd: "/workspace".to_owned(),
             instructions: "always run the checks".to_owned(),
             goal_tools: true,
+            memory_tools: true,
             resume: true,
             next_local_seq: 9,
         };
@@ -616,7 +620,7 @@ mod tests {
         };
         assert_eq!(instructions, "");
 
-        let mut legacy_goal_tools = json;
+        let mut legacy_goal_tools = json.clone();
         legacy_goal_tools["command"]
             .as_object_mut()
             .expect("command object")
@@ -639,6 +643,22 @@ mod tests {
             panic!("expected start session");
         };
         assert!(!goal_tools);
+
+        let mut legacy_memory_tools = json;
+        legacy_memory_tools["command"]
+            .as_object_mut()
+            .expect("command object")
+            .remove("memory_tools");
+        let back: ControlMessage =
+            serde_json::from_value(legacy_memory_tools).expect("deserializes legacy");
+        let ControlMessage::Command {
+            command: Command::StartSession { memory_tools, .. },
+            ..
+        } = back
+        else {
+            panic!("expected start session");
+        };
+        assert!(!memory_tools);
 
         let back: ControlMessage =
             serde_json::from_value(legacy_goal_tools).expect("deserializes legacy");

@@ -1013,6 +1013,21 @@ impl SessionOrchestrator {
             }
             instructions.push_str(crate::goals::GOAL_FILES_INSTRUCTIONS);
         }
+        let memory_tools = match sf_db::MemoryStore::new(self.sessions.audit_log().db())
+            .memories_enabled(session.org_id)
+            .await
+        {
+            Ok(enabled) => enabled,
+            Err(error) => {
+                return Err(StoreError::Backend(Box::new(error)));
+            }
+        };
+        if memory_tools && !instructions.contains(crate::memories::MEMORY_TOOLS_INSTRUCTIONS) {
+            if !instructions.is_empty() {
+                instructions.push_str("\n\n");
+            }
+            instructions.push_str(crate::memories::MEMORY_TOOLS_INSTRUCTIONS);
+        }
         let token = self
             .signer
             .mint(session.id, OffsetDateTime::now_utc() + SESSION_TOKEN_TTL);
@@ -1030,6 +1045,7 @@ impl SessionOrchestrator {
             cwd,
             instructions,
             goal_tools,
+            memory_tools,
             resume,
             next_local_seq,
         })
@@ -3029,7 +3045,7 @@ mod tests {
         assert_eq!(session_id, session.id);
         assert_eq!(agent, "opencode");
         assert_eq!(model, "test/model");
-        assert_eq!(instructions, "");
+        assert_eq!(instructions, crate::memories::MEMORY_TOOLS_INSTRUCTIONS);
         assert!(!goal_tools);
         assert_eq!(gateway_url, GATEWAY_URL);
         assert_eq!(gateway_api, GatewayApi::OpenAiChat);
@@ -3070,10 +3086,11 @@ mod tests {
             .await
             .expect("creates session");
         let first = capture_session_start(&env, &mut requests, session.id).await;
+        let notice = crate::memories::MEMORY_TOOLS_INSTRUCTIONS;
         let GuestRequest::SessionStart { instructions, .. } = &first else {
             panic!("expected a session start request");
         };
-        assert_eq!(instructions, marker);
+        assert_eq!(instructions, &format!("{marker}\n\n{notice}"));
 
         PgJobQueue::new(env.db.clone())
             .enqueue(
@@ -3090,7 +3107,7 @@ mod tests {
         let GuestRequest::SessionStart { instructions, .. } = restarted else {
             panic!("expected a restart session start request");
         };
-        assert_eq!(instructions, marker);
+        assert_eq!(instructions, format!("{marker}\n\n{notice}"));
 
         let events = env.events(session.id).await;
         assert!(!format!("{events:?}").contains(marker));
@@ -3103,6 +3120,112 @@ mod tests {
             audit_rows.iter().all(|row| !row.contains(marker)),
             "audit row leaked instructions"
         );
+
+        node.stop().await.expect("node stops");
+    }
+
+    #[tokio::test]
+    async fn start_session_sets_memory_tools_and_notice_when_memories_are_enabled() {
+        let Some(db) = test_db().await else { return };
+        let (org, project, user) = fixtures(&db).await;
+        let env = TestEnv::start(db, Some(org)).await;
+        let (backend, mut requests) = recording_backend();
+        let node = env.spawn_node(backend);
+        env.wait_node_online().await;
+        let notice = crate::memories::MEMORY_TOOLS_INSTRUCTIONS;
+        let memory_marker = "SESSION-MEMORY-TEXT-MARKER-337";
+        sf_db::MemoryStore::new(env.db.clone())
+            .create_audited(
+                org,
+                sf_db::MemoryScope::Org,
+                None,
+                Some(user),
+                memory_marker,
+                None,
+                AuditActor::User(user),
+                &AuditContext::default(),
+            )
+            .await
+            .expect("creates org memory");
+
+        let mut new_session = request(org, project, user, None);
+        new_session.instructions = "Base instructions.".to_owned();
+        let session = env
+            .orchestrator
+            .create(new_session)
+            .await
+            .expect("creates session");
+        let start = capture_session_start(&env, &mut requests, session.id).await;
+        let GuestRequest::SessionStart {
+            instructions,
+            memory_tools,
+            ..
+        } = start
+        else {
+            panic!("expected a session start request");
+        };
+        assert!(memory_tools);
+        assert_eq!(instructions, format!("Base instructions.\n\n{notice}"));
+        assert_eq!(instructions.matches(notice).count(), 1);
+        assert!(!instructions.contains(memory_marker));
+
+        let stored: String = sqlx::query_scalar("SELECT instructions FROM sessions WHERE id = $1")
+            .bind(session.id.as_uuid())
+            .fetch_one(env.db.pool())
+            .await
+            .expect("reads stored instructions");
+        assert_eq!(stored, "Base instructions.");
+        assert!(!stored.contains(memory_marker));
+        assert!(!stored.contains(notice));
+
+        sqlx::query("UPDATE orgs SET memories_enabled = false WHERE id = $1")
+            .bind(org.as_uuid())
+            .execute(env.db.pool())
+            .await
+            .expect("disables org memories");
+        let disabled_session = env
+            .orchestrator
+            .create(request(org, project, user, None))
+            .await
+            .expect("creates disabled session");
+        let start = capture_session_start(&env, &mut requests, disabled_session.id).await;
+        let GuestRequest::SessionStart {
+            instructions,
+            memory_tools,
+            ..
+        } = start
+        else {
+            panic!("expected a session start request");
+        };
+        assert!(!memory_tools);
+        assert!(!instructions.contains(notice));
+        assert!(!instructions.contains(memory_marker));
+
+        sqlx::query("UPDATE orgs SET memories_enabled = true WHERE id = $1")
+            .bind(org.as_uuid())
+            .execute(env.db.pool())
+            .await
+            .expect("enables org memories");
+        sqlx::query("UPDATE instance_settings SET memories_enabled = false")
+            .execute(env.db.pool())
+            .await
+            .expect("disables instance memories");
+        let instance_disabled = env
+            .orchestrator
+            .create(request(org, project, user, None))
+            .await
+            .expect("creates instance-disabled session");
+        let start = capture_session_start(&env, &mut requests, instance_disabled.id).await;
+        let GuestRequest::SessionStart {
+            instructions,
+            memory_tools,
+            ..
+        } = start
+        else {
+            panic!("expected a session start request");
+        };
+        assert!(!memory_tools);
+        assert!(!instructions.contains(notice));
 
         node.stop().await.expect("node stops");
     }

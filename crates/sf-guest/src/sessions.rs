@@ -27,7 +27,7 @@ use crate::{
     config::{AgentImage, COMPUTER_ENV_PATH, ImageDefaults, RunUser, load_computer_env, merge_env},
     exec::ensure_working_dir,
     instructions::{self, SessionInstructions},
-    launch::{agent_command_with_goal_tools, rewrite_gateway_url},
+    launch::{agent_command_with_tools, rewrite_gateway_url},
     server::{Outbox, WeakOutbox},
     tool::ToolCallState,
 };
@@ -53,6 +53,7 @@ pub(crate) struct SessionStart {
     pub(crate) cwd: String,
     pub(crate) instructions: String,
     pub(crate) goal_tools: bool,
+    pub(crate) memory_tools: bool,
     pub(crate) resume: bool,
     pub(crate) next_local_seq: u64,
 }
@@ -515,7 +516,7 @@ impl SessionHost {
                 self.defaults.user,
             )?)
         };
-        let mut command = agent_command_with_goal_tools(
+        let mut command = agent_command_with_tools(
             &agent,
             &request.model,
             &gateway_url,
@@ -523,6 +524,7 @@ impl SessionHost {
             request.gateway_api,
             instructions.as_ref().map(SessionInstructions::file),
             request.goal_tools,
+            request.memory_tools,
         )
         .map_err(|error| error.to_string())?;
         if let Some(argv) = self.agent_commands.get(&agent) {
@@ -1701,6 +1703,7 @@ mod tests {
                 cwd: "/tmp".into(),
                 instructions: String::new(),
                 goal_tools: false,
+                memory_tools: false,
                 resume: false,
                 next_local_seq: 0,
             })

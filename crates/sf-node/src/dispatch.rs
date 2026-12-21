@@ -923,6 +923,7 @@ impl Dispatcher {
                 cwd,
                 instructions,
                 goal_tools,
+                memory_tools,
                 resume,
                 next_local_seq,
             } => {
@@ -936,6 +937,7 @@ impl Dispatcher {
                     cwd,
                     instructions,
                     goal_tools,
+                    memory_tools,
                     resume,
                     next_local_seq,
                 };
@@ -1832,6 +1834,7 @@ mod tests {
                             cwd: "/workspace".to_owned(),
                             instructions: "node-forwards-instructions-188".to_owned(),
                             goal_tools: false,
+                            memory_tools: false,
                             resume: true,
                             next_local_seq: 23,
                         },
@@ -1895,6 +1898,7 @@ mod tests {
                         cwd: "/workspace".to_owned(),
                         instructions: "node-forwards-instructions-188".to_owned(),
                         goal_tools: false,
+                        memory_tools: false,
                         resume: true,
                         next_local_seq: 23,
                     },

@@ -22,6 +22,8 @@ pub const MAX_USER_MEMORIES: i64 = 500;
 pub const MAX_ORG_MEMORIES: i64 = 2000;
 /// Maximum number of memories returned by one list request.
 pub const MAX_MEMORY_LIST_LIMIT: u32 = 200;
+/// Maximum number of memories an agent may save in one session in a rolling hour.
+pub const MAX_SESSION_SAVES_PER_HOUR: i64 = 30;
 
 /// Which audience a memory belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -30,6 +32,29 @@ pub enum MemoryScope {
     User,
     /// Shared by every member of an organisation.
     Org,
+}
+
+/// Which memories a search may return.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MemorySearchScope {
+    /// Organisation memories and, when present, the owner's personal memories.
+    All,
+    /// Only the owner's personal memories.
+    User,
+    /// Only organisation memories.
+    Org,
+}
+
+impl MemorySearchScope {
+    /// Stored filter string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::User => "user",
+            Self::Org => "org",
+        }
+    }
 }
 
 impl MemoryScope {
@@ -357,6 +382,106 @@ impl MemoryStore {
         .await
         .map_err(from_sql)?;
         rows.iter().map(memory_from_row).collect()
+    }
+
+    /// Searches memories visible to a session, best rank first and newest first on ties.
+    pub async fn search(
+        &self,
+        org: OrgId,
+        owner: Option<UserId>,
+        query: &str,
+        scope: MemorySearchScope,
+        limit: u32,
+    ) -> Result<Vec<MemoryRecord>, MemoryError> {
+        let trimmed = query.trim();
+        let no_query = trimmed.is_empty();
+        let limit = i64::from(limit);
+        let rows = sqlx::query(
+            "SELECT m.id, m.org_id, m.scope, m.owner_user_id, m.text,
+                    m.created_by_user_id, u.display_name AS author_name,
+                    m.source_session_id, m.created_at, m.updated_at
+             FROM memories m
+             LEFT JOIN users u ON u.id = m.created_by_user_id
+             WHERE m.org_id = $1
+               AND (
+                   ($4 = 'all' AND (m.scope = 'org'
+                        OR (m.scope = 'user' AND m.owner_user_id = $2::uuid)))
+                   OR ($4 = 'org' AND m.scope = 'org')
+                   OR ($4 = 'user' AND m.scope = 'user'
+                       AND m.owner_user_id = $2::uuid)
+               )
+               AND ($5::boolean OR m.search @@ plainto_tsquery('simple', $3))
+             ORDER BY
+               CASE WHEN $5::boolean THEN 0::real
+                    ELSE ts_rank(m.search, plainto_tsquery('simple', $3))
+               END DESC,
+               m.created_at DESC,
+               m.id DESC
+             LIMIT $6",
+        )
+        .bind(org.as_uuid())
+        .bind(owner.map(|id| id.as_uuid()))
+        .bind(trimmed)
+        .bind(scope.as_str())
+        .bind(no_query)
+        .bind(limit)
+        .fetch_all(self.db.pool())
+        .await
+        .map_err(from_sql)?;
+        rows.iter().map(memory_from_row).collect()
+    }
+
+    /// Counts memories saved by one session in the last rolling hour.
+    pub async fn count_session_saves(&self, session: SessionId) -> Result<i64, MemoryError> {
+        sqlx::query_scalar(
+            "SELECT count(*)
+             FROM memories
+             WHERE source_session_id = $1
+               AND created_at > now() - interval '1 hour'",
+        )
+        .bind(session.as_uuid())
+        .fetch_one(self.db.pool())
+        .await
+        .map_err(from_sql)
+    }
+
+    /// Saves a personal memory for `owner` with `source_session` and `actor` recorded.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_from_session_audited(
+        &self,
+        org: OrgId,
+        owner: UserId,
+        text: &str,
+        source_session: SessionId,
+        actor: AuditActor,
+        context: &AuditContext,
+    ) -> Result<MemoryRecord, MemoryError> {
+        self.create_audited(
+            org,
+            MemoryScope::User,
+            Some(owner),
+            Some(owner),
+            text,
+            Some(source_session),
+            actor,
+            context,
+        )
+        .await
+    }
+
+    /// Returns whether memories are enabled by both the instance and the organisation.
+    pub async fn memories_enabled(&self, org: OrgId) -> Result<bool, MemoryError> {
+        let enabled: Option<bool> = sqlx::query_scalar(
+            "SELECT o.memories_enabled AND s.memories_enabled
+             FROM orgs o
+             CROSS JOIN instance_settings s
+             WHERE o.id = $1 AND s.singleton",
+        )
+        .bind(org.as_uuid())
+        .fetch_optional(self.db.pool())
+        .await
+        .map_err(from_sql)?;
+        enabled.ok_or(MemoryError::NotFound)
     }
 
     /// Creates one memory and records who changed it in the same transaction.
