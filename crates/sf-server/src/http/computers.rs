@@ -1018,6 +1018,9 @@ mod tests {
                 orchestrator: Arc::clone(&env.state.orchestrator),
                 default_min_isolation: env.state.default_min_isolation,
                 default_egress: env.state.default_egress,
+                voice_dir: env.state.voice_dir.clone(),
+                voice_dir_override: env.state.voice_dir_override,
+                voice_manifest: env.state.voice_manifest,
             };
             let env = RouteEnv { state, ..env };
             Self {

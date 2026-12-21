@@ -193,6 +193,7 @@ Runs the control plane: HTTP API, node link, inference gateway and scheduler.
 | `--min-isolation <MIN_ISOLATION>` | `SF_MIN_ISOLATION` | `micro-vm` | Weakest isolation a session's computer may have: `container` (shared host kernel), `userspace-kernel` (userspace kernel such as gVisor) or `micro-vm` (hardware-virtualised guest such as Firecracker). |
 | `--default-egress <DEFAULT_EGRESS>` | `SF_DEFAULT_EGRESS` | `allow` | Default outbound network policy for new computers: `allow` allows traffic unless a host is denied, `deny` denies traffic unless a host is allowed. |
 | `--web-dir <WEB_DIR>` | `SF_WEB_DIR` | — | Directory containing the built web UI to serve, for example `web/dist`. |
+| `--voice-model-dir <VOICE_MODEL_DIR>` | `SF_VOICE_MODEL_DIR` | `<data-dir>/voice` | Directory holding voice dictation model files. By default files live under `<voice-dir>/<model-id>/<revision>/`; with this flag or variable the manifest's files are read directly from the directory. |
 
 When the blob store is S3-compatible, credentials are read only from the standard `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` environment variables, with an optional `AWS_SESSION_TOKEN`. Credentials are never accepted on the command line and are never logged. Presigned GET and PUT URLs are produced by the S3 signer.
 

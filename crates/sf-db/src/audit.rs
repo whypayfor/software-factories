@@ -170,6 +170,8 @@ pub enum AuditAction {
     NodeComputersReconciled,
     /// The instance was bootstrapped.
     InstanceBootstrapped,
+    /// The instance's voice dictation setting was updated.
+    InstanceVoiceUpdated,
     /// The audit log was read.
     AuditRead,
     /// The audit log was exported.
@@ -336,6 +338,7 @@ impl AuditAction {
         Self::NodeDisconnected,
         Self::NodeComputersReconciled,
         Self::InstanceBootstrapped,
+        Self::InstanceVoiceUpdated,
         Self::AuditRead,
         Self::AuditExported,
         Self::MemberInvited,
@@ -445,6 +448,7 @@ impl AuditAction {
             Self::NodeDisconnected => "node.disconnected",
             Self::NodeComputersReconciled => "node.computers_reconciled",
             Self::InstanceBootstrapped => "instance.bootstrapped",
+            Self::InstanceVoiceUpdated => "instance.voice_updated",
             Self::AuditRead => "audit.read",
             Self::AuditExported => "audit.exported",
             Self::MemberInvited => "member.invited",

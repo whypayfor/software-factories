@@ -4616,6 +4616,27 @@ mod tests {
                     ),
                 )
             }
+            AuditAction::InstanceVoiceUpdated => {
+                let (status, body) = send_json(
+                    &env.env.state,
+                    "PUT",
+                    "/v1/instance/voice",
+                    Some(&env.instance_admin_key),
+                    Some(&json!({"enabled": false})),
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK, "response was {body}");
+                (
+                    db,
+                    expected(
+                        AuditActor::User(instance_admin),
+                        "instance".to_owned(),
+                        vec!["enabled"],
+                        Some("api_key"),
+                        None,
+                    ),
+                )
+            }
         }
     }
 

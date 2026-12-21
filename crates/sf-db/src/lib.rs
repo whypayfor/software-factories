@@ -24,6 +24,8 @@ pub mod goal_schedules;
 pub mod goals;
 /// Inbox queries and dismissal storage.
 pub mod inbox;
+/// Postgres-backed instance-wide settings.
+pub mod instance_settings;
 /// Postgres implementation of the job queue.
 pub mod job_queue;
 /// Postgres-backed login tokens and email/password sign-in.
@@ -91,6 +93,7 @@ pub use goals::{
     TaskCounts, TaskStatus, UpdateGoal, UpdateGoalTask, WakeupKind, truncate_wakeup_result,
 };
 pub use inbox::{InboxItem, InboxKind, InboxListing};
+pub use instance_settings::InstanceSettingsStore;
 pub use job_queue::PgJobQueue;
 pub use login_tokens::{LoginOutcome, LoginSession, LoginTokens};
 pub use minions::{

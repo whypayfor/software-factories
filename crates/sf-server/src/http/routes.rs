@@ -11,7 +11,7 @@ use sf_core::{authz::Principal, ids::OrgId};
 use super::{
     AppState, api_keys, audit, auth::Auth, computers, error::ApiError, exec, files, github,
     goal_files, goals, inbox, invites, login, members, minions, models, nodes, projects, providers,
-    secrets, service_accounts, sessions, setup, teams,
+    secrets, service_accounts, sessions, setup, teams, voice,
 };
 
 #[path = "hooks.rs"]
@@ -32,6 +32,12 @@ pub(super) fn router(state: AppState) -> Router {
         .route("/v1/activity", get(audit::activity))
         .route("/v1/setup", get(setup::get))
         .route("/v1/models", get(models::list))
+        .route("/v1/voice", get(voice::get))
+        .route("/v1/instance/voice", put(voice::set_instance))
+        .route(
+            "/v1/voice/model/{revision}/{file}",
+            get(voice::model).head(voice::model_head),
+        )
         .route("/v1/nodes", get(nodes::list))
         .route(
             "/v1/pools/{id}/join-tokens",

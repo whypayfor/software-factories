@@ -1025,6 +1025,8 @@ async fn start_control() -> Option<ControlEnv> {
         workspace_dir: "/workspace".to_owned(),
         web_dir: None,
         allow_private_providers: false,
+        voice_dir: temp.path.join("voice"),
+        voice_dir_override: false,
     };
     let server = app::build(config).await.expect("build control server");
     let shutdown = CancellationToken::new();

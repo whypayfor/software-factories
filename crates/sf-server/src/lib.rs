@@ -9,3 +9,4 @@ pub mod goals;
 pub mod http;
 pub mod nodes;
 pub mod pg;
+pub mod voice;
