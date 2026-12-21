@@ -14,6 +14,7 @@ mod inbox;
 mod invites;
 pub(crate) mod login;
 mod members;
+mod memories;
 mod minions;
 mod models;
 mod nodes;

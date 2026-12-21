@@ -140,6 +140,12 @@ permissions! {
     GoalsViewAll => "goals.view_all",
     /// Change any goal in scope.
     GoalsManageAll => "goals.manage_all",
+    /// Read one's own and the organisation's agent memories.
+    MemoriesView => "memories.view",
+    /// Create, change and delete one's own agent memories.
+    MemoriesManageOwn => "memories.manage_own",
+    /// Create, change and delete the organisation's agent memories.
+    MemoriesManageAll => "memories.manage_all",
 }
 
 /// The four built-in roles. Custom roles can be added later as rows of
@@ -174,6 +180,8 @@ impl BuiltinRole {
             P::PolicyView,
             P::UsageViewOwn,
             P::GoalsCreate,
+            P::MemoriesView,
+            P::MemoriesManageOwn,
         ];
         let viewer = [
             P::MembersView,
@@ -185,6 +193,7 @@ impl BuiltinRole {
             P::PolicyView,
             P::UsageViewOwn,
             P::GoalsViewAll,
+            P::MemoriesView,
         ];
         match self {
             Self::Owner => P::ALL
@@ -274,6 +283,26 @@ mod tests {
                 .permissions()
                 .contains(&Permission::SessionsCreate)
         );
+    }
+
+    #[test]
+    fn memories_permissions_follow_builtin_roles() {
+        let owner = BuiltinRole::Owner.permissions();
+        let admin = BuiltinRole::Admin.permissions();
+        let member = BuiltinRole::Member.permissions();
+        let viewer = BuiltinRole::Viewer.permissions();
+        for role in [&owner, &admin, &member, &viewer] {
+            assert!(role.contains(&Permission::MemoriesView));
+        }
+        for role in [&owner, &admin, &member] {
+            assert!(role.contains(&Permission::MemoriesManageOwn));
+        }
+        assert!(!viewer.contains(&Permission::MemoriesManageOwn));
+        for role in [&owner, &admin] {
+            assert!(role.contains(&Permission::MemoriesManageAll));
+        }
+        assert!(!member.contains(&Permission::MemoriesManageAll));
+        assert!(!viewer.contains(&Permission::MemoriesManageAll));
     }
 
     #[test]

@@ -1503,6 +1503,7 @@ async fn service_accounts_crud_keys_and_audit() {
             "environments.view",
             "goals.view_all",
             "members.view",
+            "memories.view",
             "policy.view",
             "pools.view",
             "sessions.view_all",

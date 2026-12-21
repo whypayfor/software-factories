@@ -114,6 +114,14 @@ pub enum AuditAction {
     SecretDelivered,
     /// A node reported that a secret was attached to an outbound request.
     SecretUsed,
+    /// An agent memory was created.
+    MemoryCreated,
+    /// An agent memory was updated.
+    MemoryUpdated,
+    /// An agent memory was deleted.
+    MemoryDeleted,
+    /// An organisation's memories setting was updated.
+    MemoriesOrganisationSettingUpdated,
     /// Credit was added to or removed from an org.
     CreditGranted,
     /// A session was created.
@@ -172,6 +180,8 @@ pub enum AuditAction {
     InstanceBootstrapped,
     /// The instance's voice dictation setting was updated.
     InstanceVoiceUpdated,
+    /// The instance's memories setting was updated.
+    InstanceMemoriesUpdated,
     /// The audit log was read.
     AuditRead,
     /// The audit log was exported.
@@ -310,6 +320,10 @@ impl AuditAction {
         Self::SecretDeleted,
         Self::SecretDelivered,
         Self::SecretUsed,
+        Self::MemoryCreated,
+        Self::MemoryUpdated,
+        Self::MemoryDeleted,
+        Self::MemoriesOrganisationSettingUpdated,
         Self::CreditGranted,
         Self::SessionCreated,
         Self::SessionCancelled,
@@ -339,6 +353,7 @@ impl AuditAction {
         Self::NodeComputersReconciled,
         Self::InstanceBootstrapped,
         Self::InstanceVoiceUpdated,
+        Self::InstanceMemoriesUpdated,
         Self::AuditRead,
         Self::AuditExported,
         Self::MemberInvited,
@@ -420,6 +435,10 @@ impl AuditAction {
             Self::SecretDeleted => "secret.deleted",
             Self::SecretDelivered => "secret.delivered",
             Self::SecretUsed => "secret.used",
+            Self::MemoryCreated => "memory.created",
+            Self::MemoryUpdated => "memory.updated",
+            Self::MemoryDeleted => "memory.deleted",
+            Self::MemoriesOrganisationSettingUpdated => "memories.organisation_setting_updated",
             Self::CreditGranted => "credit.granted",
             Self::SessionCreated => "session.created",
             Self::SessionCancelled => "session.cancelled",
@@ -449,6 +468,7 @@ impl AuditAction {
             Self::NodeComputersReconciled => "node.computers_reconciled",
             Self::InstanceBootstrapped => "instance.bootstrapped",
             Self::InstanceVoiceUpdated => "instance.voice_updated",
+            Self::InstanceMemoriesUpdated => "instance.memories_updated",
             Self::AuditRead => "audit.read",
             Self::AuditExported => "audit.exported",
             Self::MemberInvited => "member.invited",

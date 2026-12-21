@@ -29,6 +29,58 @@ impl InstanceSettingsStore {
             .map_err(store_error)
     }
 
+    /// Returns whether agent memories are enabled on this instance.
+    pub async fn memories_enabled(&self) -> StoreResult<bool> {
+        sqlx::query_scalar("SELECT memories_enabled FROM instance_settings WHERE singleton")
+            .fetch_one(self.db.pool())
+            .await
+            .map_err(store_error)
+    }
+
+    /// Sets whether agent memories are enabled on this instance and audits a change.
+    ///
+    /// Writes no audit row when the stored value already matches.
+    pub async fn set_memories_enabled_audited(
+        &self,
+        enabled: bool,
+        actor: AuditActor,
+        context: &AuditContext,
+    ) -> StoreResult<bool> {
+        let mut tx = self.db.pool().begin().await.map_err(store_error)?;
+        let current: bool = sqlx::query_scalar(
+            "SELECT memories_enabled FROM instance_settings WHERE singleton FOR UPDATE",
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(store_error)?;
+        if current == enabled {
+            tx.commit().await.map_err(store_error)?;
+            return Ok(enabled);
+        }
+        sqlx::query(
+            "UPDATE instance_settings
+             SET memories_enabled = $1, updated_at = now()
+             WHERE singleton",
+        )
+        .bind(enabled)
+        .execute(&mut *tx)
+        .await
+        .map_err(store_error)?;
+        AuditLog::new(self.db.clone())
+            .record(
+                &mut tx,
+                None,
+                actor,
+                AuditAction::InstanceMemoriesUpdated,
+                "instance",
+                json!({"enabled": enabled}),
+                context,
+            )
+            .await?;
+        tx.commit().await.map_err(store_error)?;
+        Ok(enabled)
+    }
+
     /// Sets whether voice dictation is enabled and audits a change.
     ///
     /// Writes no audit row when the stored value already matches.

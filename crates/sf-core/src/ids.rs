@@ -185,6 +185,10 @@ define_id!(
     /// A pull request on a goal board.
     PullRequestId, "gpr"
 );
+define_id!(
+    /// A stored agent memory.
+    MemoryId, "mem"
+);
 
 #[cfg(test)]
 mod tests {

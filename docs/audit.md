@@ -152,6 +152,10 @@ sf audit verify
 | `secret.deleted` | secret id | `name`, `owner_kind`, `owner_id`. |
 | `secret.delivered` | computer id | `computer_id`, `secrets` (delivered rule names), `node_id`, and `dropped` (secret names dropped because a GitHub App token replaces them on a goal computer, when any). Never values. |
 | `secret.used` | secret id | `computer_id`, `session_id` (string or null), `name`, `host`, `count`. Never values. |
+| `memory.created` | memory id | `memory_id`, `scope`. Never the memory text. |
+| `memory.updated` | memory id | `memory_id`, `scope`. Never the memory text. |
+| `memory.deleted` | memory id | `memory_id`, `scope`. Never the memory text. |
+| `memories.organisation_setting_updated` | org id | `enabled`. Written only when the value changes. |
 | `credit.granted` | org id | `delta_micros`, `before_micros`, `after_micros`. |
 | `session.created` | session id | `model`, `computer_id`, `spend_cap_micros`, `existing_computer`, `manifest_requested_sha256`, and `requested_by` when it runs as a minion. Never the instructions text. |
 | `session.cancelled` | session id | none. |
@@ -181,6 +185,7 @@ sf audit verify
 | `node.computers_reconciled` | node id | `reported`, `failed`, `destroyed`, `updated` counts. |
 | `instance.bootstrapped` | org id | `admin_email`, `org`, `project`. Never the API key or join token. |
 | `instance.voice_updated` | `instance` | `enabled`. Written only when the value changes. |
+| `instance.memories_updated` | `instance` | `enabled`. Written only when the value changes. |
 | `audit.read` | org id | `filters`, `count`; for activity reads, `entity`. |
 | `audit.exported` | org id | `filters`, `format` (`jsonl`). |
 | `member.invited` | invite id | `email`, `role`. Never the invite token. |

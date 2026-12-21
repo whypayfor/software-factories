@@ -30,6 +30,8 @@ pub mod instance_settings;
 pub mod job_queue;
 /// Postgres-backed login tokens and email/password sign-in.
 pub mod login_tokens;
+/// Postgres-backed personal and organisation memories.
+pub mod memories;
 /// Postgres-backed minions and their access and editor lists.
 pub mod minions;
 /// Organisation management repository.
@@ -98,6 +100,11 @@ pub use inbox::{InboxItem, InboxKind, InboxListing};
 pub use instance_settings::InstanceSettingsStore;
 pub use job_queue::PgJobQueue;
 pub use login_tokens::{LoginOutcome, LoginSession, LoginTokens};
+pub use memories::{
+    MAX_MEMORY_LIST_LIMIT, MAX_MEMORY_TEXT_CHARS, MAX_ORG_MEMORIES, MAX_USER_MEMORIES,
+    MemoryAuthor, MemoryError, MemoryRecord, MemoryScope, MemoryStore, looks_like_secret,
+    normalize_memory_text, validate_memory_text,
+};
 pub use minions::{
     MinionAccessRecord, MinionComputer, MinionEditorRecord, MinionError, MinionId, MinionRecord,
     MinionResources, MinionStore, MinionSubject, NewMinion, UpdateMinion,
