@@ -148,6 +148,10 @@ Agents call models only through the gateway, using a token scoped to one session
 
 The gateway exposes the Anthropic Messages API and the OpenAI Chat Completions API, because those are what ACP agents speak. The same listener and gateway prefix also serve the goal board MCP endpoint at `/goal/mcp`, authenticated with the same session token.
 
+## Voice dictation
+
+The server keeps one pinned voice dictation model manifest in `sf_server::voice` and serves its files from the instance's own origin. Files live under `<data-dir>/voice/<model-id>/<revision>/`, or directly in the directory named by `--voice-model-dir` or `SF_VOICE_MODEL_DIR`; the server never downloads them and checks each request that every manifest file exists as a regular file of the expected size. An instance setting controls whether dictation is enabled. Signed-in users read `GET /v1/voice` for the setting, installation status and manifest metadata with file paths; instance admins change the setting with `PUT /v1/instance/voice`, which records `instance.voice_updated` in the audit log when the value changes; and `GET` or `HEAD /v1/voice/model/{revision}/{file}` streams an allow-listed manifest file with an ETag, immutable private caching, a single byte range or `304` support, and `404` when dictation is off or the model is not installed.
+
 ## Storage seams
 
 Callers use the traits in `sf_core::store`, never Postgres directly:

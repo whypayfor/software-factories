@@ -28,6 +28,7 @@ mod sessions;
 mod setup;
 mod sse;
 mod teams;
+mod voice;
 pub(crate) mod web;
 
 use std::sync::Arc;
@@ -40,6 +41,10 @@ use sf_core::{
 use sf_db::{
     AuditLog, Computers, Db, GithubStore, LoginTokens, Providers, Secrets, Sessions, Tenancy,
 };
+
+use std::path::PathBuf;
+
+use crate::voice::VoiceManifest;
 
 use self::{auth::Authenticator, login::LoginLimiter};
 use crate::{
@@ -91,6 +96,12 @@ pub struct AppState {
     pub default_min_isolation: IsolationLevel,
     /// Default egress policy for new computers.
     pub default_egress: EgressDefault,
+    /// Directory holding voice model files.
+    pub voice_dir: PathBuf,
+    /// Whether voice model files sit directly in `voice_dir`.
+    pub voice_dir_override: bool,
+    /// Pinned voice model manifest.
+    pub voice_manifest: &'static VoiceManifest,
 }
 
 impl AppState {
@@ -503,6 +514,9 @@ pub(crate) mod test_support {
             orchestrator,
             default_min_isolation: IsolationLevel::MicroVm,
             default_egress: EgressDefault::Deny,
+            voice_dir: std::env::temp_dir().join("sf-voice-test"),
+            voice_dir_override: false,
+            voice_manifest: crate::voice::pinned(),
         }
     }
 

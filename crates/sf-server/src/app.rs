@@ -76,6 +76,10 @@ pub struct ServerConfig {
     pub web_dir: Option<PathBuf>,
     /// Whether provider test requests may reach non-public addresses.
     pub allow_private_providers: bool,
+    /// Directory holding voice model files.
+    pub voice_dir: PathBuf,
+    /// Whether voice model files sit directly in `voice_dir`.
+    pub voice_dir_override: bool,
 }
 
 /// The rows created by [`bootstrap`].
@@ -461,6 +465,9 @@ pub async fn build(config: ServerConfig) -> Result<Server, AppError> {
         orchestrator: Arc::clone(&orchestrator),
         default_min_isolation: config.default_min_isolation,
         default_egress: config.default_egress,
+        voice_dir: config.voice_dir,
+        voice_dir_override: config.voice_dir_override,
+        voice_manifest: crate::voice::pinned(),
     };
     let pull_request_poller = PullRequestPoller::new(
         state.github_store(),
@@ -737,6 +744,8 @@ mod tests {
                 workspace_dir: std::env::temp_dir().to_string_lossy().into_owned(),
                 web_dir,
                 allow_private_providers: false,
+                voice_dir: temp_path("voice"),
+                voice_dir_override: false,
             };
             let server = build(config).await.expect("builds server");
             let shutdown = CancellationToken::new();
@@ -1447,6 +1456,8 @@ mod tests {
             workspace_dir: "/workspace".to_owned(),
             web_dir: None,
             allow_private_providers: false,
+            voice_dir: temp_path("voice"),
+            voice_dir_override: false,
         };
         let error = match build(config).await {
             Ok(_) => panic!("bad blob store should fail"),
@@ -1475,6 +1486,8 @@ mod tests {
             workspace_dir: "/workspace".to_owned(),
             web_dir: None,
             allow_private_providers: false,
+            voice_dir: temp_path("voice"),
+            voice_dir_override: false,
         };
         let error = match build(config).await {
             Ok(_) => panic!("bad secret key should fail"),

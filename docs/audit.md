@@ -180,6 +180,7 @@ sf audit verify
 | `node.disconnected` | node id | none. |
 | `node.computers_reconciled` | node id | `reported`, `failed`, `destroyed`, `updated` counts. |
 | `instance.bootstrapped` | org id | `admin_email`, `org`, `project`. Never the API key or join token. |
+| `instance.voice_updated` | `instance` | `enabled`. Written only when the value changes. |
 | `audit.read` | org id | `filters`, `count`; for activity reads, `entity`. |
 | `audit.exported` | org id | `filters`, `format` (`jsonl`). |
 | `member.invited` | invite id | `email`, `role`. Never the invite token. |

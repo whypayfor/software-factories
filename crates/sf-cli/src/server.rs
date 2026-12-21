@@ -85,6 +85,9 @@ pub struct RunArgs {
     /// Allow provider test requests to reach non-public addresses
     #[arg(long, env = "SF_ALLOW_PRIVATE_PROVIDERS", default_value_t = false)]
     allow_private_providers: bool,
+    /// Directory holding voice model files instead of <data-dir>/voice
+    #[arg(long, env = "SF_VOICE_MODEL_DIR")]
+    voice_model_dir: Option<PathBuf>,
 }
 
 /// Isolation levels accepted on the command line.
@@ -310,6 +313,10 @@ pub async fn run(command: ServerCommand) -> anyhow::Result<()> {
             let public_url = args
                 .public_url
                 .unwrap_or_else(|| format!("http://{}", args.listen));
+            let (voice_dir, voice_dir_override) = match args.voice_model_dir {
+                Some(dir) => (dir, true),
+                None => (args.data_dir.join("voice"), false),
+            };
             let config = ServerConfig {
                 database_url: args.database.database_url,
                 listen: args.listen,
@@ -327,6 +334,8 @@ pub async fn run(command: ServerCommand) -> anyhow::Result<()> {
                 workspace_dir: "/workspace".to_owned(),
                 web_dir: args.web_dir,
                 allow_private_providers: args.allow_private_providers,
+                voice_dir,
+                voice_dir_override,
             };
             let listen = config.listen;
             let server = app::build(config).await.context("failed to start")?;
