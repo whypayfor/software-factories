@@ -147,11 +147,17 @@ pub fn agent_command_with_tools(
         let mut servers = serde_json::Map::new();
         if goal_tools {
             let url = format!("{}/goal/mcp", gateway_url.trim_end_matches('/'));
-            servers.insert("goal".to_string(), mcp_server_entry(url, gateway_token));
+            servers.insert(
+                "goal".to_string(),
+                mcp_server_entry(url, gateway_token, GOAL_MCP_TIMEOUT_MS),
+            );
         }
         if memory_tools {
             let url = format!("{}/memory/mcp", gateway_url.trim_end_matches('/'));
-            servers.insert("memory".to_string(), mcp_server_entry(url, gateway_token));
+            servers.insert(
+                "memory".to_string(),
+                mcp_server_entry(url, gateway_token, MEMORY_MCP_TIMEOUT_MS),
+            );
         }
         config["mcp"] = serde_json::json!({"servers": servers});
     }
@@ -186,7 +192,12 @@ pub fn agent_command_with_tools(
     Ok(AgentCommand { program, args, env })
 }
 
-fn mcp_server_entry(url: String, gateway_token: &str) -> serde_json::Value {
+/// How long OpenCode waits for the goal tools, which a goal session cannot work without.
+const GOAL_MCP_TIMEOUT_MS: u64 = 10_000;
+/// How long OpenCode waits for the memory tools before going on without them.
+const MEMORY_MCP_TIMEOUT_MS: u64 = 1_500;
+
+fn mcp_server_entry(url: String, gateway_token: &str, timeout_ms: u64) -> serde_json::Value {
     serde_json::json!({
         "type": "remote",
         "url": url,
@@ -194,8 +205,8 @@ fn mcp_server_entry(url: String, gateway_token: &str) -> serde_json::Value {
         "codemode": false,
         "protocol": "legacy",
         "timeout": {
-            "startup": 500,
-            "catalog": 500,
+            "startup": timeout_ms,
+            "catalog": timeout_ms,
         },
         "headers": {
             "Authorization": format!("Bearer {gateway_token}"),
@@ -337,8 +348,8 @@ mod tests {
                         "codemode": false,
                         "protocol": "legacy",
                         "timeout": {
-                            "startup": 500,
-                            "catalog": 500,
+                            "startup": 10000,
+                            "catalog": 10000,
                         },
                         "headers": {
                             "Authorization": "Bearer secret-token",
@@ -394,8 +405,8 @@ mod tests {
                         "codemode": false,
                         "protocol": "legacy",
                         "timeout": {
-                            "startup": 500,
-                            "catalog": 500,
+                            "startup": 1500,
+                            "catalog": 1500,
                         },
                         "headers": {
                             "Authorization": "Bearer secret-token",
@@ -432,8 +443,8 @@ mod tests {
                         "codemode": false,
                         "protocol": "legacy",
                         "timeout": {
-                            "startup": 500,
-                            "catalog": 500,
+                            "startup": 10000,
+                            "catalog": 10000,
                         },
                         "headers": {
                             "Authorization": "Bearer secret-token",
@@ -446,8 +457,8 @@ mod tests {
                         "codemode": false,
                         "protocol": "legacy",
                         "timeout": {
-                            "startup": 500,
-                            "catalog": 500,
+                            "startup": 1500,
+                            "catalog": 1500,
                         },
                         "headers": {
                             "Authorization": "Bearer secret-token",
