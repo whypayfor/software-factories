@@ -366,10 +366,11 @@ impl ControlEvents {
         session: SessionId,
         status: SessionStatus,
         reason: Option<String>,
+        finished_run: Option<RunId>,
     ) {
         match self
             .sessions
-            .end_idle_session(session, status, reason.as_deref())
+            .end_idle_session(session, status, reason.as_deref(), finished_run)
             .await
         {
             Ok(true) => {}
@@ -1220,12 +1221,16 @@ impl NodeEvents for ControlEvents {
                                 turn_failure = None;
                             }
                             EventBody::RunCompleted { .. } => {
-                                idle_end = Some((SessionStatus::Completed, None));
+                                idle_end = Some((SessionStatus::Completed, None, event.run_id));
                                 turn_finished = true;
                                 turn_failure = None;
                             }
                             EventBody::RunFailed { error } => {
-                                idle_end = Some((SessionStatus::Failed, Some(error.clone())));
+                                idle_end = Some((
+                                    SessionStatus::Failed,
+                                    Some(error.clone()),
+                                    event.run_id,
+                                ));
                                 turn_finished = true;
                                 turn_failure = Some(error.clone());
                             }
@@ -1271,8 +1276,9 @@ impl NodeEvents for ControlEvents {
                             }
                         }
                     }
-                    if let Some((status, reason)) = idle_end {
-                        self.maybe_end_idle_session(session, status, reason).await;
+                    if let Some((status, reason, finished_run)) = idle_end {
+                        self.maybe_end_idle_session(session, status, reason, finished_run)
+                            .await;
                     }
                     if turn_finished
                         && let Err(error) = self
@@ -3371,6 +3377,74 @@ mod tests {
                 stop_reason: StopReason::EndTurn
             }
         ));
+    }
+
+    #[tokio::test]
+    async fn end_when_idle_ends_session_when_only_the_finished_runs_job_remains() {
+        let Some(db) = test_db().await else { return };
+        let env = setup(db, Duration::from_millis(200)).await;
+        let (org, project, user) = fixtures(&env.db).await;
+        let session = create_session(&env.db, org, project, user).await;
+        let node = host_session(&env, org, project, user, session.id).await;
+        assert!(
+            env.sessions
+                .set_end_when_idle(session.id, true)
+                .await
+                .expect("sets end_when_idle")
+        );
+        assert!(
+            env.sessions
+                .set_status(session.id, SessionStatus::Idle)
+                .await
+                .expect("marks idle")
+        );
+        let finished_run = sf_core::ids::RunId::new();
+        let jobs = PgJobQueue::new(env.db.clone());
+        jobs.enqueue(
+            "session_prompt",
+            serde_json::json!({
+                "session_id": session.id,
+                "run_id": finished_run,
+                "text": "tool",
+            }),
+            None,
+        )
+        .await
+        .expect("enqueues prompt");
+        let claimed = jobs
+            .claim("session_prompt", 60)
+            .await
+            .expect("claims prompt")
+            .expect("prompt job exists");
+        assert_eq!(claimed.queue, "session_prompt");
+
+        let completed = NewSessionEvent {
+            run_id: Some(finished_run),
+            ts: OffsetDateTime::UNIX_EPOCH,
+            body: EventBody::RunCompleted {
+                stop_reason: StopReason::EndTurn,
+            },
+        };
+        let ack = env
+            .events
+            .session_events(node, session.id, 1, vec![completed])
+            .await;
+        assert_eq!(ack, Some(1));
+
+        let row = env
+            .sessions
+            .get(session.id)
+            .await
+            .expect("gets session")
+            .expect("session exists");
+        assert_eq!(row.status, SessionStatus::Completed);
+        let stored = env.store.read(session.id, 0, 10).await.expect("reads");
+        assert!(
+            stored
+                .iter()
+                .any(|event| matches!(event.body, EventBody::SessionEnded { .. })),
+            "events were {stored:?}"
+        );
     }
 
     #[tokio::test]
