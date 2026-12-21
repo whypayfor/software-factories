@@ -1,5 +1,12 @@
 # Third-party licences and attributions
 
+## lucide-react
+
+- **Version:** 1.94.0
+- **Licence:** ISC License; icons derived from Feather are MIT License
+- **Copyright:** Copyright (c) 2026 Lucide Icons and Contributors; Feather icons Copyright (c) 2013-present Cole Bemis
+- **Source:** <https://github.com/lucide-icons/lucide>
+
 ## NVIDIA Parakeet TDT 0.6B v3
 
 - **Work:** NVIDIA Parakeet TDT 0.6B v3

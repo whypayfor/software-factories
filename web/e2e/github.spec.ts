@@ -241,15 +241,15 @@ test.describe('github settings and callbacks', () => {
     const nav = page.getByRole('complementary', {
       name: 'Settings navigation',
     })
-    await expect(nav.getByText('Only affects your account')).toBeVisible()
+    await expect(nav.getByText('Only affects your account')).toHaveCount(0)
     await expect(
       nav.getByText('Shared by everyone in default'),
-    ).toBeVisible()
+    ).toHaveCount(0)
     await expect(
       nav.getByText(
         'This installation: the machines, models and apps behind every organisation',
       ),
-    ).toBeVisible()
+    ).toHaveCount(0)
     await save234Shots(page, 'settings-sidebar')
     await nav.getByRole('link', { name: 'GitHub', exact: true }).click()
     await expect(page).toHaveURL(/\/settings\/github$/)

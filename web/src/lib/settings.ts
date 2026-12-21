@@ -1,3 +1,18 @@
+import {
+  Bot,
+  Box,
+  Cloud,
+  GitBranch,
+  KeyRound,
+  Lock,
+  Mic,
+  Palette,
+  Plug,
+  ScrollText,
+  Server,
+  Users,
+  type LucideIcon,
+} from 'lucide-react'
 import type { Whoami } from '../types'
 
 export type SettingsPageId =
@@ -19,12 +34,12 @@ export type SettingsGroupId = 'you' | 'organisation' | 'instance'
 export interface SettingsNavItem {
   id: SettingsPageId
   label: string
+  icon: LucideIcon
 }
 
 export interface SettingsNavGroup {
   id: SettingsGroupId
   label: string
-  caption: string
   items: SettingsNavItem[]
 }
 
@@ -88,69 +103,68 @@ export function canSeeSettingsPage(
 
 export function settingsGroups(
   whoami: Whoami | null | undefined,
-  orgName?: string | null,
 ): SettingsNavGroup[] {
-  void orgName
   const groups: SettingsNavGroup[] = [
     {
       id: 'you',
       label: 'You',
-      caption: 'Only affects your account',
       items: [
-        { id: 'appearance', label: 'Appearance' },
-        { id: 'api-keys', label: 'API keys' },
+        { id: 'appearance', label: 'Appearance', icon: Palette },
+        { id: 'api-keys', label: 'API keys', icon: KeyRound },
       ],
     },
   ]
   const organisation: SettingsNavItem[] = []
   if (canSeeSettingsPage(whoami, 'people')) {
-    organisation.push({ id: 'people', label: 'People' })
+    organisation.push({ id: 'people', label: 'People', icon: Users })
   }
   if (canSeeSettingsPage(whoami, 'minions')) {
-    organisation.push({ id: 'minions', label: 'Minions' })
+    organisation.push({ id: 'minions', label: 'Minions', icon: Bot })
   }
   if (canSeeSettingsPage(whoami, 'secrets')) {
-    organisation.push({ id: 'secrets', label: 'Secrets' })
+    organisation.push({ id: 'secrets', label: 'Secrets', icon: Lock })
   }
   if (canSeeSettingsPage(whoami, 'models')) {
-    organisation.push({ id: 'models', label: 'Models' })
+    organisation.push({ id: 'models', label: 'Models', icon: Box })
   }
   if (canSeeSettingsPage(whoami, 'integrations')) {
-    organisation.push({ id: 'integrations', label: 'Integrations' })
+    organisation.push({
+      id: 'integrations',
+      label: 'Integrations',
+      icon: Plug,
+    })
   }
   if (canSeeSettingsPage(whoami, 'audit')) {
-    organisation.push({ id: 'audit', label: 'Audit log' })
+    organisation.push({ id: 'audit', label: 'Audit log', icon: ScrollText })
   }
   if (organisation.length > 0) {
-    const name = whoami?.org_name?.trim()
     groups.push({
       id: 'organisation',
       label: 'Organisation',
-      caption: name
-        ? `Shared by everyone in ${name}`
-        : 'Shared by everyone in your organisation',
       items: organisation,
     })
   }
   const instance: SettingsNavItem[] = []
   if (canSeeSettingsPage(whoami, 'providers')) {
-    instance.push({ id: 'providers', label: 'Model providers' })
+    instance.push({
+      id: 'providers',
+      label: 'Model providers',
+      icon: Cloud,
+    })
   }
   if (canSeeSettingsPage(whoami, 'nodes')) {
-    instance.push({ id: 'nodes', label: 'Nodes' })
+    instance.push({ id: 'nodes', label: 'Nodes', icon: Server })
   }
   if (canSeeSettingsPage(whoami, 'github')) {
-    instance.push({ id: 'github', label: 'GitHub' })
+    instance.push({ id: 'github', label: 'GitHub', icon: GitBranch })
   }
   if (canSeeSettingsPage(whoami, 'voice')) {
-    instance.push({ id: 'voice', label: 'Voice dictation' })
+    instance.push({ id: 'voice', label: 'Voice dictation', icon: Mic })
   }
   if (instance.length > 0) {
     groups.push({
       id: 'instance',
       label: 'Instance',
-      caption:
-        'This installation: the machines, models and apps behind every organisation',
       items: instance,
     })
   }

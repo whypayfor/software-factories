@@ -64,11 +64,9 @@ const viewerPermissions = [
   'sessions.view_own',
 ]
 
-const organisationCaption = 'Shared by everyone in Acme'
-
 describe('settings navigation permissions', () => {
-  it('shows the three groups in order with captions to an owner', () => {
-    const groups = settingsGroups(whoami(ownerPermissions), 'Acme')
+  it('shows the three groups in order to an owner', () => {
+    const groups = settingsGroups(whoami(ownerPermissions))
     expect(groups.map((group) => group.id)).toEqual([
       'you',
       'organisation',
@@ -78,11 +76,6 @@ describe('settings navigation permissions', () => {
       'You',
       'Organisation',
       'Instance',
-    ])
-    expect(groups.map((group) => group.caption)).toEqual([
-      'Only affects your account',
-      organisationCaption,
-      'This installation: the machines, models and apps behind every organisation',
     ])
     expect(groups[0]?.items.map((item) => item.id)).toEqual([
       'appearance',
@@ -103,8 +96,35 @@ describe('settings navigation permissions', () => {
     expect(canSeeSettingsPage(whoami(ownerPermissions), 'models')).toBe(true)
   })
 
+  it('gives every settings item an icon for an instance admin', () => {
+    const groups = settingsGroups(whoami(ownerPermissions, true))
+    expect(groups.map((group) => group.id)).toEqual([
+      'you',
+      'organisation',
+      'instance',
+    ])
+    const items = groups.flatMap((group) => group.items)
+    expect(items.map((item) => item.id)).toEqual([
+      'appearance',
+      'api-keys',
+      'people',
+      'minions',
+      'secrets',
+      'models',
+      'integrations',
+      'audit',
+      'providers',
+      'nodes',
+      'github',
+      'voice',
+    ])
+    for (const item of items) {
+      expect(item.icon).toBeDefined()
+    }
+  })
+
   it('omits audit log and GitHub for an organisation admin', () => {
-    const groups = settingsGroups(whoami(adminPermissions), 'Acme')
+    const groups = settingsGroups(whoami(adminPermissions))
     expect(groups.map((group) => group.id)).toEqual([
       'you',
       'organisation',
@@ -126,7 +146,7 @@ describe('settings navigation permissions', () => {
 
   it('shows organisation and nodes to a member but hides restricted pages', () => {
     const member = whoami(memberPermissions)
-    const groups = settingsGroups(member, 'Acme')
+    const groups = settingsGroups(member)
     expect(groups.map((group) => group.id)).toEqual([
       'you',
       'organisation',
@@ -152,7 +172,7 @@ describe('settings navigation permissions', () => {
 
   it('shows People and nodes to a viewer', () => {
     const viewer = whoami(viewerPermissions)
-    const groups = settingsGroups(viewer, 'Acme')
+    const groups = settingsGroups(viewer)
     expect(groups.map((group) => group.id)).toEqual([
       'you',
       'organisation',
@@ -172,7 +192,7 @@ describe('settings navigation permissions', () => {
   })
 
   it('shows GitHub and voice under Instance only to instance admins', () => {
-    const admin = settingsGroups(whoami(ownerPermissions, true), 'Acme')
+    const admin = settingsGroups(whoami(ownerPermissions, true))
     expect(admin[2]?.items.map((item) => item.id)).toEqual([
       'providers',
       'nodes',
@@ -192,7 +212,6 @@ describe('settings navigation permissions', () => {
     ])
     const instanceManager = settingsGroups(
       whoami([...memberPermissions, 'instance.manage'], false, 'Acme'),
-      'Acme',
     )
     expect(instanceManager[2]?.items.map((item) => item.id)).toEqual([
       'nodes',
@@ -212,7 +231,7 @@ describe('settings navigation permissions', () => {
   })
 
   it('hides the Instance group when it has no visible pages', () => {
-    const groups = settingsGroups(whoami([]), 'Acme')
+    const groups = settingsGroups(whoami([]))
     expect(groups.map((group) => group.id)).toEqual(['you', 'organisation'])
     expect(groups[1]?.items.map((item) => item.id)).toEqual([
       'minions',
@@ -220,18 +239,6 @@ describe('settings navigation permissions', () => {
       'integrations',
     ])
     expect(settingsGroups(null).map((group) => group.id)).toEqual(['you'])
-  })
-
-  it('reads the organisation caption from whoami instead of the sign-in response', () => {
-    const groups = settingsGroups(whoami(memberPermissions), 'Other')
-    expect(groups[1]?.caption).toBe(organisationCaption)
-  })
-
-  it('falls back to a generic organisation caption without a name', () => {
-    const groups = settingsGroups(whoami(memberPermissions, false, null))
-    expect(groups[1]?.caption).toBe(
-      'Shared by everyone in your organisation',
-    )
   })
 })
 

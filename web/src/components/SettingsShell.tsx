@@ -1,6 +1,5 @@
 import { Link, useRouterState } from '@tanstack/react-router'
 import { useState, type ReactNode } from 'react'
-import { useAuth } from '../auth'
 import { useWhoami } from '../hooks/useWhoami'
 import {
   SETTINGS_RETURN_KEY,
@@ -29,15 +28,14 @@ function storedReturnPath(): string | null {
 
 function navLinkClass(active: boolean): string {
   return cn(
-    'block rounded-[4px] px-2 py-1.5 text-[12px] transition-colors',
+    'flex items-center gap-[9px] rounded-[4px] px-2 py-1.5 text-[12px] transition-colors',
     active
-      ? 'bg-panel2 text-fg'
+      ? 'bg-panel2 font-medium text-fg'
       : 'text-mut hover:bg-panel2 hover:text-fg',
   )
 }
 
 export function SettingsShell({ slug, children }: SettingsShellProps) {
-  const { orgName } = useAuth()
   const pathname = useRouterState({
     select: (state) => state.location.pathname,
   })
@@ -48,7 +46,7 @@ export function SettingsShell({ slug, children }: SettingsShellProps) {
   const normalized = pathname.replace(/\/+$/, '')
   const isRoot = normalized === basePath
   const pageId = settingsPageForPath(slug, pathname) ?? 'appearance'
-  const groups = settingsGroups(whoamiQuery.data, orgName)
+  const groups = settingsGroups(whoamiQuery.data)
   const allowed =
     whoamiQuery.isSuccess
       ? canSeeSettingsPage(whoamiQuery.data, pageId)
@@ -65,20 +63,26 @@ export function SettingsShell({ slug, children }: SettingsShellProps) {
   ) : (
     groups.map((group) => (
       <div key={group.id}>
-        <div className="label-mono px-2 pt-3 pb-0.5">{group.label}</div>
-        <p className="px-2 pb-1.5 text-[10.5px] leading-snug text-mut">
-          {group.caption}
-        </p>
-        {group.items.map((item) => (
-          <Link
-            key={item.id}
-            to={settingsPath(slug, item.id)}
-            className={navLinkClass(item.id === pageId)}
-            aria-current={item.id === pageId ? 'page' : undefined}
-          >
-            {item.label}
-          </Link>
-        ))}
+        <div className="label-mono px-2 pt-4 pb-0.5">{group.label}</div>
+        {group.items.map((item) => {
+          const Icon = item.icon
+          return (
+            <Link
+              key={item.id}
+              to={settingsPath(slug, item.id)}
+              className={navLinkClass(item.id === pageId)}
+              aria-current={item.id === pageId ? 'page' : undefined}
+            >
+              <Icon
+                size={14}
+                strokeWidth={1.75}
+                aria-hidden="true"
+                className="shrink-0"
+              />
+              <span className="min-w-0 truncate">{item.label}</span>
+            </Link>
+          )
+        })}
       </div>
     ))
   )
@@ -125,25 +129,34 @@ export function SettingsShell({ slug, children }: SettingsShellProps) {
       <nav aria-label="Settings sections" className="space-y-4">
         {groups.map((group) => (
           <div key={group.id} className="space-y-1.5">
-            <div>
-              <div className="label-mono">{group.label}</div>
-              <p className="mt-0.5 text-[11px] leading-snug text-mut">
-                {group.caption}
-              </p>
-            </div>
+            <div className="label-mono">{group.label}</div>
             <div className="overflow-hidden rounded-[6px] border border-line bg-panel">
-              {group.items.map((item) => (
-                <Link
-                  key={item.id}
-                  to={settingsPath(slug, item.id)}
-                  className="flex items-center justify-between border-b border-line px-3 py-2.5 text-[13px] transition-colors last:border-b-0 hover:bg-panel2"
-                >
-                  <span>{item.label}</span>
-                  <span aria-hidden="true" className="font-mono text-[11px] text-mut">
-                    ›
-                  </span>
-                </Link>
-              ))}
+              {group.items.map((item) => {
+                const Icon = item.icon
+                return (
+                  <Link
+                    key={item.id}
+                    to={settingsPath(slug, item.id)}
+                    className="flex items-center justify-between border-b border-line px-3 py-2.5 text-[13px] transition-colors last:border-b-0 hover:bg-panel2"
+                  >
+                    <span className="flex items-center gap-[9px]">
+                      <Icon
+                        size={14}
+                        strokeWidth={1.75}
+                        aria-hidden="true"
+                        className="shrink-0"
+                      />
+                      <span>{item.label}</span>
+                    </span>
+                    <span
+                      aria-hidden="true"
+                      className="font-mono text-[11px] text-mut"
+                    >
+                      ›
+                    </span>
+                  </Link>
+                )
+              })}
             </div>
           </div>
         ))}
