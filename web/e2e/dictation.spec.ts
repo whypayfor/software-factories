@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { test, expect, type APIRequestContext, type Page } from '@playwright/test'
 import { readStackConfig, skipReason, type StackConfig } from './stack-env'
 
@@ -37,6 +38,64 @@ async function mockVoiceStatus(
       contentType: 'application/json',
       body: JSON.stringify({ ...status, model: voiceModel }),
     })
+  })
+}
+
+function sha256(body: Buffer): string {
+  return createHash('sha256').update(body).digest('hex')
+}
+
+interface TinyModelFixture {
+  model: typeof voiceModel
+  bodies: Map<string, Buffer>
+}
+
+function tinyModelFixture(): TinyModelFixture {
+  const revision = voiceModel.revision
+  const files = [
+    {
+      name: 'encoder-model.int8.onnx',
+      body: Buffer.alloc(500_000, 7),
+    },
+    {
+      name: 'decoder_joint-model.int8.onnx',
+      body: Buffer.alloc(50_000, 11),
+    },
+    {
+      name: 'vocab.txt',
+      body: Buffer.from('a 0\nb 1\n'),
+    },
+  ]
+  const modelFiles = files.map(({ name, body }) => ({
+    name,
+    bytes: body.byteLength,
+    sha256: sha256(body),
+    path: `/v1/voice/model/${revision}/${name}`,
+  }))
+  const totalBytes = modelFiles.reduce((sum, file) => sum + file.bytes, 0)
+  const bodies = new Map<string, Buffer>(
+    files.map(({ name, body }) => [`/v1/voice/model/${revision}/${name}`, body]),
+  )
+  return {
+    model: {
+      ...voiceModel,
+      total_bytes: totalBytes,
+      files: modelFiles,
+    },
+    bodies,
+  }
+}
+
+async function voiceCacheEntries(page: Page): Promise<Record<string, string[]>> {
+  return page.evaluate(async () => {
+    const result: Record<string, string[]> = {}
+    for (const name of await caches.keys()) {
+      if (!name.startsWith('sf-voice-')) continue
+      const cache = await caches.open(name)
+      const keys = await cache.keys()
+      result[name] = keys.map((request) => new URL(request.url).pathname).sort()
+    }
+    return result
   })
 }
 
@@ -195,6 +254,9 @@ test.describe('dictation in the web UI', () => {
   async function dictateInto(page: Page, composer: ReturnType<Page['getByLabel']>, expected: string): Promise<void> {
     await page.getByRole('button', { name: 'Dictate' }).click()
     await expect(
+      page.getByRole('heading', { name: 'Download the speech model?' }),
+    ).toHaveCount(0)
+    await expect(
       page.getByRole('button', { name: 'Stop dictation' }),
     ).toBeVisible()
     await page.waitForTimeout(100)
@@ -204,7 +266,7 @@ test.describe('dictation in the web UI', () => {
     await expect(page.getByRole('button', { name: 'Dictate' })).toBeVisible()
   }
 
-  test('dictates into both composers, keeps drafts, sends nothing and hides without a transcriber', async ({
+  test('dictates into both composers, keeps drafts, sends nothing and hides without an installed model', async ({
     page,
     browser,
     request,
@@ -267,7 +329,7 @@ test.describe('dictation in the web UI', () => {
     const plainContext = await browser.newContext()
     try {
       const plainPage = await plainContext.newPage()
-      await mockVoiceStatus(plainPage, { enabled: true, installed: true })
+      await mockVoiceStatus(plainPage, { enabled: true, installed: false })
       await signInWithApiKey(plainPage)
       await plainPage.goto(`${cfg.baseURL}/p/default/sessions/${sessionId}`)
       const plainPrompt = plainPage.getByLabel('Prompt')
@@ -283,6 +345,122 @@ test.describe('dictation in the web UI', () => {
       ).toHaveCount(0)
     } finally {
       await plainContext.close()
+    }
+  })
+
+  test('downloads the speech model on consent, records, and removes it from Appearance', async ({
+    page,
+    request,
+  }) => {
+    const cfg = stack()
+    const stamp = Date.now()
+    const goalId = await createGoal(request, `Voice download goal ${stamp}`)
+    const fixture = tinyModelFixture()
+    const expectedSize = `${Math.round(fixture.model.total_bytes / 1_000_000)} MB`
+    const expectedCache = `sf-voice-${fixture.model.id}-${fixture.model.revision}`
+    const modelRequests: string[] = []
+    const authorizationHeaders: Array<string | null> = []
+    await page.route('**/v1/voice', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          enabled: true,
+          installed: true,
+          model: fixture.model,
+        }),
+      })
+    })
+    await page.route('**/v1/voice/model/**', async (route) => {
+      const pathname = new URL(route.request().url()).pathname
+      modelRequests.push(pathname)
+      authorizationHeaders.push(route.request().headers().authorization ?? null)
+      const body = fixture.bodies.get(pathname)
+      if (!body) {
+        await route.fulfill({ status: 404, body: 'missing' })
+        return
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/octet-stream',
+        body,
+      })
+    })
+    const requests: string[] = []
+    page.on('request', (captured) => {
+      requests.push(captured.url())
+    })
+    await signInWithApiKey(page)
+    await page.goto(`${cfg.baseURL}/p/default/goals/${goalId}`)
+    const composer = page.getByLabel('Message the orchestrator')
+    await expect(composer).toBeEnabled()
+    await composer.fill('Keep this draft')
+    await page.getByRole('button', { name: 'Dictate' }).click()
+    await expect(
+      page.getByRole('heading', { name: 'Download the speech model?' }),
+    ).toBeVisible()
+    await expect(
+      page.getByText(
+        `Dictation runs in your browser. This downloads ${fixture.model.name} (${expectedSize}) once and keeps it on this device. No audio is sent anywhere.`,
+      ),
+    ).toBeVisible()
+    await expect(page.getByText(fixture.model.attribution)).toBeVisible()
+    await page.getByRole('button', { name: 'Cancel' }).click()
+    await expect(
+      page.getByRole('heading', { name: 'Download the speech model?' }),
+    ).toHaveCount(0)
+    await expect(page.getByRole('button', { name: 'Dictate' })).toBeVisible()
+    expect(await voiceCacheEntries(page)).toEqual({})
+    expect(modelRequests).toEqual([])
+
+    await page.getByRole('button', { name: 'Dictate' }).click()
+    await page.getByRole('button', { name: 'Download' }).click()
+    await expect(
+      page.getByRole('button', { name: 'Stop dictation' }),
+    ).toBeVisible()
+    await page.getByRole('button', { name: 'Cancel' }).click()
+    await expect(page.getByRole('button', { name: 'Dictate' })).toBeVisible()
+    expect(await voiceCacheEntries(page)).toEqual({
+      [expectedCache]: fixture.model.files
+        .map((file) => file.path)
+        .sort(),
+    })
+    expect(modelRequests.slice().sort()).toEqual(
+      fixture.model.files.map((file) => file.path).sort(),
+    )
+    for (const header of authorizationHeaders) {
+      expect(header).toBe(`Bearer ${cfg.apiKey}`)
+    }
+    await expect(composer).toHaveValue('Keep this draft')
+
+    await page.goto(`${cfg.baseURL}/p/default/settings/appearance`)
+    await expect(
+      page.getByText('Voice dictation on this device'),
+    ).toBeVisible()
+    await expect(
+      page.getByText(`Speech model downloaded (${expectedSize})`),
+    ).toBeVisible()
+    await page.getByRole('button', { name: 'Remove' }).click()
+    await expect(page.getByText('Speech model not downloaded')).toBeVisible()
+    expect(await voiceCacheEntries(page)).toEqual({})
+
+    await page.goto(`${cfg.baseURL}/p/default/goals/${goalId}`)
+    await expect(composer).toBeEnabled()
+    await page.getByRole('button', { name: 'Dictate' }).click()
+    await expect(
+      page.getByRole('heading', { name: 'Download the speech model?' }),
+    ).toBeVisible()
+    await page.getByRole('button', { name: 'Cancel' }).click()
+    await expect(
+      page.getByRole('heading', { name: 'Download the speech model?' }),
+    ).toHaveCount(0)
+
+    const origin = new URL(cfg.baseURL).origin
+    for (const url of requests) {
+      const parsed = new URL(url)
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        expect(parsed.origin).toBe(origin)
+      }
     }
   })
 

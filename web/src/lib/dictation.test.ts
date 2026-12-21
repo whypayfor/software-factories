@@ -115,27 +115,100 @@ describe('formatModelSize', () => {
 })
 
 describe('dictation support', () => {
-  it('is unsupported without a transcriber', () => {
+  it('is unsupported outside the browser', () => {
     expect(getTranscriber()).toBeNull()
     expect(dictationSupported()).toBe(false)
   })
 
-  it('requires a secure context and browser recording APIs', () => {
+  it('is true only when every browser capability exists', () => {
     const transcriber = { transcribe: vi.fn(async () => 'hello') }
-    vi.stubGlobal('window', {
-      __SF_DICTATION__: transcriber,
-      isSecureContext: false,
-    })
-    vi.stubGlobal('navigator', { mediaDevices: { getUserMedia: vi.fn() } })
-    vi.stubGlobal('AudioContext', class {})
-    vi.stubGlobal('Worker', class {})
+    const baseline = {
+      window: { __SF_DICTATION__: transcriber, isSecureContext: true },
+      navigator: { mediaDevices: { getUserMedia: vi.fn() } },
+      AudioContext: class {},
+      Worker: class {},
+      caches: {},
+      WebAssembly: {},
+    }
+    function stubAll(overrides: Record<string, unknown> = {}): void {
+      for (const [key, value] of Object.entries({ ...baseline, ...overrides })) {
+        vi.stubGlobal(key, value)
+      }
+    }
+    stubAll()
     expect(getTranscriber()).toBe(transcriber)
-    expect(dictationSupported()).toBe(false)
-    vi.stubGlobal('window', {
-      __SF_DICTATION__: transcriber,
-      isSecureContext: true,
-    })
     expect(dictationSupported()).toBe(true)
+    const missingCases: Array<[string, Record<string, unknown>]> = [
+      ['insecure context', { window: { ...baseline.window, isSecureContext: false } }],
+      ['no window', { window: undefined }],
+      ['no navigator', { navigator: undefined }],
+      ['no mediaDevices', { navigator: {} }],
+      ['no getUserMedia', { navigator: { mediaDevices: {} } }],
+      ['no AudioContext', { AudioContext: undefined }],
+      ['no Worker', { Worker: undefined }],
+      ['no caches', { caches: undefined }],
+      ['no WebAssembly', { WebAssembly: undefined }],
+    ]
+    for (const [label, overrides] of missingCases) {
+      stubAll(overrides)
+      expect(dictationSupported(), label).toBe(false)
+    }
+    vi.unstubAllGlobals()
+  })
+
+  it('proxies transcription through the dictation worker without the test stub', async () => {
+    const posted: Array<{ message: unknown; transfer: Transferable[] }> = []
+    class FakeWorker {
+      onmessage: ((event: MessageEvent) => void) | null = null
+      onerror: ((event: ErrorEvent) => void) | null = null
+      terminated = false
+      constructor(
+        readonly url: URL,
+        readonly options: WorkerOptions,
+      ) {}
+      postMessage(message: { type: string; id: number }, transfer: Transferable[]) {
+        posted.push({ message, transfer })
+        if (message.type === 'transcribe') {
+          queueMicrotask(() => {
+            this.onmessage?.(
+              new MessageEvent('message', {
+                data: { type: 'result', id: message.id, text: ' worker text ' },
+              }),
+            )
+          })
+        }
+      }
+      terminate() {
+        this.terminated = true
+      }
+    }
+    vi.stubGlobal('window', { isSecureContext: true })
+    vi.stubGlobal('Worker', FakeWorker)
+    const transcriber = getTranscriber()
+    expect(transcriber).not.toBeNull()
+    const model = {
+      id: 'parakeet-tdt-0.6b-v3-int8',
+      name: 'Parakeet TDT 0.6B v3',
+      revision: 'rev',
+      license: 'CC-BY-4.0',
+      attribution: 'attribution',
+      total_bytes: 10,
+      files: [],
+    }
+    await expect(transcriber!.transcribe(new Float32Array([1, 2]), 16000)).rejects.toThrow(
+      'speech model is not available',
+    )
+    await expect(
+      transcriber!.transcribe(new Float32Array([1, 2]), 16000, model),
+    ).resolves.toBe(' worker text ')
+    expect(posted).toHaveLength(1)
+    expect(posted[0]?.message).toMatchObject({
+      type: 'transcribe',
+      samples: new Float32Array([1, 2]),
+      sampleRate: 16000,
+      model,
+    })
+    expect(posted[0]?.transfer).toHaveLength(1)
     vi.unstubAllGlobals()
   })
 })
