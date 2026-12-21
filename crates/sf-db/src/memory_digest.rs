@@ -883,7 +883,7 @@ impl MemoryDigestStore {
         let cutoff = now - time::Duration::days(DIGEST_WINDOW_DAYS);
         let rows = sqlx::query(
             "SELECT g.id, g.name, g.status, g.created_at,
-                    COALESCE(NULLIF(u.display_name, ''), NULLIF(u.email, ''), 'Someone') AS creator_name
+                    COALESCE(NULLIF(u.display_name, ''), 'Someone') AS creator_name
              FROM goals g
              JOIN users u ON u.id = g.created_by
              WHERE g.org_id = $1
@@ -892,14 +892,14 @@ impl MemoryDigestStore {
                AND GREATEST(
                    g.created_at,
                    COALESCE((SELECT max(t.updated_at) FROM goal_tasks t WHERE t.goal_id = g.id), g.created_at),
-                   COALESCE((SELECT max(w.created_at) FROM goal_wakeups w WHERE w.goal_id = g.id AND w.kind IN ('message', 'schedule')), g.created_at),
-                   COALESCE((SELECT max(GREATEST(p.created_at, p.synced_at)) FROM goal_pull_requests p WHERE p.goal_id = g.id AND p.state <> 'failed'), g.created_at)
+                   COALESCE((SELECT max(w.created_at) FROM goal_wakeups w WHERE w.goal_id = g.id AND w.kind IN ('message', 'schedule', 'pull_request_changed')), g.created_at),
+                   COALESCE((SELECT max(p.created_at) FROM goal_pull_requests p WHERE p.goal_id = g.id AND p.state <> 'failed'), g.created_at)
                ) >= $2
              ORDER BY GREATEST(
                    g.created_at,
                    COALESCE((SELECT max(t.updated_at) FROM goal_tasks t WHERE t.goal_id = g.id), g.created_at),
-                   COALESCE((SELECT max(w.created_at) FROM goal_wakeups w WHERE w.goal_id = g.id AND w.kind IN ('message', 'schedule')), g.created_at),
-                   COALESCE((SELECT max(GREATEST(p.created_at, p.synced_at)) FROM goal_pull_requests p WHERE p.goal_id = g.id AND p.state <> 'failed'), g.created_at)
+                   COALESCE((SELECT max(w.created_at) FROM goal_wakeups w WHERE w.goal_id = g.id AND w.kind IN ('message', 'schedule', 'pull_request_changed')), g.created_at),
+                   COALESCE((SELECT max(p.created_at) FROM goal_pull_requests p WHERE p.goal_id = g.id AND p.state <> 'failed'), g.created_at)
                ) DESC, g.created_at DESC, g.id DESC
              LIMIT $3",
         )
@@ -916,7 +916,7 @@ impl MemoryDigestStore {
             let creator_name: String = row.try_get("creator_name").map_err(from_sql)?;
             let people_rows = sqlx::query(
                 "SELECT DISTINCT
-                        COALESCE(NULLIF(u.display_name, ''), NULLIF(u.email, ''), 'Someone') AS name
+                        COALESCE(NULLIF(u.display_name, ''), 'Someone') AS name
                  FROM goal_wakeups w
                  JOIN users u ON u.id = w.author_user_id
                  WHERE w.goal_id = $1
@@ -1110,8 +1110,8 @@ async fn digest_links(
                AND GREATEST(
                    g.created_at,
                    COALESCE((SELECT max(t.updated_at) FROM goal_tasks t WHERE t.goal_id = g.id), g.created_at),
-                   COALESCE((SELECT max(w.created_at) FROM goal_wakeups w WHERE w.goal_id = g.id AND w.kind IN ('message', 'schedule')), g.created_at),
-                   COALESCE((SELECT max(GREATEST(p.created_at, p.synced_at)) FROM goal_pull_requests p WHERE p.goal_id = g.id AND p.state <> 'failed'), g.created_at)
+                   COALESCE((SELECT max(w.created_at) FROM goal_wakeups w WHERE w.goal_id = g.id AND w.kind IN ('message', 'schedule', 'pull_request_changed')), g.created_at),
+                   COALESCE((SELECT max(p.created_at) FROM goal_pull_requests p WHERE p.goal_id = g.id AND p.state <> 'failed'), g.created_at)
                ) >= $2
          ),
          repo_goals AS (
@@ -1342,7 +1342,7 @@ mod tests {
                   request_id, request, created_at, synced_at)
                  SELECT md5($1 || '-' || n::text)::uuid, $2, 1, $3, 'acme/web', n,
                         'feature-' || n, 'main', 'PR ' || n, 'open', $4, 'user',
-                        'req-' || $1 || '-' || n, '{}'::jsonb, $5, $5
+                        'req-' || $1 || '-' || n, '{}'::jsonb, $5, $7
                  FROM generate_series(1, $6) AS series(n)",
             )
             .bind(format!("pr-{index}"))
@@ -1351,6 +1351,7 @@ mod tests {
             .bind(alice.id.as_uuid())
             .bind(created_at)
             .bind(count)
+            .bind(now)
             .execute(db.pool())
             .await
             .expect("inserts pull requests");

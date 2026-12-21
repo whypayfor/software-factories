@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use sf_core::{
     authz::Principal,
-    compute::{BootSource, EgressPolicy},
+    compute::{BootSource, EgressDefault, EgressPolicy},
     ids::{OrgId, SessionId},
     policy::Policy,
     session::SessionStatus,
@@ -157,15 +157,11 @@ impl DigestRunner {
         let resources = crate::goals::start::resolve_resources(Some(&minion), None)
             .map_err(|error| error.to_string())?;
         let boot = minion_boot(minion.computer.image.as_deref());
-        let egress = minion
-            .computer
-            .egress
-            .clone()
-            .unwrap_or_else(|| EgressPolicy {
-                default: self.state.default_egress,
-                allow_hosts: Vec::new(),
-                deny_hosts: Vec::new(),
-            });
+        let egress = EgressPolicy {
+            default: EgressDefault::Deny,
+            allow_hosts: Vec::new(),
+            deny_hosts: Vec::new(),
+        };
         let policy = Policy {
             min_isolation: Some(self.state.default_min_isolation),
             max_session_cost_micros: Some(DIGEST_COST_CAP_MICROS),
