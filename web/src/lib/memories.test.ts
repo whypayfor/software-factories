@@ -1,10 +1,13 @@
 import { describe, expect, it } from 'vitest'
 import { ApiError } from '../api'
 import {
+  canConfirmMemoryDeleteAll,
   describeMemoryToolCall,
   formatMemoryDate,
   memoryCounterText,
   memoryDateText,
+  memoryDeleteAllCountSentence,
+  memoryDeletedAllSentence,
   memoryDisabledMessage,
   memoryErrorMessage,
   memorySourceLabel,
@@ -131,6 +134,25 @@ describe('memory date text', () => {
   it('shows the character counter only past 1,800 characters', () => {
     expect(memoryCounterText(1800)).toBeNull()
     expect(memoryCounterText(1801)).toBe('1801 / 2,000')
+  })
+
+  it('enables the delete-all confirmation only for the exact phrase', () => {
+    expect(canConfirmMemoryDeleteAll('delete all')).toBe(true)
+    expect(canConfirmMemoryDeleteAll('')).toBe(false)
+    expect(canConfirmMemoryDeleteAll('delete')).toBe(false)
+    expect(canConfirmMemoryDeleteAll('delete all ')).toBe(false)
+    expect(canConfirmMemoryDeleteAll('Delete all')).toBe(false)
+    expect(canConfirmMemoryDeleteAll('DELETE ALL')).toBe(false)
+  })
+
+  it('reports the number of deleted memories and confirms the count', () => {
+    expect(memoryDeletedAllSentence(0)).toBe('Deleted 0 memories.')
+    expect(memoryDeletedAllSentence(2)).toBe('Deleted 2 memories.')
+    expect(memoryDeleteAllCountSentence(2)).toBe('This deletes all 2 memories.')
+    expect(memoryDeleteAllCountSentence(1)).toBe('This deletes all 1 memory.')
+    expect(memoryDeleteAllCountSentence(null)).toBe(
+      'This deletes all memories.',
+    )
   })
 })
 

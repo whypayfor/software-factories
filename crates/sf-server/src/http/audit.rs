@@ -4702,6 +4702,57 @@ mod tests {
                     ),
                 )
             }
+            AuditAction::MemoriesExported => {
+                let (status, body) = send_json(
+                    &env.env.state,
+                    "POST",
+                    "/v1/memories",
+                    Some(&env.env.owner_key),
+                    Some(&json!({"text": "Audit exported memory"})),
+                )
+                .await;
+                assert_eq!(status, StatusCode::CREATED, "response was {body}");
+                let (status, body) = send_json(
+                    &env.env.state,
+                    "GET",
+                    "/v1/memories/export",
+                    Some(&env.env.owner_key),
+                    None,
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK, "response was {body}");
+                (
+                    db,
+                    expected(
+                        AuditActor::User(owner),
+                        owner.to_string(),
+                        vec!["scope", "count"],
+                        Some("api_key"),
+                        Some(org),
+                    ),
+                )
+            }
+            AuditAction::MemoriesDeletedAll => {
+                let (status, body) = send_json(
+                    &env.env.state,
+                    "DELETE",
+                    "/v1/memories",
+                    Some(&env.env.owner_key),
+                    Some(&json!({"confirm": "delete all"})),
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK, "response was {body}");
+                (
+                    db,
+                    expected(
+                        AuditActor::User(owner),
+                        owner.to_string(),
+                        vec!["scope", "count"],
+                        Some("api_key"),
+                        Some(org),
+                    ),
+                )
+            }
             AuditAction::MemoriesOrganisationSettingUpdated => {
                 let (status, body) = send_json(
                     &env.env.state,

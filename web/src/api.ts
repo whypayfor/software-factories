@@ -21,6 +21,7 @@ import type {
   CreateSecretRequest,
   CreateSessionRequest,
   CreatedInvite,
+  DeleteAllMemoriesResponse,
   CreatedJoinToken,
   DesktopState,
   GithubAppCallbackRequest,
@@ -1717,6 +1718,60 @@ export function deleteOrganisationMemory(
     apiKey,
     `/v1/organisation/memories/${encodeURIComponent(memoryId)}`,
     { method: 'DELETE' },
+  )
+}
+
+async function fetchMemoryExport(
+  apiKey: string,
+  path: string,
+): Promise<Blob> {
+  const headers = new Headers({ Authorization: `Bearer ${apiKey}` })
+  let response: Response
+  try {
+    response = await fetch(path, { headers })
+  } catch (error) {
+    throw new ApiError(
+      0,
+      'network',
+      error instanceof Error ? error.message : 'network request failed',
+    )
+  }
+  if (response.status === 401) {
+    window.dispatchEvent(new Event('sf:unauthorized'))
+  }
+  if (!response.ok) {
+    throw await parseError(response)
+  }
+  return response.blob()
+}
+
+export function exportPersonalMemories(apiKey: string): Promise<Blob> {
+  return fetchMemoryExport(apiKey, '/v1/memories/export')
+}
+
+export function exportOrganisationMemories(apiKey: string): Promise<Blob> {
+  return fetchMemoryExport(apiKey, '/v1/organisation/memories/export')
+}
+
+export function deleteAllPersonalMemories(
+  apiKey: string,
+): Promise<DeleteAllMemoriesResponse> {
+  return request<DeleteAllMemoriesResponse>(apiKey, '/v1/memories', {
+    method: 'DELETE',
+    body: JSON.stringify({ confirm: 'delete all' }),
+  })
+}
+
+export function deleteAllOrganisationMemories(
+  apiKey: string,
+): Promise<DeleteAllMemoriesResponse> {
+  return request<DeleteAllMemoriesResponse>(
+    apiKey,
+    '/v1/organisation/memories',
+    {
+      method: 'DELETE',
+      body: JSON.stringify({ confirm: 'delete all' }),
+    },
   )
 }
 

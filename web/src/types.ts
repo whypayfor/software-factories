@@ -1225,3 +1225,24 @@ export interface MemorySettings {
   organisation_enabled: boolean
   enabled: boolean
 }
+
+export type MemoryExportScope = 'user' | 'organisation'
+
+export interface MemoryExportItem {
+  id: string
+  text: string
+  created_at: string
+  updated_at: string
+  source_session_id: string | null
+  author?: MemoryAuthor | null
+}
+
+export interface MemoryExport {
+  exported_at: string
+  scope: MemoryExportScope
+  memories: MemoryExportItem[]
+}
+
+export interface DeleteAllMemoriesResponse {
+  deleted: number
+}
