@@ -30,14 +30,14 @@ export function HomeRedirect() {
       <Card className="w-full max-w-sm">
         <CardContent className="space-y-3 pt-4">
           {projectsQuery.isPending ? (
-            <p className="text-sm text-muted-foreground">Loading projects...</p>
+            <p className="text-sm text-muted-foreground">Loading...</p>
           ) : null}
           {projectsQuery.isError ? (
             <>
               <p className="text-sm text-destructive" role="alert">
                 {projectsQuery.error instanceof Error
                   ? projectsQuery.error.message
-                  : 'failed to load projects'}
+                  : 'could not load your workspace'}
               </p>
               <Button
                 variant="outline"
@@ -53,7 +53,7 @@ export function HomeRedirect() {
           {projectsQuery.isSuccess && projectsQuery.data.length === 0 ? (
             <>
               <p className="text-sm text-muted-foreground">
-                No projects are available for this account.
+                This account has no workspace yet.
               </p>
               <Button
                 variant="outline"
