@@ -2,23 +2,24 @@
 
 use axum::{
     Json,
+    body::Body,
     extract::{
         Path, Query, State,
         rejection::{JsonRejection, QueryRejection},
     },
-    http::StatusCode,
+    http::{StatusCode, header},
     response::{IntoResponse, Response},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sf_core::{
     authz::{Permission, Principal},
-    ids::{MemoryId, OrgId, UserId},
+    ids::{MemoryId, OrgId, SessionId, UserId},
     store::StoreError,
 };
 use sf_db::{
-    AuditActor, InstanceSettingsStore, MAX_MEMORY_LIST_LIMIT, MemoryAuthor, MemoryError,
-    MemoryRecord, MemoryScope, MemoryStore,
+    AuditAction, AuditActor, InstanceSettingsStore, MAX_MEMORY_LIST_LIMIT, MemoryAuthor,
+    MemoryError, MemoryRecord, MemoryScope, MemoryStore,
 };
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
@@ -161,6 +162,19 @@ pub(super) struct SetMemoriesEnabledRequest {
     enabled: bool,
 }
 
+/// Request body for deleting every memory in a scope.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct DeleteAllMemoriesRequest {
+    confirm: String,
+}
+
+/// Response returned after deleting every memory in a scope.
+#[derive(Debug, Serialize)]
+pub(super) struct DeleteAllMemoriesResponse {
+    deleted: i64,
+}
+
 #[derive(Debug, Serialize)]
 struct MemoryAuthorResponse {
     id: UserId,
@@ -201,6 +215,66 @@ impl MemoryResponse {
 #[derive(Debug, Serialize)]
 pub(super) struct MemoriesResponse {
     memories: Vec<MemoryResponse>,
+}
+
+#[derive(Debug, Serialize)]
+struct MemoryExportItem {
+    id: MemoryId,
+    text: String,
+    #[serde(with = "time::serde::rfc3339")]
+    created_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339")]
+    updated_at: OffsetDateTime,
+    source_session_id: Option<SessionId>,
+}
+
+#[derive(Debug, Serialize)]
+struct OrganisationMemoryExportItem {
+    id: MemoryId,
+    text: String,
+    author: Option<MemoryAuthorResponse>,
+    #[serde(with = "time::serde::rfc3339")]
+    created_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339")]
+    updated_at: OffsetDateTime,
+    source_session_id: Option<SessionId>,
+}
+
+#[derive(Debug, Serialize)]
+struct MemoryExportResponse<T> {
+    #[serde(with = "time::serde::rfc3339")]
+    exported_at: OffsetDateTime,
+    scope: &'static str,
+    memories: Vec<T>,
+}
+
+fn export_response<T: Serialize>(
+    payload: &MemoryExportResponse<T>,
+    filename: &str,
+) -> Result<Response, MemoryHttpError> {
+    let body = serde_json::to_vec(payload)
+        .map_err(|error| MemoryHttpError::Api(ApiError::Internal(Box::new(error))))?;
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(
+            header::CONTENT_DISPOSITION,
+            format!("attachment; filename=\"{filename}\""),
+        )
+        .body(Body::from(body))
+        .map_err(|error| MemoryHttpError::Api(ApiError::Internal(Box::new(error))))
+}
+
+fn require_delete_all_confirmation(
+    request: DeleteAllMemoriesRequest,
+) -> Result<(), MemoryHttpError> {
+    if request.confirm == "delete all" {
+        Ok(())
+    } else {
+        Err(MemoryHttpError::Api(ApiError::BadRequest(
+            "confirm must be \"delete all\"".to_owned(),
+        )))
+    }
 }
 
 /// The effective memories switches returned by the settings routes.
@@ -461,6 +535,140 @@ pub(super) async fn delete_org(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Deletes all of the caller's personal memories.
+pub(super) async fn delete_all_personal(
+    State(state): State<AppState>,
+    auth: Auth,
+    payload: Result<Json<DeleteAllMemoriesRequest>, JsonRejection>,
+) -> Result<Json<DeleteAllMemoriesResponse>, MemoryHttpError> {
+    let user = require_user(&auth)?;
+    let org = require_org(&auth)?;
+    auth.require(Permission::MemoriesManageOwn, None)?;
+    let Json(request) =
+        payload.map_err(|_| ApiError::BadRequest("invalid request body".to_owned()))?;
+    require_delete_all_confirmation(request)?;
+    let deleted = MemoryStore::new(state.db.clone())
+        .delete_all_audited(
+            org,
+            MemoryScope::User,
+            Some(user),
+            AuditActor::from_principal(auth.0.principal),
+            &auth.audit_context(None, None),
+        )
+        .await?;
+    Ok(Json(DeleteAllMemoriesResponse { deleted }))
+}
+
+/// Deletes all organisation memories.
+pub(super) async fn delete_all_org(
+    State(state): State<AppState>,
+    auth: Auth,
+    payload: Result<Json<DeleteAllMemoriesRequest>, JsonRejection>,
+) -> Result<Json<DeleteAllMemoriesResponse>, MemoryHttpError> {
+    let org = require_org(&auth)?;
+    auth.require(Permission::MemoriesManageAll, None)?;
+    let Json(request) =
+        payload.map_err(|_| ApiError::BadRequest("invalid request body".to_owned()))?;
+    require_delete_all_confirmation(request)?;
+    let deleted = MemoryStore::new(state.db.clone())
+        .delete_all_audited(
+            org,
+            MemoryScope::Org,
+            None,
+            AuditActor::from_principal(auth.0.principal),
+            &auth.audit_context(None, None),
+        )
+        .await?;
+    Ok(Json(DeleteAllMemoriesResponse { deleted }))
+}
+
+/// Exports all of the caller's personal memories as JSON.
+pub(super) async fn export_personal(
+    State(state): State<AppState>,
+    auth: Auth,
+) -> Result<Response, MemoryHttpError> {
+    let user = require_user(&auth)?;
+    let org = require_org(&auth)?;
+    ensure_memories_enabled(&state, org).await?;
+    let records = MemoryStore::new(state.db.clone())
+        .list_all(org, MemoryScope::User, Some(user))
+        .await?;
+    let count = records.len();
+    let memories = records
+        .into_iter()
+        .map(|record| MemoryExportItem {
+            id: record.id,
+            text: record.text,
+            created_at: record.created_at,
+            updated_at: record.updated_at,
+            source_session_id: record.source_session_id,
+        })
+        .collect();
+    crate::audit::record_now(
+        &state.audit,
+        Some(org),
+        AuditActor::from_principal(auth.0.principal),
+        AuditAction::MemoriesExported,
+        &user.to_string(),
+        json!({"scope": "user", "count": count}),
+        &auth.audit_context(None, None),
+    )
+    .await?;
+    export_response(
+        &MemoryExportResponse {
+            exported_at: OffsetDateTime::now_utc(),
+            scope: "user",
+            memories,
+        },
+        "memories.json",
+    )
+}
+
+/// Exports all organisation memories as JSON.
+pub(super) async fn export_org(
+    State(state): State<AppState>,
+    auth: Auth,
+) -> Result<Response, MemoryHttpError> {
+    let org = require_org(&auth)?;
+    ensure_memories_enabled(&state, org).await?;
+    auth.require(Permission::MemoriesManageAll, None)?;
+    let records = MemoryStore::new(state.db.clone())
+        .list_all(org, MemoryScope::Org, None)
+        .await?;
+    let count = records.len();
+    let memories = records
+        .into_iter()
+        .map(|record| OrganisationMemoryExportItem {
+            id: record.id,
+            text: record.text,
+            author: record
+                .author
+                .map(|MemoryAuthor { id, name }| MemoryAuthorResponse { id, name }),
+            created_at: record.created_at,
+            updated_at: record.updated_at,
+            source_session_id: record.source_session_id,
+        })
+        .collect();
+    crate::audit::record_now(
+        &state.audit,
+        Some(org),
+        AuditActor::from_principal(auth.0.principal),
+        AuditAction::MemoriesExported,
+        &org.to_string(),
+        json!({"scope": "organisation", "count": count}),
+        &auth.audit_context(None, None),
+    )
+    .await?;
+    export_response(
+        &MemoryExportResponse {
+            exported_at: OffsetDateTime::now_utc(),
+            scope: "organisation",
+            memories,
+        },
+        "organisation-memories.json",
+    )
+}
+
 /// Returns the instance and organisation memories switches and their effective state.
 pub(super) async fn get_settings(
     State(state): State<AppState>,
@@ -526,7 +734,8 @@ pub(super) async fn set_instance_settings(
 
 #[cfg(test)]
 mod tests {
-    use axum::http::StatusCode;
+    use axum::http::{StatusCode, header};
+    use http_body_util::BodyExt;
     use serde_json::{Value, json};
     use sf_core::{
         authz::{BuiltinRole, Principal},
@@ -534,7 +743,7 @@ mod tests {
     };
     use sf_db::{ApiKeys, AuditActor, AuditContext, MemoryScope, MemoryStore};
 
-    use crate::http::test_support::{RouteEnv, send_json, test_env};
+    use crate::http::test_support::{RouteEnv, request, send_json, test_env};
 
     async fn create_user_with_role(
         env: &RouteEnv,
@@ -709,6 +918,7 @@ mod tests {
             .expect("creates service account key");
         for (method, path, body) in [
             ("GET", "/v1/memories".to_owned(), None),
+            ("GET", "/v1/memories/export".to_owned(), None),
             (
                 "POST",
                 "/v1/memories".to_owned(),
@@ -720,6 +930,11 @@ mod tests {
                 Some(json!({"text": "Service account edit"})),
             ),
             ("DELETE", format!("/v1/memories/{memory_id}"), None),
+            (
+                "DELETE",
+                "/v1/memories".to_owned(),
+                Some(json!({"confirm": "delete all"})),
+            ),
         ] {
             let (status, response) = send_json(
                 &env.state,
@@ -1589,5 +1804,368 @@ mod tests {
             .await
             .expect("counts org memories");
         assert_eq!(remaining, 0);
+    }
+
+    #[tokio::test]
+    async fn memory_export_returns_scoped_rows_in_order_with_header_and_audit() {
+        let Some(env) = test_env().await else {
+            return;
+        };
+        let first = create_personal(&env, &env.member_key, "Member export first").await;
+        let second = create_personal(&env, &env.member_key, "Member export second").await;
+        let first_id = first["id"].as_str().expect("first id");
+        let second_id = second["id"].as_str().expect("second id");
+        create_personal(&env, &env.owner_key, "Owner export private").await;
+        create_personal(&env, &env.other_org_key, "Other org export private").await;
+
+        let response = request(
+            &env.state,
+            "GET",
+            "/v1/memories/export",
+            Some(&env.member_key),
+            None,
+            &[],
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok()),
+            Some("application/json")
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CONTENT_DISPOSITION)
+                .and_then(|value| value.to_str().ok()),
+            Some("attachment; filename=\"memories.json\"")
+        );
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .expect("collects export body")
+            .to_bytes();
+        let body: Value = serde_json::from_slice(&bytes).expect("export is json");
+        assert_eq!(body["scope"], "user");
+        let exported_at = body["exported_at"].as_str().expect("exported_at");
+        time::OffsetDateTime::parse(exported_at, &time::format_description::well_known::Rfc3339)
+            .expect("exported_at is rfc3339");
+        let memories = body["memories"].as_array().expect("memories");
+        assert_eq!(memories.len(), 2);
+        assert_eq!(memories[0]["id"], first_id);
+        assert_eq!(memories[1]["id"], second_id);
+        assert_eq!(memories[0]["text"], "Member export first");
+        assert_eq!(memories[1]["text"], "Member export second");
+        for memory in memories {
+            let mut keys: Vec<&str> = memory
+                .as_object()
+                .expect("memory object")
+                .keys()
+                .map(String::as_str)
+                .collect();
+            keys.sort_unstable();
+            assert_eq!(
+                keys,
+                vec![
+                    "created_at",
+                    "id",
+                    "source_session_id",
+                    "text",
+                    "updated_at"
+                ]
+            );
+        }
+        let personal_text = body.to_string();
+        assert!(!personal_text.contains("Owner export private"));
+        assert!(!personal_text.contains("Other org export private"));
+
+        let (target, detail): (String, Value) = sqlx::query_as(
+            "SELECT target, detail FROM audit_events
+             WHERE action = 'memories.exported'
+             ORDER BY id DESC LIMIT 1",
+        )
+        .fetch_one(env.db.pool())
+        .await
+        .expect("reads personal export audit");
+        assert_eq!(target, env.member_user.to_string());
+        assert_eq!(detail, json!({"scope": "user", "count": 2}));
+
+        let response = request(
+            &env.state,
+            "GET",
+            "/v1/organisation/memories/export",
+            Some(&env.member_key),
+            None,
+            &[],
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+        let org_memory = create_org(&env, &env.owner_key, "Org export shared").await;
+        let org_memory_id = org_memory["id"].as_str().expect("org memory id");
+        create_org(&env, &env.other_org_key, "Other org export shared").await;
+        let response = request(
+            &env.state,
+            "GET",
+            "/v1/organisation/memories/export",
+            Some(&env.owner_key),
+            None,
+            &[],
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CONTENT_DISPOSITION)
+                .and_then(|value| value.to_str().ok()),
+            Some("attachment; filename=\"organisation-memories.json\"")
+        );
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .expect("collects org export body")
+            .to_bytes();
+        let body: Value = serde_json::from_slice(&bytes).expect("org export is json");
+        assert_eq!(body["scope"], "organisation");
+        let memories = body["memories"].as_array().expect("org memories");
+        assert_eq!(memories.len(), 1);
+        assert_eq!(memories[0]["id"], org_memory_id);
+        assert_eq!(memories[0]["text"], "Org export shared");
+        assert_eq!(
+            memories[0]["author"],
+            json!({"id": env.owner_user.to_string(), "name": "Owner"})
+        );
+        let mut keys: Vec<&str> = memories[0]
+            .as_object()
+            .expect("org memory object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            vec![
+                "author",
+                "created_at",
+                "id",
+                "source_session_id",
+                "text",
+                "updated_at"
+            ]
+        );
+        let org_text = body.to_string();
+        assert!(!org_text.contains("Member export"));
+        assert!(!org_text.contains("Other org export"));
+
+        let (target, detail): (String, Value) = sqlx::query_as(
+            "SELECT target, detail FROM audit_events
+             WHERE action = 'memories.exported'
+             ORDER BY id DESC LIMIT 1",
+        )
+        .fetch_one(env.db.pool())
+        .await
+        .expect("reads org export audit");
+        assert_eq!(target, env.org.to_string());
+        assert_eq!(detail, json!({"scope": "organisation", "count": 1}));
+    }
+
+    #[tokio::test]
+    async fn memory_delete_all_scopes_owner_confirms_audits_and_works_when_disabled() {
+        let Some(env) = test_env().await else {
+            return;
+        };
+        let marker_member_one = "DELETE-ALL-MARKER-MEMBER-ONE-5d1a";
+        let marker_member_two = "DELETE-ALL-MARKER-MEMBER-TWO-6e2b";
+        let marker_owner = "DELETE-ALL-MARKER-OWNER-7f3c";
+        let marker_org_one = "DELETE-ALL-MARKER-ORG-ONE-8a4d";
+        let marker_org_two = "DELETE-ALL-MARKER-ORG-TWO-9b5e";
+        let marker_other = "DELETE-ALL-MARKER-OTHER-0c6f";
+        create_personal(&env, &env.member_key, marker_member_one).await;
+        create_personal(&env, &env.member_key, marker_member_two).await;
+        create_personal(&env, &env.owner_key, marker_owner).await;
+        create_personal(&env, &env.other_org_key, marker_other).await;
+        create_org(&env, &env.owner_key, marker_org_one).await;
+        create_org(&env, &env.owner_key, marker_org_two).await;
+        create_org(&env, &env.other_org_key, marker_other).await;
+
+        let invalid_bodies = [
+            None,
+            Some(json!({})),
+            Some(json!({"confirm": "delete"})),
+            Some(json!({"confirm": "delete all "})),
+            Some(json!({"confirm": "delete all", "extra": true})),
+        ];
+        for body in &invalid_bodies {
+            let (status, response) = send_json(
+                &env.state,
+                "DELETE",
+                "/v1/memories",
+                Some(&env.member_key),
+                body.as_ref(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body:?}: {response}");
+        }
+
+        let (status, _) = send_json(
+            &env.state,
+            "DELETE",
+            "/v1/memories",
+            Some(&env.viewer_key),
+            Some(&json!({"confirm": "delete all"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _) = send_json(
+            &env.state,
+            "DELETE",
+            "/v1/organisation/memories",
+            Some(&env.member_key),
+            Some(&json!({"confirm": "delete all"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _) = send_json(
+            &env.state,
+            "DELETE",
+            "/v1/organisation/memories",
+            Some(&env.viewer_key),
+            Some(&json!({"confirm": "delete all"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        let (status, body) = send_json(
+            &env.state,
+            "PUT",
+            "/v1/organisation/memories/settings",
+            Some(&env.owner_key),
+            Some(&json!({"enabled": false})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "response was {body}");
+        for (key, path) in [
+            (&env.member_key, "/v1/memories/export"),
+            (&env.owner_key, "/v1/organisation/memories/export"),
+        ] {
+            let (status, response) = send_json(&env.state, "GET", path, Some(key), None).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{path}: {response}");
+            assert_eq!(response["error"]["code"], "memories_disabled");
+        }
+
+        let (status, body) = send_json(
+            &env.state,
+            "DELETE",
+            "/v1/memories",
+            Some(&env.member_key),
+            Some(&json!({"confirm": "delete all"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "response was {body}");
+        assert_eq!(body, json!({"deleted": 2}));
+        assert_eq!(audit_count(&env, "memories.deleted_all").await, 1);
+        let (target, detail): (String, Value) = sqlx::query_as(
+            "SELECT target, detail FROM audit_events
+             WHERE action = 'memories.deleted_all'
+             ORDER BY id DESC LIMIT 1",
+        )
+        .fetch_one(env.db.pool())
+        .await
+        .expect("reads personal delete-all audit");
+        assert_eq!(target, env.member_user.to_string());
+        assert_eq!(detail, json!({"scope": "user", "count": 2}));
+
+        let (status, body) = send_json(
+            &env.state,
+            "DELETE",
+            "/v1/organisation/memories",
+            Some(&env.owner_key),
+            Some(&json!({"confirm": "delete all"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "response was {body}");
+        assert_eq!(body, json!({"deleted": 2}));
+        assert_eq!(audit_count(&env, "memories.deleted_all").await, 2);
+        let (target, detail): (String, Value) = sqlx::query_as(
+            "SELECT target, detail FROM audit_events
+             WHERE action = 'memories.deleted_all'
+             ORDER BY id DESC LIMIT 1",
+        )
+        .fetch_one(env.db.pool())
+        .await
+        .expect("reads org delete-all audit");
+        assert_eq!(target, env.org.to_string());
+        assert_eq!(detail, json!({"scope": "organisation", "count": 2}));
+
+        let remaining_member: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM memories
+             WHERE org_id = $1 AND scope = 'user' AND owner_user_id = $2",
+        )
+        .bind(env.org.as_uuid())
+        .bind(env.member_user.as_uuid())
+        .fetch_one(env.db.pool())
+        .await
+        .expect("counts member memories");
+        assert_eq!(remaining_member, 0);
+        let remaining_owner: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM memories
+             WHERE org_id = $1 AND scope = 'user' AND owner_user_id = $2",
+        )
+        .bind(env.org.as_uuid())
+        .bind(env.owner_user.as_uuid())
+        .fetch_one(env.db.pool())
+        .await
+        .expect("counts owner memories");
+        assert_eq!(remaining_owner, 1);
+        let remaining_other_personal: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM memories
+             WHERE org_id = $1 AND scope = 'user' AND owner_user_id = $2",
+        )
+        .bind(env.other_org.as_uuid())
+        .bind(env.other_user.as_uuid())
+        .fetch_one(env.db.pool())
+        .await
+        .expect("counts other org personal memories");
+        assert_eq!(remaining_other_personal, 1);
+        let remaining_org: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM memories WHERE org_id = $1 AND scope = 'org'")
+                .bind(env.org.as_uuid())
+                .fetch_one(env.db.pool())
+                .await
+                .expect("counts org memories");
+        assert_eq!(remaining_org, 0);
+        let remaining_other_org: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM memories WHERE org_id = $1 AND scope = 'org'")
+                .bind(env.other_org.as_uuid())
+                .fetch_one(env.db.pool())
+                .await
+                .expect("counts other org memories");
+        assert_eq!(remaining_other_org, 1);
+
+        let rows: Vec<String> = sqlx::query_scalar(
+            "SELECT row_to_json(a)::text FROM audit_events a
+             WHERE action = 'memories.deleted_all'",
+        )
+        .fetch_all(env.db.pool())
+        .await
+        .expect("reads delete-all audit rows");
+        assert_eq!(rows.len(), 2);
+        for row in rows {
+            for marker in [
+                marker_member_one,
+                marker_member_two,
+                marker_owner,
+                marker_org_one,
+                marker_org_two,
+                marker_other,
+            ] {
+                assert!(!row.contains(marker), "audit leaked text: {row}");
+            }
+        }
     }
 }

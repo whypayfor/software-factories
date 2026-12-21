@@ -155,6 +155,8 @@ sf audit verify
 | `memory.created` | memory id | `memory_id`, `scope`. Never the memory text. |
 | `memory.updated` | memory id | `memory_id`, `scope`. Never the memory text. |
 | `memory.deleted` | memory id | `memory_id`, `scope`. Never the memory text. |
+| `memories.exported` | user id for personal memories, org id for organisation memories | `scope` (`user` or `organisation`), `count`. Never the memory text. |
+| `memories.deleted_all` | user id for personal memories, org id for organisation memories | `scope` (`user` or `organisation`), `count`. Never the memory text. |
 | `memories.organisation_setting_updated` | org id | `enabled`. Written only when the value changes. |
 | `credit.granted` | org id | `delta_micros`, `before_micros`, `after_micros`. |
 | `session.created` | session id | `model`, `computer_id`, `spend_cap_micros`, `existing_computer`, `manifest_requested_sha256`, and `requested_by` when it runs as a minion. Never the instructions text. |

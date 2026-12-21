@@ -54,8 +54,11 @@ pub(super) fn router(state: AppState) -> Router {
         )
         .route(
             "/v1/memories",
-            get(memories::list_personal).post(memories::create_personal),
+            get(memories::list_personal)
+                .post(memories::create_personal)
+                .delete(memories::delete_all_personal),
         )
+        .route("/v1/memories/export", get(memories::export_personal))
         .route("/v1/memories/settings", get(memories::get_settings))
         .route(
             "/v1/memories/{id}",
@@ -63,7 +66,13 @@ pub(super) fn router(state: AppState) -> Router {
         )
         .route(
             "/v1/organisation/memories",
-            get(memories::list_org).post(memories::create_org),
+            get(memories::list_org)
+                .post(memories::create_org)
+                .delete(memories::delete_all_org),
+        )
+        .route(
+            "/v1/organisation/memories/export",
+            get(memories::export_org),
         )
         .route(
             "/v1/organisation/memories/settings",

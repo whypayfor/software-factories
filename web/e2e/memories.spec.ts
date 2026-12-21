@@ -1,3 +1,4 @@
+import { readFile } from 'node:fs/promises'
 import {
   test,
   expect,
@@ -270,6 +271,9 @@ test.describe('memories settings', () => {
           exact: true,
         }),
       ).toBeVisible()
+      await expect(
+        member.page.getByText('Your data', { exact: true }),
+      ).toHaveCount(0)
       await expect(member.page.getByLabel('New memory')).toHaveCount(0)
       await expect(
         member.page.getByRole('button', { name: 'Edit' }),
@@ -340,6 +344,187 @@ test.describe('memories settings', () => {
       if (member) await member.close()
       await restoreSwitches(request)
       await deleteMemoriesMatching(request, '/v1/organisation/memories', `${stamp}`)
+      await removeMemberByEmail(request, email)
+    }
+  })
+
+  test('exports and deletes all personal memories', async ({
+    page,
+    request,
+  }) => {
+    const cfg = stack()
+    const stamp = Date.now()
+    const first = `Personal export ${stamp} one`
+    const second = `Personal export ${stamp} two`
+
+    try {
+      await signInWithApiKey(page)
+      await page.goto(`${cfg.baseURL}/p/default/settings/memories`)
+      await expect(
+        page.getByRole('heading', { name: 'Your memories' }),
+      ).toBeVisible()
+
+      for (const text of [first, second]) {
+        await page.getByLabel('New memory').fill(text)
+        await page.getByRole('button', { name: 'Add', exact: true }).click()
+        await expect(
+          page.getByRole('group', { name: 'Memory' }).filter({
+            hasText: text,
+          }),
+        ).toBeVisible()
+      }
+
+      await expect(page.getByText('Your data', { exact: true })).toBeVisible()
+      const downloadPromise = page.waitForEvent('download')
+      await page.getByRole('button', { name: 'Export', exact: true }).click()
+      const download = await downloadPromise
+      expect(download.suggestedFilename()).toBe('memories.json')
+      const downloadPath = await download.path()
+      if (!downloadPath) throw new Error('download has no path')
+      const exported = JSON.parse(await readFile(downloadPath, 'utf8')) as {
+        scope: string
+        memories: Array<{ text: string }>
+      }
+      expect(exported.scope).toBe('user')
+      expect(exported.memories).toHaveLength(2)
+      expect(
+        exported.memories.map((memory) => memory.text).sort(),
+      ).toEqual([first, second].sort())
+
+      await page
+        .getByRole('button', { name: 'Delete all', exact: true })
+        .click()
+      const dialog = page.getByRole('dialog', { name: 'Delete all memories?' })
+      await expect(dialog).toContainText(
+        'Agents will stop seeing them. Chats that already used them keep their copy.',
+      )
+      await expect(dialog).toContainText('This deletes all 2 memories.')
+      const confirm = dialog.getByRole('button', {
+        name: 'Delete all',
+        exact: true,
+      })
+      await expect(confirm).toBeDisabled()
+      await dialog
+        .getByLabel('Type delete all to confirm')
+        .fill('delete all')
+      await expect(confirm).toBeEnabled()
+      await confirm.click()
+      await expect(dialog).toHaveCount(0)
+      await expect(
+        page.getByText('Deleted 2 memories.', { exact: true }),
+      ).toBeVisible()
+      await expect(page.getByRole('group', { name: 'Memory' })).toHaveCount(0)
+    } finally {
+      await deleteMemoriesMatching(request, '/v1/memories', `${stamp}`)
+      await restoreSwitches(request)
+    }
+  })
+
+  test('exports and deletes all organisation memories as admin and hides the card from members', async ({
+    page,
+    browser,
+    request,
+  }) => {
+    const cfg = stack()
+    const stamp = Date.now()
+    const email = `e2e-memories-export-${stamp}@example.com`
+    const first = `Org export ${stamp} one`
+    const second = `Org export ${stamp} two`
+    let member: { page: Page; close: () => Promise<void> } | null = null
+
+    try {
+      member = await inviteMember(
+        browser,
+        request,
+        email,
+        'E2E Export Member',
+        'e2e-memories-password',
+      )
+      await signInWithApiKey(page)
+      await page.goto(`${cfg.baseURL}/p/default/settings/organisation-memories`)
+      await expect(
+        page.getByRole('heading', { name: 'Organisation memories' }),
+      ).toBeVisible()
+
+      for (const text of [first, second]) {
+        await page.getByLabel('New memory').fill(text)
+        await page.getByRole('button', { name: 'Add', exact: true }).click()
+        await expect(
+          page.getByRole('group', { name: 'Memory' }).filter({
+            hasText: text,
+          }),
+        ).toBeVisible()
+      }
+
+      await expect(page.getByText('Your data', { exact: true })).toBeVisible()
+      const downloadPromise = page.waitForEvent('download')
+      await page.getByRole('button', { name: 'Export', exact: true }).click()
+      const download = await downloadPromise
+      expect(download.suggestedFilename()).toBe('organisation-memories.json')
+      const downloadPath = await download.path()
+      if (!downloadPath) throw new Error('download has no path')
+      const exported = JSON.parse(await readFile(downloadPath, 'utf8')) as {
+        scope: string
+        memories: Array<{ text: string; author: { name: string } | null }>
+      }
+      expect(exported.scope).toBe('organisation')
+      expect(exported.memories).toHaveLength(2)
+      expect(
+        exported.memories.map((memory) => memory.text).sort(),
+      ).toEqual([first, second].sort())
+
+      await member.page.goto(
+        `${cfg.baseURL}/p/default/settings/organisation-memories`,
+      )
+      await expect(
+        member.page.getByRole('heading', { name: 'Organisation memories' }),
+      ).toBeVisible()
+      await expect(
+        member.page.getByRole('group', { name: 'Memory' }).filter({
+          hasText: first,
+        }),
+      ).toBeVisible()
+      await expect(
+        member.page.getByText('Your data', { exact: true }),
+      ).toHaveCount(0)
+      await expect(
+        member.page.getByRole('button', { name: 'Export', exact: true }),
+      ).toHaveCount(0)
+      await expect(
+        member.page.getByRole('button', { name: 'Delete all', exact: true }),
+      ).toHaveCount(0)
+
+      await page
+        .getByRole('button', { name: 'Delete all', exact: true })
+        .click()
+      const dialog = page.getByRole('dialog', { name: 'Delete all memories?' })
+      await expect(dialog).toContainText(
+        'Agents will stop seeing them. Chats that already used them keep their copy.',
+      )
+      await expect(dialog).toContainText('This deletes all 2 memories.')
+      const confirm = dialog.getByRole('button', {
+        name: 'Delete all',
+        exact: true,
+      })
+      await expect(confirm).toBeDisabled()
+      await dialog
+        .getByLabel('Type delete all to confirm')
+        .fill('delete all')
+      await expect(confirm).toBeEnabled()
+      await confirm.click()
+      await expect(dialog).toHaveCount(0)
+      await expect(
+        page.getByText('Deleted 2 memories.', { exact: true }),
+      ).toBeVisible()
+      await expect(page.getByRole('group', { name: 'Memory' })).toHaveCount(0)
+    } finally {
+      if (member) await member.close()
+      await restoreSwitches(request)
+      await deleteMemoriesMatching(
+        request,
+        '/v1/organisation/memories',
+        `${stamp}`,
+      )
       await removeMemberByEmail(request, email)
     }
   })

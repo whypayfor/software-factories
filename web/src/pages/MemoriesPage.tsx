@@ -3,7 +3,7 @@ import { useParams } from '@tanstack/react-router'
 import { getMemorySettings } from '../api'
 import { useAuth } from '../auth'
 import { MemoriesManager } from '../components/memories/MemoriesManager'
-import { Card, CardContent } from '../components/ui/card'
+import { MemoryDisabledCard } from '../components/memories/MemoryDataCard'
 import { useWhoami } from '../hooks/useWhoami'
 import {
   memoryDisabledMessage,
@@ -56,11 +56,11 @@ export function MemoriesPage() {
         </p>
       ) : null}
       {settingsQuery.isSuccess && settings && !settings.enabled ? (
-        <Card>
-          <CardContent className="p-4 text-[12px] text-mut">
-            {memoryDisabledMessage(settings)}
-          </CardContent>
-        </Card>
+        <MemoryDisabledCard
+          view="personal"
+          canManage={canManage}
+          message={memoryDisabledMessage(settings)}
+        />
       ) : null}
       {settingsQuery.isSuccess && settings && settings.enabled ? (
         <MemoriesManager

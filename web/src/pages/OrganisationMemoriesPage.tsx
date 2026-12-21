@@ -7,6 +7,7 @@ import {
 } from '../api'
 import { useAuth } from '../auth'
 import { MemoriesManager } from '../components/memories/MemoriesManager'
+import { MemoryDisabledCard } from '../components/memories/MemoryDataCard'
 import { Card, CardContent } from '../components/ui/card'
 import { useWhoami } from '../hooks/useWhoami'
 import {
@@ -136,11 +137,11 @@ export function OrganisationMemoriesPage() {
           ) : null}
 
           {!settings.enabled ? (
-            <Card>
-              <CardContent className="p-4 text-[12px] text-mut">
-                {memoryDisabledMessage(settings)}
-              </CardContent>
-            </Card>
+            <MemoryDisabledCard
+              view="organisation"
+              canManage={canManage}
+              message={memoryDisabledMessage(settings)}
+            />
           ) : (
             <>
               {!canManage ? (

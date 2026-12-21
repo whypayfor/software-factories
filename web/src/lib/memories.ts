@@ -9,8 +9,29 @@ export const MEMORY_EMPTY_PERSONAL =
   'Nothing saved yet. Add one here, or ask an agent to remember something.'
 export const MEMORY_DELETE_CONFIRMATION =
   'Agents will stop seeing this. Chats that already used it keep their copy.'
+export const MEMORY_DELETE_ALL_CONFIRMATION =
+  'Agents will stop seeing them. Chats that already used them keep their copy.'
+export const MEMORY_DELETE_ALL_CONFIRM_TEXT = 'delete all'
 
 export type MemoryView = 'personal' | 'organisation'
+
+export const MEMORY_EXPORT_FILENAMES: Record<MemoryView, string> = {
+  personal: 'memories.json',
+  organisation: 'organisation-memories.json',
+}
+
+export function canConfirmMemoryDeleteAll(input: string): boolean {
+  return input === MEMORY_DELETE_ALL_CONFIRM_TEXT
+}
+
+export function memoryDeleteAllCountSentence(count: number | null): string {
+  if (count === null) return 'This deletes all memories.'
+  return `This deletes all ${count} ${count === 1 ? 'memory' : 'memories'}.`
+}
+
+export function memoryDeletedAllSentence(count: number): string {
+  return `Deleted ${count} memories.`
+}
 
 export function memorySettingsQueryKey(apiKey: string | null) {
   return ['memory-settings', apiKey] as const

@@ -31,6 +31,7 @@ import { Card, CardContent } from '../ui/card'
 import { Input } from '../ui/input'
 import { Label } from '../ui/label'
 import { Textarea } from '../ui/textarea'
+import { MemoryDataCard } from './MemoryDataCard'
 import { MemoryRow } from './MemoryRow'
 
 interface MemoriesManagerProps {
@@ -229,6 +230,14 @@ export function MemoriesManager({
             {memoriesQuery.isFetchingNextPage ? 'Loading...' : 'Load more'}
           </Button>
         </div>
+      ) : null}
+
+      {view === 'personal' || canManage ? (
+        <MemoryDataCard
+          view={view}
+          canManage={canManage}
+          count={memories.length}
+        />
       ) : null}
 
       {deleteTarget ? (

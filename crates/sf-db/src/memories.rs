@@ -83,6 +83,10 @@ impl MemoryScope {
 #[error("{0}")]
 struct InvalidMemoryValue(String);
 
+#[derive(Debug, thiserror::Error)]
+#[error("deleted memory count does not fit in i64: {0}")]
+struct InvalidMemoryCount(String);
+
 /// The person shown as a memory's author.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MemoryAuthor {
@@ -378,6 +382,33 @@ impl MemoryStore {
         .bind(before)
         .bind(query)
         .bind(limit)
+        .fetch_all(self.db.pool())
+        .await
+        .map_err(from_sql)?;
+        rows.iter().map(memory_from_row).collect()
+    }
+
+    /// Lists all memories for a scope and owner, oldest first.
+    pub async fn list_all(
+        &self,
+        org: OrgId,
+        scope: MemoryScope,
+        owner: Option<UserId>,
+    ) -> Result<Vec<MemoryRecord>, MemoryError> {
+        let rows = sqlx::query(
+            "SELECT m.id, m.org_id, m.scope, m.owner_user_id, m.text,
+                    m.created_by_user_id, u.display_name AS author_name,
+                    m.source_session_id, m.created_at, m.updated_at
+             FROM memories m
+             LEFT JOIN users u ON u.id = m.created_by_user_id
+             WHERE m.org_id = $1
+               AND m.scope = $2
+               AND m.owner_user_id IS NOT DISTINCT FROM $3::uuid
+             ORDER BY m.created_at ASC, m.id ASC",
+        )
+        .bind(org.as_uuid())
+        .bind(scope.as_str())
+        .bind(owner.map(|id| id.as_uuid()))
         .fetch_all(self.db.pool())
         .await
         .map_err(from_sql)?;
@@ -722,6 +753,63 @@ impl MemoryStore {
             .await?;
         tx.commit().await.map_err(from_sql)?;
         Ok(())
+    }
+
+    /// Hard-deletes every memory in a scope and owner and records one audit row.
+    pub async fn delete_all_audited(
+        &self,
+        org: OrgId,
+        scope: MemoryScope,
+        owner: Option<UserId>,
+        actor: AuditActor,
+        context: &AuditContext,
+    ) -> Result<i64, MemoryError> {
+        let mut tx = self.db.pool().begin().await.map_err(from_sql)?;
+        let locked: Option<Uuid> =
+            sqlx::query_scalar("SELECT id FROM orgs WHERE id = $1 FOR UPDATE")
+                .bind(org.as_uuid())
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(from_sql)?;
+        if locked.is_none() {
+            return Err(MemoryError::NotFound);
+        }
+        let deleted = sqlx::query(
+            "DELETE FROM memories
+             WHERE org_id = $1
+               AND scope = $2
+               AND owner_user_id IS NOT DISTINCT FROM $3::uuid",
+        )
+        .bind(org.as_uuid())
+        .bind(scope.as_str())
+        .bind(owner.map(|id| id.as_uuid()))
+        .execute(&mut *tx)
+        .await
+        .map_err(from_sql)?
+        .rows_affected();
+        let deleted = i64::try_from(deleted).map_err(|error| {
+            MemoryError::Store(StoreError::Backend(Box::new(InvalidMemoryCount(
+                error.to_string(),
+            ))))
+        })?;
+        let target = owner.map_or_else(|| org.to_string(), |id| id.to_string());
+        let scope_label = match scope {
+            MemoryScope::User => "user",
+            MemoryScope::Org => "organisation",
+        };
+        AuditLog::new(self.db.clone())
+            .record(
+                &mut tx,
+                Some(org),
+                actor,
+                AuditAction::MemoriesDeletedAll,
+                &target,
+                json!({"scope": scope_label, "count": deleted}),
+                context,
+            )
+            .await?;
+        tx.commit().await.map_err(from_sql)?;
+        Ok(deleted)
     }
 
     /// Returns whether an organisation has memories enabled.

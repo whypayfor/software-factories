@@ -120,6 +120,10 @@ pub enum AuditAction {
     MemoryUpdated,
     /// An agent memory was deleted.
     MemoryDeleted,
+    /// Memories were exported.
+    MemoriesExported,
+    /// All memories in a scope were deleted.
+    MemoriesDeletedAll,
     /// An organisation's memories setting was updated.
     MemoriesOrganisationSettingUpdated,
     /// Credit was added to or removed from an org.
@@ -331,6 +335,8 @@ impl AuditAction {
         Self::MemoryCreated,
         Self::MemoryUpdated,
         Self::MemoryDeleted,
+        Self::MemoriesExported,
+        Self::MemoriesDeletedAll,
         Self::MemoriesOrganisationSettingUpdated,
         Self::CreditGranted,
         Self::SessionCreated,
@@ -450,6 +456,8 @@ impl AuditAction {
             Self::MemoryCreated => "memory.created",
             Self::MemoryUpdated => "memory.updated",
             Self::MemoryDeleted => "memory.deleted",
+            Self::MemoriesExported => "memories.exported",
+            Self::MemoriesDeletedAll => "memories.deleted_all",
             Self::MemoriesOrganisationSettingUpdated => "memories.organisation_setting_updated",
             Self::CreditGranted => "credit.granted",
             Self::SessionCreated => "session.created",
