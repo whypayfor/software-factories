@@ -1,5 +1,12 @@
 import { useQuery } from '@tanstack/react-query'
 import { Link, useNavigate, useRouterState } from '@tanstack/react-router'
+import {
+  Inbox,
+  MessagesSquare,
+  Monitor,
+  Settings,
+  Target,
+} from 'lucide-react'
 import { useEffect, useMemo, useState, type ReactNode } from 'react'
 import { listProjects, listSessions } from '../api'
 import { useAuth } from '../auth'
@@ -165,6 +172,12 @@ export function AppShell({ slug, children }: AppShellProps) {
             params={{ slug }}
             className={rowClass}
           >
+            <Inbox
+              size={14}
+              strokeWidth={1.75}
+              aria-hidden="true"
+              className="shrink-0"
+            />
             <span className="min-w-0 flex-1 truncate">Inbox</span>
             {inboxCount > 0 ? (
               <span className="rounded-[2px] bg-acc px-1.5 font-mono text-[10px] font-medium text-acc-fg">
@@ -178,6 +191,12 @@ export function AppShell({ slug, children }: AppShellProps) {
               params={{ slug }}
               className={cn(rowClass, 'min-w-0 flex-1')}
             >
+              <Target
+                size={14}
+                strokeWidth={1.75}
+                aria-hidden="true"
+                className="shrink-0"
+              />
               <span className="min-w-0 flex-1 truncate">Goals</span>
             </Link>
             <Link
@@ -196,6 +215,12 @@ export function AppShell({ slug, children }: AppShellProps) {
             params={{ slug }}
             className={rowClass}
           >
+            <MessagesSquare
+              size={14}
+              strokeWidth={1.75}
+              aria-hidden="true"
+              className="shrink-0"
+            />
             <span className="min-w-0 flex-1 truncate">Chats</span>
           </Link>
           <div className="label-mono px-2 pt-3 pb-1">Recent</div>
@@ -229,6 +254,12 @@ export function AppShell({ slug, children }: AppShellProps) {
             params={{ slug }}
             className={rowClass}
           >
+            <Monitor
+              size={14}
+              strokeWidth={1.75}
+              aria-hidden="true"
+              className="shrink-0"
+            />
             <span className="min-w-0 flex-1 truncate">Computers</span>
           </Link>
           <Link
@@ -236,6 +267,12 @@ export function AppShell({ slug, children }: AppShellProps) {
             params={{ slug }}
             className={rowClass}
           >
+            <Settings
+              size={14}
+              strokeWidth={1.75}
+              aria-hidden="true"
+              className="shrink-0"
+            />
             <span className="min-w-0 flex-1 truncate">Settings</span>
           </Link>
         </div>

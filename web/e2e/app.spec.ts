@@ -1922,15 +1922,15 @@ test.describe('web UI end to end', () => {
       await expect(nav.getByText(group, { exact: true })).toBeVisible()
     }
     await expect(nav.getByText('Identity', { exact: true })).toHaveCount(0)
-    await expect(nav.getByText('Only affects your account')).toBeVisible()
+    await expect(nav.getByText('Only affects your account')).toHaveCount(0)
     await expect(
       nav.getByText('Shared by everyone in default'),
-    ).toBeVisible()
+    ).toHaveCount(0)
     await expect(
       nav.getByText(
         'This installation: the machines, models and apps behind every organisation',
       ),
-    ).toBeVisible()
+    ).toHaveCount(0)
 
     await page.getByRole('link', { name: '← Back to Factories' }).click()
     await expect(page).toHaveURL(/\/p\/default\/chats$/)
@@ -2073,7 +2073,7 @@ test.describe('web UI end to end', () => {
       ).toBeVisible()
       await expect(
         inviteeNav.getByText('Shared by everyone in default'),
-      ).toBeVisible()
+      ).toHaveCount(0)
       await expect(
         inviteeNav.getByRole('link', { name: 'GitHub', exact: true }),
       ).toHaveCount(0)
