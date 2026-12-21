@@ -32,6 +32,8 @@ pub mod job_queue;
 pub mod login_tokens;
 /// Postgres-backed personal and organisation memories.
 pub mod memories;
+/// Postgres-backed organisation memory digest settings and runs.
+pub mod memory_digest;
 /// Postgres-backed minions and their access and editor lists.
 pub mod minions;
 /// Organisation management repository.
@@ -102,8 +104,16 @@ pub use job_queue::PgJobQueue;
 pub use login_tokens::{LoginOutcome, LoginSession, LoginTokens};
 pub use memories::{
     MAX_MEMORY_LIST_LIMIT, MAX_MEMORY_TEXT_CHARS, MAX_ORG_MEMORIES, MAX_USER_MEMORIES,
-    MemoryAuthor, MemoryError, MemoryRecord, MemoryScope, MemoryStore, looks_like_secret,
-    normalize_memory_text, validate_memory_text,
+    MemoryAuthor, MemoryError, MemoryKind, MemoryRecord, MemoryScope, MemoryStore,
+    looks_like_secret, normalize_memory_text, validate_memory_text,
+};
+pub use memory_digest::{
+    DIGEST_FAILURES_TO_DISABLE, DIGEST_INTERVAL_HOURS, DIGEST_TIMEOUT_MINUTES, DIGEST_WINDOW_DAYS,
+    DigestGoal, DigestPullRequest, DigestRunStatus, DigestTask, DigestTrigger, MAX_DIGEST_ENTRIES,
+    MAX_DIGEST_ENTRY_CHARS, MAX_DIGEST_GOALS, MAX_DIGEST_LINK_ENTRIES, MAX_DIGEST_PULL_REQUESTS,
+    MAX_DIGEST_TASKS, MIN_DIGEST_ENTRIES, MemoryDigestError, MemoryDigestRun, MemoryDigestRunId,
+    MemoryDigestStore, OrgDigestSettings, default_project_for_org, format_digest_link,
+    render_digest_input,
 };
 pub use minions::{
     MinionAccessRecord, MinionComputer, MinionEditorRecord, MinionError, MinionId, MinionRecord,

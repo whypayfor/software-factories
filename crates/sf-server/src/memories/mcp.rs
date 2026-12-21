@@ -8,7 +8,7 @@ use axum::{
 };
 use serde_json::{Value, json};
 use sf_core::authz::Principal;
-use sf_db::MemoryStore;
+use sf_db::{MemoryDigestStore, MemoryStore};
 use time::OffsetDateTime;
 use tracing::error;
 
@@ -140,12 +140,27 @@ async fn authenticate(
         Principal::User(id) => Some(id),
         Principal::ServiceAccount(_) => None,
     };
+    let digest_run = match MemoryDigestStore::new(state.state.db.clone())
+        .run_for_session(session_id)
+        .await
+    {
+        Ok(run) => run,
+        Err(error) => {
+            error!(session_id = %session_id, error = %error, "failed to load digest run for memory tools");
+            return Err(rpc_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                -32603,
+                "internal error",
+            ));
+        }
+    };
     Ok(MemoryCaller {
         session_id,
         org: session.org_id,
         owner,
         computer_id: session.computer_id,
         enabled,
+        digest_run,
     })
 }
 

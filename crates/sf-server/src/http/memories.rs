@@ -19,7 +19,8 @@ use sf_core::{
 };
 use sf_db::{
     AuditAction, AuditActor, InstanceSettingsStore, MAX_MEMORY_LIST_LIMIT, MemoryAuthor,
-    MemoryError, MemoryRecord, MemoryScope, MemoryStore,
+    MemoryDigestError, MemoryDigestRun, MemoryDigestRunId, MemoryDigestStore, MemoryError,
+    MemoryRecord, MemoryScope, MemoryStore,
 };
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
@@ -71,6 +72,11 @@ impl From<MemoryError> for MemoryHttpError {
                 message: "memory looks like a secret",
             },
             MemoryError::BadRequest(message) => Self::Api(ApiError::BadRequest(message)),
+            MemoryError::Generated => Self::Coded {
+                status: StatusCode::CONFLICT,
+                code: "memory_generated",
+                message: "generated memory cannot be edited",
+            },
             MemoryError::Store(error) => Self::Api(error.into()),
         }
     }
@@ -186,6 +192,7 @@ struct MemoryAuthorResponse {
 pub(super) struct MemoryResponse {
     id: MemoryId,
     scope: &'static str,
+    kind: &'static str,
     text: String,
     author: Option<MemoryAuthorResponse>,
     source_session_id: Option<sf_core::ids::SessionId>,
@@ -200,6 +207,7 @@ impl MemoryResponse {
         Self {
             id: record.id,
             scope: record.scope.as_str(),
+            kind: record.kind.as_str(),
             text: record.text,
             author: record
                 .author
@@ -220,6 +228,7 @@ pub(super) struct MemoriesResponse {
 #[derive(Debug, Serialize)]
 struct MemoryExportItem {
     id: MemoryId,
+    kind: &'static str,
     text: String,
     #[serde(with = "time::serde::rfc3339")]
     created_at: OffsetDateTime,
@@ -231,6 +240,7 @@ struct MemoryExportItem {
 #[derive(Debug, Serialize)]
 struct OrganisationMemoryExportItem {
     id: MemoryId,
+    kind: &'static str,
     text: String,
     author: Option<MemoryAuthorResponse>,
     #[serde(with = "time::serde::rfc3339")]
@@ -598,6 +608,7 @@ pub(super) async fn export_personal(
         .into_iter()
         .map(|record| MemoryExportItem {
             id: record.id,
+            kind: record.kind.as_str(),
             text: record.text,
             created_at: record.created_at,
             updated_at: record.updated_at,
@@ -640,6 +651,7 @@ pub(super) async fn export_org(
         .into_iter()
         .map(|record| OrganisationMemoryExportItem {
             id: record.id,
+            kind: record.kind.as_str(),
             text: record.text,
             author: record
                 .author
@@ -732,6 +744,178 @@ pub(super) async fn set_instance_settings(
     }))
 }
 
+/// Request body for changing the organisation memory digest setting.
+#[derive(Debug, Deserialize)]
+pub(super) struct SetDigestRequest {
+    enabled: bool,
+    model: Option<String>,
+}
+
+fn serialize_run_id<S>(id: &MemoryDigestRunId, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    serializer.collect_str(id)
+}
+
+#[derive(Debug, Serialize)]
+pub(super) struct DigestRunResponse {
+    #[serde(serialize_with = "serialize_run_id")]
+    id: MemoryDigestRunId,
+    status: &'static str,
+    #[serde(with = "time::serde::rfc3339")]
+    started_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339::option")]
+    finished_at: Option<OffsetDateTime>,
+    memories_written: i32,
+    detail: Option<String>,
+    session_id: Option<SessionId>,
+}
+
+impl DigestRunResponse {
+    fn from_record(run: MemoryDigestRun) -> Self {
+        Self {
+            id: run.id,
+            status: run.status.as_str(),
+            started_at: run.started_at,
+            finished_at: run.finished_at,
+            memories_written: run.memories_written,
+            detail: run.detail,
+            session_id: run.session_id,
+        }
+    }
+}
+
+/// The digest setting and newest run returned by the digest routes.
+#[derive(Debug, Serialize)]
+pub(super) struct DigestSettingsResponse {
+    enabled: bool,
+    model: Option<String>,
+    last_run: Option<DigestRunResponse>,
+}
+
+fn digest_error_to_http(error: MemoryDigestError) -> MemoryHttpError {
+    match error {
+        MemoryDigestError::NotFound => MemoryHttpError::Api(ApiError::NotFound),
+        MemoryDigestError::Disabled => MemoryHttpError::Coded {
+            status: StatusCode::CONFLICT,
+            code: "digest_disabled",
+            message: "digest is disabled",
+        },
+        MemoryDigestError::Running => MemoryHttpError::Coded {
+            status: StatusCode::CONFLICT,
+            code: "digest_running",
+            message: "digest run already in progress",
+        },
+        MemoryDigestError::AlreadyPublished | MemoryDigestError::NotRunning => {
+            MemoryHttpError::Api(ApiError::Conflict(error.to_string()))
+        }
+        MemoryDigestError::Store(error) => MemoryHttpError::Api(ApiError::from(error)),
+    }
+}
+
+async fn load_digest_settings(
+    state: &AppState,
+    org: OrgId,
+) -> Result<DigestSettingsResponse, MemoryHttpError> {
+    let store = MemoryDigestStore::new(state.db.clone());
+    let settings = store.settings(org).await.map_err(digest_error_to_http)?;
+    let last_run = store.last_run(org).await.map_err(digest_error_to_http)?;
+    Ok(DigestSettingsResponse {
+        enabled: settings.enabled,
+        model: settings.model,
+        last_run: last_run.map(DigestRunResponse::from_record),
+    })
+}
+
+/// Returns the organisation memory digest setting and newest run.
+pub(super) async fn get_digest(
+    State(state): State<AppState>,
+    auth: Auth,
+) -> Result<Json<DigestSettingsResponse>, MemoryHttpError> {
+    let org = require_org(&auth)?;
+    auth.require(Permission::MemoriesView, None)?;
+    Ok(Json(load_digest_settings(&state, org).await?))
+}
+
+/// Changes the organisation memory digest setting.
+pub(super) async fn set_digest(
+    State(state): State<AppState>,
+    auth: Auth,
+    payload: Result<Json<SetDigestRequest>, JsonRejection>,
+) -> Result<Json<DigestSettingsResponse>, MemoryHttpError> {
+    let org = require_org(&auth)?;
+    auth.require(Permission::MemoriesManageAll, None)?;
+    let Json(request) =
+        payload.map_err(|_| ApiError::BadRequest("invalid request body".to_owned()))?;
+    let requested_model = request
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|model| !model.is_empty());
+    if request.enabled && requested_model.is_none() {
+        return Err(MemoryHttpError::Api(ApiError::BadRequest(
+            "model is required when enabling the digest".to_owned(),
+        )));
+    }
+    let model = match requested_model {
+        Some(model) => {
+            let available = crate::goals::models::available_models(&state, org)
+                .await
+                .map_err(MemoryHttpError::from)?;
+            let normalized = crate::goals::models::validate_model(model, &available)
+                .map_err(ApiError::BadRequest)?;
+            Some(normalized)
+        }
+        None => None,
+    };
+    MemoryDigestStore::new(state.db.clone())
+        .set_settings_audited(
+            org,
+            request.enabled,
+            model,
+            AuditActor::from_principal(auth.0.principal),
+            &auth.audit_context(None, None),
+        )
+        .await
+        .map_err(digest_error_to_http)?;
+    Ok(Json(load_digest_settings(&state, org).await?))
+}
+
+/// Starts a manual organisation memory digest run now.
+pub(super) async fn run_digest(
+    State(state): State<AppState>,
+    auth: Auth,
+) -> Result<(StatusCode, Json<DigestRunResponse>), MemoryHttpError> {
+    let org = require_org(&auth)?;
+    auth.require(Permission::MemoriesManageAll, None)?;
+    let runner = crate::memories::DigestRunner::new(state.clone());
+    let run = runner
+        .start_now(
+            org,
+            AuditActor::from_principal(auth.0.principal),
+            &auth.audit_context(None, None),
+        )
+        .await
+        .map_err(|error| match error {
+            crate::memories::DigestRunError::Disabled => MemoryHttpError::Coded {
+                status: StatusCode::CONFLICT,
+                code: "digest_disabled",
+                message: "digest is disabled",
+            },
+            crate::memories::DigestRunError::Running => MemoryHttpError::Coded {
+                status: StatusCode::CONFLICT,
+                code: "digest_running",
+                message: "digest run already in progress",
+            },
+            crate::memories::DigestRunError::Store(error) => digest_error_to_http(error),
+        })?;
+    Ok((
+        StatusCode::CREATED,
+        Json(DigestRunResponse::from_record(run)),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use axum::http::{StatusCode, header};
@@ -741,7 +925,9 @@ mod tests {
         authz::{BuiltinRole, Principal},
         ids::{ServiceAccountId, UserId},
     };
-    use sf_db::{ApiKeys, AuditActor, AuditContext, MemoryScope, MemoryStore};
+    use sf_db::{
+        ApiKeys, AuditActor, AuditContext, MemoryScope, MemoryStore, ModelPriceRow, ProviderKind,
+    };
 
     use crate::http::test_support::{RouteEnv, request, send_json, test_env};
 
@@ -1872,6 +2058,7 @@ mod tests {
                 vec![
                     "created_at",
                     "id",
+                    "kind",
                     "source_session_id",
                     "text",
                     "updated_at"
@@ -1953,6 +2140,7 @@ mod tests {
                 "author",
                 "created_at",
                 "id",
+                "kind",
                 "source_session_id",
                 "text",
                 "updated_at"
@@ -2167,5 +2355,299 @@ mod tests {
                 assert!(!row.contains(marker), "audit leaked text: {row}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn digest_routes_enforce_permissions_validate_model_and_audit() {
+        let Some(env) = test_env().await else {
+            return;
+        };
+        let (status, body) = send_json(
+            &env.state,
+            "GET",
+            "/v1/organisation/memories/digest",
+            Some(&env.member_key),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "response was {body}");
+        assert_eq!(
+            body,
+            json!({"enabled": false, "model": null, "last_run": null})
+        );
+        let (status, _) = send_json(
+            &env.state,
+            "PUT",
+            "/v1/organisation/memories/digest",
+            Some(&env.member_key),
+            Some(&json!({"enabled": true, "model": "test/model"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _) = send_json(
+            &env.state,
+            "POST",
+            "/v1/organisation/memories/digest/run",
+            Some(&env.member_key),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _) = send_json(
+            &env.state,
+            "PUT",
+            "/v1/organisation/memories/digest",
+            Some(&env.owner_key),
+            Some(&json!({"enabled": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        let provider_id = env
+            .state
+            .providers
+            .create(
+                Some(env.org),
+                "test",
+                ProviderKind::OpenAiCompatible,
+                Some("http://example.test/v1"),
+                "secret",
+            )
+            .await
+            .expect("creates provider");
+        let price = ModelPriceRow {
+            input_micros_per_mtok: 1_000_000,
+            cached_input_micros_per_mtok: 0,
+            output_micros_per_mtok: 2_000_000,
+        };
+        env.state
+            .providers
+            .replace_provider_prices(
+                provider_id,
+                ProviderKind::OpenAiCompatible,
+                &[("model".to_owned(), price)],
+            )
+            .await
+            .expect("stores price");
+        let (status, _) = send_json(
+            &env.state,
+            "PUT",
+            "/v1/organisation/memories/digest",
+            Some(&env.owner_key),
+            Some(&json!({"enabled": true, "model": "missing/model"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        let (status, body) = send_json(
+            &env.state,
+            "PUT",
+            "/v1/organisation/memories/digest",
+            Some(&env.owner_key),
+            Some(&json!({"enabled": true, "model": "test/model"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "response was {body}");
+        assert_eq!(body["enabled"], true);
+        assert_eq!(body["model"], "test/model");
+        assert!(body["last_run"].is_null());
+        let (detail, target): (Value, String) = sqlx::query_as(
+            "SELECT detail, target FROM audit_events
+             WHERE action = 'memories.digest_setting_updated'
+             ORDER BY id DESC LIMIT 1",
+        )
+        .fetch_one(env.db.pool())
+        .await
+        .expect("reads setting audit");
+        assert_eq!(detail, json!({"enabled": true, "model": "test/model"}));
+        assert_eq!(target, env.org.to_string());
+
+        let (status, run) = send_json(
+            &env.state,
+            "POST",
+            "/v1/organisation/memories/digest/run",
+            Some(&env.owner_key),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "response was {run}");
+        assert_eq!(run["status"], "skipped");
+        assert_eq!(run["memories_written"], 0);
+        assert!(run["detail"].is_null());
+        assert!(run["session_id"].is_null());
+        assert!(run["id"].as_str().expect("run id").starts_with("mdig_"));
+        assert!(run["started_at"].is_string());
+        assert!(run["finished_at"].is_string());
+        let (detail,): (Value,) = sqlx::query_as(
+            "SELECT detail FROM audit_events
+             WHERE action = 'memories.digest_run_started'
+             ORDER BY id DESC LIMIT 1",
+        )
+        .fetch_one(env.db.pool())
+        .await
+        .expect("reads run started audit");
+        assert_eq!(detail, json!({"run_id": run["id"], "trigger": "manual"}));
+
+        let (status, settings) = send_json(
+            &env.state,
+            "GET",
+            "/v1/organisation/memories/digest",
+            Some(&env.member_key),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "response was {settings}");
+        assert_eq!(settings["last_run"], run);
+
+        let running_id = uuid::Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO memory_digest_runs (id, org_id, started_at, status)
+             VALUES ($1, $2, now() + interval '1 second', 'running')",
+        )
+        .bind(running_id)
+        .bind(env.org.as_uuid())
+        .execute(env.db.pool())
+        .await
+        .expect("inserts running run");
+        let (status, conflict) = send_json(
+            &env.state,
+            "POST",
+            "/v1/organisation/memories/digest/run",
+            Some(&env.owner_key),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "response was {conflict}");
+        assert_eq!(conflict["error"]["code"], "digest_running");
+
+        let (status, body) = send_json(
+            &env.state,
+            "PUT",
+            "/v1/organisation/memories/digest",
+            Some(&env.owner_key),
+            Some(&json!({"enabled": false, "model": null})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "response was {body}");
+        assert_eq!(body["enabled"], false);
+        assert!(body["model"].is_null());
+        let (detail,): (Value,) = sqlx::query_as(
+            "SELECT detail FROM audit_events
+             WHERE action = 'memories.digest_setting_updated'
+             ORDER BY id DESC LIMIT 1",
+        )
+        .fetch_one(env.db.pool())
+        .await
+        .expect("reads disable audit");
+        assert_eq!(detail, json!({"enabled": false, "model": null}));
+        let (status, disabled) = send_json(
+            &env.state,
+            "POST",
+            "/v1/organisation/memories/digest/run",
+            Some(&env.owner_key),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "response was {disabled}");
+        assert_eq!(disabled["error"]["code"], "digest_disabled");
+    }
+
+    #[tokio::test]
+    async fn generated_memories_return_kind_refuse_patch_and_skip_the_org_limit() {
+        let Some(env) = test_env().await else {
+            return;
+        };
+        let generated_id = sf_core::ids::MemoryId::new();
+        sqlx::query(
+            "INSERT INTO memories
+             (id, org_id, scope, owner_user_id, text, created_by_user_id, kind)
+             VALUES ($1, $2, 'org', NULL, 'Generated organisation fact', NULL, 'generated')",
+        )
+        .bind(generated_id.as_uuid())
+        .bind(env.org.as_uuid())
+        .execute(env.db.pool())
+        .await
+        .expect("inserts generated memory");
+        create_org(&env, &env.owner_key, "Manual organisation fact").await;
+
+        let (status, listed) = send_json(
+            &env.state,
+            "GET",
+            "/v1/organisation/memories",
+            Some(&env.member_key),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "response was {listed}");
+        let memories = listed["memories"].as_array().expect("memories");
+        assert_eq!(memories.len(), 2);
+        let generated = memories
+            .iter()
+            .find(|memory| memory["id"] == generated_id.to_string())
+            .expect("generated memory listed");
+        assert_eq!(generated["kind"], "generated");
+        let manual = memories
+            .iter()
+            .find(|memory| memory["text"] == "Manual organisation fact")
+            .expect("manual memory listed");
+        assert_eq!(manual["kind"], "manual");
+
+        let (status, conflict) = send_json(
+            &env.state,
+            "PATCH",
+            &format!("/v1/organisation/memories/{generated_id}"),
+            Some(&env.owner_key),
+            Some(&json!({"text": "Edited generated fact"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "response was {conflict}");
+        assert_eq!(conflict["error"]["code"], "memory_generated");
+
+        let response = request(
+            &env.state,
+            "GET",
+            "/v1/organisation/memories/export",
+            Some(&env.owner_key),
+            None,
+            &[],
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .expect("collects export body")
+            .to_bytes();
+        let body: Value = serde_json::from_slice(&bytes).expect("export is json");
+        let exported = body["memories"].as_array().expect("exported memories");
+        let generated = exported
+            .iter()
+            .find(|memory| memory["id"] == generated_id.to_string())
+            .expect("generated memory exported");
+        assert_eq!(generated["kind"], "generated");
+
+        sqlx::query(
+            "INSERT INTO memories
+             (id, org_id, scope, owner_user_id, text, created_by_user_id, kind)
+             SELECT md5('generated-filler-' || n::text)::uuid, $1, 'org', NULL,
+                    'generated filler ' || n, NULL, 'generated'
+             FROM generate_series(1, 2000) AS series(n)",
+        )
+        .bind(env.org.as_uuid())
+        .execute(env.db.pool())
+        .await
+        .expect("inserts generated fillers");
+        create_org(&env, &env.owner_key, "Manual memory past generated rows").await;
+
+        let (status, _) = send_json(
+            &env.state,
+            "DELETE",
+            &format!("/v1/organisation/memories/{generated_id}"),
+            Some(&env.owner_key),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
     }
 }
