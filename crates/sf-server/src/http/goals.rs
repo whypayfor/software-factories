@@ -14,11 +14,12 @@ use sf_core::{
     session::SessionStatus,
 };
 use sf_db::{
-    AuditAction, AuditActor, GoalAgentRecord, GoalError, GoalPullRequestRecord,
-    GoalPullRequestStore, GoalRecord, GoalRole, GoalScheduleRecord, GoalScheduleRunRecord,
-    GoalScheduleStore, GoalStatus, GoalTaskRecord, GoalVisibility, MinionId, MinionRecord, NewGoal,
-    NewGoalSchedule, NewGoalTask, Placement, ScheduleCreatedVia, ScheduleId, TaskStatus,
-    UpdateGoal, UpdateGoalSchedule, UpdateGoalTask, WakeupKind,
+    AuditAction, AuditActor, GithubEventKind, GithubTrigger, GoalAgentRecord, GoalError,
+    GoalPullRequestRecord, GoalPullRequestStore, GoalRecord, GoalRole, GoalScheduleRecord,
+    GoalScheduleRunRecord, GoalScheduleStore, GoalStatus, GoalTaskRecord, GoalVisibility, MinionId,
+    MinionRecord, NewGoal, NewGoalSchedule, NewGoalTask, Placement, ScheduleCreatedVia, ScheduleId,
+    TaskStatus, UpdateGoal, UpdateGoalSchedule, UpdateGoalTask, WakeupKind,
+    validate_github_trigger,
 };
 use time::OffsetDateTime;
 
@@ -430,6 +431,12 @@ pub(super) struct GoalThreadResponse {
 }
 
 #[derive(Deserialize)]
+pub(super) struct GithubTriggerRequest {
+    repository: String,
+    events: Vec<String>,
+}
+
+#[derive(Deserialize)]
 pub(super) struct CreateScheduleRequest {
     title: String,
     #[serde(default)]
@@ -437,6 +444,8 @@ pub(super) struct CreateScheduleRequest {
     prompt: String,
     #[serde(default)]
     webhook: bool,
+    #[serde(default)]
+    github: Option<GithubTriggerRequest>,
 }
 
 #[derive(Deserialize, Default)]
@@ -451,6 +460,8 @@ pub(super) struct UpdateScheduleRequest {
     enabled: Option<bool>,
     #[serde(default)]
     webhook: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    github: Option<Option<GithubTriggerRequest>>,
 }
 
 #[derive(Serialize)]
@@ -480,6 +491,21 @@ impl ScheduleRunResponse {
 }
 
 #[derive(Serialize)]
+pub(super) struct GithubTriggerResponse {
+    repository: String,
+    events: Vec<&'static str>,
+}
+
+impl GithubTriggerResponse {
+    fn from_trigger(trigger: &GithubTrigger) -> Self {
+        Self {
+            repository: trigger.repository.clone(),
+            events: trigger.events.iter().map(|event| event.as_str()).collect(),
+        }
+    }
+}
+
+#[derive(Serialize)]
 pub(super) struct ScheduleResponse {
     id: String,
     goal_id: GoalId,
@@ -487,6 +513,7 @@ pub(super) struct ScheduleResponse {
     prompt: String,
     cron: Option<String>,
     webhook_enabled: bool,
+    github: Option<GithubTriggerResponse>,
     #[serde(skip_serializing_if = "Option::is_none")]
     webhook_path: Option<String>,
     enabled: bool,
@@ -512,6 +539,10 @@ impl ScheduleResponse {
             prompt: record.prompt,
             cron: record.cron,
             webhook_enabled: record.webhook_enabled,
+            github: record
+                .github
+                .as_ref()
+                .map(GithubTriggerResponse::from_trigger),
             webhook_path: None,
             enabled: record.enabled,
             disabled_reason: record.disabled_reason.map(|reason| reason.as_str()),
@@ -633,6 +664,42 @@ fn parse_placement(raw: &str) -> Result<Placement, ApiError> {
 
 fn parse_task_status(raw: &str) -> Result<TaskStatus, ApiError> {
     TaskStatus::from_db(raw).map_err(|_| ApiError::BadRequest("invalid task status".to_owned()))
+}
+
+fn parse_github_trigger(request: GithubTriggerRequest) -> Result<GithubTrigger, ApiError> {
+    let events = request
+        .events
+        .iter()
+        .map(|raw| GithubEventKind::from_db(raw))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| {
+            ApiError::BadRequest(
+                "github events must be issue_opened, pull_request_opened or ci_failed".to_owned(),
+            )
+        })?;
+    let trigger = GithubTrigger {
+        repository: request.repository,
+        events,
+    };
+    validate_github_trigger(&trigger).map_err(ApiError::from)
+}
+
+fn schedule_github_refusal(
+    error: crate::github::events::ScheduleGithubError,
+) -> Result<Response, ApiError> {
+    match error {
+        crate::github::events::ScheduleGithubError::Refused { reason, message } => Ok((
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": {"code": reason, "message": message}
+            })),
+        )
+            .into_response()),
+        crate::github::events::ScheduleGithubError::Github(message) => {
+            Err(ApiError::Internal(Box::new(std::io::Error::other(message))))
+        }
+        crate::github::events::ScheduleGithubError::Store(error) => Err(ApiError::from(error)),
+    }
 }
 
 fn canonical_image(image: String) -> Result<String, ApiError> {
@@ -1491,7 +1558,7 @@ pub(super) async fn create_schedule(
     auth: Auth,
     Path(raw_id): Path<String>,
     payload: Result<Json<CreateScheduleRequest>, JsonRejection>,
-) -> Result<(StatusCode, Json<ScheduleResponse>), ApiError> {
+) -> Result<Response, ApiError> {
     let (org, goal) = load_goal(&state, &auth, &raw_id).await?;
     if !can_change_goal(&goal, &auth) {
         return Err(ApiError::Forbidden);
@@ -1501,6 +1568,16 @@ pub(super) async fn create_schedule(
     let Principal::User(created_by) = auth.0.principal else {
         return Err(ApiError::Forbidden);
     };
+    let github = match request.github {
+        Some(github) => Some(parse_github_trigger(github)?),
+        None => None,
+    };
+    if let Some(trigger) = &github
+        && let Err(error) =
+            crate::github::events::check_trigger_access(&state, org, &trigger.repository).await
+    {
+        return schedule_github_refusal(error);
+    }
     let record = GoalScheduleStore::new(state.db.clone())
         .create_audited(
             org,
@@ -1513,6 +1590,7 @@ pub(super) async fn create_schedule(
                 cron: request.cron,
                 prompt: request.prompt,
                 webhook: request.webhook,
+                github,
             },
             &auth.audit_context(None, None),
         )
@@ -1520,7 +1598,8 @@ pub(super) async fn create_schedule(
     Ok((
         StatusCode::CREATED,
         Json(ScheduleResponse::with_saved(record, Vec::new())),
-    ))
+    )
+        .into_response())
 }
 
 /// Updates one schedule on a goal.
@@ -1529,7 +1608,7 @@ pub(super) async fn update_schedule(
     auth: Auth,
     Path((raw_id, raw_schedule)): Path<(String, String)>,
     payload: Result<Json<UpdateScheduleRequest>, JsonRejection>,
-) -> Result<Json<ScheduleResponse>, ApiError> {
+) -> Result<Response, ApiError> {
     let (org, goal) = load_goal(&state, &auth, &raw_id).await?;
     if !can_change_goal(&goal, &auth) {
         return Err(ApiError::Forbidden);
@@ -1541,6 +1620,7 @@ pub(super) async fn update_schedule(
         && request.prompt.is_none()
         && request.enabled.is_none()
         && request.webhook.is_none()
+        && request.github.is_none()
     {
         return Err(ApiError::BadRequest(
             "at least one field is required".to_owned(),
@@ -1549,6 +1629,19 @@ pub(super) async fn update_schedule(
     let schedule_id: ScheduleId = raw_schedule
         .parse()
         .map_err(|_| ApiError::BadRequest("invalid schedule id".to_owned()))?;
+    let github = match request.github {
+        Some(Some(github)) => {
+            let trigger = parse_github_trigger(github)?;
+            if let Err(error) =
+                crate::github::events::check_trigger_access(&state, org, &trigger.repository).await
+            {
+                return schedule_github_refusal(error);
+            }
+            Some(Some(trigger))
+        }
+        Some(None) => Some(None),
+        None => None,
+    };
     let store = GoalScheduleStore::new(state.db.clone());
     let saved = store
         .update_audited(
@@ -1562,12 +1655,13 @@ pub(super) async fn update_schedule(
                 prompt: request.prompt,
                 enabled: request.enabled,
                 webhook: request.webhook,
+                github,
             },
             &auth.audit_context(None, None),
         )
         .await?;
     let runs = store.list_runs(saved.schedule.id, 10).await?;
-    Ok(Json(ScheduleResponse::with_saved(saved, runs)))
+    Ok(Json(ScheduleResponse::with_saved(saved, runs)).into_response())
 }
 
 /// Replaces a schedule's webhook token and returns the new URL path once.

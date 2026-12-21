@@ -7,9 +7,10 @@ use sf_core::{
     session::SessionStatus,
 };
 use sf_db::{
-    AuditActor, GoalError, GoalRecord, GoalRole, GoalScheduleRecord, GoalScheduleRunRecord,
-    GoalScheduleStore, NewGoalSchedule, NewGoalTask, ScheduleCreatedVia, ScheduleId, TaskStatus,
-    UpdateGoalSchedule, UpdateGoalTask, WakeupKind,
+    AuditActor, GithubEventKind, GithubTrigger, GoalError, GoalRecord, GoalRole,
+    GoalScheduleRecord, GoalScheduleRunRecord, GoalScheduleStore, NewGoalSchedule, NewGoalTask,
+    ScheduleCreatedVia, ScheduleId, TaskStatus, UpdateGoalSchedule, UpdateGoalTask, WakeupKind,
+    github_trigger_json, validate_github_trigger,
 };
 
 use super::start::{GoalRunIdentity, GoalStartError, GoalStartRequest, start_goal_agent};
@@ -202,7 +203,7 @@ fn orchestrator_tools() -> Vec<Value> {
         }),
         json!({
             "name": "schedule_create",
-            "description": "Create a saved schedule on the goal from a five-field UTC cron expression, a webhook, or both.",
+            "description": "Create a saved schedule on the goal from a five-field UTC cron expression, a webhook, a GitHub repository event trigger, or any combination.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -210,6 +211,21 @@ fn orchestrator_tools() -> Vec<Value> {
                     "cron": {"type": "string"},
                     "prompt": {"type": "string"},
                     "webhook": {"type": "boolean"},
+                    "github": {
+                        "type": ["object", "null"],
+                        "properties": {
+                            "repository": {"type": "string"},
+                            "events": {
+                                "type": "array",
+                                "items": {
+                                    "type": "string",
+                                    "enum": ["issue_opened", "pull_request_opened", "ci_failed"],
+                                },
+                            },
+                        },
+                        "required": ["repository", "events"],
+                        "additionalProperties": false,
+                    },
                 },
                 "required": ["title", "prompt"],
                 "additionalProperties": false,
@@ -225,7 +241,7 @@ fn orchestrator_tools() -> Vec<Value> {
         }),
         json!({
             "name": "schedule_update",
-            "description": "Update a schedule's title, cron, prompt, enabled state or webhook.",
+            "description": "Update a schedule's title, cron, prompt, enabled state, webhook or GitHub trigger.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -235,6 +251,21 @@ fn orchestrator_tools() -> Vec<Value> {
                     "prompt": {"type": "string"},
                     "enabled": {"type": "boolean"},
                     "webhook": {"type": "boolean"},
+                    "github": {
+                        "type": ["object", "null"],
+                        "properties": {
+                            "repository": {"type": "string"},
+                            "events": {
+                                "type": "array",
+                                "items": {
+                                    "type": "string",
+                                    "enum": ["issue_opened", "pull_request_opened", "ci_failed"],
+                                },
+                            },
+                        },
+                        "required": ["repository", "events"],
+                        "additionalProperties": false,
+                    },
                 },
                 "required": ["id"],
                 "additionalProperties": false,
@@ -428,6 +459,88 @@ fn map_goal_error(error: GoalError) -> ToolError {
     ToolError::Failed(error.to_string())
 }
 
+fn parse_github_value(value: &Value) -> Result<GithubTrigger, ToolError> {
+    let Some(object) = value.as_object() else {
+        return Err(ToolError::Failed(
+            "github must be an object or null".to_owned(),
+        ));
+    };
+    let repository = match object.get("repository") {
+        Some(Value::String(value)) => value.clone(),
+        None | Some(Value::Null) => {
+            return Err(ToolError::Failed(
+                "github.repository is required".to_owned(),
+            ));
+        }
+        Some(_) => {
+            return Err(ToolError::Failed(
+                "github.repository must be a string".to_owned(),
+            ));
+        }
+    };
+    let mut events = Vec::new();
+    match object.get("events") {
+        Some(Value::Array(items)) => {
+            for item in items {
+                let raw = item.as_str().ok_or_else(|| {
+                    ToolError::Failed("github.events must be an array of strings".to_owned())
+                })?;
+                let event = GithubEventKind::from_db(raw).map_err(|_| {
+                    ToolError::Failed(
+                        "github.events must be issue_opened, pull_request_opened or ci_failed"
+                            .to_owned(),
+                    )
+                })?;
+                events.push(event);
+            }
+        }
+        None | Some(Value::Null) => {
+            return Err(ToolError::Failed("github.events is required".to_owned()));
+        }
+        Some(_) => {
+            return Err(ToolError::Failed(
+                "github.events must be an array of strings".to_owned(),
+            ));
+        }
+    }
+    let trigger = GithubTrigger { repository, events };
+    validate_github_trigger(&trigger).map_err(map_goal_error)
+}
+
+fn optional_github(
+    args: &Map<String, Value>,
+    name: &str,
+) -> Result<Option<Option<GithubTrigger>>, ToolError> {
+    match args.get(name) {
+        None => Ok(None),
+        Some(Value::Null) => Ok(Some(None)),
+        Some(value @ Value::Object(_)) => Ok(Some(Some(parse_github_value(value)?))),
+        Some(_) => Err(ToolError::Failed(
+            "github must be an object or null".to_owned(),
+        )),
+    }
+}
+
+async fn check_github_access(
+    state: &AppState,
+    caller: &ToolCaller,
+    trigger: &GithubTrigger,
+) -> Result<(), ToolError> {
+    crate::github::events::check_trigger_access(state, caller.org, &trigger.repository)
+        .await
+        .map_err(|error| match error {
+            crate::github::events::ScheduleGithubError::Refused { message, .. } => {
+                ToolError::Failed(format!("cannot use GitHub trigger: {message}"))
+            }
+            crate::github::events::ScheduleGithubError::Github(message) => {
+                ToolError::Failed(format!("could not reach GitHub: {message}"))
+            }
+            crate::github::events::ScheduleGithubError::Store(error) => {
+                ToolError::Failed(error.to_string())
+            }
+        })
+}
+
 fn context_for(caller: &ToolCaller) -> sf_db::AuditContext {
     sf_db::AuditContext {
         session_id: Some(caller.session_id),
@@ -515,11 +628,13 @@ async fn board_read(state: &AppState, caller: &ToolCaller) -> Result<String, Too
         "schedules": schedules
             .into_iter()
             .map(|schedule| {
+                let github = github_trigger_json(schedule.github.as_ref());
                 json!({
                     "id": schedule.id.to_string(),
                     "title": schedule.title,
                     "cron": schedule.cron,
                     "webhook_enabled": schedule.webhook_enabled,
+                    "github": github,
                     "enabled": schedule.enabled,
                     "next_run_at": schedule.next_run_at.and_then(rfc3339),
                 })
@@ -1052,6 +1167,7 @@ fn rfc3339(at: time::OffsetDateTime) -> Option<String> {
 }
 
 fn schedule_json(record: &GoalScheduleRecord, last_run: Option<&GoalScheduleRunRecord>) -> Value {
+    let github = github_trigger_json(record.github.as_ref());
     json!({
         "id": record.id.to_string(),
         "goal_id": record.goal_id.to_string(),
@@ -1059,6 +1175,7 @@ fn schedule_json(record: &GoalScheduleRecord, last_run: Option<&GoalScheduleRunR
         "prompt": record.prompt,
         "cron": record.cron,
         "webhook_enabled": record.webhook_enabled,
+        "github": github,
         "enabled": record.enabled,
         "disabled_reason": record.disabled_reason.map(|reason| reason.as_str()),
         "created_by": record.created_by.to_string(),
@@ -1107,6 +1224,10 @@ async fn schedule_create(
     let cron = optional_string(args, "cron")?;
     let prompt = required_string(args, "prompt")?;
     let webhook = optional_bool(args, "webhook")?.unwrap_or(false);
+    let github = optional_github(args, "github")?.unwrap_or(None);
+    if let Some(trigger) = &github {
+        check_github_access(state, caller, trigger).await?;
+    }
     let created_by = caller.requested_by.unwrap_or(caller.goal.created_by);
     let saved = GoalScheduleStore::new(state.db.clone())
         .create_audited(
@@ -1120,6 +1241,7 @@ async fn schedule_create(
                 cron,
                 prompt,
                 webhook,
+                github,
             },
             &context_for(caller),
         )
@@ -1159,6 +1281,10 @@ async fn schedule_update(
     let schedule_id: ScheduleId = raw_id
         .parse()
         .map_err(|_| ToolError::Failed("id must be a schedule id".to_owned()))?;
+    let github = optional_github(args, "github")?;
+    if let Some(Some(trigger)) = &github {
+        check_github_access(state, caller, trigger).await?;
+    }
     let saved = GoalScheduleStore::new(state.db.clone())
         .update_audited(
             caller.org,
@@ -1171,6 +1297,7 @@ async fn schedule_update(
                 prompt: optional_string(args, "prompt")?,
                 enabled: optional_bool(args, "enabled")?,
                 webhook: optional_bool(args, "webhook")?,
+                github,
             },
             &context_for(caller),
         )

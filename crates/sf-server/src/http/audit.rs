@@ -4301,6 +4301,7 @@ mod tests {
                             "schedule_id",
                             "title",
                             "cron",
+                            "github",
                             "created_via",
                             "webhook_enabled",
                         ],
@@ -4339,7 +4340,7 @@ mod tests {
                     expected(
                         AuditActor::User(owner),
                         goal_id,
-                        vec!["schedule_id", "changed", "webhook_enabled"],
+                        vec!["schedule_id", "changed", "github", "webhook_enabled"],
                         Some("api_key"),
                         Some(org),
                     ),

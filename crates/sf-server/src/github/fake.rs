@@ -60,6 +60,8 @@ struct FakeState {
     next_comment_id: i64,
     graphql_failures: VecDeque<u16>,
     graphql_rate: Option<(i64, i64, Option<i64>)>,
+    request_failures: VecDeque<(String, u16)>,
+    check_runs: BTreeMap<(String, String), Vec<FakeCheckRun>>,
     base_url: String,
 }
 
@@ -86,8 +88,43 @@ pub(crate) struct FakeIssue {
     pub(crate) number: i32,
     pub(crate) url: String,
     pub(crate) title: String,
+    pub(crate) author: String,
     pub(crate) body: Option<String>,
     pub(crate) labels: Vec<String>,
+}
+
+/// A check run stored by the fake GitHub server.
+#[derive(Clone)]
+pub(crate) struct FakeCheckRun {
+    pub(crate) name: String,
+    pub(crate) status: String,
+    pub(crate) conclusion: Option<String>,
+    pub(crate) head_sha: String,
+    pub(crate) url: String,
+}
+
+impl FakeCheckRun {
+    /// Creates a completed check run.
+    pub(crate) fn completed(name: &str, conclusion: &str, head_sha: &str, url: &str) -> Self {
+        Self {
+            name: name.to_owned(),
+            status: "completed".to_owned(),
+            conclusion: Some(conclusion.to_owned()),
+            head_sha: head_sha.to_owned(),
+            url: url.to_owned(),
+        }
+    }
+
+    /// Creates a check run that is still running.
+    pub(crate) fn running(name: &str, head_sha: &str, url: &str) -> Self {
+        Self {
+            name: name.to_owned(),
+            status: "in_progress".to_owned(),
+            conclusion: None,
+            head_sha: head_sha.to_owned(),
+            url: url.to_owned(),
+        }
+    }
 }
 
 /// A comment stored by the fake GitHub server.
@@ -125,6 +162,7 @@ pub(crate) struct FakePullRequest {
     pub(crate) number: i32,
     pub(crate) url: String,
     pub(crate) title: String,
+    pub(crate) author: String,
     pub(crate) head_ref: String,
     pub(crate) base_ref: String,
     pub(crate) head_sha: String,
@@ -213,6 +251,77 @@ impl FakeGithub {
         }
     }
 
+    /// Removes a repository from the fake.
+    pub(crate) fn remove_repository(&self, full_name: &str) {
+        let mut state = self.inner.lock().expect("fake lock");
+        state.repository_details.remove(full_name);
+        state.repository_branches.remove(full_name);
+        state
+            .repositories
+            .retain(|value| value["full_name"] != full_name);
+        state
+            .check_runs
+            .retain(|(repository, _), _| repository != full_name);
+    }
+
+    /// Adds an issue to the fake and returns its web URL.
+    pub(crate) fn add_issue(
+        &self,
+        full_name: &str,
+        number: i32,
+        title: &str,
+        author: &str,
+    ) -> String {
+        let mut state = self.inner.lock().expect("fake lock");
+        let base_url = if state.base_url.is_empty() {
+            "https://github.com".to_owned()
+        } else {
+            state.base_url.clone()
+        };
+        state.next_issue_number = state.next_issue_number.max(number + 1);
+        let url = format!("{base_url}/{full_name}/issues/{number}");
+        state.issues.push(FakeIssue {
+            repository: full_name.to_owned(),
+            number,
+            url: url.clone(),
+            title: title.to_owned(),
+            author: author.to_owned(),
+            body: None,
+            labels: Vec::new(),
+        });
+        url
+    }
+
+    /// Replaces the check runs returned for a repository branch.
+    pub(crate) fn set_check_runs(&self, full_name: &str, branch: &str, runs: Vec<FakeCheckRun>) {
+        self.inner
+            .lock()
+            .expect("fake lock")
+            .check_runs
+            .insert((full_name.to_owned(), branch.to_owned()), runs);
+    }
+
+    /// Makes the next request whose recorded path contains `fragment` fail with `status`.
+    pub(crate) fn fail_next_request(&self, fragment: &str, status: u16) {
+        self.inner
+            .lock()
+            .expect("fake lock")
+            .request_failures
+            .push_back((fragment.to_owned(), status));
+    }
+
+    fn take_failure(&self, path: &str) -> Option<u16> {
+        let mut state = self.inner.lock().expect("fake lock");
+        let index = state
+            .request_failures
+            .iter()
+            .position(|(fragment, _)| path.contains(fragment))?;
+        state
+            .request_failures
+            .remove(index)
+            .map(|(_, status)| status)
+    }
+
     /// Queues the outcome of the next create-pull-request call.
     pub(crate) fn queue_pull_request_outcome(&self, outcome: FakePullRequestOutcome) {
         self.inner
@@ -287,6 +396,7 @@ impl FakeGithub {
             number,
             url: format!("{base_url}/{full_name}/pull/{number}"),
             title: title.to_owned(),
+            author: "octocat".to_owned(),
             head_ref: head.to_owned(),
             base_ref: base.to_owned(),
             head_sha: format!("sha-{number}"),
@@ -580,6 +690,7 @@ fn create_stored_pull_request(
         number,
         url: format!("{base_url}/{full_name}/pull/{number}"),
         title: body["title"].as_str().unwrap_or_default().to_owned(),
+        author: "octocat".to_owned(),
         head_ref: head.clone(),
         base_ref: body["base"].as_str().unwrap_or_default().to_owned(),
         head_sha: format!("sha-{number}"),
@@ -597,13 +708,24 @@ fn token_authorized(state: &FakeState, headers: &HeaderMap) -> bool {
     bearer_token(headers).is_some_and(|token| state.issued_tokens.contains(&token))
 }
 
+fn failure_status(status: u16) -> StatusCode {
+    StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
+}
+
 async fn get_repository(
     State(fake): State<FakeGithub>,
     Path((owner, repo)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> (StatusCode, Json<Value>) {
     let full_name = format!("{owner}/{repo}");
-    fake.record(&format!("/api/v3/repos/{full_name}"), &headers);
+    let path = format!("/api/v3/repos/{full_name}");
+    fake.record(&path, &headers);
+    if let Some(status) = fake.take_failure(&path) {
+        return (
+            failure_status(status),
+            Json(json!({"message": "fake failure"})),
+        );
+    }
     let state = fake.inner.lock().expect("fake lock");
     if !token_authorized(&state, &headers) {
         return (
@@ -690,6 +812,147 @@ async fn list_pull_requests(
         .map(pull_request_json)
         .collect();
     (StatusCode::OK, Json(Value::Array(pulls)))
+}
+
+async fn list_issues(
+    State(fake): State<FakeGithub>,
+    Path((owner, repo)): Path<(String, String)>,
+    headers: HeaderMap,
+    Query(query): Query<BTreeMap<String, String>>,
+) -> (StatusCode, Json<Value>) {
+    let full_name = format!("{owner}/{repo}");
+    let path = format!("/api/v3/repos/{full_name}/issues");
+    fake.record(&path, &headers);
+    if let Some(status) = fake.take_failure(&path) {
+        return (
+            failure_status(status),
+            Json(json!({"message": "fake failure"})),
+        );
+    }
+    let state = fake.inner.lock().expect("fake lock");
+    if !token_authorized(&state, &headers) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"message": "Bad credentials"})),
+        );
+    }
+    if !state.repository_details.contains_key(&full_name) {
+        return (StatusCode::NOT_FOUND, Json(json!({"message": "Not Found"})));
+    }
+    let state_filter = query.get("state").map(String::as_str).unwrap_or("open");
+    let descending = query.get("direction").map(String::as_str).unwrap_or("desc") == "desc";
+    let per_page = query
+        .get("per_page")
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(30)
+        .clamp(1, 100);
+    let base_url = if state.base_url.is_empty() {
+        "https://github.com".to_owned()
+    } else {
+        state.base_url.clone()
+    };
+    let mut items: Vec<(i32, bool, Value)> = Vec::new();
+    for issue in state
+        .issues
+        .iter()
+        .filter(|issue| issue.repository == full_name)
+    {
+        if state_filter == "closed" {
+            continue;
+        }
+        items.push((
+            issue.number,
+            false,
+            json!({
+                "number": issue.number,
+                "title": issue.title,
+                "html_url": issue.url,
+                "state": "open",
+                "user": {"login": issue.author},
+            }),
+        ));
+    }
+    for pull in state
+        .pull_requests
+        .iter()
+        .filter(|pull| pull.repository == full_name)
+    {
+        if state_filter != "all" && state_filter != pull.state {
+            continue;
+        }
+        items.push((
+            pull.number,
+            true,
+            json!({
+                "number": pull.number,
+                "title": pull.title,
+                "html_url": pull.url,
+                "state": pull.state,
+                "user": {"login": pull.author},
+                "pull_request": {
+                    "url": format!("{base_url}/api/v3/repos/{full_name}/pulls/{}", pull.number),
+                },
+            }),
+        ));
+    }
+    if descending {
+        items.sort_by_key(|item| std::cmp::Reverse((item.0, item.1)));
+    } else {
+        items.sort_by_key(|item| (item.0, item.1));
+    }
+    let values: Vec<Value> = items
+        .into_iter()
+        .take(per_page)
+        .map(|(_, _, item)| item)
+        .collect();
+    (StatusCode::OK, Json(Value::Array(values)))
+}
+
+async fn list_check_runs(
+    State(fake): State<FakeGithub>,
+    Path((owner, repo, branch)): Path<(String, String, String)>,
+    headers: HeaderMap,
+) -> (StatusCode, Json<Value>) {
+    let full_name = format!("{owner}/{repo}");
+    let path = format!("/api/v3/repos/{full_name}/commits/{branch}/check-runs");
+    fake.record(&path, &headers);
+    if let Some(status) = fake.take_failure(&path) {
+        return (
+            failure_status(status),
+            Json(json!({"message": "fake failure"})),
+        );
+    }
+    let state = fake.inner.lock().expect("fake lock");
+    if !token_authorized(&state, &headers) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"message": "Bad credentials"})),
+        );
+    }
+    if !state.repository_details.contains_key(&full_name) {
+        return (StatusCode::NOT_FOUND, Json(json!({"message": "Not Found"})));
+    }
+    let runs = state
+        .check_runs
+        .get(&(full_name, branch))
+        .cloned()
+        .unwrap_or_default();
+    let values: Vec<Value> = runs
+        .iter()
+        .map(|run| {
+            json!({
+                "name": run.name,
+                "status": run.status,
+                "conclusion": run.conclusion,
+                "html_url": run.url,
+                "head_sha": run.head_sha,
+            })
+        })
+        .collect();
+    (
+        StatusCode::OK,
+        Json(json!({"total_count": values.len(), "check_runs": values})),
+    )
 }
 
 async fn create_pull_request(
@@ -793,6 +1056,7 @@ fn create_stored_issue(state: &mut FakeState, owner: &str, repo: &str, body: &Va
         number,
         url: format!("{base_url}/{full_name}/issues/{number}"),
         title: body["title"].as_str().unwrap_or_default().to_owned(),
+        author: "octocat".to_owned(),
         body: body["body"].as_str().map(str::to_owned),
         labels,
     };
@@ -1346,7 +1610,14 @@ fn fake_router(fake: FakeGithub) -> Router {
             "/repos/{owner}/{repo}/pulls",
             get(list_pull_requests).post(create_pull_request),
         )
-        .route("/repos/{owner}/{repo}/issues", post(create_issue))
+        .route(
+            "/repos/{owner}/{repo}/issues",
+            get(list_issues).post(create_issue),
+        )
+        .route(
+            "/repos/{owner}/{repo}/commits/{branch}/check-runs",
+            get(list_check_runs),
+        )
         .route(
             "/repos/{owner}/{repo}/issues/{number}/comments",
             post(create_issue_comment),

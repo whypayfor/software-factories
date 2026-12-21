@@ -2,6 +2,8 @@
 
 /// GitHub REST and OAuth client.
 pub mod client;
+/// Polling GitHub repository events for goal schedules.
+pub(crate) mod events;
 /// GitHub issue creation and comments from goal tools.
 pub(crate) mod issues;
 /// GitHub App JWT signing.

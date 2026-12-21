@@ -79,11 +79,13 @@ pub use goal_github_issues::{
     GoalGithubIssueKind, GoalGithubIssueRecord, GoalGithubIssueStore, NewGoalGithubIssue,
 };
 pub use goal_schedules::{
-    DueSchedule, GoalScheduleRecord, GoalScheduleRunRecord, GoalScheduleStore,
-    GoalScheduleStore as ScheduleStore, MAX_GOAL_SCHEDULES, MAX_SCHEDULE_PROMPT_CHARS,
-    MAX_SCHEDULE_RUNS, MAX_SCHEDULE_TITLE_CHARS, NewGoalSchedule, ScheduleCreatedVia,
-    ScheduleDisabledReason, ScheduleFireResult, ScheduleId, ScheduleOutcome, ScheduleTrigger,
-    UpdateGoalSchedule, next_schedule_occurrence, validate_schedule_cron,
+    DueSchedule, GithubEventKind, GithubScheduleCursor, GithubScheduleEvent, GithubSchedulePoll,
+    GithubTrigger, GoalScheduleRecord, GoalScheduleRunRecord, GoalScheduleStore,
+    GoalScheduleStore as ScheduleStore, MAX_GITHUB_FAILED_CHECKS, MAX_GITHUB_TITLE_CHARS,
+    MAX_GOAL_SCHEDULES, MAX_SCHEDULE_PROMPT_CHARS, MAX_SCHEDULE_RUNS, MAX_SCHEDULE_TITLE_CHARS,
+    NewGoalSchedule, ScheduleCreatedVia, ScheduleDisabledReason, ScheduleFireResult, ScheduleId,
+    ScheduleOutcome, ScheduleTrigger, UpdateGoalSchedule, github_trigger_json,
+    next_schedule_occurrence, validate_github_trigger, validate_schedule_cron,
 };
 pub use goals::{
     GoalAgentRecord, GoalCounts, GoalError, GoalId, GoalMemberRecord, GoalMessageKind,

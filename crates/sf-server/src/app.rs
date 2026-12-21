@@ -27,7 +27,7 @@ use crate::{
         AuditSealer, GoalFileGc, OrchestratorConfig, Reaper, SecretDeliverer, SessionOrchestrator,
         Suspender, ingest::ControlEvents, scheduler::Scheduler,
     },
-    github::pull_requests::PullRequestPoller,
+    github::{events::GithubEventPoller, pull_requests::PullRequestPoller},
     goals::{GoalMcpState, ScheduleRunner, WakeupDeliverer, router as goal_router},
     http::{
         AppState,
@@ -136,6 +136,7 @@ pub struct Server {
     suspender: Suspender,
     wakeup_deliverer: WakeupDeliverer,
     schedule_runner: ScheduleRunner,
+    github_event_poller: GithubEventPoller,
     goal_file_gc: GoalFileGc,
     secret_delivery: Arc<SecretDeliverer>,
     pull_request_poller: PullRequestPoller,
@@ -191,6 +192,11 @@ impl Server {
         let schedules_task = tokio::spawn(async move {
             schedule_runner.run(schedules_shutdown).await;
         });
+        let github_events_shutdown = shutdown.clone();
+        let github_event_poller = self.github_event_poller;
+        let github_events_task = tokio::spawn(async move {
+            github_event_poller.run(github_events_shutdown).await;
+        });
         let gc_shutdown = shutdown.clone();
         let goal_file_gc = self.goal_file_gc;
         let gc_task = tokio::spawn(async move {
@@ -228,6 +234,7 @@ impl Server {
         let _ = suspender_task.await;
         let _ = wakeups_task.await;
         let _ = schedules_task.await;
+        let _ = github_events_task.await;
         let _ = gc_task.await;
         let _ = refresh_task.await;
         let _ = poller_task.await;
@@ -475,6 +482,7 @@ pub async fn build(config: ServerConfig) -> Result<Server, AppError> {
         state.audit.clone(),
     );
     let schedule_runner = ScheduleRunner::new(state.clone());
+    let github_event_poller = GithubEventPoller::new(state.clone());
     let goal_state = GoalMcpState::new(state.clone(), signer);
     let router = api_router(state).merge(node_router(hub)).nest(
         "/gateway",
@@ -498,6 +506,7 @@ pub async fn build(config: ServerConfig) -> Result<Server, AppError> {
         suspender,
         wakeup_deliverer,
         schedule_runner,
+        github_event_poller,
         goal_file_gc,
         secret_delivery,
         pull_request_poller,
