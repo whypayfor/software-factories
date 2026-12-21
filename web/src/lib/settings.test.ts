@@ -146,6 +146,7 @@ describe('settings navigation permissions', () => {
     expect(canSeeSettingsPage(member, 'minions')).toBe(true)
     expect(canSeeSettingsPage(member, 'secrets')).toBe(true)
     expect(canSeeSettingsPage(member, 'nodes')).toBe(true)
+    expect(canSeeSettingsPage(member, 'voice')).toBe(false)
   })
 
   it('shows People and nodes to a viewer', () => {
@@ -169,13 +170,17 @@ describe('settings navigation permissions', () => {
     expect(canSeeSettingsPage(viewer, 'github')).toBe(false)
   })
 
-  it('shows GitHub under Instance only to instance admins and instance.manage', () => {
+  it('shows GitHub and voice under Instance only to instance admins', () => {
     const admin = settingsGroups(whoami(ownerPermissions, true), 'Acme')
     expect(admin[2]?.items.map((item) => item.id)).toEqual([
       'providers',
       'nodes',
       'github',
+      'voice',
     ])
+    expect(canSeeSettingsPage(whoami(ownerPermissions, true), 'voice')).toBe(
+      true,
+    )
     expect(admin[1]?.items.map((item) => item.id)).toEqual([
       'people',
       'minions',
@@ -185,13 +190,19 @@ describe('settings navigation permissions', () => {
       'audit',
     ])
     const instanceManager = settingsGroups(
-      whoami([...memberPermissions, 'instance.manage'], false),
+      whoami([...memberPermissions, 'instance.manage'], false, 'Acme'),
       'Acme',
     )
     expect(instanceManager[2]?.items.map((item) => item.id)).toEqual([
       'nodes',
       'github',
     ])
+    expect(
+      canSeeSettingsPage(
+        whoami([...memberPermissions, 'instance.manage'], false),
+        'voice',
+      ),
+    ).toBe(false)
     expect(instanceManager[1]?.items.map((item) => item.id)).toEqual([
       'minions',
       'secrets',
@@ -247,6 +258,8 @@ describe('settings routing helpers', () => {
     expect(settingsPageForPath('web', '/p/web/settings/github')).toBe(
       'github',
     )
+    expect(settingsPageForPath('web', '/p/web/settings/voice')).toBe('voice')
+    expect(settingsPath('web', 'voice')).toBe('/p/web/settings/voice')
     expect(settingsPageForPath('web', '/settings/github')).toBe('github')
     expect(settingsPath('web', 'github')).toBe('/settings/github')
     expect(settingsPath('web', 'integrations')).toBe('/settings/integrations')

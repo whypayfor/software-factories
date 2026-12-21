@@ -1,7 +1,9 @@
 import { useEffect, useRef, type RefObject } from 'react'
 import { useDictation } from '../hooks/useDictation'
+import { useVoiceStatus } from '../hooks/useVoiceStatus'
 import {
   dictationSupported,
+  dictationVisible,
   insertAtSelection,
 } from '../lib/dictation'
 import { Button } from './ui/button'
@@ -57,6 +59,7 @@ export function DictationButton({
   onError,
 }: DictationButtonProps) {
   const dictation = useDictation()
+  const voiceQuery = useVoiceStatus()
   const valueRef = useRef(value)
   const pendingCursorRef = useRef<number | null>(null)
 
@@ -75,7 +78,7 @@ export function DictationButton({
     onError?.(dictation.error)
   }, [dictation.error, onError])
 
-  if (!dictationSupported()) return null
+  if (!dictationVisible(dictationSupported(), voiceQuery.data)) return null
 
   async function handleStop() {
     const result = await dictation.stop()

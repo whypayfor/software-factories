@@ -12,6 +12,7 @@ export type SettingsPageId =
   | 'integrations'
   | 'nodes'
   | 'github'
+  | 'voice'
 
 export type SettingsGroupId = 'you' | 'organisation' | 'instance'
 
@@ -80,6 +81,8 @@ export function canSeeSettingsPage(
         whoami.instance_admin ||
         hasPermission(whoami, SETTINGS_PERMISSIONS.poolsView)
       )
+    case 'voice':
+      return whoami.instance_admin === true
   }
 }
 
@@ -139,6 +142,9 @@ export function settingsGroups(
   if (canSeeSettingsPage(whoami, 'github')) {
     instance.push({ id: 'github', label: 'GitHub' })
   }
+  if (canSeeSettingsPage(whoami, 'voice')) {
+    instance.push({ id: 'voice', label: 'Voice dictation' })
+  }
   if (instance.length > 0) {
     groups.push({
       id: 'instance',
@@ -183,6 +189,7 @@ export function settingsPageForPath(
     case 'integrations':
     case 'nodes':
     case 'github':
+    case 'voice':
       return rest
     default:
       return null

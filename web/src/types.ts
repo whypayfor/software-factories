@@ -45,6 +45,29 @@ export interface GithubStatus {
   installation: GithubInstallationSummary | null
 }
 
+export interface VoiceModelFile {
+  name: string
+  bytes: number
+  sha256: string
+  path: string
+}
+
+export interface VoiceModel {
+  id: string
+  name: string
+  revision: string
+  license: string
+  attribution: string
+  total_bytes: number
+  files: VoiceModelFile[]
+}
+
+export interface VoiceStatus {
+  enabled: boolean
+  installed: boolean
+  model: VoiceModel
+}
+
 export interface GithubRepositorySummary {
   full_name: string
   default_branch: string
