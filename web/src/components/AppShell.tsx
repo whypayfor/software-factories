@@ -30,6 +30,15 @@ export function projectOptionLabel(
   return project.name || project.slug
 }
 
+/** Reports whether the sidebar needs a project picker: only with a choice to make. */
+export function showProjectPicker(
+  projects: Pick<Project, 'slug'>[],
+  slug: string,
+): boolean {
+  if (projects.length > 1) return true
+  return projects.length === 1 && projects[0]?.slug !== slug
+}
+
 /** Returns the account button's first line for the signed-in principal. */
 export function accountIdentityLabel(user: Whoami['user']): string {
   if (!user) return 'Service account'
@@ -123,6 +132,7 @@ export function AppShell({ slug, children }: AppShellProps) {
         </div>
 
         <div className="space-y-2 px-2 pb-2">
+          {showProjectPicker(projects, slug) ? (
           <div className="space-y-1">
             <label
               htmlFor="sidebar-project-picker"
@@ -153,6 +163,7 @@ export function AppShell({ slug, children }: AppShellProps) {
               ))}
             </select>
           </div>
+          ) : null}
           <Link
             to="/p/$slug"
             params={{ slug }}
