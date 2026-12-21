@@ -2536,6 +2536,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "sf-desktop-core"
+version = "0.0.0"
+dependencies = [
+ "axum",
+ "base64 0.23.1",
+ "bytes",
+ "futures",
+ "rand 0.10.5",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tokio-tungstenite 0.30.0",
+ "tracing",
+ "url",
+]
+
+[[package]]
 name = "sf-firecracker"
 version = "0.0.0"
 dependencies = [
