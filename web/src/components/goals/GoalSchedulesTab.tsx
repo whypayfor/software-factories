@@ -12,6 +12,7 @@ import {
   updateGoalSchedule,
 } from '../../api'
 import { useWhoami } from '../../hooks/useWhoami'
+import { instanceOrigin } from '../../lib/desktop'
 import { formatDateTime, formatRelativeTime } from '../../lib/format'
 import { updateGoalErrorMessage } from '../../lib/goals'
 import {
@@ -219,7 +220,7 @@ function ScheduleForm({
   const [githubError, setGithubError] = useState<string | null>(null)
   const [formError, setFormError] = useState<string | null>(null)
   const [webhookUrl, setWebhookUrl] = useState<string | null>(null)
-  const privateOrigin = isPrivateOrigin(window.location.origin)
+  const privateOrigin = isPrivateOrigin(instanceOrigin())
   const parsedTime = parseScheduleTime(time) ?? { hour: 9, minute: 0 }
   const presetState: SchedulePresetState = {
     preset,
@@ -276,7 +277,7 @@ function ScheduleForm({
       })
       if (saved.webhook_path) {
         setWebhookUrl(
-          scheduleWebhookUrl(window.location.origin, saved.webhook_path),
+          scheduleWebhookUrl(instanceOrigin(), saved.webhook_path),
         )
         return
       }
@@ -772,7 +773,7 @@ export function GoalSchedulesTab({
       })
       if (saved.webhook_path) {
         setWebhookUrl(
-          scheduleWebhookUrl(window.location.origin, saved.webhook_path),
+          scheduleWebhookUrl(instanceOrigin(), saved.webhook_path),
         )
       }
     },

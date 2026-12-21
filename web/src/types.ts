@@ -17,6 +17,18 @@ export interface LoginRequest {
   org?: string
 }
 
+export interface DesktopInstance {
+  url: string
+  label: string
+  email: string
+}
+
+export interface DesktopState {
+  instances: DesktopInstance[]
+  active: string | null
+  connected: boolean
+}
+
 export interface OrgSummary {
   id: string
   slug: string

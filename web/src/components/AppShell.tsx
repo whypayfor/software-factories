@@ -13,6 +13,7 @@ import { useAuth } from '../auth'
 import { useInboxQuery } from '../hooks/useInboxQuery'
 import { useProjects } from '../hooks/useProjects'
 import { useWhoami } from '../hooks/useWhoami'
+import { desktopInfo, isDesktop } from '../lib/desktop'
 import { blockingSessionIds } from '../lib/inbox'
 import { hasProjectChoice } from '../lib/projects'
 import { SETTINGS_RETURN_KEY } from '../lib/settings'
@@ -38,12 +39,26 @@ export function accountIdentityLabel(user: Whoami['user']): string {
   return user.name || user.email
 }
 
+function instanceHost(url: string): string {
+  try {
+    return new URL(url).host
+  } catch {
+    return url
+  }
+}
+
 export function AppShell({ slug, children }: AppShellProps) {
-  const { apiKey, orgName, signOut } = useAuth()
+  const { apiKey, orgName, signOut, changeDesktopInstance } = useAuth()
   const whoamiQuery = useWhoami()
   const user = whoamiQuery.data?.user ?? null
   const organisation = whoamiQuery.data?.org_name ?? orgName ?? ''
   const identity = whoamiQuery.isSuccess ? accountIdentityLabel(user) : ''
+  const desktopInstanceUrl = isDesktop()
+    ? (desktopInfo()?.instanceUrl ?? '')
+    : ''
+  const desktopHost = desktopInstanceUrl
+    ? instanceHost(desktopInstanceUrl)
+    : ''
   const navigate = useNavigate()
   const pathname = useRouterState({
     select: (state) => state.location.pathname,
@@ -311,6 +326,26 @@ export function AppShell({ slug, children }: AppShellProps) {
                 >
                   {user.email}
                 </div>
+              ) : null}
+              {desktopHost ? (
+                <div
+                  title={desktopInstanceUrl}
+                  className="truncate px-2 pb-1 font-mono text-[10px] text-mut"
+                >
+                  {desktopHost}
+                </div>
+              ) : null}
+              {desktopHost ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAccountOpen(false)
+                    void changeDesktopInstance()
+                  }}
+                  className="w-full rounded-[3px] px-2 py-1.5 text-left text-[12px] text-fg transition-colors hover:bg-panel2"
+                >
+                  Change instance
+                </button>
               ) : null}
               <button
                 type="button"

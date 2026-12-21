@@ -21,6 +21,7 @@ import {
 import { Input } from '../components/ui/input'
 import { Label } from '../components/ui/label'
 import { useWhoami } from '../hooks/useWhoami'
+import { instanceOrigin } from '../lib/desktop'
 import {
   buildGithubManifestForm,
   buildGithubManifestRequest,
@@ -84,7 +85,7 @@ function CreateAppForm({ apiKey }: { apiKey: string }) {
     mutationFn: (values: GithubAppFormValues) =>
       createGithubAppManifest(
         apiKey,
-        buildGithubManifestRequest(values, window.location.origin),
+        buildGithubManifestRequest(values, instanceOrigin()),
       ),
     onSuccess: (response) => {
       const submission = buildGithubManifestForm(

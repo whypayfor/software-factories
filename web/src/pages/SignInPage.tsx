@@ -13,12 +13,15 @@ import {
 } from '../components/ui/card'
 import { Input } from '../components/ui/input'
 import { Label } from '../components/ui/label'
+import { desktopInfo, isDesktop } from '../lib/desktop'
 import { loginErrorMessage } from '../lib/loginErrors'
 
 type SignInMode = 'password' | 'apiKey'
 
 export function SignInPage() {
-  const { signIn, signInWithLoginToken } = useAuth()
+  const { signIn, signInWithLoginToken, showDesktopConnect } = useAuth()
+  const desktop = isDesktop()
+  const instanceUrl = desktop ? (desktopInfo()?.instanceUrl ?? '') : ''
   const [mode, setMode] = useState<SignInMode>('password')
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
@@ -76,10 +79,22 @@ export function SignInPage() {
     setPending(true)
     setError(null)
     try {
-      await whoami(trimmed)
-      signIn(trimmed)
+      if (desktop) {
+        await signIn(trimmed)
+      } else {
+        await whoami(trimmed)
+        await signIn(trimmed)
+      }
     } catch (cause) {
-      setError(loginErrorMessage(cause))
+      if (
+        desktop &&
+        cause instanceof ApiError &&
+        cause.code === 'invalid_token'
+      ) {
+        setError('That API key was not accepted.')
+      } else {
+        setError(loginErrorMessage(cause))
+      }
     } finally {
       setPending(false)
     }
@@ -113,6 +128,28 @@ export function SignInPage() {
             </CardDescription>
           </CardHeader>
           <CardContent>
+            {desktop ? (
+              <div className="mb-4 flex items-start justify-between gap-2 rounded-[4px] border border-line bg-bg px-2.5 py-2">
+                <div className="min-w-0">
+                  <div className="label-mono">Instance</div>
+                  <div
+                    title={instanceUrl}
+                    className="truncate font-mono text-[11px] text-fg"
+                  >
+                    {instanceUrl}
+                  </div>
+                </div>
+                <Button
+                  type="button"
+                  variant="link"
+                  size="sm"
+                  className="h-auto shrink-0 px-0"
+                  onClick={showDesktopConnect}
+                >
+                  Change
+                </Button>
+              </div>
+            ) : null}
             {mode === 'password' ? (
               <form onSubmit={handlePasswordSubmit} className="space-y-4">
                 <div className="space-y-2">

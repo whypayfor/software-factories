@@ -22,6 +22,7 @@ import type {
   CreateSessionRequest,
   CreatedInvite,
   CreatedJoinToken,
+  DesktopState,
   GithubAppCallbackRequest,
   GithubManifestResponse,
   GithubOAuthCallbackRequest,
@@ -161,6 +162,84 @@ async function request<T>(
     return undefined as T
   }
   return (await response.json()) as T
+}
+
+async function parseDesktopError(response: Response): Promise<ApiError> {
+  const text = await response.text().catch(() => '')
+  let code = 'error'
+  let message = text.trim() || `request failed with status ${response.status}`
+  if (text.trim()) {
+    try {
+      const body = JSON.parse(text) as {
+        error?: string | { code?: string; message?: string }
+      }
+      if (typeof body.error === 'string') {
+        code = body.error
+        message = body.error
+      } else if (body.error && typeof body.error === 'object') {
+        if (body.error.code) code = body.error.code
+        if (body.error.message) message = body.error.message
+      }
+    } catch {
+      message = text.trim()
+    }
+  }
+  return new ApiError(response.status, code, message)
+}
+
+async function desktopRequest<T>(
+  path: string,
+  init: RequestInit = {},
+): Promise<T> {
+  const headers = new Headers(init.headers)
+  if (init.body !== undefined && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json')
+  }
+  let response: Response
+  try {
+    response = await fetch(path, { ...init, headers })
+  } catch (error) {
+    throw new ApiError(
+      0,
+      'network',
+      error instanceof Error ? error.message : 'network request failed',
+    )
+  }
+  if (!response.ok) {
+    throw await parseDesktopError(response)
+  }
+  if (response.status === 204) {
+    return undefined as T
+  }
+  return (await response.json()) as T
+}
+
+export function getDesktopState(): Promise<DesktopState> {
+  return desktopRequest<DesktopState>('/desktop/state')
+}
+
+export function setDesktopInstance(
+  url: string,
+  label: string,
+): Promise<DesktopState> {
+  return desktopRequest<DesktopState>('/desktop/instance', {
+    method: 'POST',
+    body: JSON.stringify({ url, label }),
+  })
+}
+
+export function setDesktopToken(token: string): Promise<DesktopState> {
+  return desktopRequest<DesktopState>('/desktop/token', {
+    method: 'POST',
+    body: JSON.stringify({ token }),
+  })
+}
+
+export function removeDesktopInstance(url: string): Promise<DesktopState> {
+  return desktopRequest<DesktopState>(
+    `/desktop/instance?url=${encodeURIComponent(url)}`,
+    { method: 'DELETE' },
+  )
 }
 
 export function login(body: LoginRequest): Promise<LoginResponse> {
