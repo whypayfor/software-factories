@@ -410,10 +410,10 @@ impl MemoryStore {
                    OR ($4 = 'user' AND m.scope = 'user'
                        AND m.owner_user_id = $2::uuid)
                )
-               AND ($5::boolean OR m.search @@ plainto_tsquery('simple', $3))
+               AND ($5::boolean OR m.search @@ replace(plainto_tsquery('simple', $3)::text, '&', '|')::tsquery)
              ORDER BY
                CASE WHEN $5::boolean THEN 0::real
-                    ELSE ts_rank(m.search, plainto_tsquery('simple', $3))
+                    ELSE ts_rank(m.search, replace(plainto_tsquery('simple', $3)::text, '&', '|')::tsquery)
                END DESC,
                m.created_at DESC,
                m.id DESC

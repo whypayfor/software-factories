@@ -689,6 +689,18 @@ async fn memory_search_ranks_best_match_and_empty_query_returns_newest() {
     assert_eq!(memories[0]["id"], tie_new.id.to_string());
     assert_eq!(memories[1]["id"], tie_old.id.to_string());
 
+    let (is_error, _, result) = tool_call(
+        &state,
+        &token,
+        "memory_search",
+        json!({"query": "which tieword applies to unrelatedword"}),
+    )
+    .await;
+    assert!(!is_error);
+    let memories = structured_memories(&result);
+    assert_eq!(memories.len(), 2, "any matching word is enough");
+    assert_eq!(memories[0]["id"], tie_new.id.to_string());
+
     let (is_error, text, result) = tool_call(
         &state,
         &token,
