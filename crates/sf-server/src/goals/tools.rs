@@ -760,12 +760,29 @@ async fn task_update(
     Ok(format!("updated T-{}", task.number))
 }
 
+async fn ensure_not_stopped_at_limit(
+    state: &AppState,
+    caller: &ToolCaller,
+) -> Result<(), ToolError> {
+    match GoalScheduleStore::new(state.db.clone())
+        .stopped_at_limit(caller.goal.id)
+        .await
+        .map_err(map_goal_error)?
+    {
+        Some(number) => Err(ToolError::Failed(format!(
+            "run {number} was stopped at its spend limit; start nothing more until the next run or until a person asks"
+        ))),
+        None => Ok(()),
+    }
+}
+
 async fn agent_start(
     state: &AppState,
     caller: &ToolCaller,
     args: &Map<String, Value>,
 ) -> Result<String, ToolError> {
     ensure_role(caller, GoalRole::Orchestrator, "agent_start")?;
+    ensure_not_stopped_at_limit(state, caller).await?;
     let prompt = required_string(args, "prompt")?;
     let placement_raw = optional_string(args, "placement")?;
     let placement = match placement_raw.as_deref() {
@@ -832,6 +849,7 @@ async fn agent_message(
     args: &Map<String, Value>,
 ) -> Result<String, ToolError> {
     ensure_role(caller, GoalRole::Orchestrator, "agent_message")?;
+    ensure_not_stopped_at_limit(state, caller).await?;
     let raw_agent = required_string(args, "agent")?;
     let agent_id: SessionId = raw_agent
         .parse()

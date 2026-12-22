@@ -246,7 +246,9 @@ impl ScheduleRunner {
 
     /// Fires due schedules at `now` and returns how many fired.
     pub async fn run_once_at(&self, now: OffsetDateTime) -> Result<usize, GoalError> {
-        self.enforce_run_limits(now).await?;
+        if let Err(error) = self.enforce_run_limits(now).await {
+            warn!(error = %error, "failed to enforce goal run limits");
+        }
         let due = self.store().due_schedules(now).await?;
         let mut fired = 0;
         for entry in due {
