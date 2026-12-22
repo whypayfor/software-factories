@@ -158,14 +158,10 @@ impl DesktopProxy {
         rand::fill(&mut random);
         let secret = URL_SAFE_NO_PAD.encode(random);
         let launch_url = format!("http://127.0.0.1:{port}/desktop/enter?k={secret}");
-        let csp = format!(
-            "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' ws://127.0.0.1:{port} ws://localhost:{port} blob:; worker-src 'self' blob:; frame-ancestors 'none'"
-        );
         let state = AppState {
             inner: Arc::new(Inner {
                 port,
                 secret,
-                csp,
                 web_dir: config.web_dir,
                 store: config.store,
                 http: config.http,
@@ -211,7 +207,6 @@ impl Clone for AppState {
 struct Inner {
     port: u16,
     secret: String,
-    csp: String,
     web_dir: PathBuf,
     store: Arc<dyn CredentialStore>,
     http: reqwest::Client,
@@ -973,12 +968,12 @@ async fn render_file(state: &AppState, relative: &Path, bytes: Vec<u8>, head: bo
     let content_type = content_type_for(relative);
     let is_html = content_type.starts_with("text/html");
     let is_index = relative == Path::new(INDEX_FILE);
+    let nonce = script_nonce();
     let body_bytes = if is_index {
         let identity = static_identity(state);
         match String::from_utf8(bytes) {
-            Ok(html) => {
-                inject_script(&html, &identity.instance_url, identity.connected).into_bytes()
-            }
+            Ok(html) => inject_script(&html, &nonce, &identity.instance_url, identity.connected)
+                .into_bytes(),
             Err(error) => error.into_bytes(),
         }
     } else {
@@ -990,7 +985,10 @@ async fn render_file(state: &AppState, relative: &Path, bytes: Vec<u8>, head: bo
         .header(header::CONTENT_TYPE, content_type)
         .header(header::CONTENT_LENGTH, length.to_string());
     if is_html {
-        builder = builder.header(header::CONTENT_SECURITY_POLICY, &state.inner.csp);
+        builder = builder.header(
+            header::CONTENT_SECURITY_POLICY,
+            content_security_policy(state.inner.port, &nonce),
+        );
     }
     let body = if head {
         Body::empty()
@@ -1003,12 +1001,25 @@ async fn render_file(state: &AppState, relative: &Path, bytes: Vec<u8>, head: bo
     }
 }
 
-fn inject_script(html: &str, instance_url: &str, connected: bool) -> String {
+fn script_nonce() -> String {
+    let mut random = [0u8; 16];
+    rand::fill(&mut random);
+    URL_SAFE_NO_PAD.encode(random)
+}
+
+fn content_security_policy(port: u16, nonce: &str) -> String {
+    format!(
+        "default-src 'self'; script-src 'self' 'wasm-unsafe-eval' 'nonce-{nonce}'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' ws://127.0.0.1:{port} ws://localhost:{port} blob:; worker-src 'self' blob:; frame-ancestors 'none'"
+    )
+}
+
+fn inject_script(html: &str, nonce: &str, instance_url: &str, connected: bool) -> String {
+    let html = html.replace("<script", &format!("<script nonce=\"{nonce}\""));
     let escaped_url =
         serde_json::to_string(instance_url).expect("serializing a string cannot fail");
     let escaped_url = escape_script_text(&escaped_url);
     let script = format!(
-        "<script>window.__SF_DESKTOP__={{\"instanceUrl\":{escaped_url},\"connected\":{connected}}}</script>"
+        "<script nonce=\"{nonce}\">window.__SF_DESKTOP__={{\"instanceUrl\":{escaped_url},\"connected\":{connected}}}</script>"
     );
     match html.find("</head>") {
         Some(index) => {
@@ -1020,7 +1031,7 @@ fn inject_script(html: &str, instance_url: &str, connected: bool) -> String {
         }
         None => {
             let mut output = String::with_capacity(html.len() + script.len());
-            output.push_str(html);
+            output.push_str(&html);
             output.push_str(&script);
             output
         }
@@ -1136,10 +1147,18 @@ mod tests {
     use super::{escape_script_text, inject_script};
 
     #[test]
+    fn every_script_in_the_page_carries_the_nonce() {
+        let html = "<html><head><script>a()</script><script type=\"module\" src=\"/a.js\"></script></head></html>";
+        let output = inject_script(html, "abc", "https://example.test", false);
+        assert_eq!(output.matches("<script").count(), 3);
+        assert_eq!(output.matches("<script nonce=\"abc\"").count(), 3);
+    }
+
+    #[test]
     fn injected_script_escapes_html_breaking_characters() {
         let html = "<html><head><title>app</title></head><body></body></html>";
         let url = "https://example.test/</script><script>alert(\"x\")</script>&";
-        let output = inject_script(html, url, true);
+        let output = inject_script(html, "abc", url, true);
         assert!(!output.contains("</script><script>alert"));
         assert!(output.contains("\\u003c/script\\u003e"));
         assert!(output.contains("\\u0026"));

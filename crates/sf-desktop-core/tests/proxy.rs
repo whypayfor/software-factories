@@ -269,20 +269,41 @@ async fn static_files_inject_script_csp_and_refuse_traversal() {
             .and_then(|value| value.to_str().ok()),
         Some("text/html; charset=utf-8")
     );
-    let expected_csp = format!(
-        "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' ws://127.0.0.1:{port} ws://localhost:{port} blob:; worker-src 'self' blob:; frame-ancestors 'none'"
-    );
+    let csp = response
+        .headers()
+        .get(header::CONTENT_SECURITY_POLICY)
+        .and_then(|value| value.to_str().ok())
+        .expect("index has a policy")
+        .to_owned();
+    let nonce = csp
+        .split_once("'nonce-")
+        .and_then(|(_, rest)| rest.split_once('\''))
+        .map(|(nonce, _)| nonce.to_owned())
+        .expect("policy allows one nonce");
+    assert_eq!(nonce.len(), 22);
     assert_eq!(
-        response
-            .headers()
-            .get(header::CONTENT_SECURITY_POLICY)
-            .and_then(|value| value.to_str().ok()),
-        Some(expected_csp.as_str())
+        csp,
+        format!(
+            "default-src 'self'; script-src 'self' 'wasm-unsafe-eval' 'nonce-{nonce}'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' ws://127.0.0.1:{port} ws://localhost:{port} blob:; worker-src 'self' blob:; frame-ancestors 'none'"
+        )
     );
     let body = response.text().await.expect("index body");
-    assert!(body.contains(
-        "<script>window.__SF_DESKTOP__={\"instanceUrl\":\"https://example.test\",\"connected\":false}</script></head>"
-    ));
+    assert!(body.contains(&format!(
+        "<script nonce=\"{nonce}\">window.__SF_DESKTOP__={{\"instanceUrl\":\"https://example.test\",\"connected\":false}}</script></head>"
+    )));
+
+    let second = client
+        .get(proxy_url(&proxy, "/"))
+        .header(header::COOKIE, &cookie)
+        .send()
+        .await
+        .expect("index responds again");
+    let second_csp = second
+        .headers()
+        .get(header::CONTENT_SECURITY_POLICY)
+        .and_then(|value| value.to_str().ok())
+        .expect("index has a policy");
+    assert_ne!(second_csp, csp);
 
     let response = client
         .get(proxy_url(&proxy, "/assets/app.js"))

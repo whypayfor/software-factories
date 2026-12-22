@@ -44,6 +44,7 @@ guest image from the repository root:
 
 ```sh
 cargo build -p sf-cli -p sf-node
+cargo build -p sf-desktop-core --example serve
 scripts/build-guest-image
 ```
 
