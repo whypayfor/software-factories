@@ -124,18 +124,20 @@ impl ApiKeys {
     }
 
     /// Issues a new API key owned by a user and returns its record with the key once.
+    #[allow(clippy::too_many_arguments)]
     pub async fn create_user_key_audited(
         &self,
         org: OrgId,
         user: UserId,
         name: &str,
+        scopes: Option<Vec<Permission>>,
         expires_at: Option<OffsetDateTime>,
         actor: AuditActor,
         context: &AuditContext,
     ) -> StoreResult<CreatedApiKey> {
         let owner = Principal::User(user);
         let mut tx = self.db.pool().begin().await.store()?;
-        let created = insert_api_key(&mut tx, org, owner, name, None, expires_at).await?;
+        let created = insert_api_key(&mut tx, org, owner, name, scopes, expires_at).await?;
         let row = sqlx::query(
             "SELECT id, name, prefix, scopes, expires_at, last_used_at, created_at
              FROM api_keys
@@ -169,6 +171,21 @@ impl ApiKeys {
             record,
             key: created.key,
         })
+    }
+
+    /// Returns the API key record with `id` in `org`, including revoked keys.
+    pub async fn get_in_org(&self, org: OrgId, id: ApiKeyId) -> StoreResult<Option<ApiKeyRecord>> {
+        let row = sqlx::query(
+            "SELECT id, name, prefix, scopes, expires_at, last_used_at, created_at
+             FROM api_keys
+             WHERE id = $1 AND org_id = $2",
+        )
+        .bind(id.as_uuid())
+        .bind(org.as_uuid())
+        .fetch_optional(self.db.pool())
+        .await
+        .store()?;
+        row.as_ref().map(api_key_from_row).transpose()
     }
 
     /// Lists active API keys owned by `user` in `org`.

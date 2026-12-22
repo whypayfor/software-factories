@@ -1,6 +1,6 @@
 //! Bearer-token authentication and authorization checks.
 
-use std::net::SocketAddr;
+use std::{collections::BTreeSet, net::SocketAddr};
 
 use async_trait::async_trait;
 use axum::{
@@ -11,7 +11,7 @@ use sf_core::{
     authz::{AuthContext, Permission},
     ids::ProjectId,
 };
-use sf_db::{AuditAction, AuditActor, AuditContext, AuditCredential};
+use sf_db::{ApiKeys, AuditAction, AuditActor, AuditContext, AuditCredential};
 
 use super::{AppState, error::ApiError};
 
@@ -135,6 +135,27 @@ impl Auth {
         } else {
             Err(ApiError::Forbidden)
         }
+    }
+
+    /// Returns the calling API key's scope restriction, or `None` when unrestricted.
+    pub async fn key_scope_restriction(
+        &self,
+        state: &AppState,
+    ) -> Result<Option<BTreeSet<Permission>>, ApiError> {
+        let Some(AuditCredential::ApiKey { id }) = self.1.credential else {
+            return Ok(None);
+        };
+        let org = self.0.org.ok_or(ApiError::NotFound)?;
+        let record = ApiKeys::new(state.db.clone())
+            .get_in_org(org, id)
+            .await?
+            .ok_or(ApiError::Unauthorized)?;
+        Ok(record.scopes.map(|scopes| {
+            scopes
+                .iter()
+                .filter_map(|scope| scope.parse::<Permission>().ok())
+                .collect()
+        }))
     }
 
     /// Checks an org-scoped permission and records a denial with `action`.

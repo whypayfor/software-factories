@@ -780,6 +780,11 @@ impl OrgStore {
         }
         for team_id in &unique_teams {
             ensure_team_in_org(&mut tx, org, *team_id).await?;
+            if team_grants_owner(&mut tx, org, *team_id).await?
+                && actor_role != Some(BuiltinRole::Owner)
+            {
+                return Err(OrgError::Forbidden);
+            }
         }
         let id = InviteId::new();
         let token = generate_invite_token()?;
@@ -2069,8 +2074,9 @@ impl OrgStore {
         scopes: Option<Vec<Permission>>,
         expires_at: Option<OffsetDateTime>,
     ) -> Result<CreatedApiKey, OrgError> {
-        self.create_service_account_key_audited(
+        self.create_service_account_key_for(
             org,
+            None,
             AuditActor::System,
             account,
             name,
@@ -2086,7 +2092,32 @@ impl OrgStore {
     pub async fn create_service_account_key_audited(
         &self,
         org: OrgId,
-        actor: AuditActor,
+        actor: Actor,
+        account: ServiceAccountId,
+        name: &str,
+        scopes: Option<Vec<Permission>>,
+        expires_at: Option<OffsetDateTime>,
+        context: &AuditContext,
+    ) -> Result<CreatedApiKey, OrgError> {
+        self.create_service_account_key_for(
+            org,
+            Some(actor),
+            AuditActor::from_principal(actor.principal),
+            account,
+            name,
+            scopes,
+            expires_at,
+            context,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn create_service_account_key_for(
+        &self,
+        org: OrgId,
+        actor: Option<Actor>,
+        audit_actor: AuditActor,
         account: ServiceAccountId,
         name: &str,
         scopes: Option<Vec<Permission>>,
@@ -2095,7 +2126,16 @@ impl OrgStore {
     ) -> Result<CreatedApiKey, OrgError> {
         let name = validate_name(name, "key name")?;
         let mut tx = self.db.pool().begin().await.store()?;
+        lock_org(&mut tx, org).await?;
         ensure_service_account_in_tx(&mut tx, org, account).await?;
+        if let Some(actor) = actor {
+            let actor_role = actor_org_role(&mut tx, org, actor).await?;
+            if service_account_grants_owner(&mut tx, org, account).await?
+                && actor_role != Some(BuiltinRole::Owner)
+            {
+                return Err(OrgError::Forbidden);
+            }
+        }
         let created = insert_api_key(
             &mut tx,
             org,
@@ -2119,7 +2159,7 @@ impl OrgStore {
             .record(
                 &mut tx,
                 Some(org),
-                actor,
+                audit_actor,
                 AuditAction::ServiceAccountUpdated,
                 &account.to_string(),
                 json!({
@@ -2608,6 +2648,28 @@ async fn ensure_service_account_in_tx(
         return Err(OrgError::NotFound);
     }
     Ok(())
+}
+
+async fn service_account_grants_owner(
+    tx: &mut Transaction<'_, Postgres>,
+    org: OrgId,
+    account: ServiceAccountId,
+) -> Result<bool, OrgError> {
+    let exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT 1
+             FROM role_bindings
+             WHERE org_id = $1
+               AND service_account_id = $2
+               AND role = 'owner'
+         )",
+    )
+    .bind(org.as_uuid())
+    .bind(account.as_uuid())
+    .fetch_one(&mut **tx)
+    .await
+    .store()?;
+    Ok(exists)
 }
 
 async fn team_grants_owner(

@@ -1,5 +1,7 @@
 //! Service account and service-account API key HTTP handlers.
 
+use std::collections::BTreeSet;
+
 use axum::{
     Json,
     extract::{Path, State, rejection::JsonRejection},
@@ -10,7 +12,7 @@ use sf_core::{
     authz::Permission,
     ids::{ApiKeyId, ServiceAccountId},
 };
-use sf_db::{ApiKeyRecord, AuditAction, AuditActor, ServiceAccountRecord};
+use sf_db::{Actor, ApiKeyRecord, AuditAction, AuditActor, ServiceAccountRecord};
 use time::OffsetDateTime;
 
 use super::{AppState, auth::Auth, error::ApiError};
@@ -231,14 +233,15 @@ pub(super) async fn create_key(
     let id = parse_account(&raw_id)?;
     let Json(request) =
         payload.map_err(|_| ApiError::BadRequest("invalid request body".to_owned()))?;
+    let scopes = narrow_scopes(auth.key_scope_restriction(&state).await?, request.scopes)?;
     let created = state
         .org_store()
         .create_service_account_key_audited(
             org,
-            AuditActor::from_principal(auth.0.principal),
+            Actor::new(auth.0.principal, auth.0.instance_admin),
             id,
             &request.name,
-            request.scopes,
+            scopes,
             request.expires_at,
             &auth.audit_context(None, None),
         )
@@ -282,4 +285,24 @@ pub(super) async fn revoke_key(
 fn parse_account(raw: &str) -> Result<ServiceAccountId, ApiError> {
     raw.parse::<ServiceAccountId>()
         .map_err(|_| ApiError::BadRequest("invalid service account id".to_owned()))
+}
+
+fn narrow_scopes(
+    caller: Option<BTreeSet<Permission>>,
+    requested: Option<Vec<Permission>>,
+) -> Result<Option<Vec<Permission>>, ApiError> {
+    let Some(caller) = caller else {
+        return Ok(requested);
+    };
+    match requested {
+        None => Ok(Some(caller.into_iter().collect())),
+        Some(requested) => {
+            let requested: BTreeSet<Permission> = requested.into_iter().collect();
+            if requested.is_subset(&caller) {
+                Ok(Some(requested.into_iter().collect()))
+            } else {
+                Err(ApiError::Forbidden)
+            }
+        }
+    }
 }
