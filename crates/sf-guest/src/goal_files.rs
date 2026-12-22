@@ -4,6 +4,7 @@ use std::{
     collections::{HashMap, HashSet},
     ffi::OsStr,
     io::SeekFrom,
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     sync::{
         Arc, LazyLock, Mutex, PoisonError,
@@ -39,7 +40,6 @@ const STAGING_ROOT: &str = "/.sf/goal-staging";
 const MAX_READ_CHUNKS: usize = 2;
 const MAX_PID_DEPTH: usize = 64;
 
-static STAGING_COUNTER: AtomicU64 = AtomicU64::new(0);
 static AGENT_SESSIONS: LazyLock<Mutex<HashMap<u32, SessionId>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
@@ -155,15 +155,38 @@ struct Staging {
 
 impl Staging {
     fn new_path(root: &Path) -> PathBuf {
-        let counter = STAGING_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |duration| duration.as_nanos());
-        root.join(format!("{}-{nanos}-{counter}.stage", std::process::id()))
+        let mut random = [0_u8; 16];
+        rand::fill(&mut random);
+        let nonce = u128::from_le_bytes(random);
+        root.join(format!("{nonce:032x}.stage"))
     }
 
     async fn ensure_root(root: &Path) -> std::io::Result<()> {
-        tokio::fs::create_dir_all(root).await
+        if let Ok(metadata) = tokio::fs::symlink_metadata(root).await {
+            if !metadata.file_type().is_dir() {
+                return Err(std::io::Error::other(format!(
+                    "staging root {} is not a directory",
+                    root.display()
+                )));
+            }
+        } else {
+            tokio::fs::create_dir_all(root).await?;
+        }
+        tokio::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700)).await
+    }
+
+    async fn create_file(root: &Path) -> std::io::Result<(PathBuf, tokio::fs::File)> {
+        Self::ensure_root(root).await?;
+        let path = Self::new_path(root);
+        let file = tokio::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(nix::libc::O_NOFOLLOW)
+            .open(&path)
+            .await?;
+        Ok((path, file))
     }
 
     async fn empty(
@@ -173,9 +196,7 @@ impl Staging {
         dirty: bool,
         session_id: Option<SessionId>,
     ) -> std::io::Result<Self> {
-        Self::ensure_root(root).await?;
-        let path = Self::new_path(root);
-        tokio::fs::File::create(&path).await?;
+        let (path, _file) = Self::create_file(root).await?;
         Ok(Self {
             path,
             state: if dirty {
@@ -194,11 +215,7 @@ impl Staging {
         client: &NodeClient,
         session_id: Option<SessionId>,
     ) -> Result<Self, GoalFileError> {
-        Self::ensure_root(root)
-            .await
-            .map_err(|_| GoalFileError::Unavailable)?;
-        let path = Self::new_path(root);
-        let mut file = tokio::fs::File::create(&path)
+        let (path, mut file) = Self::create_file(root)
             .await
             .map_err(|_| GoalFileError::Unavailable)?;
         if entry.size > 0 {
@@ -235,7 +252,11 @@ impl Staging {
     }
 
     async fn read_at(&self, offset: u64, len: u32) -> std::io::Result<Vec<u8>> {
-        let mut file = tokio::fs::File::open(&self.path).await?;
+        let mut file = tokio::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(nix::libc::O_NOFOLLOW)
+            .open(&self.path)
+            .await?;
         file.seek(SeekFrom::Start(offset)).await?;
         let mut buffer = vec![0_u8; len as usize];
         let mut filled = 0;
@@ -253,8 +274,8 @@ impl Staging {
     async fn write_at(&self, offset: u64, data: &[u8]) -> std::io::Result<()> {
         let mut file = tokio::fs::OpenOptions::new()
             .write(true)
-            .create(true)
             .truncate(false)
+            .custom_flags(nix::libc::O_NOFOLLOW)
             .open(&self.path)
             .await?;
         file.seek(SeekFrom::Start(offset)).await?;
@@ -265,15 +286,19 @@ impl Staging {
     async fn truncate(&self, size: u64) -> std::io::Result<()> {
         let file = tokio::fs::OpenOptions::new()
             .write(true)
-            .create(true)
             .truncate(false)
+            .custom_flags(nix::libc::O_NOFOLLOW)
             .open(&self.path)
             .await?;
         file.set_len(size).await
     }
 
     async fn sha256(&self) -> std::io::Result<[u8; 32]> {
-        let mut file = tokio::fs::File::open(&self.path).await?;
+        let mut file = tokio::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(nix::libc::O_NOFOLLOW)
+            .open(&self.path)
+            .await?;
         let mut hasher = Sha256::new();
         let mut buffer = vec![0_u8; 1024 * 1024];
         loop {
@@ -457,7 +482,10 @@ impl NodeClient {
             .await
             .map_err(|_| AttemptError::Transient)?;
         if let Some((path, size)) = body {
-            let mut file = tokio::fs::File::open(path)
+            let mut file = tokio::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(nix::libc::O_NOFOLLOW)
+                .open(path)
                 .await
                 .map_err(|_| AttemptError::Response(GoalFileError::Unavailable))?;
             let mut remaining = size;
@@ -1394,8 +1422,47 @@ impl GoalService {
             .map_err(errno_for)?;
         self.inodes.remove_path(&path);
         self.mode_overrides.remove(&path);
-        self.pending_staging.remove(&path);
+        self.clear_pending_prefix(&path).await;
         Ok(())
+    }
+
+    async fn clear_pending_prefix(&mut self, path: &str) {
+        let prefix = format!("{path}/");
+        let keys: Vec<String> = self
+            .pending_staging
+            .keys()
+            .filter(|key| *key == path || key.starts_with(&prefix))
+            .cloned()
+            .collect();
+        for key in keys {
+            if let Some(staging) = self.pending_staging.remove(&key) {
+                staging.remove_file().await;
+            }
+        }
+    }
+
+    async fn move_pending_prefix(&mut self, from: &str, to: &str) {
+        if from == to {
+            return;
+        }
+        self.clear_pending_prefix(to).await;
+        let prefix = format!("{from}/");
+        let keys: Vec<String> = self
+            .pending_staging
+            .keys()
+            .filter(|key| *key == from || key.starts_with(&prefix))
+            .cloned()
+            .collect();
+        let mut moved = Vec::new();
+        for key in keys {
+            if let Some(staging) = self.pending_staging.remove(&key) {
+                let new_key = format!("{to}{}", &key[from.len()..]);
+                moved.push((new_key, staging));
+            }
+        }
+        for (key, staging) in moved {
+            self.pending_staging.insert(key, staging);
+        }
     }
 
     async fn rename(
@@ -1415,17 +1482,24 @@ impl GoalService {
             .rename(&from, &to, replace, session_id)
             .await
             .map_err(errno_for)?;
+        if from == to {
+            return Ok(());
+        }
         self.inodes.rename_prefix(&from, &to);
         for handle in self.handles.values_mut() {
             if handle.path == from || handle.path.starts_with(&format!("{from}/")) {
                 handle.path = format!("{to}{}", &handle.path[from.len()..]);
             }
         }
+        let target_prefix = format!("{to}/");
+        self.mode_overrides
+            .retain(|path, _| path != &to && !path.starts_with(&target_prefix));
+        let source_prefix = format!("{from}/");
         let overrides: Vec<(String, u32)> = self
             .mode_overrides
             .iter()
             .filter_map(|(path, mode)| {
-                if path == &from || path.starts_with(&format!("{from}/")) {
+                if path == &from || path.starts_with(&source_prefix) {
                     Some((format!("{to}{}", &path[from.len()..]), *mode))
                 } else {
                     None
@@ -1435,7 +1509,7 @@ impl GoalService {
         for path in self
             .mode_overrides
             .keys()
-            .filter(|path| *path == &from || path.starts_with(&format!("{from}/")))
+            .filter(|path| *path == &from || path.starts_with(&source_prefix))
             .cloned()
             .collect::<Vec<_>>()
         {
@@ -1444,9 +1518,7 @@ impl GoalService {
         for (path, mode) in overrides {
             self.mode_overrides.insert(path, mode);
         }
-        if let Some(staging) = self.pending_staging.remove(&from) {
-            self.pending_staging.insert(to, staging);
-        }
+        self.move_pending_prefix(&from, &to).await;
         Ok(())
     }
 
@@ -2277,6 +2349,88 @@ mod tests {
         assert_eq!(errno_for(GoalFileError::TooLarge), Errno::EFBIG);
         assert_eq!(errno_for(GoalFileError::InvalidPath), Errno::EINVAL);
         assert_eq!(errno_for(GoalFileError::Unavailable), Errno::EIO);
+    }
+
+    #[tokio::test]
+    async fn staging_root_and_files_are_private_and_unpredictable() {
+        let base = std::env::temp_dir().join(format!(
+            "sf-goal-staging-{}-{}",
+            std::process::id(),
+            GoalUploadId::new()
+        ));
+        let root = base.join("staging");
+        Staging::ensure_root(&root).await.expect("create root");
+        let metadata = std::fs::metadata(&root).expect("root metadata");
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o700);
+        let first = Staging::empty(&root, 0o644, 1, false, None)
+            .await
+            .expect("first staging");
+        let second = Staging::empty(&root, 0o644, 1, false, None)
+            .await
+            .expect("second staging");
+        assert_ne!(first.path, second.path);
+        assert_ne!(
+            first.path.file_name().and_then(OsStr::to_str),
+            second.path.file_name().and_then(OsStr::to_str)
+        );
+        let file_mode = std::fs::metadata(&first.path).expect("file metadata");
+        assert_eq!(file_mode.permissions().mode() & 0o777, 0o600);
+        let _ = std::fs::remove_file(&first.path);
+        let _ = std::fs::remove_file(&second.path);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn rename_moves_pending_staging_subtrees_and_discards_replaced_targets() {
+        let base = std::env::temp_dir().join(format!(
+            "sf-goal-pending-{}-{}",
+            std::process::id(),
+            GoalUploadId::new()
+        ));
+        let root = base.join("staging");
+        let mut service = GoalService {
+            client: Arc::new(NodeClient::new(0)),
+            inodes: InodeTable::new(),
+            handles: HashMap::new(),
+            next_fh: 1,
+            staging_root: root.clone(),
+            mode_overrides: HashMap::new(),
+            pending_staging: HashMap::new(),
+        };
+        let source = Staging::empty(&root, 0o644, 1, false, None)
+            .await
+            .expect("source staging");
+        let source_child = Staging::empty(&root, 0o644, 1, false, None)
+            .await
+            .expect("source child staging");
+        let replaced = Staging::empty(&root, 0o644, 1, false, None)
+            .await
+            .expect("replaced staging");
+        let replaced_child = Staging::empty(&root, 0o644, 1, false, None)
+            .await
+            .expect("replaced child staging");
+        let replaced_paths = vec![replaced.path.clone(), replaced_child.path.clone()];
+        service.pending_staging.insert("/dir".to_owned(), source);
+        service
+            .pending_staging
+            .insert("/dir/child".to_owned(), source_child);
+        service.pending_staging.insert("/dest".to_owned(), replaced);
+        service
+            .pending_staging
+            .insert("/dest/old".to_owned(), replaced_child);
+        service.move_pending_prefix("/dir", "/dest").await;
+        assert!(!service.pending_staging.contains_key("/dir"));
+        assert!(!service.pending_staging.contains_key("/dir/child"));
+        assert!(service.pending_staging.contains_key("/dest"));
+        assert!(service.pending_staging.contains_key("/dest/child"));
+        assert!(!service.pending_staging.contains_key("/dest/old"));
+        for path in replaced_paths {
+            assert!(!path.exists());
+        }
+        for staging in service.pending_staging.values() {
+            let _ = std::fs::remove_file(&staging.path);
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

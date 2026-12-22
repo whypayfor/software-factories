@@ -1,17 +1,19 @@
 //! File reads, writes, listings and deletions over stream data frames.
 
-use std::os::unix::fs::{MetadataExt, PermissionsExt, chown};
+use std::io::{Seek, SeekFrom};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::Bytes;
+use nix::unistd::{Gid, Uid, setfsgid, setfsuid};
 use sf_proto::codec::MAX_DATA_CHUNK;
 use sf_proto::files::{
     FileEntry, FileError, FileErrorCode, FileKind, FileRange, FileSessionRequest,
     FileSessionResponse, decode_file_frame, encode_file_frame, is_protected_delete_path,
     normalize_file_path,
 };
-use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
@@ -142,11 +144,11 @@ async fn serve_file_session(
         Err(error) => return SessionOutcome::Failed(error),
     };
     match request {
-        FileSessionRequest::List { path } => match list_directory(&path).await {
+        FileSessionRequest::List { path } => match list_directory(&path, user).await {
             Ok(response) => finish_response(stream_id, &response, outbox).await,
             Err(error) => SessionOutcome::Failed(error),
         },
-        FileSessionRequest::Read { path, range } => match open_read(&path, range).await {
+        FileSessionRequest::Read { path, range } => match open_read(&path, range, user).await {
             Ok((header, file, length)) => {
                 if send_response(stream_id, &header, outbox).await.is_err() {
                     return SessionOutcome::Aborted;
@@ -168,14 +170,15 @@ async fn serve_file_session(
                 Err(error) => SessionOutcome::Failed(error),
             }
         }
-        FileSessionRequest::Delete { path, recursive } => match delete_path(&path, recursive).await
-        {
-            Ok(()) => {
-                let response = FileSessionResponse::Delete;
-                finish_response(stream_id, &response, outbox).await
+        FileSessionRequest::Delete { path, recursive } => {
+            match delete_path(&path, recursive, user).await {
+                Ok(()) => {
+                    let response = FileSessionResponse::Delete;
+                    finish_response(stream_id, &response, outbox).await
+                }
+                Err(error) => SessionOutcome::Failed(error),
             }
-            Err(error) => SessionOutcome::Failed(error),
-        },
+        }
     }
 }
 
@@ -228,115 +231,165 @@ fn io_error(context: &str, error: std::io::Error) -> FileError {
     FileError::new(code, format!("{context}: {error}"))
 }
 
-async fn list_directory(path: &str) -> Result<FileSessionResponse, FileError> {
-    let normalized = checked_path(path)?;
-    let metadata = tokio::fs::metadata(&normalized)
-        .await
-        .map_err(|error| io_error("failed to inspect directory", error))?;
-    if !metadata.is_dir() {
-        return Err(FileError::new(
-            FileErrorCode::NotDirectory,
-            format!("{normalized} is not a directory"),
-        ));
+struct ScopedCredentials {
+    previous: Option<(Uid, Gid)>,
+}
+
+impl ScopedCredentials {
+    fn enter(user: Option<RunUser>) -> Result<Self, FileError> {
+        let Some(user) = user else {
+            return Ok(Self { previous: None });
+        };
+        let target_uid = Uid::from_raw(user.uid);
+        let target_gid = Gid::from_raw(user.gid);
+        let previous_gid = setfsgid(target_gid);
+        let previous_uid = setfsuid(target_uid);
+        if setfsgid(target_gid) != target_gid || setfsuid(target_uid) != target_uid {
+            let _ = setfsuid(previous_uid);
+            let _ = setfsgid(previous_gid);
+            return Err(FileError::new(
+                FileErrorCode::PermissionDenied,
+                "failed to assume the image user".to_owned(),
+            ));
+        }
+        Ok(Self {
+            previous: Some((previous_uid, previous_gid)),
+        })
     }
-    let mut read_dir = tokio::fs::read_dir(&normalized)
-        .await
-        .map_err(|error| io_error("failed to read directory", error))?;
-    let mut entries = Vec::new();
-    loop {
-        let entry = match read_dir.next_entry().await {
-            Ok(Some(entry)) => entry,
-            Ok(None) => break,
-            Err(error) => return Err(io_error("failed to read directory entry", error)),
-        };
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let entry_path = entry.path();
-        let metadata = match tokio::fs::symlink_metadata(&entry_path).await {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(io_error("failed to inspect directory entry", error)),
-        };
-        let file_type = metadata.file_type();
-        let kind = if file_type.is_dir() {
-            FileKind::Dir
-        } else if file_type.is_file() {
-            FileKind::File
-        } else if file_type.is_symlink() {
-            FileKind::Symlink
-        } else {
-            FileKind::Other
-        };
-        let target = if kind == FileKind::Symlink {
-            tokio::fs::read_link(&entry_path)
-                .await
-                .ok()
-                .map(|target| target.to_string_lossy().into_owned())
-        } else {
-            None
-        };
-        entries.push(FileEntry {
-            name,
-            kind,
-            size: metadata.len(),
-            mode: metadata.mode() & 0o7777,
-            modified: metadata.mtime(),
-            target,
-        });
+}
+
+impl Drop for ScopedCredentials {
+    fn drop(&mut self) {
+        if let Some((uid, gid)) = self.previous {
+            let _ = setfsuid(uid);
+            let _ = setfsgid(gid);
+        }
     }
-    entries.sort_by(|left, right| {
-        let left_dir = left.kind == FileKind::Dir;
-        let right_dir = right.kind == FileKind::Dir;
-        right_dir
-            .cmp(&left_dir)
-            .then_with(|| left.name.cmp(&right.name))
-    });
-    let truncated = entries.len() > MAX_LIST_ENTRIES;
-    entries.truncate(MAX_LIST_ENTRIES);
-    Ok(FileSessionResponse::List {
-        path: normalized,
-        entries,
-        truncated,
+}
+
+async fn run_fs_task<T, F>(user: Option<RunUser>, task: F) -> Result<T, FileError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, FileError> + Send + 'static,
+{
+    tokio::task::spawn_blocking(move || {
+        let _credentials = ScopedCredentials::enter(user)?;
+        task()
     })
+    .await
+    .map_err(|error| FileError::new(FileErrorCode::Io, format!("file task failed: {error}")))?
+}
+
+async fn list_directory(
+    path: &str,
+    user: Option<RunUser>,
+) -> Result<FileSessionResponse, FileError> {
+    let normalized = checked_path(path)?;
+    run_fs_task(user, move || {
+        let metadata = std::fs::metadata(&normalized)
+            .map_err(|error| io_error("failed to inspect directory", error))?;
+        if !metadata.is_dir() {
+            return Err(FileError::new(
+                FileErrorCode::NotDirectory,
+                format!("{normalized} is not a directory"),
+            ));
+        }
+        let read_dir = std::fs::read_dir(&normalized)
+            .map_err(|error| io_error("failed to read directory", error))?;
+        let mut entries = Vec::new();
+        for entry in read_dir {
+            let entry = entry.map_err(|error| io_error("failed to read directory entry", error))?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let entry_path = entry.path();
+            let metadata = match std::fs::symlink_metadata(&entry_path) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(io_error("failed to inspect directory entry", error)),
+            };
+            let file_type = metadata.file_type();
+            let kind = if file_type.is_dir() {
+                FileKind::Dir
+            } else if file_type.is_file() {
+                FileKind::File
+            } else if file_type.is_symlink() {
+                FileKind::Symlink
+            } else {
+                FileKind::Other
+            };
+            let target = if kind == FileKind::Symlink {
+                std::fs::read_link(&entry_path)
+                    .ok()
+                    .map(|target| target.to_string_lossy().into_owned())
+            } else {
+                None
+            };
+            entries.push(FileEntry {
+                name,
+                kind,
+                size: metadata.len(),
+                mode: metadata.mode() & 0o7777,
+                modified: metadata.mtime(),
+                target,
+            });
+        }
+        entries.sort_by(|left, right| {
+            let left_dir = left.kind == FileKind::Dir;
+            let right_dir = right.kind == FileKind::Dir;
+            right_dir
+                .cmp(&left_dir)
+                .then_with(|| left.name.cmp(&right.name))
+        });
+        let truncated = entries.len() > MAX_LIST_ENTRIES;
+        entries.truncate(MAX_LIST_ENTRIES);
+        Ok(FileSessionResponse::List {
+            path: normalized,
+            entries,
+            truncated,
+        })
+    })
+    .await
 }
 
 async fn open_read(
     path: &str,
     range: Option<FileRange>,
+    user: Option<RunUser>,
 ) -> Result<(FileSessionResponse, tokio::fs::File, u64), FileError> {
     let normalized = checked_path(path)?;
-    let metadata = tokio::fs::metadata(&normalized)
-        .await
-        .map_err(|error| io_error("failed to inspect file", error))?;
-    if metadata.is_dir() {
-        return Err(FileError::new(
-            FileErrorCode::IsDirectory,
-            format!("{normalized} is a directory"),
-        ));
-    }
-    if !metadata.is_file() {
-        return Err(FileError::new(
-            FileErrorCode::NotFile,
-            format!("{normalized} is not a regular file"),
-        ));
-    }
-    let size = metadata.len();
-    let mode = metadata.mode() & 0o7777;
-    let (offset, length) = resolve_range(size, range)?;
-    let mut file = tokio::fs::File::open(&normalized)
-        .await
-        .map_err(|error| io_error("failed to open file", error))?;
-    if offset > 0 {
-        file.seek(std::io::SeekFrom::Start(offset))
-            .await
-            .map_err(|error| io_error("failed to seek file", error))?;
-    }
-    let header = FileSessionResponse::Read {
-        size,
-        mode,
-        offset,
-        length,
-    };
-    Ok((header, file, length))
+    let (header, file, length) = run_fs_task(user, move || {
+        let metadata = std::fs::metadata(&normalized)
+            .map_err(|error| io_error("failed to inspect file", error))?;
+        if metadata.is_dir() {
+            return Err(FileError::new(
+                FileErrorCode::IsDirectory,
+                format!("{normalized} is a directory"),
+            ));
+        }
+        if !metadata.is_file() {
+            return Err(FileError::new(
+                FileErrorCode::NotFile,
+                format!("{normalized} is not a regular file"),
+            ));
+        }
+        let size = metadata.len();
+        let mode = metadata.mode() & 0o7777;
+        let (offset, length) = resolve_range(size, range)?;
+        let mut file = std::fs::File::open(&normalized)
+            .map_err(|error| io_error("failed to open file", error))?;
+        if offset > 0 {
+            file.seek(SeekFrom::Start(offset))
+                .map_err(|error| io_error("failed to seek file", error))?;
+        }
+        let header = FileSessionResponse::Read {
+            size,
+            mode,
+            offset,
+            length,
+        };
+        Ok((header, file, length))
+    })
+    .await?;
+    Ok((header, tokio::fs::File::from_std(file), length))
 }
 
 fn resolve_range(size: u64, range: Option<FileRange>) -> Result<(u64, u64), FileError> {
@@ -410,33 +463,35 @@ async fn write_file_stream(
     input: &mut FileInput,
 ) -> Result<Option<u64>, FileError> {
     let normalized = checked_path(path)?;
-    let target = PathBuf::from(&normalized);
-    if let Ok(metadata) = tokio::fs::symlink_metadata(&target).await
-        && metadata.is_dir()
-    {
-        return Err(FileError::new(
-            FileErrorCode::IsDirectory,
-            format!("{normalized} is a directory"),
-        ));
-    }
-    let parent = parent_dir(&target);
-    let parent_text = parent
-        .to_str()
-        .ok_or_else(|| FileError::new(FileErrorCode::InvalidPath, "parent path is not utf-8"))?;
-    crate::exec::ensure_working_dir(parent_text, user).map_err(|message| {
-        FileError::new(
-            FileErrorCode::Io,
-            format!("failed to create parent directory: {message}"),
-        )
-    })?;
-    let temp_path = temp_path(&target);
+    let permissions = mode & 0o7777;
+    let (file, temp_path, target) = run_fs_task(user, move || {
+        let target = PathBuf::from(&normalized);
+        if let Ok(metadata) = std::fs::symlink_metadata(&target)
+            && metadata.is_dir()
+        {
+            return Err(FileError::new(
+                FileErrorCode::IsDirectory,
+                format!("{normalized} is a directory"),
+            ));
+        }
+        let parent = parent_dir(&target);
+        let parent_text = parent.to_str().ok_or_else(|| {
+            FileError::new(FileErrorCode::InvalidPath, "parent path is not utf-8")
+        })?;
+        crate::exec::ensure_working_dir_as_caller(parent_text)
+            .map_err(|error| io_error("failed to create parent directory", error))?;
+        let temp_path = temp_path(&target);
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temp_path)
+            .map_err(|error| io_error("failed to create temporary file", error))?;
+        Ok((file, temp_path, target))
+    })
+    .await?;
     let mut guard = TempFileGuard::new(temp_path.clone());
-    let mut file = tokio::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temp_path)
-        .await
-        .map_err(|error| io_error("failed to create temporary file", error))?;
+    let mut file = tokio::fs::File::from_std(file);
     let mut total = 0u64;
     let leftover = std::mem::take(&mut input.buffer);
     if !leftover.is_empty() {
@@ -461,22 +516,35 @@ async fn write_file_stream(
         .await
         .map_err(|error| io_error("failed to flush file", error))?;
     drop(file);
-    if let Some(user) = user {
-        chown(&temp_path, Some(user.uid), Some(user.gid))
-            .map_err(|error| io_error("failed to set file owner", error))?;
-    }
-    let permissions = std::fs::Permissions::from_mode(mode & 0o7777);
-    tokio::fs::set_permissions(&temp_path, permissions)
-        .await
-        .map_err(|error| io_error("failed to set file mode", error))?;
-    tokio::fs::rename(&temp_path, &target)
-        .await
-        .map_err(|error| io_error("failed to rename file into place", error))?;
+    run_fs_task(user, move || {
+        let permissions = std::fs::Permissions::from_mode(permissions);
+        std::fs::set_permissions(&temp_path, permissions)
+            .map_err(|error| io_error("failed to set file mode", error))?;
+        std::fs::rename(&temp_path, &target)
+            .map_err(|error| io_error("failed to rename file into place", error))?;
+        Ok(())
+    })
+    .await?;
     guard.disarm();
     Ok(Some(total))
 }
 
-async fn delete_path(path: &str, recursive: bool) -> Result<(), FileError> {
+fn delete_target_is_protected(normalized: &str) -> Result<bool, FileError> {
+    if is_protected_delete_path(normalized) {
+        return Ok(true);
+    }
+    let target = Path::new(normalized);
+    let parent = parent_dir(target);
+    let canonical_parent = std::fs::canonicalize(parent)
+        .map_err(|error| io_error("failed to resolve parent directory", error))?;
+    let Some(name) = target.file_name() else {
+        return Ok(true);
+    };
+    let candidate = canonical_parent.join(name);
+    Ok(is_protected_delete_path(&candidate.to_string_lossy()))
+}
+
+async fn delete_path(path: &str, recursive: bool, user: Option<RunUser>) -> Result<(), FileError> {
     let normalized = checked_path(path)?;
     if is_protected_delete_path(&normalized) {
         return Err(FileError::new(
@@ -484,36 +552,39 @@ async fn delete_path(path: &str, recursive: bool) -> Result<(), FileError> {
             format!("refusing to delete protected path {normalized}"),
         ));
     }
-    let target = PathBuf::from(&normalized);
-    let metadata = tokio::fs::symlink_metadata(&target)
-        .await
-        .map_err(|error| io_error("failed to inspect path", error))?;
-    if metadata.file_type().is_dir() {
-        if recursive {
-            tokio::fs::remove_dir_all(&target)
-                .await
-                .map_err(|error| io_error("failed to remove directory", error))?;
-        } else {
-            match tokio::fs::remove_dir(&target).await {
-                Ok(()) => {}
-                Err(error)
-                    if error.kind() == std::io::ErrorKind::DirectoryNotEmpty
-                        || error.raw_os_error() == Some(nix::errno::Errno::ENOTEMPTY as i32) =>
-                {
-                    return Err(FileError::new(
-                        FileErrorCode::NotEmpty,
-                        format!("{normalized} is not empty"),
-                    ));
-                }
-                Err(error) => return Err(io_error("failed to remove directory", error)),
-            }
+    run_fs_task(user, move || {
+        if delete_target_is_protected(&normalized)? {
+            return Err(FileError::new(
+                FileErrorCode::Refused,
+                format!("refusing to delete protected path {normalized}"),
+            ));
         }
-    } else {
-        tokio::fs::remove_file(&target)
-            .await
-            .map_err(|error| io_error("failed to remove file", error))?;
-    }
-    Ok(())
+        let target = PathBuf::from(&normalized);
+        let metadata = std::fs::symlink_metadata(&target)
+            .map_err(|error| io_error("failed to inspect path", error))?;
+        if metadata.file_type().is_dir() {
+            if recursive {
+                std::fs::remove_dir_all(&target)
+                    .map_err(|error| io_error("failed to remove directory", error))?;
+            } else {
+                match std::fs::remove_dir(&target) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::DirectoryNotEmpty => {
+                        return Err(FileError::new(
+                            FileErrorCode::NotEmpty,
+                            format!("{normalized} is not empty"),
+                        ));
+                    }
+                    Err(error) => return Err(io_error("failed to remove directory", error)),
+                }
+            }
+        } else {
+            std::fs::remove_file(&target)
+                .map_err(|error| io_error("failed to remove file", error))?;
+        }
+        Ok(())
+    })
+    .await
 }
 
 async fn run_write_file(
@@ -523,6 +594,7 @@ async fn run_write_file(
     mut input_rx: mpsc::Receiver<StreamInput>,
     outbox: &Outbox,
 ) -> Result<(), String> {
+    let path = checked_path(&path).map_err(|error| error.message)?;
     let path = PathBuf::from(path);
     let parent = parent_dir(&path).to_path_buf();
     tokio::fs::create_dir_all(&parent)
@@ -572,6 +644,7 @@ async fn run_write_file(
 }
 
 async fn run_read_file(stream_id: u32, path: String, outbox: &Outbox) -> Result<(), String> {
+    let path = checked_path(&path).map_err(|error| error.message)?;
     let mut file = tokio::fs::File::open(&path)
         .await
         .map_err(|error| format!("failed to open file: {error}"))?;
@@ -634,5 +707,158 @@ impl Drop for TempFileGuard {
         if self.armed {
             let _ = std::fs::remove_file(&self.path);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::*;
+
+    const TEST_UID: u32 = 65_534;
+    const TEST_GID: u32 = 65_534;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "sf-guest-files-{}-{name}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod temp dir");
+        dir
+    }
+
+    fn test_user() -> RunUser {
+        RunUser {
+            uid: TEST_UID,
+            gid: TEST_GID,
+        }
+    }
+
+    fn is_root() -> bool {
+        nix::unistd::geteuid().as_raw() == 0
+    }
+
+    #[tokio::test]
+    async fn file_session_operations_use_the_image_user_credentials() {
+        if !is_root() {
+            return;
+        }
+        let base = temp_dir("isolation");
+        let private = base.join("private");
+        std::fs::create_dir(&private).expect("create private dir");
+        std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod private dir");
+        let secret = private.join("secret.txt");
+        std::fs::write(&secret, b"secret").expect("write secret");
+        std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600))
+            .expect("chmod secret");
+        let secret_text = secret.to_string_lossy().into_owned();
+        let private_text = private.to_string_lossy().into_owned();
+        let user = Some(test_user());
+
+        match open_read(&secret_text, None, user).await {
+            Err(error) => assert_eq!(error.code, FileErrorCode::PermissionDenied),
+            Ok(_) => panic!("read must be denied"),
+        }
+        match list_directory(&private_text, user).await {
+            Err(error) => assert_eq!(error.code, FileErrorCode::PermissionDenied),
+            Ok(_) => panic!("listing must be denied"),
+        }
+        match delete_path(&secret_text, false, user).await {
+            Err(error) => assert_eq!(error.code, FileErrorCode::PermissionDenied),
+            Ok(()) => panic!("delete must be denied"),
+        }
+        assert!(secret.exists());
+
+        let created = private.join("created.txt");
+        let (tx, rx) = mpsc::channel(4);
+        tx.send(StreamInput::Data(Bytes::new()))
+            .await
+            .expect("send eof");
+        drop(tx);
+        let mut input = FileInput {
+            rx,
+            buffer: Vec::new(),
+        };
+        let created_text = created.to_string_lossy().into_owned();
+        match write_file_stream(&created_text, 0o600, user, &mut input).await {
+            Err(error) => assert_eq!(error.code, FileErrorCode::PermissionDenied),
+            Ok(_) => panic!("write must be denied"),
+        }
+        assert!(!created.exists());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn file_session_write_creates_files_owned_by_the_image_user() {
+        if !is_root() {
+            return;
+        }
+        let base = temp_dir("write-owner");
+        let work = base.join("work");
+        std::fs::create_dir(&work).expect("create work dir");
+        std::os::unix::fs::chown(&work, Some(TEST_UID), Some(TEST_GID)).expect("chown work");
+        std::fs::set_permissions(&work, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod work");
+        let target = work.join("nested").join("out.txt");
+        let target_text = target.to_string_lossy().into_owned();
+        let user = Some(test_user());
+
+        let (tx, rx) = mpsc::channel(4);
+        tx.send(StreamInput::Data(Bytes::from_static(b"hello")))
+            .await
+            .expect("send data");
+        tx.send(StreamInput::Data(Bytes::new()))
+            .await
+            .expect("send eof");
+        drop(tx);
+        let mut input = FileInput {
+            rx,
+            buffer: Vec::new(),
+        };
+        let written = write_file_stream(&target_text, 0o640, user, &mut input)
+            .await
+            .expect("write file");
+        assert_eq!(written, Some(5));
+
+        let metadata = std::fs::metadata(&target).expect("metadata");
+        assert_eq!(metadata.uid(), TEST_UID);
+        assert_eq!(metadata.gid(), TEST_GID);
+        assert_eq!(metadata.mode() & 0o777, 0o640);
+        assert_eq!(std::fs::read(&target).expect("read"), b"hello");
+        let nested = work.join("nested");
+        let nested_metadata = std::fs::metadata(&nested).expect("nested metadata");
+        assert_eq!(nested_metadata.uid(), TEST_UID);
+        let work_text = work.to_string_lossy().into_owned();
+        let listing = list_directory(&work_text, user)
+            .await
+            .expect("list work dir");
+        let FileSessionResponse::List { entries, .. } = listing else {
+            panic!("expected listing");
+        };
+        assert!(entries.iter().any(|entry| entry.name == "nested"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn delete_refuses_symlink_aliases_of_protected_paths() {
+        let base = temp_dir("protected-alias");
+        let alias = base.join("proc-alias");
+        std::os::unix::fs::symlink("/proc", &alias).expect("symlink proc");
+        let target = alias.join("1");
+        let target_text = target.to_string_lossy().into_owned();
+        match delete_path(&target_text, false, None).await {
+            Err(error) => assert_eq!(error.code, FileErrorCode::Refused),
+            Ok(()) => panic!("protected alias delete must be refused"),
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
