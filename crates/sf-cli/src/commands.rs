@@ -24,8 +24,8 @@ use crate::{
         CreateGoalRequest, CreateGoalTaskRequest, CreateMinionRequest, CreateSecretRequest,
         CreateSessionRequest, GoalAgentResponse, GoalFileEntryResponse, GoalMessageResponse,
         GoalResponse, GoalTaskResponse, MinionResponse, RenameGoalFileRequest, SecretInjection,
-        SessionResponse, StartGoalAgentRequest, StreamItem, UpdateGoalTaskRequest,
-        UpdateMinionRequest,
+        SessionResponse, StartGoalAgentRequest, StreamItem, UpdateGoalRequest,
+        UpdateGoalTaskRequest, UpdateMinionRequest,
     },
     config::{Config, ConfigError, write_config},
     exec::{self, ExecError, TunnelEnd},
@@ -1170,6 +1170,22 @@ pub async fn goals_create(
     Ok(())
 }
 
+/// Updates fields of one goal.
+pub async fn goals_update(
+    client: &Client,
+    id: GoalId,
+    request: &UpdateGoalRequest,
+    json: bool,
+    out: &mut impl Write,
+) -> Result<(), CommandError> {
+    let goal = client.update_goal(id, request).await?;
+    if json {
+        return write_json(out, &goal);
+    }
+    print_goal(&goal, out)?;
+    Ok(())
+}
+
 /// Shows one goal.
 pub async fn goals_show(
     client: &Client,
@@ -1582,6 +1598,30 @@ fn print_goal(goal: &GoalResponse, out: &mut impl Write) -> Result<(), CommandEr
     )?;
     writeln!(
         out,
+        "max_run_cost_micros: {}",
+        goal.max_run_cost_micros
+            .map_or_else(|| "-".to_owned(), |value| value.to_string())
+    )?;
+    writeln!(
+        out,
+        "current_run: {}",
+        goal.current_run.as_ref().map_or_else(
+            || "-".to_owned(),
+            |run| format!(
+                "{} ({}) cost_micros={}",
+                run.number, run.title, run.cost_micros
+            )
+        )
+    )?;
+    writeln!(out, "run_count: {}", goal.run_count)?;
+    writeln!(
+        out,
+        "next_run_at: {}",
+        goal.next_run_at
+            .map_or_else(|| "-".to_owned(), |at| at.to_string())
+    )?;
+    writeln!(
+        out,
         "shared_computer: {}",
         goal.shared_computer_id
             .map_or_else(|| "-".to_owned(), |id| id.to_string())
@@ -1610,6 +1650,12 @@ fn print_goal_task(task: &GoalTaskResponse, out: &mut impl Write) -> Result<(), 
     writeln!(out, "title: {}", task.title)?;
     writeln!(out, "status: {}", task.status)?;
     writeln!(out, "result: {}", task.result)?;
+    writeln!(
+        out,
+        "run: {}",
+        task.run_number
+            .map_or_else(|| "-".to_owned(), |number| number.to_string())
+    )?;
     writeln!(
         out,
         "session: {}",

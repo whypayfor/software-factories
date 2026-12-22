@@ -454,7 +454,8 @@ test.describe('goals web UI', () => {
         page.getByRole('heading', { name: 'Limits', exact: true }),
       ).toBeVisible()
       await page.getByLabel('Agents at once').fill('2')
-      await page.getByLabel('Spend cap in dollars (optional)').fill('5')
+      await page.getByLabel('Limit for the whole goal').fill('5')
+      await page.getByLabel('Limit per run').fill('2.5')
       await page.getByRole('button', { name: 'Save limits' }).click()
       await expect(
         page.getByRole('status').filter({ hasText: 'Saved.' }).first(),
@@ -468,13 +469,19 @@ test.describe('goals web UI', () => {
           const body = (await response.json()) as {
             max_agents: number
             max_cost_micros: number | null
+            max_run_cost_micros: number | null
           }
           return {
             max_agents: body.max_agents,
             max_cost_micros: body.max_cost_micros,
+            max_run_cost_micros: body.max_run_cost_micros,
           }
         })
-        .toEqual({ max_agents: 2, max_cost_micros: 5_000_000 })
+        .toEqual({
+          max_agents: 2,
+          max_cost_micros: 5_000_000,
+          max_run_cost_micros: 2_500_000,
+        })
       await expect(strip).toContainText(/Agents\s+\d+\s*\/\s*2/)
       await expect(strip).toContainText('$5.00')
       await saveGoalShots(page, 'goal-settings')
@@ -1448,6 +1455,9 @@ test.describe('goals web UI', () => {
       await expect(row).toContainText('Next run')
       await expect(row).toContainText('Never run')
       await expect(row).toContainText('by you')
+      await expect(
+        page.locator('header[aria-label="Goal status"]'),
+      ).toContainText('Next run')
       await saveGoalShots(page, 'goal-schedules')
 
       await row.getByRole('button', { name: 'Run now' }).click()
@@ -1988,6 +1998,496 @@ test.describe('goals web UI', () => {
         await fake.close()
       }
     }
+  })
+
+  test('goal runs: rows and badges, run link and report, task filter and done confirmation', async ({
+    page,
+    request,
+  }) => {
+    const cfg = stack()
+    await waitForSetupNode(request)
+    await ensureProvider(request)
+    await signInWithApiKey(page)
+    const stamp = Date.now()
+    let goalId = ''
+    try {
+      const created = await request.post(
+        `${cfg.baseURL}/v1/projects/default/goals`,
+        {
+          headers: authHeaders(),
+          data: {
+            name: `Runs goal ${stamp}`,
+            visibility: 'private',
+            orchestrator_model: cfg.model,
+          },
+        },
+      )
+      expect(created.status(), await created.text()).toBe(201)
+      goalId = ((await created.json()) as { id: string }).id
+
+      async function addSchedule(title: string, prompt: string): Promise<string> {
+        const response = await request.post(
+          `${cfg.baseURL}/v1/goals/${goalId}/schedules`,
+          {
+            headers: authHeaders(),
+            data: { title, prompt, webhook: true },
+          },
+        )
+        expect(response.status(), await response.text()).toBe(201)
+        return ((await response.json()) as { id: string }).id
+      }
+
+      async function runScheduleNow(scheduleId: string): Promise<void> {
+        const response = await request.post(
+          `${cfg.baseURL}/v1/goals/${goalId}/schedules/${scheduleId}/run`,
+          { headers: authHeaders() },
+        )
+        expect(response.status(), await response.text()).toBe(201)
+      }
+
+      async function waitRunStatus(
+        number: number,
+        status: string,
+      ): Promise<void> {
+        await expect
+          .poll(
+            async () => {
+              const response = await request.get(
+                `${cfg.baseURL}/v1/goals/${goalId}/runs/${number}`,
+                { headers: authHeaders() },
+              )
+              if (!response.ok()) return null
+              return ((await response.json()) as { status: string }).status
+            },
+            { timeout: 60_000 },
+          )
+          .toBe(status)
+      }
+
+      const first = await addSchedule(
+        'First run',
+        'call-run-finish\nrun-finish-task: Old finished task\nrun-finish-summary: Finished first run',
+      )
+      await runScheduleNow(first)
+      await waitRunStatus(1, 'done')
+      const doneTask = await request.patch(
+        `${cfg.baseURL}/v1/goals/${goalId}/tasks/1`,
+        { headers: authHeaders(), data: { status: 'done' } },
+      )
+      expect(doneTask.status(), await doneTask.text()).toBe(200)
+
+      const second = await addSchedule(
+        'Second run',
+        'call-run-finish\nrun-finish-needs\nrun-finish-task: Old unfinished task\nrun-finish-summary: Needs a person',
+      )
+      await runScheduleNow(second)
+      await waitRunStatus(2, 'needs_person')
+
+      const third = await addSchedule(
+        'Third run',
+        'call-run-finish\nrun-finish-task: Latest run task\nrun-finish-summary: Latest run done',
+      )
+      await runScheduleNow(third)
+      await waitRunStatus(3, 'done')
+
+      const unattached = await request.post(
+        `${cfg.baseURL}/v1/goals/${goalId}/tasks`,
+        { headers: authHeaders(), data: { title: 'Unattached task' } },
+      )
+      expect(unattached.status(), await unattached.text()).toBe(201)
+
+      await page.goto(`${cfg.baseURL}/p/default/goals/${goalId}`)
+      const strip = page.locator('header[aria-label="Goal status"]')
+      await expect(
+        page.getByRole('heading', {
+          name: `Runs goal ${stamp}`,
+          exact: true,
+        }),
+      ).toBeVisible()
+      const runsTab = page.getByRole('tab', { name: 'Runs', exact: true })
+      await expect(runsTab).toBeVisible()
+      await runsTab.click()
+      const rows = page.locator('main li[data-run-number]')
+      await expect(rows).toHaveCount(3)
+      expect(
+        await rows.evaluateAll((elements) =>
+          elements.map((element) => element.getAttribute('data-run-number')),
+        ),
+      ).toEqual(['3', '2', '1'])
+      const row1 = page.locator('main li[data-run-number="1"]')
+      const row2 = page.locator('main li[data-run-number="2"]')
+      const row3 = page.locator('main li[data-run-number="3"]')
+      await expect(row1).toContainText('Done')
+      await expect(row1).toContainText('Finished first run')
+      await expect(row2).toContainText('Needs you')
+      await expect(row2).toContainText('Needs a person')
+      await expect(row3).toContainText('Done')
+      await expect(row3).toContainText('Latest run done')
+      await expect(row3).toContainText('$')
+      await expect(row3).toContainText(/\d+s|\d+m/)
+      await page.setViewportSize({ width: 1600, height: 900 })
+
+      await row3.getByRole('link').click()
+      await expect(page).toHaveURL(/[?&]run=3/)
+      const report = page.getByRole('region', { name: 'Run report' })
+      await expect(
+        report.getByRole('heading', { name: 'Run report' }),
+      ).toBeVisible()
+      await expect(report.locator('strong')).toHaveText('scheduled')
+      const runTask = page.locator('main li[data-run-task-number="3"]')
+      await expect(runTask).toContainText('Latest run task')
+      await expect(runTask).toContainText('todo')
+      await page.setViewportSize({ width: 1280, height: 720 })
+      await page.reload()
+      await expect(
+        page.getByRole('region', { name: 'Run report' }),
+      ).toBeVisible()
+      await expect(page).toHaveURL(/[?&]run=3/)
+      await page.getByRole('button', { name: 'Back to runs' }).click()
+      await expect(page).not.toHaveURL(/run=/)
+      await expect(rows).toHaveCount(3)
+
+      await page.getByRole('tab', { name: 'Tasks', exact: true }).click()
+      const taskRows = page.locator('main li[data-task-number]')
+      await expect(taskRows).toHaveCount(3)
+      expect(
+        await taskRows.evaluateAll((elements) =>
+          elements.map((element) => element.getAttribute('data-task-number')),
+        ),
+      ).toEqual(['2', '3', '4'])
+      const oldUnfinished = page.locator('main li[data-task-number="2"]')
+      await expect(oldUnfinished).toContainText('Old unfinished task')
+      await expect(oldUnfinished).toContainText('Run 2')
+      const latestTask = page.locator('main li[data-task-number="3"]')
+      await expect(latestTask).toContainText('Latest run task')
+      await expect(latestTask).not.toContainText('Run 3')
+      await expect(page.locator('main li[data-task-number="1"]')).toHaveCount(
+        0,
+      )
+      const unattachedRow = page.locator('main li[data-task-number="4"]')
+      await expect(unattachedRow).toContainText('Unattached task')
+      await expect(unattachedRow).not.toContainText('Run 4')
+      await expect(strip).toContainText('0 / 1 tasks')
+
+      await page.setViewportSize({ width: 390, height: 800 })
+      await page
+        .getByRole('region', { name: 'Goal chat' })
+        .getByRole('link', { name: '#2', exact: true })
+        .click()
+      const panel = page.getByRole('dialog', { name: 'Goal panel' })
+      await expect(
+        panel.getByRole('region', { name: 'Run report' }),
+      ).toBeVisible()
+      await expectNoHorizontalScroll(page)
+      await panel.getByRole('button', { name: 'Close', exact: true }).click()
+      await page.setViewportSize({ width: 1280, height: 720 })
+
+      const statusSelect = page.getByRole('combobox', { name: 'Goal status' })
+      await statusSelect.selectOption('done')
+      const confirm = page.getByRole('dialog', { name: 'Mark goal done?' })
+      await expect(confirm).toBeVisible()
+      await expect(confirm).toContainText('scheduled runs will be skipped')
+      await confirm.getByRole('button', { name: 'Cancel' }).click()
+      await expect(confirm).toHaveCount(0)
+      await expect(statusSelect).toHaveValue('active')
+      await statusSelect.selectOption('done')
+      await page
+        .getByRole('dialog', { name: 'Mark goal done?' })
+        .getByRole('button', { name: 'Mark done' })
+        .click()
+      await expect(confirm).toHaveCount(0)
+      await expect(statusSelect).toHaveValue('done')
+      await expect
+        .poll(async () => {
+          const response = await request.get(
+            `${cfg.baseURL}/v1/goals/${goalId}`,
+            { headers: authHeaders() },
+          )
+          if (!response.ok()) return null
+          return ((await response.json()) as { status: string }).status
+        })
+        .toBe('done')
+    } finally {
+      if (goalId) await cleanupGoalAgents(request, goalId)
+    }
+  })
+
+  test('goal runs: running and unfinished rows, limit reached, first run due and no runs', async ({
+    page,
+    request,
+  }) => {
+    const cfg = stack()
+    await waitForSetupNode(request)
+    await ensureProvider(request)
+    await signInWithApiKey(page)
+    const stamp = Date.now()
+    const goalIds: string[] = []
+
+    async function createGoal(
+      name: string,
+      extra: Record<string, unknown> = {},
+    ): Promise<string> {
+      const response = await request.post(
+        `${cfg.baseURL}/v1/projects/default/goals`,
+        {
+          headers: authHeaders(),
+          data: {
+            name,
+            visibility: 'private',
+            orchestrator_model: cfg.model,
+            ...extra,
+          },
+        },
+      )
+      expect(response.status(), await response.text()).toBe(201)
+      const id = ((await response.json()) as { id: string }).id
+      goalIds.push(id)
+      return id
+    }
+
+    async function addSchedule(
+      goalId: string,
+      body: Record<string, unknown>,
+    ): Promise<string> {
+      const response = await request.post(
+        `${cfg.baseURL}/v1/goals/${goalId}/schedules`,
+        { headers: authHeaders(), data: body },
+      )
+      expect(response.status(), await response.text()).toBe(201)
+      return ((await response.json()) as { id: string }).id
+    }
+
+    async function runNow(goalId: string, scheduleId: string): Promise<void> {
+      const response = await request.post(
+        `${cfg.baseURL}/v1/goals/${goalId}/schedules/${scheduleId}/run`,
+        { headers: authHeaders() },
+      )
+      expect(response.status(), await response.text()).toBe(201)
+    }
+
+    async function runStatus(
+      goalId: string,
+      number: number,
+    ): Promise<string | null> {
+      const response = await request.get(
+        `${cfg.baseURL}/v1/goals/${goalId}/runs/${number}`,
+        { headers: authHeaders() },
+      )
+      if (!response.ok()) return null
+      return ((await response.json()) as { status: string }).status
+    }
+
+    try {
+      const statesGoal = await createGoal(`Run states ${stamp}`)
+      const unfinishedSchedule = await addSchedule(statesGoal, {
+        title: 'Unfinished run',
+        prompt: 'Just say hello',
+        webhook: true,
+      })
+      await runNow(statesGoal, unfinishedSchedule)
+      await expect
+        .poll(
+          async () => {
+            const response = await request.get(
+              `${cfg.baseURL}/v1/goals/${statesGoal}/thread`,
+              { headers: authHeaders() },
+            )
+            if (!response.ok()) return null
+            const body = (await response.json()) as {
+              sessions: Array<{ status: string }>
+            }
+            return body.sessions[0]?.status ?? null
+          },
+          { timeout: 60_000 },
+        )
+        .toBe('idle')
+      const runningSchedule = await addSchedule(statesGoal, {
+        title: 'Running run',
+        prompt: 'Stay open',
+        webhook: true,
+      })
+      await runNow(statesGoal, runningSchedule)
+      await expect
+        .poll(() => runStatus(statesGoal, 1), { timeout: 60_000 })
+        .toBe('unfinished')
+      await expect
+        .poll(() => runStatus(statesGoal, 2), { timeout: 60_000 })
+        .toBe('running')
+
+      await page.goto(`${cfg.baseURL}/p/default/goals/${statesGoal}`)
+      await expect(
+        page.getByRole('heading', {
+          name: `Run states ${stamp}`,
+          exact: true,
+        }),
+      ).toBeVisible()
+      await page.getByRole('tab', { name: 'Runs', exact: true }).click()
+      const unfinishedRow = page.locator('main li[data-run-number="1"]')
+      const runningRow = page.locator('main li[data-run-number="2"]')
+      await expect(unfinishedRow).toContainText('Unfinished')
+      await expect(unfinishedRow).toContainText('Unfinished run')
+      await expect(runningRow).toContainText('Running')
+      await expect(runningRow).toContainText('Running run')
+      await runningRow.getByRole('link').click()
+      await expect(page).toHaveURL(/[?&]run=2/)
+      await expect(
+        page.getByText('The report will appear when this run ends.'),
+      ).toBeVisible()
+
+      const limitGoal = await createGoal(`Limit run ${stamp}`, {
+        max_run_cost_micros: 0,
+      })
+      const limitSchedule = await addSchedule(limitGoal, {
+        title: 'Capped run',
+        prompt: 'hello',
+        webhook: true,
+      })
+      await runNow(limitGoal, limitSchedule)
+      await expect
+        .poll(() => runStatus(limitGoal, 1), { timeout: 60_000 })
+        .toBe('limit_reached')
+      await page.goto(`${cfg.baseURL}/p/default/goals/${limitGoal}`)
+      await expect(
+        page.getByRole('heading', {
+          name: `Limit run ${stamp}`,
+          exact: true,
+        }),
+      ).toBeVisible()
+      await page.getByRole('tab', { name: 'Runs', exact: true }).click()
+      const limitRow = page.locator('main li[data-run-number="1"]')
+      await expect(limitRow).toContainText('Limit reached')
+      await expect(limitRow).toContainText('Stopped at the limit')
+
+      const waitingGoal = await createGoal(`Waiting run ${stamp}`)
+      await addSchedule(waitingGoal, {
+        title: 'New year check',
+        prompt: 'Check',
+        cron: '0 0 1 1 *',
+      })
+      await page.goto(`${cfg.baseURL}/p/default/goals/${waitingGoal}`)
+      const strip = page.locator('header[aria-label="Goal status"]')
+      await expect(
+        page.getByRole('heading', {
+          name: `Waiting run ${stamp}`,
+          exact: true,
+        }),
+      ).toBeVisible()
+      await expect(strip).toContainText('Next run')
+      await page.getByRole('tab', { name: 'Runs', exact: true }).click()
+      await expect(page.getByText('No runs yet.')).toBeVisible()
+      await expect(
+        page.getByText(/The first run is due /),
+      ).toBeVisible()
+
+      const plainGoal = await createGoal(`Plain goal ${stamp}`)
+      await page.goto(`${cfg.baseURL}/p/default/goals/${plainGoal}`)
+      await expect(
+        page.getByRole('heading', {
+          name: `Plain goal ${stamp}`,
+          exact: true,
+        }),
+      ).toBeVisible()
+      await expect(
+        page.getByRole('tab', { name: 'Runs', exact: true }),
+      ).toHaveCount(0)
+      await expect(
+        page.getByRole('tab', { name: 'Tasks', exact: true }),
+      ).toHaveAttribute('aria-selected', 'true')
+    } finally {
+      for (const goalId of goalIds) {
+        await cleanupGoalAgents(request, goalId)
+      }
+    }
+  })
+
+  test('goal split: drag, persist, reset, keyboard and mobile', async ({
+    page,
+    request,
+  }) => {
+    const cfg = stack()
+    await signInWithApiKey(page)
+    const created = await request.post(
+      `${cfg.baseURL}/v1/projects/default/goals`,
+      {
+        headers: authHeaders(),
+        data: { name: 'Split goal', visibility: 'private' },
+      },
+    )
+    expect(created.status(), await created.text()).toBe(201)
+    const goalId = ((await created.json()) as { id: string }).id
+
+    await page.setViewportSize({ width: 1440, height: 900 })
+    await page.goto(`${cfg.baseURL}/p/default/goals/${goalId}`)
+    const heading = page.getByRole('heading', {
+      name: 'Split goal',
+      exact: true,
+    })
+    await expect(heading).toBeVisible()
+
+    const chat = page.getByRole('region', { name: 'Goal chat' })
+    const divider = page.getByRole('separator', {
+      name: 'Resize chat and panel',
+    })
+    await expect(divider).toBeVisible()
+    const initialBox = await chat.boundingBox()
+    const dividerBox = await divider.boundingBox()
+    expect(initialBox).not.toBeNull()
+    expect(dividerBox).not.toBeNull()
+    if (!initialBox || !dividerBox) throw new Error('missing layout boxes')
+
+    const startX = dividerBox.x + dividerBox.width / 2
+    const startY = dividerBox.y + dividerBox.height / 2
+    await page.mouse.move(startX, startY)
+    await page.mouse.down()
+    await page.mouse.move(startX - 120, startY, { steps: 5 })
+    await page.mouse.up()
+    await expect
+      .poll(async () => (await chat.boundingBox())?.width ?? 0)
+      .toBeLessThan(initialBox.width - 80)
+    const draggedBox = await chat.boundingBox()
+    expect(draggedBox).not.toBeNull()
+    if (!draggedBox) throw new Error('missing dragged box')
+
+    await page.reload()
+    await expect(heading).toBeVisible()
+    await expect
+      .poll(async () => {
+        const box = await chat.boundingBox()
+        return box ? Math.abs(box.width - draggedBox.width) : Number.POSITIVE_INFINITY
+      })
+      .toBeLessThan(3)
+
+    const reloadedDividerBox = await divider.boundingBox()
+    expect(reloadedDividerBox).not.toBeNull()
+    if (!reloadedDividerBox) throw new Error('missing divider box')
+    await page.mouse.dblclick(
+      reloadedDividerBox.x + reloadedDividerBox.width / 2,
+      reloadedDividerBox.y + reloadedDividerBox.height / 2,
+    )
+    await expect
+      .poll(async () => {
+        const box = await chat.boundingBox()
+        return box
+          ? Math.abs(box.width - initialBox.width)
+          : Number.POSITIVE_INFINITY
+      })
+      .toBeLessThan(2)
+
+    const beforeArrow = await chat.boundingBox()
+    expect(beforeArrow).not.toBeNull()
+    if (!beforeArrow) throw new Error('missing chat box before arrow')
+    await divider.focus()
+    await divider.press('ArrowLeft')
+    await expect
+      .poll(async () => {
+        const box = await chat.boundingBox()
+        return beforeArrow.width - (box?.width ?? beforeArrow.width)
+      })
+      .toBeGreaterThan(10)
+
+    await page.setViewportSize({ width: 380, height: 800 })
+    await expect(divider).toBeHidden()
+    await expectNoHorizontalScroll(page)
   })
 
 })

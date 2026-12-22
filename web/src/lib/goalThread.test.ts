@@ -49,6 +49,12 @@ describe('goal thread helpers', () => {
       describeBoardToolCall({ title: 'goal_board_read', output: '' }),
     ).toBe('Reading the board')
     expect(
+      describeBoardToolCall({
+        title: 'goal_run_finish',
+        output: 'finished run 3 as done',
+      }),
+    ).toBe('Finished run #3')
+    expect(
       describeBoardToolCall({ title: 'bash', output: 'ok' }),
     ).toBeNull()
   })

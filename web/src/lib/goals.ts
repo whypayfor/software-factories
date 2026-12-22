@@ -6,6 +6,8 @@ import type {
   GoalPullRequestChecks,
   GoalPullRequestReview,
   GoalPullRequestState,
+  GoalRun,
+  GoalRunStatus,
   GoalStatus,
   GoalTask,
   GoalTaskCounts,
@@ -379,6 +381,143 @@ export function updateGoalErrorMessage(
   return startAgentErrorMessage(error, fallback)
 }
 
+
+
+export function goalLatestRunNumber(
+  goal: Pick<Goal, 'current_run' | 'run_count'>,
+): number | null {
+  if (goal.current_run) return goal.current_run.number
+  return goal.run_count > 0 ? goal.run_count : null
+}
+
+export function isFinishedGoalTaskStatus(status: GoalTaskStatus): boolean {
+  return status === 'done' || status === 'cancelled'
+}
+
+export function goalBoardTasks<
+  T extends Pick<GoalTask, 'run_number' | 'status'>,
+>(tasks: readonly T[], latestRunNumber: number | null): T[] {
+  if (latestRunNumber === null) return [...tasks]
+  return tasks.filter((task) => {
+    if (task.run_number === null) return true
+    if (task.run_number >= latestRunNumber) return true
+    return !isFinishedGoalTaskStatus(task.status)
+  })
+}
+
+export function goalTaskRunLabel(
+  task: Pick<GoalTask, 'run_number'>,
+  latestRunNumber: number | null,
+): string | null {
+  if (task.run_number === null) return null
+  if (latestRunNumber !== null && task.run_number === latestRunNumber) {
+    return null
+  }
+  return `Run ${task.run_number}`
+}
+
+export function goalTaskCounts(
+  tasks: readonly Pick<GoalTask, 'status'>[],
+): GoalTaskCounts {
+  const counts: GoalTaskCounts = {
+    todo: 0,
+    in_progress: 0,
+    blocked: 0,
+    in_review: 0,
+    done: 0,
+    cancelled: 0,
+  }
+  for (const task of tasks) counts[task.status] += 1
+  return counts
+}
+
+export function goalTaskCountsForRun(
+  tasks: readonly Pick<GoalTask, 'status' | 'run_number'>[],
+  runNumber: number,
+): GoalTaskCounts {
+  return goalTaskCounts(
+    tasks.filter((task) => task.run_number === runNumber),
+  )
+}
+
+export function formatRunDuration(totalSeconds: number): string {
+  const seconds = Math.max(0, Math.floor(totalSeconds))
+  if (seconds < 60) return `${seconds}s`
+  const minutes = Math.floor(seconds / 60)
+  const remainingSeconds = seconds % 60
+  if (minutes < 60) {
+    return remainingSeconds === 0
+      ? `${minutes}m`
+      : `${minutes}m ${remainingSeconds}s`
+  }
+  const hours = Math.floor(minutes / 60)
+  const remainingMinutes = minutes % 60
+  if (hours < 24) {
+    return remainingMinutes === 0
+      ? `${hours}h`
+      : `${hours}h ${remainingMinutes}m`
+  }
+  const days = Math.floor(hours / 24)
+  const remainingHours = hours % 24
+  return remainingHours === 0
+    ? `${days}d`
+    : `${days}d ${remainingHours}h`
+}
+
+export function goalRunDurationLabel(
+  run: Pick<GoalRun, 'started_at' | 'ended_at' | 'status'>,
+  now = Date.now(),
+): string {
+  const started = new Date(run.started_at).getTime()
+  if (Number.isNaN(started)) return ''
+  const ended = run.ended_at
+    ? new Date(run.ended_at).getTime()
+    : run.status === 'running'
+      ? now
+      : Number.NaN
+  if (Number.isNaN(ended)) return ''
+  return formatRunDuration((ended - started) / 1000)
+}
+
+export function goalRunStatusLabel(status: GoalRunStatus): string {
+  switch (status) {
+    case 'running':
+      return 'Running'
+    case 'done':
+      return 'Done'
+    case 'needs_person':
+      return 'Needs you'
+    case 'unfinished':
+      return 'Unfinished'
+    case 'limit_reached':
+      return 'Limit reached'
+  }
+}
+
+export function goalRunStatusVariant(status: GoalRunStatus): BadgeVariant {
+  switch (status) {
+    case 'running':
+      return 'default'
+    case 'done':
+      return 'success'
+    case 'needs_person':
+      return 'warning'
+    case 'unfinished':
+      return 'outline'
+    case 'limit_reached':
+      return 'destructive'
+  }
+}
+
+export function goalRunSummary(
+  run: Pick<GoalRun, 'status' | 'summary' | 'title'>,
+): string {
+  const summary = run.summary.trim()
+  if (run.status === 'running') {
+    return run.title.trim() || summary || 'Running'
+  }
+  return summary || run.title.trim()
+}
 
 export function goalPullRequestStateLabel(state: GoalPullRequestState): string {
   return state

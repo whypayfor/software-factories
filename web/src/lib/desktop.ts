@@ -1,6 +1,7 @@
 export interface DesktopInfo {
   instanceUrl: string
   connected: boolean
+  zoom: number
 }
 
 export function desktopInfo(): DesktopInfo | null {

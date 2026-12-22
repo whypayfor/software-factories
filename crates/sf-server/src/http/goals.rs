@@ -2,7 +2,7 @@
 
 use axum::{
     Json,
-    extract::{Path, State, rejection::JsonRejection},
+    extract::{Path, Query, State, rejection::JsonRejection, rejection::QueryRejection},
     http::StatusCode,
     response::{IntoResponse, Response},
 };
@@ -15,11 +15,11 @@ use sf_core::{
 };
 use sf_db::{
     AuditAction, AuditActor, GithubEventKind, GithubTrigger, GoalAgentRecord, GoalError,
-    GoalPullRequestRecord, GoalPullRequestStore, GoalRecord, GoalRole, GoalScheduleRecord,
-    GoalScheduleRunRecord, GoalScheduleStore, GoalStatus, GoalTaskRecord, GoalVisibility, MinionId,
-    MinionRecord, NewGoal, NewGoalSchedule, NewGoalTask, Placement, ScheduleCreatedVia, ScheduleId,
-    TaskStatus, UpdateGoal, UpdateGoalSchedule, UpdateGoalTask, WakeupKind,
-    validate_github_trigger,
+    GoalPullRequestRecord, GoalPullRequestStore, GoalRecord, GoalRole, GoalRunId, GoalRunRecord,
+    GoalScheduleRecord, GoalScheduleRunRecord, GoalScheduleStore, GoalStatus, GoalTaskRecord,
+    GoalVisibility, MinionId, MinionRecord, NewGoal, NewGoalSchedule, NewGoalTask, Placement,
+    ScheduleCreatedVia, ScheduleId, TaskStatus, UpdateGoal, UpdateGoalSchedule, UpdateGoalTask,
+    WakeupKind, goal_schedules::DEFAULT_GOAL_RUN_PAGE, validate_github_trigger,
 };
 use time::OffsetDateTime;
 
@@ -68,6 +68,15 @@ pub(super) struct MemberResponse {
 }
 
 #[derive(Serialize)]
+pub(super) struct CurrentRunResponse {
+    number: i32,
+    title: String,
+    #[serde(with = "time::serde::rfc3339")]
+    started_at: OffsetDateTime,
+    cost_micros: i64,
+}
+
+#[derive(Serialize)]
 pub(super) struct GoalResponse {
     id: GoalId,
     org_id: OrgId,
@@ -81,6 +90,7 @@ pub(super) struct GoalResponse {
     default_placement: &'static str,
     max_agents: i32,
     max_cost_micros: Option<i64>,
+    max_run_cost_micros: Option<i64>,
     shared_computer_id: Option<ComputerId>,
     next_task_number: i32,
     created_by: UserId,
@@ -92,6 +102,10 @@ pub(super) struct GoalResponse {
     closed_at: Option<OffsetDateTime>,
     members: Vec<MemberResponse>,
     counts: GoalCountsResponse,
+    current_run: Option<CurrentRunResponse>,
+    run_count: i64,
+    #[serde(with = "time::serde::rfc3339::option")]
+    next_run_at: Option<OffsetDateTime>,
 }
 
 impl GoalResponse {
@@ -109,6 +123,7 @@ impl GoalResponse {
             default_placement: record.default_placement.as_str(),
             max_agents: record.max_agents,
             max_cost_micros: record.max_cost_micros,
+            max_run_cost_micros: record.max_run_cost_micros,
             shared_computer_id: record.shared_computer_id,
             next_task_number: record.next_task_number,
             created_by: record.created_by,
@@ -138,6 +153,14 @@ impl GoalResponse {
                 agents_running: record.counts.agents_running,
                 cost_micros: record.counts.cost_micros,
             },
+            current_run: record.current_run.map(|run| CurrentRunResponse {
+                number: run.number,
+                title: run.title,
+                started_at: run.started_at,
+                cost_micros: run.cost_micros,
+            }),
+            run_count: record.run_count,
+            next_run_at: record.next_run_at,
         }
     }
 }
@@ -188,6 +211,7 @@ pub(super) struct TaskResponse {
     depends_on: Vec<i32>,
     agent: Option<TaskAgentResponse>,
     pull_request: Option<TaskPullRequestResponse>,
+    run_number: Option<i32>,
 }
 
 impl TaskResponse {
@@ -219,6 +243,7 @@ impl TaskResponse {
                 state: pull.state.as_str(),
                 url: pull.url,
             }),
+            run_number: record.run_number,
         }
     }
 }
@@ -287,6 +312,8 @@ pub(super) struct CreateGoalRequest {
     max_agents: Option<i32>,
     #[serde(default)]
     max_cost_micros: Option<i64>,
+    #[serde(default)]
+    max_run_cost_micros: Option<i64>,
 }
 
 fn deserialize_double_option<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
@@ -309,6 +336,8 @@ pub(super) struct UpdateGoalRequest {
     max_agents: Option<i32>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     max_cost_micros: Option<Option<i64>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    max_run_cost_micros: Option<Option<i64>>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     image: Option<Option<String>>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
@@ -575,6 +604,70 @@ impl ScheduleResponse {
 #[derive(Serialize)]
 pub(super) struct SchedulesResponse {
     schedules: Vec<ScheduleResponse>,
+}
+
+#[derive(Serialize)]
+pub(super) struct GoalRunResponse {
+    id: GoalRunId,
+    number: i32,
+    schedule_id: Option<String>,
+    title: String,
+    trigger: &'static str,
+    status: &'static str,
+    summary: String,
+    #[serde(with = "time::serde::rfc3339")]
+    started_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339::option")]
+    ended_at: Option<OffsetDateTime>,
+    cost_micros: i64,
+    task_counts: TaskCountsResponse,
+}
+
+impl GoalRunResponse {
+    fn from_record(record: &GoalRunRecord) -> Self {
+        Self {
+            id: record.id,
+            number: record.number,
+            schedule_id: record.schedule_id.map(|id| id.to_string()),
+            title: record.title.clone(),
+            trigger: record.trigger.as_str(),
+            status: record.status.as_str(),
+            summary: record.summary.clone(),
+            started_at: record.started_at,
+            ended_at: record.ended_at,
+            cost_micros: record.cost_micros,
+            task_counts: TaskCountsResponse {
+                todo: record.task_counts.todo,
+                in_progress: record.task_counts.in_progress,
+                blocked: record.task_counts.blocked,
+                in_review: record.task_counts.in_review,
+                done: record.task_counts.done,
+                cancelled: record.task_counts.cancelled,
+            },
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub(super) struct GoalRunDetailResponse {
+    #[serde(flatten)]
+    run: GoalRunResponse,
+    report: String,
+    tasks: Vec<TaskResponse>,
+}
+
+#[derive(Serialize)]
+pub(super) struct GoalRunsResponse {
+    runs: Vec<GoalRunResponse>,
+    next_before: Option<i32>,
+}
+
+#[derive(Deserialize, Default)]
+pub(super) struct GoalRunsQuery {
+    #[serde(default)]
+    before: Option<i32>,
+    #[serde(default)]
+    limit: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -898,6 +991,7 @@ pub(super) async fn create(
                 default_placement,
                 max_agents: request.max_agents.unwrap_or(5),
                 max_cost_micros: request.max_cost_micros,
+                max_run_cost_micros: request.max_run_cost_micros,
             },
             &auth.audit_context(None, None),
         )
@@ -939,6 +1033,7 @@ pub(super) async fn update(
         && request.default_placement.is_none()
         && request.max_agents.is_none()
         && request.max_cost_micros.is_none()
+        && request.max_run_cost_micros.is_none()
         && request.image.is_none()
         && request.orchestrator_model.is_none()
     {
@@ -981,6 +1076,7 @@ pub(super) async fn update(
                 default_placement,
                 max_agents: request.max_agents,
                 max_cost_micros: request.max_cost_micros,
+                max_run_cost_micros: request.max_run_cost_micros,
                 image,
                 orchestrator_model,
             },
@@ -1004,6 +1100,12 @@ pub(super) async fn update(
         changes.push(format!(
             "changed max_cost_micros from {:?} to {:?}",
             goal.max_cost_micros, updated.max_cost_micros
+        ));
+    }
+    if updated.max_run_cost_micros != goal.max_run_cost_micros {
+        changes.push(format!(
+            "changed max_run_cost_micros from {:?} to {:?}",
+            goal.max_run_cost_micros, updated.max_run_cost_micros
         ));
     }
     if !changes.is_empty() {
@@ -1736,6 +1838,63 @@ pub(super) async fn run_schedule(
         StatusCode::CREATED,
         Json(ScheduleRunResponse::from_record(run)),
     ))
+}
+
+/// Lists runs of a goal newest first.
+pub(super) async fn list_goal_runs(
+    State(state): State<AppState>,
+    auth: Auth,
+    Path(raw_id): Path<String>,
+    query: Result<Query<GoalRunsQuery>, QueryRejection>,
+) -> Result<Json<GoalRunsResponse>, ApiError> {
+    let (org, goal) = load_goal(&state, &auth, &raw_id).await?;
+    let Query(query) =
+        query.map_err(|_| ApiError::BadRequest("invalid query parameters".to_owned()))?;
+    let limit = match query.limit {
+        None => DEFAULT_GOAL_RUN_PAGE,
+        Some(0) | Some(101..) => {
+            return Err(ApiError::BadRequest(
+                "limit must be between 1 and 100".to_owned(),
+            ));
+        }
+        Some(limit) => i64::from(limit),
+    };
+    let page = GoalScheduleStore::new(state.db.clone())
+        .list_goal_runs(org, goal.id, query.before, limit)
+        .await?;
+    Ok(Json(GoalRunsResponse {
+        runs: page.runs.iter().map(GoalRunResponse::from_record).collect(),
+        next_before: page.next_before,
+    }))
+}
+
+/// Returns one run of a goal with its report and tasks.
+pub(super) async fn get_goal_run(
+    State(state): State<AppState>,
+    auth: Auth,
+    Path((raw_id, raw_number)): Path<(String, String)>,
+) -> Result<Json<GoalRunDetailResponse>, ApiError> {
+    let (org, goal) = load_goal(&state, &auth, &raw_id).await?;
+    let number = raw_number
+        .parse::<i32>()
+        .map_err(|_| ApiError::BadRequest("invalid run number".to_owned()))?;
+    let run = GoalScheduleStore::new(state.db.clone())
+        .get_goal_run(org, goal.id, number)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    let tasks = state
+        .goal_store()
+        .list_tasks(org, goal.id)
+        .await?
+        .into_iter()
+        .filter(|task| task.run_number == Some(run.number))
+        .map(TaskResponse::from_record)
+        .collect();
+    Ok(Json(GoalRunDetailResponse {
+        run: GoalRunResponse::from_record(&run),
+        report: run.report.clone(),
+        tasks,
+    }))
 }
 
 /// Lists the pull requests tracked on a goal board.

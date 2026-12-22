@@ -169,8 +169,9 @@ const goalRoute = createRoute({
   path: '/goals/$goalId',
   validateSearch: (
     search: Record<string, unknown>,
-  ): { agent?: string; dir?: string; file?: string } => {
-    const result: { agent?: string; dir?: string; file?: string } = {}
+  ): { agent?: string; dir?: string; file?: string; run?: number } => {
+    const result: { agent?: string; dir?: string; file?: string; run?: number } =
+      {}
     if (typeof search.agent === 'string' && search.agent !== '') {
       result.agent = search.agent
     }
@@ -179,6 +180,16 @@ const goalRoute = createRoute({
     }
     if (typeof search.file === 'string' && search.file !== '') {
       result.file = search.file
+    }
+    const rawRun =
+      typeof search.run === 'string'
+        ? search.run
+        : typeof search.run === 'number'
+          ? String(search.run)
+          : ''
+    if (/^\d+$/.test(rawRun)) {
+      const run = Number(rawRun)
+      if (Number.isSafeInteger(run) && run > 0) result.run = run
     }
     return result
   },

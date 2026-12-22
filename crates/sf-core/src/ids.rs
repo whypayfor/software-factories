@@ -174,6 +174,10 @@ define_id!(
     GoalTaskId, "gtask"
 );
 define_id!(
+    /// One run of a goal, opened by a delivered firing.
+    GoalRunId, "grun"
+);
+define_id!(
     /// An immutable object holding one version of a goal file.
     GoalFileObjectId, "gfo"
 );

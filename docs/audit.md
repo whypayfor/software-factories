@@ -240,6 +240,8 @@ sf audit verify
 | `github.link_refused` | org id, or `github` when no org is known | `reason`, `org_id`, `installation_id`. Never user tokens or installation tokens. |
 | `goal.message_posted` | goal id | `author`, `length`. Never the message text. |
 | `goal.orchestrator_started` | goal id | `session_id`, `model`. |
+| `goal.run_started` | goal id | `run_id`, `number`, `schedule_id`, `trigger`. Never the summary or report. |
+| `goal.run_ended` | goal id | `run_id`, `number`, `status`, `cost_micros`. Never the summary or report. |
 | `goal.schedule_created` | goal id | `schedule_id`, `title`, `cron`, `github` (the `repository` and `events` object, or null), `created_via` (`person` or `orchestrator`), `webhook_enabled`. Never the prompt text or webhook token. |
 | `goal.schedule_updated` | goal id | `schedule_id`, `changed` (changed field names among `title`, `cron`, `prompt`, `enabled`, `webhook`, `github`), `github` (the `repository` and `events` object, or null), `webhook_enabled`. Never the prompt text or webhook token. |
 | `goal.schedule_deleted` | goal id | `schedule_id`. |
@@ -254,7 +256,7 @@ sf audit verify
 | `github.issue_commented` | goal id | `repository`, `number`, `url`, `goal`, and `task` when known. Never the token or body. |
 | `github.issue_refused` | goal id | `reason`, `repository`. Never the token. |
 
-Schedule firings are recorded in `goal_schedule_runs` rather than the audit log; only schedule creation, updates, deletion and disabling appear in `audit_events`.
+Schedule firing outcomes are recorded in `goal_schedule_runs`; each run opened and ended by a firing or goal change is recorded as `goal.run_started` and `goal.run_ended`, never with the run's summary or report. Schedule creation, updates, deletion and disabling are recorded in `audit_events`.
 
 Agent audit events use actor kind `agent`, actor id set to the session id, `on_behalf_of` set to the principal the session runs as, and target set to the computer. `agent.tool_call` is written once per tool call id when its status first becomes terminal (`completed` or `failed`), in the same transaction as the event append. `agent.model_call` is not recorded per call because usage is already in the usage ledger and summarised on `agent.run_ended`. Earlier transcript events are not backfilled.
 

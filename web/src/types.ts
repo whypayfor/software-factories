@@ -930,6 +930,13 @@ export interface GoalMember {
   added_at: string
 }
 
+export interface GoalCurrentRun {
+  number: number
+  title: string
+  started_at: string
+  cost_micros: number
+}
+
 export interface Goal {
   id: string
   org_id: string
@@ -943,6 +950,7 @@ export interface Goal {
   default_placement: Placement
   max_agents: number
   max_cost_micros: number | null
+  max_run_cost_micros: number | null
   shared_computer_id: string | null
   next_task_number: number
   created_by: string
@@ -951,6 +959,9 @@ export interface Goal {
   closed_at: string | null
   members: GoalMember[]
   counts: GoalCounts
+  current_run: GoalCurrentRun | null
+  run_count: number
+  next_run_at: string | null
 }
 
 export interface CreateGoalRequest {
@@ -962,6 +973,7 @@ export interface CreateGoalRequest {
   default_placement?: Placement
   max_agents?: number
   max_cost_micros?: number | null
+  max_run_cost_micros?: number | null
 }
 
 export interface UpdateGoalRequest {
@@ -970,6 +982,7 @@ export interface UpdateGoalRequest {
   default_placement?: Placement
   max_agents?: number
   max_cost_micros?: number | null
+  max_run_cost_micros?: number | null
   image?: string | null
   orchestrator_model?: string | null
 }
@@ -1081,6 +1094,7 @@ export interface GoalTask {
   depends_on: number[]
   agent: GoalTaskAgent | null
   pull_request: GoalTaskPullRequest | null
+  run_number: number | null
 }
 
 export interface CreateGoalTaskRequest {
@@ -1148,6 +1162,7 @@ export type GoalScheduleOutcome =
   | 'skipped_pending'
   | 'skipped_budget'
   | 'skipped_goal_inactive'
+  | 'skipped_running'
   | 'failed'
 
 export interface GoalScheduleRun {
@@ -1178,6 +1193,40 @@ export interface GoalSchedule {
   created_at: string
   updated_at: string
   runs: GoalScheduleRun[]
+}
+
+
+export type GoalRunStatus =
+  | 'running'
+  | 'done'
+  | 'needs_person'
+  | 'unfinished'
+  | 'limit_reached'
+
+export type GoalRunTrigger = 'schedule' | 'manual' | 'webhook' | 'github'
+
+export interface GoalRun {
+  id: string
+  number: number
+  schedule_id: string | null
+  title: string
+  trigger: GoalRunTrigger
+  status: GoalRunStatus
+  summary: string
+  started_at: string
+  ended_at: string | null
+  cost_micros: number
+  task_counts: GoalTaskCounts
+}
+
+export interface GoalRunDetail extends GoalRun {
+  report: string
+  tasks: GoalTask[]
+}
+
+export interface GoalRunPage {
+  runs: GoalRun[]
+  next_before: number | null
 }
 
 export interface CreateGoalScheduleRequest {

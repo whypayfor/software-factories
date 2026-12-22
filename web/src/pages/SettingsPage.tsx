@@ -18,9 +18,16 @@ import {
   type AppearanceMode,
   type DitherLevel,
 } from '../lib/appearance'
+import { isDesktop } from '../lib/desktop'
 import { formatModelSize } from '../lib/dictation'
 import { cn } from '../lib/utils'
 import { modelCached, removeModel } from '../lib/voiceModel'
+import {
+  ZOOM_LEVELS,
+  isZoomLevel,
+  setZoom,
+  useZoom,
+} from '../lib/zoom'
 import { useVoiceStatus } from '../hooks/useVoiceStatus'
 
 const MODE_LABELS: Record<AppearanceMode, string> = {
@@ -38,6 +45,8 @@ const DITHER_LABELS: Record<DitherLevel, string> = {
 
 export function SettingsPage() {
   const { appearance, setMode, setTone, setDither } = useAppearance()
+  const desktop = isDesktop()
+  const zoom = useZoom()
   const voiceQuery = useVoiceStatus()
   const voice = voiceQuery.data
   const voiceInstalled =
@@ -153,6 +162,33 @@ export function SettingsPage() {
           </div>
         </CardContent>
       </Card>
+
+      {desktop ? (
+        <Card>
+          <CardHeader>
+            <CardTitle className="text-[13px]">Text size</CardTitle>
+            <CardDescription>
+              Makes everything in the window bigger or smaller. You can also use
+              Ctrl +, Ctrl − and Ctrl 0.
+            </CardDescription>
+          </CardHeader>
+          <CardContent>
+            <SegmentedControl
+              ariaLabel="Text size"
+              value={String(zoom)}
+              onChange={(value) => {
+                const percent = Number(value)
+                if (isZoomLevel(percent)) void setZoom(percent)
+              }}
+              options={ZOOM_LEVELS.map((level) => ({
+                value: String(level),
+                label: `${level}%`,
+              }))}
+              className="max-w-full flex-wrap"
+            />
+          </CardContent>
+        </Card>
+      ) : null}
 
       <Card>
         <CardHeader>

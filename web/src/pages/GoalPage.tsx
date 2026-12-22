@@ -7,14 +7,18 @@ import {
 } from '@tanstack/react-router'
 import {
   useCallback,
+  useLayoutEffect,
   useMemo,
+  useRef,
   useState,
+  type CSSProperties,
 } from 'react'
 import {
   cancelGoalThread,
   getGoal,
   getGoalThread,
   listGoalAgents,
+  listGoalSchedules,
   listGoalTasks,
   listMinions,
   updateGoal,
@@ -25,14 +29,17 @@ import { ChatView } from '../components/ChatView'
 import { GoalAgentsTab } from '../components/goals/GoalAgentsTab'
 import { GoalFilesTab } from '../components/goals/GoalFilesTab'
 import { GoalPullRequestsTab } from '../components/goals/GoalPullRequestsTab'
+import { GoalRunsTab } from '../components/goals/GoalRunsTab'
 import { GoalSchedulesTab } from '../components/goals/GoalSchedulesTab'
 import { GoalSettingsTab } from '../components/goals/GoalSettingsTab'
 import { GoalStatusStrip } from '../components/goals/GoalStatusStrip'
 import { GoalTasksTab } from '../components/goals/GoalTasksTab'
 import { GoalThreadChat } from '../components/goals/GoalThreadChat'
 import { StartAgentDialog } from '../components/goals/StartAgentDialog'
+import { ConfirmDialog } from '../components/people/peopleUi'
 import { Badge } from '../components/ui/badge'
 import { Button } from '../components/ui/button'
+import { SplitHandle } from '../components/ui/split-handle'
 import { Tabs } from '../components/ui/tabs'
 import { useChatSession } from '../hooks/useChatSession'
 import { useDocumentVisible } from '../hooks/useDocumentVisible'
@@ -53,6 +60,12 @@ import {
   sessionStatusLabel,
   sessionStatusVariant,
 } from '../lib/format'
+import {
+  DEFAULT_SPLIT,
+  clampSplit,
+  readSplit,
+  writeSplit,
+} from '../lib/split'
 import type {
   GoalAgent,
   GoalStatus,
@@ -63,6 +76,7 @@ import type {
 
 type GoalTab =
   | 'tasks'
+  | 'runs'
   | 'agents'
   | 'prs'
   | 'schedules'
@@ -76,6 +90,15 @@ interface GoalChatProps {
   goalId: string
   sessionId: string
   fallbackStatus: SessionStatus
+}
+
+function readInitialSplit(): number {
+  if (typeof window === 'undefined') return DEFAULT_SPLIT
+  try {
+    return readSplit(window.localStorage)
+  } catch {
+    return DEFAULT_SPLIT
+  }
 }
 
 function GoalChat({
@@ -111,6 +134,12 @@ function GoalChat({
         void queryClient.invalidateQueries({
           queryKey: ['goal-thread', apiKey, goalId],
         })
+        void queryClient.invalidateQueries({
+          queryKey: ['goal-runs', apiKey, goalId],
+        })
+        void queryClient.invalidateQueries({
+          queryKey: ['goal-run', apiKey, goalId],
+        })
       }
     },
     [apiKey, goalId, queryClient],
@@ -134,6 +163,7 @@ export function GoalPage() {
     agent?: string
     dir?: string
     file?: string
+    run?: number
   }
   const navigate = useNavigate()
   const slug = params.slug ?? ''
@@ -141,6 +171,10 @@ export function GoalPage() {
   const selectedAgentId =
     typeof search.agent === 'string' && search.agent !== ''
       ? search.agent
+      : null
+  const selectedRunNumber =
+    typeof search.run === 'number' && Number.isSafeInteger(search.run)
+      ? search.run
       : null
   const filesFile =
     typeof search.file === 'string' && search.file !== ''
@@ -158,15 +192,54 @@ export function GoalPage() {
   const pageVisible = useDocumentVisible()
   const isMobilePanel = useMediaQuery('(max-width: 1023px)')
   const [activeTab, setActiveTab] = useState<GoalTab>(() =>
-    search.dir || search.file ? 'files' : 'tasks',
+    selectedRunNumber !== null
+      ? 'runs'
+      : search.dir || search.file
+        ? 'files'
+        : 'tasks',
   )
   const [panelOpen, setPanelOpen] = useState(
-    () => isMobilePanel && Boolean(search.file),
+    () =>
+      isMobilePanel && (Boolean(search.file) || selectedRunNumber !== null),
   )
   const [startDialog, setStartDialog] = useState<{
     task: GoalTask | null
   } | null>(null)
   const [statusError, setStatusError] = useState<string | null>(null)
+  const [confirmDoneOpen, setConfirmDoneOpen] = useState(false)
+  const [splitFraction, setSplitFraction] = useState(readInitialSplit)
+  const [containerWidth, setContainerWidth] = useState(0)
+  const layoutRef = useRef<HTMLDivElement | null>(null)
+  const [layoutNode, setLayoutNode] = useState<HTMLDivElement | null>(null)
+  const setLayoutRef = useCallback((node: HTMLDivElement | null) => {
+    layoutRef.current = node
+    setLayoutNode(node)
+    if (node) setContainerWidth(node.getBoundingClientRect().width)
+  }, [])
+  const previewSplit = useCallback((next: number) => {
+    layoutRef.current?.style.setProperty(
+      '--goal-chat-width',
+      `${next * 100}%`,
+    )
+  }, [])
+  const commitSplit = useCallback((next: number) => {
+    setSplitFraction(next)
+    try {
+      writeSplit(window.localStorage, next)
+    } catch {
+      return
+    }
+  }, [])
+
+  useLayoutEffect(() => {
+    if (!layoutNode) return
+    const observer = new ResizeObserver((entries) => {
+      const entry = entries[0]
+      if (entry) setContainerWidth(entry.contentRect.width)
+    })
+    observer.observe(layoutNode)
+    return () => observer.disconnect()
+  }, [layoutNode])
 
   const agentsQuery = useQuery({
     queryKey: ['goal-agents', apiKey, goalId],
@@ -197,6 +270,13 @@ export function GoalPage() {
     refetchInterval: pollWhileLive,
   })
 
+  const schedulesQuery = useQuery({
+    queryKey: ['goal-schedules', apiKey, goalId],
+    queryFn: () => listGoalSchedules(apiKey ?? '', goalId),
+    enabled: apiKey !== null && goalId !== '',
+    refetchInterval: pollWhileLive,
+  })
+
   const threadQuery = useQuery({
     queryKey: ['goal-thread', apiKey, goalId],
     queryFn: () => getGoalThread(apiKey ?? '', goalId),
@@ -215,6 +295,7 @@ export function GoalPage() {
       updateGoal(apiKey ?? '', goalId, { status }),
     onSuccess: (saved) => {
       setStatusError(null)
+      setConfirmDoneOpen(false)
       queryClient.setQueryData(['goal', apiKey, goalId], saved)
       void queryClient.invalidateQueries({ queryKey: ['goals', apiKey] })
       void queryClient.invalidateQueries({
@@ -303,6 +384,56 @@ export function GoalPage() {
     selectAgent(agent.id)
   }
 
+  function selectRun(runNumber: number | null) {
+    setActiveTab('runs')
+    const nextSearch: {
+      agent?: string
+      dir?: string
+      file?: string
+      run?: number
+    } = {}
+    if (typeof search.agent === 'string' && search.agent !== '') {
+      nextSearch.agent = search.agent
+    }
+    if (typeof search.dir === 'string' && search.dir !== '') {
+      nextSearch.dir = search.dir
+    }
+    if (typeof search.file === 'string' && search.file !== '') {
+      nextSearch.file = search.file
+    }
+    if (runNumber !== null) nextSearch.run = runNumber
+    void navigate({
+      to: '/p/$slug/goals/$goalId',
+      params: { slug, goalId },
+      search: nextSearch,
+    })
+  }
+
+  function changeTab(next: GoalTab) {
+    if (next !== 'runs' && selectedRunNumber !== null) {
+      const nextSearch: {
+        agent?: string
+        dir?: string
+        file?: string
+      } = {}
+      if (typeof search.agent === 'string' && search.agent !== '') {
+        nextSearch.agent = search.agent
+      }
+      if (typeof search.dir === 'string' && search.dir !== '') {
+        nextSearch.dir = search.dir
+      }
+      if (typeof search.file === 'string' && search.file !== '') {
+        nextSearch.file = search.file
+      }
+      void navigate({
+        to: '/p/$slug/goals/$goalId',
+        params: { slug, goalId },
+        search: nextSearch,
+      })
+    }
+    setActiveTab(next)
+  }
+
   if (goalQuery.isPending) {
     return (
       <div className="space-y-3 p-4">
@@ -342,6 +473,21 @@ export function GoalPage() {
     activityTarget !== null &&
     canReadActivity(whoamiQuery.data, activityTarget)
   const orchestrator = orchestratorState(thread?.sessions ?? [])
+  const schedules = schedulesQuery.data ?? []
+  const hasRunsTab = activeGoal.run_count > 0 || schedules.length > 0
+  const hasEnabledSchedules = schedules.some((schedule) => schedule.enabled)
+  const shownTab: GoalTab =
+    selectedRunNumber !== null ? 'runs' : activeTab
+  const tabItems = [
+    { value: 'tasks' as const, label: 'Tasks' },
+    ...(hasRunsTab ? [{ value: 'runs' as const, label: 'Runs' }] : []),
+    { value: 'agents' as const, label: 'Agents' },
+    { value: 'prs' as const, label: 'Pull requests' },
+    { value: 'schedules' as const, label: 'Schedules' },
+    { value: 'files' as const, label: 'Files' },
+    { value: 'activity' as const, label: 'Activity' },
+    { value: 'settings' as const, label: 'Settings' },
+  ]
 
   function renderPanel() {
     return (
@@ -350,21 +496,13 @@ export function GoalPage() {
           <Tabs
             ariaLabel="Goal sections"
             className="flex-wrap gap-x-3 gap-y-1"
-            value={activeTab}
-            onChange={setActiveTab}
-            items={[
-              { value: 'tasks', label: 'Tasks' },
-              { value: 'agents', label: 'Agents' },
-              { value: 'prs', label: 'Pull requests' },
-              { value: 'schedules', label: 'Schedules' },
-              { value: 'files', label: 'Files' },
-              { value: 'activity', label: 'Activity' },
-              { value: 'settings', label: 'Settings' },
-            ]}
+            value={shownTab}
+            onChange={changeTab}
+            items={tabItems}
           />
         </div>
         <div className="min-h-0 flex-1 overflow-hidden">
-          {activeTab === 'tasks' ? (
+          {shownTab === 'tasks' ? (
             <GoalTasksTab
               apiKey={apiKey}
               goal={activeGoal}
@@ -377,7 +515,16 @@ export function GoalPage() {
               onStartAgent={(task) => setStartDialog({ task })}
             />
           ) : null}
-          {activeTab === 'agents' ? (
+          {shownTab === 'runs' ? (
+            <GoalRunsTab
+              apiKey={apiKey}
+              slug={slug}
+              goal={activeGoal}
+              selectedRunNumber={selectedRunNumber}
+              onSelectRun={selectRun}
+            />
+          ) : null}
+          {shownTab === 'agents' ? (
             <GoalAgentsTab
               agents={goalAgents}
               selectedAgentId={selectedAgentId}
@@ -387,7 +534,7 @@ export function GoalPage() {
               onStartAgent={() => setStartDialog({ task: null })}
             />
           ) : null}
-          {activeTab === 'prs' ? (
+          {shownTab === 'prs' ? (
             <GoalPullRequestsTab
               apiKey={apiKey}
               slug={slug}
@@ -396,14 +543,14 @@ export function GoalPage() {
               pollInterval={pollWhileLive}
             />
           ) : null}
-          {activeTab === 'schedules' ? (
+          {shownTab === 'schedules' ? (
             <GoalSchedulesTab
               apiKey={apiKey}
               goal={activeGoal}
               pollInterval={pollWhileLive}
             />
           ) : null}
-          {activeTab === 'files' ? (
+          {shownTab === 'files' ? (
             <GoalFilesTab
               apiKey={apiKey}
               goal={activeGoal}
@@ -429,7 +576,7 @@ export function GoalPage() {
               onSelectAgent={(agentId) => selectAgent(agentId)}
             />
           ) : null}
-          {activeTab === 'activity' && activityTarget ? (
+          {shownTab === 'activity' && activityTarget ? (
             <div className="h-full min-h-0 overflow-y-auto px-3 py-3">
               {canReadGoalActivity ? (
                 <ActivitySection
@@ -445,7 +592,7 @@ export function GoalPage() {
               )}
             </div>
           ) : null}
-          {activeTab === 'settings' ? (
+          {shownTab === 'settings' ? (
             <GoalSettingsTab
               key={activeGoal.id}
               apiKey={apiKey}
@@ -458,11 +605,20 @@ export function GoalPage() {
     )
   }
 
+  const effectiveSplit =
+    containerWidth > 0
+      ? clampSplit(splitFraction, containerWidth)
+      : splitFraction
+  const layoutStyle = {
+    '--goal-chat-width': `${effectiveSplit * 100}%`,
+  } as CSSProperties
+
   return (
     <div className="flex h-[calc(100dvh-4rem)] min-h-0 w-full flex-col overflow-hidden bg-bg text-fg md:h-dvh">
       <GoalStatusStrip
         slug={slug}
         goal={goal}
+        tasks={tasks}
         minions={minionsQuery.data ?? []}
         statusPending={statusMutation.isPending}
         error={statusError}
@@ -475,19 +631,27 @@ export function GoalPage() {
         onOpenPanel={() => setPanelOpen(true)}
         onStatusChange={(status) => {
           setStatusError(null)
+          if (status === 'done' && hasEnabledSchedules) {
+            setConfirmDoneOpen(true)
+            return
+          }
           statusMutation.mutate(status)
         }}
         onReview={() => {
-          setActiveTab('tasks')
+          changeTab('tasks')
           setPanelOpen(true)
         }}
       />
 
-      <div className="flex min-h-0 flex-1 flex-col lg:flex-row">
+      <div
+        ref={setLayoutRef}
+        style={layoutStyle}
+        className="relative flex min-h-0 flex-1 flex-col lg:flex-row"
+      >
         {selectedAgent ? (
           <section
             aria-label="Agent chat"
-            className="flex min-h-0 w-full flex-col bg-bg lg:w-[46%] lg:shrink-0 lg:border-r lg:border-line"
+            className="flex min-h-0 w-full flex-col bg-bg lg:w-[var(--goal-chat-width)] lg:shrink-0 lg:min-w-0"
           >
             <div className="flex flex-none items-center gap-2 border-b border-line px-3 py-2">
               <Button
@@ -533,20 +697,29 @@ export function GoalPage() {
         ) : (
           <section
             aria-label="Goal chat"
-            className="flex min-h-0 w-full flex-col border-b border-line bg-bg lg:w-[46%] lg:flex-1 lg:border-r lg:border-b-0"
+            className="flex min-h-0 w-full flex-col border-b border-line bg-bg lg:w-[var(--goal-chat-width)] lg:shrink-0 lg:min-w-0 lg:border-b-0"
           >
             <div className="flex flex-none items-center justify-between border-b border-line px-4 py-2 sm:px-6">
               <span className="label-mono">Thread</span>
             </div>
             <GoalThreadChat
               apiKey={apiKey}
+              slug={slug}
               goal={goal}
+              onOpenRun={() => setPanelOpen(true)}
               thread={thread}
               pending={threadQuery.isPending}
               error={threadQuery.error}
             />
           </section>
         )}
+
+        <SplitHandle
+          fraction={effectiveSplit}
+          containerWidth={containerWidth}
+          onPreview={previewSplit}
+          onCommit={commitSplit}
+        />
 
         <section
           aria-label="Goal panel"
@@ -586,6 +759,31 @@ export function GoalPage() {
           minion={goal.visibility === 'shared' ? minion : null}
           onClose={() => setStartDialog(null)}
           onStarted={handleStarted}
+        />
+      ) : null}
+
+      {confirmDoneOpen ? (
+        <ConfirmDialog
+          title="Mark goal done?"
+          description={
+            <p>
+              Mark{' '}
+              <span className="font-medium text-fg">{goal.name}</span> done?
+              Its scheduled runs will be skipped.
+            </p>
+          }
+          confirmLabel="Mark done"
+          pendingLabel="Saving..."
+          pending={statusMutation.isPending}
+          error={statusError}
+          onCancel={() => {
+            setConfirmDoneOpen(false)
+            setStatusError(null)
+          }}
+          onConfirm={() => {
+            setStatusError(null)
+            statusMutation.mutate('done')
+          }}
         />
       ) : null}
     </div>
