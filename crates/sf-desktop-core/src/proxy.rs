@@ -253,10 +253,15 @@ async fn handle(State(state): State<AppState>, request: Request<Body>) -> Respon
     if !cookie_allowed(request.headers(), &state.inner.secret) {
         return StatusCode::FORBIDDEN.into_response();
     }
+    let method = request.method().clone();
+    let require_origin = is_websocket_upgrade(request.headers())
+        || !matches!(method.as_str(), "GET" | "HEAD" | "OPTIONS");
+    if !request_headers_allowed(request.headers(), state.inner.port, require_origin) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     if path == "/v1" || path.starts_with("/v1/") {
         return forward(&state, request).await;
     }
-    let method = request.method().clone();
     if path == "/desktop/state" {
         if method != Method::GET {
             return StatusCode::METHOD_NOT_ALLOWED.into_response();
@@ -322,6 +327,61 @@ fn host_allowed(headers: &HeaderMap, port: u16) -> bool {
     };
     let host = host.to_ascii_lowercase();
     host == format!("127.0.0.1:{port}") || host == format!("localhost:{port}")
+}
+
+fn url_is_proxy_origin(url: &url::Url, port: u16) -> bool {
+    url.scheme() == "http"
+        && matches!(url.host_str(), Some("127.0.0.1" | "localhost"))
+        && url.port_or_known_default() == Some(port)
+        && url.username().is_empty()
+        && url.password().is_none()
+}
+
+fn origin_header_allowed(headers: &HeaderMap, port: u16) -> bool {
+    let Some(value) = headers
+        .get(header::ORIGIN)
+        .and_then(|value| value.to_str().ok())
+    else {
+        return false;
+    };
+    let Ok(url) = url::Url::parse(value) else {
+        return false;
+    };
+    url_is_proxy_origin(&url, port)
+        && url.path() == "/"
+        && url.query().is_none()
+        && url.fragment().is_none()
+}
+
+fn request_headers_allowed(headers: &HeaderMap, port: u16, require_origin: bool) -> bool {
+    if headers.contains_key(header::ORIGIN) {
+        if !origin_header_allowed(headers, port) {
+            return false;
+        }
+    } else if require_origin {
+        return false;
+    }
+    if let Some(value) = headers.get(header::REFERER) {
+        let Ok(text) = value.to_str() else {
+            return false;
+        };
+        let Ok(url) = url::Url::parse(text) else {
+            return false;
+        };
+        if !url_is_proxy_origin(&url, port) {
+            return false;
+        }
+    }
+    if let Some(value) = headers.get("sec-fetch-site") {
+        let Ok(value) = value.to_str() else {
+            return false;
+        };
+        let value = value.trim();
+        if !value.eq_ignore_ascii_case("same-origin") && !value.eq_ignore_ascii_case("none") {
+            return false;
+        }
+    }
+    true
 }
 
 fn cookie_allowed(headers: &HeaderMap, secret: &str) -> bool {

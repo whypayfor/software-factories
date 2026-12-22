@@ -1,11 +1,25 @@
 #!/usr/bin/env bash
 set -euo pipefail
+umask 077
 
 data="${SF_DEV_PG_DATA:-${XDG_STATE_HOME:-$HOME/.local/state}/sf-dev-pg}"
 sock="/tmp/sf-pg"
 
-start() {
+sock_dir() {
+  if [ -L "$sock" ] || { [ -e "$sock" ] && [ ! -d "$sock" ]; }; then
+    echo "$sock is not a directory" >&2
+    exit 1
+  fi
   mkdir -p "$sock"
+  if [ ! -O "$sock" ]; then
+    echo "$sock is not owned by the current user" >&2
+    exit 1
+  fi
+  chmod 0700 "$sock"
+}
+
+start() {
+  sock_dir
   if [ ! -d "$data" ]; then
     mkdir -p "$(dirname "$data")"
     initdb -D "$data" --auth=trust --no-locale --encoding=UTF8 >/dev/null
