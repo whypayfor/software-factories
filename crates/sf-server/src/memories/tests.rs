@@ -1311,7 +1311,10 @@ async fn digest_session_can_only_call_digest_publish() {
     );
     for (name, arguments) in [
         ("memory_search", json!({"query": "contract"})),
-        ("memory_save", json!({"text": "Digest session must not save"})),
+        (
+            "memory_save",
+            json!({"text": "Digest session must not save"}),
+        ),
     ] {
         let response = rpc(
             &state,
@@ -1326,7 +1329,10 @@ async fn digest_session_can_only_call_digest_publish() {
                 .is_some_and(|message| message.contains("unknown tool")),
             "{name} response was {response}"
         );
-        assert!(response["result"].is_null(), "{name} response was {response}");
+        assert!(
+            response["result"].is_null(),
+            "{name} response was {response}"
+        );
     }
     let saved: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM memories
