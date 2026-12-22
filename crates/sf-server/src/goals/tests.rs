@@ -2194,6 +2194,123 @@ async fn goal_member_can_read_and_stream_orchestrator_while_non_member_gets_404(
 }
 
 #[tokio::test]
+async fn private_goal_sessions_are_hidden_from_viewers() {
+    let Some(env) = test_env().await else { return };
+    let goal = create_goal(
+        &env,
+        json!({"name": "Private sessions", "visibility": "private"}),
+    )
+    .await;
+    let session =
+        insert_goal_session(&env, goal, "orchestrator", SessionStatus::Running, None).await;
+    for path in [
+        format!("/v1/sessions/{session}"),
+        format!("/v1/sessions/{session}/events"),
+        format!("/v1/sessions/{session}/events/stream"),
+    ] {
+        let response = request(&env.state, "GET", &path, Some(&env.viewer_key), None, &[]).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "path {path}");
+        drop(response);
+    }
+    let (status, listed) = send_json(
+        &env.state,
+        "GET",
+        "/v1/projects/web/sessions?include_goals=true",
+        Some(&env.viewer_key),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        !listed
+            .as_array()
+            .expect("sessions")
+            .iter()
+            .any(|entry| entry["id"] == session.to_string()),
+        "private goal session was listed: {listed}"
+    );
+    let (status, seen) = send_json(
+        &env.state,
+        "GET",
+        &format!("/v1/sessions/{session}"),
+        Some(&env.owner_key),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "response was {seen}");
+}
+
+#[tokio::test]
+async fn removed_member_cannot_read_or_steer_goal_orchestrator() {
+    let Some(env) = test_env().await else { return };
+    create_pool(&env).await;
+    let (minion, _) = create_minion(
+        &env,
+        json!({"name": "removed-member-minion", "default_model": "test/model"}),
+    )
+    .await;
+    let goal = create_goal(
+        &env,
+        json!({
+            "name": "Removed member access",
+            "visibility": "shared",
+            "minion": minion.to_string(),
+        }),
+    )
+    .await;
+    assert_eq!(
+        add_member(&env, goal, env.member_user).await,
+        StatusCode::CREATED
+    );
+    let (status, _) = post_message(&env, &env.member_key, goal, "hello").await;
+    assert_eq!(status, StatusCode::CREATED);
+    let orchestrator = orchestrator_for_goal(&env, goal).await;
+    let (status, _) = send_json(
+        &env.state,
+        "GET",
+        &format!("/v1/sessions/{orchestrator}"),
+        Some(&env.member_key),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = send_json(
+        &env.state,
+        "DELETE",
+        &format!("/v1/goals/{goal}/members/{}", env.member_user),
+        Some(&env.owner_key),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    for path in [
+        format!("/v1/sessions/{orchestrator}"),
+        format!("/v1/sessions/{orchestrator}/events"),
+    ] {
+        let response = request(&env.state, "GET", &path, Some(&env.member_key), None, &[]).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "path {path}");
+    }
+    let (status, body) = send_json(
+        &env.state,
+        "POST",
+        &format!("/v1/sessions/{orchestrator}/prompts"),
+        Some(&env.member_key),
+        Some(&json!({"text": "after removal"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "response was {body}");
+    let (status, body) = send_json(
+        &env.state,
+        "POST",
+        &format!("/v1/sessions/{orchestrator}/cancel"),
+        Some(&env.member_key),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "response was {body}");
+}
+
+#[tokio::test]
 async fn delivered_goal_prompt_event_records_each_author() {
     let Some(env) = test_env().await else { return };
     let pool = insert_test_pool(&env.db, Some(env.org)).await;

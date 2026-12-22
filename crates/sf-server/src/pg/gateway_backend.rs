@@ -138,6 +138,26 @@ impl GatewayBackend for PgGatewayBackend {
                 return Ok(false);
             }
         }
+        let goal_budget: Option<(Option<i64>, i64)> = sqlx::query_as(
+            "SELECT g.max_cost_micros,
+                    COALESCE((
+                        SELECT sum(s2.cost_micros)::bigint
+                        FROM sessions s2
+                        WHERE s2.goal_id = g.id
+                    ), 0)
+             FROM sessions s
+             JOIN goals g ON g.id = s.goal_id
+             WHERE s.id = $1",
+        )
+        .bind(session.id.as_uuid())
+        .fetch_optional(self.db.pool())
+        .await
+        .map_err(GatewayError::new)?;
+        if let Some((Some(max_cost), cost)) = goal_budget
+            && cost >= max_cost
+        {
+            return Ok(false);
+        }
         let credit: Option<i64> =
             sqlx::query_scalar("SELECT credit_micros FROM orgs WHERE id = $1")
                 .bind(session.org_id.as_uuid())
@@ -254,7 +274,7 @@ mod tests {
     use serde_json::Value;
     use sf_core::{
         authz::Principal,
-        ids::{OrgId, ProjectId, SessionId, UserId},
+        ids::{GoalId, OrgId, ProjectId, SessionId, UserId},
         policy::Policy,
         session::{EventBody, Session, SessionStatus, TokenUsage},
         store::{BusMessage, EventStore, UsageKind, UsageLedger, UsageRecord},
@@ -416,6 +436,38 @@ data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usa
             }])
             .await
             .expect("records usage");
+    }
+
+    async fn create_goal(env: &Env, max_cost_micros: Option<i64>) -> GoalId {
+        let goal = GoalId::new();
+        sqlx::query(
+            "INSERT INTO goals
+             (id, org_id, project_id, name, visibility, max_cost_micros, created_by)
+             VALUES ($1, $2, $3, 'Gateway goal', 'private', $4, $5)",
+        )
+        .bind(goal.as_uuid())
+        .bind(env.org.as_uuid())
+        .bind(env.project.as_uuid())
+        .bind(max_cost_micros)
+        .bind(env.user.as_uuid())
+        .execute(env.db.pool())
+        .await
+        .expect("creates goal");
+        goal
+    }
+
+    async fn assign_goal_session(env: &Env, session: SessionId, goal: GoalId, role: &str) {
+        sqlx::query(
+            "UPDATE sessions
+             SET goal_id = $2, goal_role = $3
+             WHERE id = $1",
+        )
+        .bind(session.as_uuid())
+        .bind(goal.as_uuid())
+        .bind(role)
+        .execute(env.db.pool())
+        .await
+        .expect("assigns goal session");
     }
 
     #[tokio::test]
@@ -980,6 +1032,80 @@ data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usa
                 .await
                 .expect("resolves")
                 .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn check_budget_refuses_when_goal_total_cost_reaches_goal_cap() {
+        let Some(db) = test_db().await else { return };
+        let env = env_from(db).await;
+        set_credit(&env.db, env.org, 1_000).await;
+        let backend = backend(&env).await;
+        let goal = create_goal(&env, Some(150)).await;
+        let policy = Policy {
+            max_session_cost_micros: Some(1_000),
+            ..Policy::default()
+        };
+        let first = create_session(&env, policy.clone()).await;
+        let second = create_session(&env, policy).await;
+        assign_goal_session(&env, first.id, goal, "agent").await;
+        assign_goal_session(&env, second.id, goal, "orchestrator").await;
+
+        assert!(
+            backend
+                .check_budget(first.id)
+                .await
+                .expect("checks first goal session")
+        );
+        assert!(
+            backend
+                .check_budget(second.id)
+                .await
+                .expect("checks second goal session")
+        );
+        record_cost(&env, first.id, 100).await;
+        assert!(
+            backend
+                .check_budget(second.id)
+                .await
+                .expect("checks second goal session below cap")
+        );
+        record_cost(&env, first.id, 50).await;
+        assert!(
+            !backend
+                .check_budget(first.id)
+                .await
+                .expect("checks first goal session at cap")
+        );
+        assert!(
+            !backend
+                .check_budget(second.id)
+                .await
+                .expect("checks second goal session at cap"),
+            "a goal's total spend cap must cover every session of the goal"
+        );
+
+        let lowered = create_goal(&env, None).await;
+        let session = create_session(&env, Policy::default()).await;
+        assign_goal_session(&env, session.id, lowered, "agent").await;
+        assert!(
+            backend
+                .check_budget(session.id)
+                .await
+                .expect("checks uncapped goal")
+        );
+        record_cost(&env, session.id, 200).await;
+        sqlx::query("UPDATE goals SET max_cost_micros = 100 WHERE id = $1")
+            .bind(lowered.as_uuid())
+            .execute(env.db.pool())
+            .await
+            .expect("lowers goal cap");
+        assert!(
+            !backend
+                .check_budget(session.id)
+                .await
+                .expect("checks lowered goal cap"),
+            "lowering a goal's spend cap must stop its existing sessions"
         );
     }
 
