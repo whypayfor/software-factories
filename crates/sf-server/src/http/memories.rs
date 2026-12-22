@@ -1471,6 +1471,13 @@ mod tests {
             "secret = supersecret123",
             "token: supersecret123",
             "api_key=supersecret123",
+            "{\"password\":\"supersecret123\"}",
+            "{\"api_key\": \"supersecret123\"}",
+            "client_secret: supersecret123",
+            "access_token=supersecret123",
+            "secret_key = supersecret123",
+            "apiKey: supersecret123",
+            "x-api-key: supersecret123",
         ] {
             let (status, response) = send_json(
                 &env.state,

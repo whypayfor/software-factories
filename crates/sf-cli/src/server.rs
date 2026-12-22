@@ -355,6 +355,25 @@ fn cli_audit_context() -> AuditContext {
     }
 }
 
+fn validate_provider_base_url(base_url: Option<&str>) -> anyhow::Result<Option<&str>> {
+    let Some(base_url) = base_url else {
+        return Ok(None);
+    };
+    let parsed = reqwest::Url::parse(base_url)
+        .map_err(|_| anyhow::anyhow!("provider base_url must be an http(s) url"))?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        bail!("provider base_url must be an http(s) url");
+    }
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        bail!("provider base_url must not include credentials, a query or a fragment");
+    }
+    Ok(Some(base_url))
+}
+
 /// Runs an `sf server` subcommand.
 pub async fn run(command: ServerCommand) -> anyhow::Result<()> {
     match command {
@@ -429,6 +448,11 @@ pub async fn run(command: ServerCommand) -> anyhow::Result<()> {
             let key = SecretKey::from_hex(&args.secret.secret_key)
                 .ok()
                 .context("the secret key must be exactly 64 hex characters")?;
+            let kind: ProviderKind = args.kind.into();
+            if matches!(kind, ProviderKind::OpenAiCompatible) && args.base_url.is_none() {
+                bail!("--base-url is required for an openai-compatible provider");
+            }
+            let base_url = validate_provider_base_url(args.base_url.as_deref())?;
             let db = connect(&args.database).await?;
             let org = match &args.org {
                 Some(slug) => Some(
@@ -440,16 +464,12 @@ pub async fn run(command: ServerCommand) -> anyhow::Result<()> {
                 ),
                 None => None,
             };
-            let kind: ProviderKind = args.kind.into();
-            if matches!(kind, ProviderKind::OpenAiCompatible) && args.base_url.is_none() {
-                bail!("--base-url is required for an openai-compatible provider");
-            }
             let id = Providers::new(db, key)
                 .create_audited(
                     org,
                     &args.name,
                     kind,
-                    args.base_url.as_deref(),
+                    base_url,
                     &credential,
                     &[],
                     AuditActor::Cli,
@@ -547,7 +567,25 @@ fn voice_destination(args: &VoiceModelDirArgs) -> (PathBuf, bool) {
 
 #[cfg(test)]
 mod tests {
-    use super::{dollars_to_micros, signed_dollars_to_micros};
+    use super::{dollars_to_micros, signed_dollars_to_micros, validate_provider_base_url};
+
+    #[test]
+    fn provider_base_urls_reject_embedded_credentials_and_query() {
+        assert_eq!(
+            validate_provider_base_url(Some("https://example.test/v1")).expect("valid url"),
+            Some("https://example.test/v1")
+        );
+        assert!(validate_provider_base_url(None).expect("absent url").is_none());
+        for invalid in [
+            "https://user:supersecret@example.test/v1",
+            "https://example.test/v1?api_key=supersecret",
+            "https://example.test/v1#supersecret",
+            "ftp://example.test",
+            "not a url",
+        ] {
+            assert!(validate_provider_base_url(Some(invalid)).is_err(), "{invalid}");
+        }
+    }
 
     #[test]
     fn dollars_convert_to_micro_dollars() {
