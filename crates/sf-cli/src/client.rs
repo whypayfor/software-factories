@@ -504,6 +504,20 @@ pub struct GoalMemberResponse {
     pub added_at: OffsetDateTime,
 }
 
+/// A goal's open run as returned by the API.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CurrentGoalRunResponse {
+    /// Run number within the goal.
+    pub number: i32,
+    /// Run title.
+    pub title: String,
+    /// When the run started.
+    #[serde(with = "time::serde::rfc3339")]
+    pub started_at: OffsetDateTime,
+    /// Cost of the run so far in micro-dollars.
+    pub cost_micros: i64,
+}
+
 /// A goal as returned by the API.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GoalResponse {
@@ -532,6 +546,9 @@ pub struct GoalResponse {
     pub max_agents: i32,
     /// Spend cap in micro-dollars.
     pub max_cost_micros: Option<i64>,
+    /// Per-run spend cap in micro-dollars.
+    #[serde(default)]
+    pub max_run_cost_micros: Option<i64>,
     /// Shared persistent computer id.
     pub shared_computer_id: Option<ComputerId>,
     /// Next task number.
@@ -551,6 +568,15 @@ pub struct GoalResponse {
     pub members: Vec<GoalMemberResponse>,
     /// Counts.
     pub counts: GoalCountsResponse,
+    /// Open run, when one exists.
+    #[serde(default)]
+    pub current_run: Option<CurrentGoalRunResponse>,
+    /// Total number of runs.
+    #[serde(default)]
+    pub run_count: i64,
+    /// Earliest next firing among enabled schedules.
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub next_run_at: Option<OffsetDateTime>,
 }
 
 /// Body for `POST /v1/projects/{project}/goals`.
@@ -575,6 +601,38 @@ pub struct CreateGoalRequest {
     /// Spend cap in micro-dollars.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_cost_micros: Option<i64>,
+    /// Per-run spend cap in micro-dollars.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_run_cost_micros: Option<i64>,
+}
+
+/// Body for `PATCH /v1/goals/{id}`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct UpdateGoalRequest {
+    /// New goal name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// New status.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    /// New default placement.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_placement: Option<String>,
+    /// New maximum live agents.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_agents: Option<i32>,
+    /// New spend cap.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_cost_micros: Option<Option<i64>>,
+    /// New per-run spend cap.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_run_cost_micros: Option<Option<i64>>,
+    /// New image; `Some(None)` clears it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image: Option<Option<String>>,
+    /// New orchestrator model; `Some(None)` clears it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub orchestrator_model: Option<Option<String>>,
 }
 
 /// Agent assigned to a goal task.
@@ -621,6 +679,9 @@ pub struct GoalTaskResponse {
     pub depends_on: Vec<i32>,
     /// Assigned agent.
     pub agent: Option<GoalTaskAgentResponse>,
+    /// Run number the task was created in.
+    #[serde(default)]
+    pub run_number: Option<i32>,
 }
 
 /// A pull request tracked on a goal board.
@@ -1991,6 +2052,20 @@ impl Client {
     /// Fetches one goal.
     pub async fn get_goal(&self, id: GoalId) -> Result<GoalResponse, ClientError> {
         let response = self.get(&format!("/v1/goals/{id}")).send().await?;
+        Self::decode(response).await
+    }
+
+    /// Updates one goal.
+    pub async fn update_goal(
+        &self,
+        id: GoalId,
+        request: &UpdateGoalRequest,
+    ) -> Result<GoalResponse, ClientError> {
+        let response = self
+            .patch(&format!("/v1/goals/{id}"))
+            .json(request)
+            .send()
+            .await?;
         Self::decode(response).await
     }
 

@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use sf_core::ids::{GoalId, OrgId};
 use sf_db::{
-    AuditActor, AuditContext, Db, GithubScheduleEvent, GoalError, GoalScheduleRunRecord,
+    AuditActor, AuditContext, Db, GithubScheduleEvent, GoalError, GoalRole, GoalScheduleRunRecord,
     GoalScheduleStore, GoalStatus, ScheduleId, ScheduleTrigger,
     goal_schedules::ScheduleFireAttempt,
 };
@@ -12,7 +12,7 @@ use time::OffsetDateTime;
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
-use super::orchestrator::{launch_orchestrator, prepare_orchestrator_start};
+use super::orchestrator::{cancel_turn, launch_orchestrator, prepare_orchestrator_start};
 use crate::http::AppState;
 
 const TICK_INTERVAL: Duration = Duration::from_secs(15);
@@ -181,8 +181,72 @@ impl ScheduleRunner {
         self.run_once_at(OffsetDateTime::now_utc()).await
     }
 
+    async fn enforce_run_limits(&self, now: OffsetDateTime) -> Result<usize, GoalError> {
+        let over_limit = self.store().over_limit_runs().await?;
+        let mut closed = 0;
+        for entry in over_limit {
+            if let Some(state) = &self.state {
+                let agents = state
+                    .goal_store()
+                    .list_agents(entry.org_id, entry.goal_id)
+                    .await?;
+                for agent in agents
+                    .into_iter()
+                    .filter(|agent| agent.role == GoalRole::Agent && !agent.status.is_terminal())
+                {
+                    if let Err(error) = state
+                        .orchestrator
+                        .cancel_audited(agent.id, AuditActor::System, &AuditContext::default())
+                        .await
+                    {
+                        warn!(
+                            goal_id = %entry.goal_id,
+                            session_id = %agent.id,
+                            error = %error,
+                            "failed to stop goal agent at run limit"
+                        );
+                    }
+                }
+                match cancel_turn(
+                    state,
+                    entry.org_id,
+                    entry.goal_id,
+                    AuditActor::System,
+                    &AuditContext::default(),
+                )
+                .await
+                {
+                    Ok(()) => {}
+                    Err(super::start::GoalStartError::Conflict(message))
+                        if message == "no orchestrator is running" => {}
+                    Err(error) => warn!(
+                        goal_id = %entry.goal_id,
+                        error = %error,
+                        "failed to cancel goal orchestrator at run limit"
+                    ),
+                }
+            }
+            if self
+                .store()
+                .close_limit_reached_run(
+                    entry.org_id,
+                    entry.goal_id,
+                    entry.run_id,
+                    entry.limit_micros,
+                    now,
+                )
+                .await?
+                .is_some()
+            {
+                closed += 1;
+            }
+        }
+        Ok(closed)
+    }
+
     /// Fires due schedules at `now` and returns how many fired.
     pub async fn run_once_at(&self, now: OffsetDateTime) -> Result<usize, GoalError> {
+        self.enforce_run_limits(now).await?;
         let due = self.store().due_schedules(now).await?;
         let mut fired = 0;
         for entry in due {

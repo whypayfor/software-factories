@@ -14,7 +14,8 @@ use sf_cli::{
     client::{
         AuditFilters, Client, CreateComputerRequest, CreateComputerResources, CreateGoalRequest,
         CreateGoalTaskRequest, CreateMinionRequest, CreateSecretRequest, CreateSessionRequest,
-        SecretInjection, StartGoalAgentRequest, UpdateGoalTaskRequest, UpdateMinionRequest,
+        SecretInjection, StartGoalAgentRequest, UpdateGoalRequest, UpdateGoalTaskRequest,
+        UpdateMinionRequest,
     },
     commands::{self, CommandError, RunOptions},
     config::{self, ConfigValues},
@@ -419,6 +420,41 @@ enum GoalsCommand {
         /// Total spend cap in US dollars
         #[arg(long, value_name = "USD", value_parser = parse_usd_micros)]
         max_cost: Option<u64>,
+        /// Spend cap per run in US dollars
+        #[arg(long, value_name = "USD", value_parser = parse_usd_micros)]
+        max_run_cost: Option<u64>,
+        /// Print raw JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Update fields of a goal
+    Update {
+        /// Goal id
+        id: GoalId,
+        /// New name
+        #[arg(long)]
+        name: Option<String>,
+        /// New status: active, paused, done or archived
+        #[arg(long)]
+        status: Option<String>,
+        /// New default placement: fresh or shared
+        #[arg(long, value_enum)]
+        default_placement: Option<PlacementArg>,
+        /// New maximum number of live agents (1 to 50)
+        #[arg(long)]
+        max_agents: Option<i32>,
+        /// New total spend cap in US dollars
+        #[arg(long, value_name = "USD", value_parser = parse_usd_micros)]
+        max_cost: Option<u64>,
+        /// New spend cap per run in US dollars
+        #[arg(long, value_name = "USD", value_parser = parse_usd_micros)]
+        max_run_cost: Option<u64>,
+        /// New prebuilt image reference
+        #[arg(long)]
+        image: Option<String>,
+        /// New orchestrator model as provider/model
+        #[arg(long)]
+        orchestrator_model: Option<String>,
         /// Print raw JSON
         #[arg(long)]
         json: bool,
@@ -1461,6 +1497,7 @@ async fn run() -> Result<i32, CommandError> {
                 default_placement,
                 max_agents,
                 max_cost,
+                max_run_cost,
                 json,
             } => {
                 let project = config::require_project(&config, &config_path)?;
@@ -1468,6 +1505,13 @@ async fn run() -> Result<i32, CommandError> {
                     .map(|value| {
                         i64::try_from(value).map_err(|_| {
                             CommandError::InvalidArgument("max cost is too large".to_owned())
+                        })
+                    })
+                    .transpose()?;
+                let max_run_cost_micros = max_run_cost
+                    .map(|value| {
+                        i64::try_from(value).map_err(|_| {
+                            CommandError::InvalidArgument("max run cost is too large".to_owned())
                         })
                     })
                     .transpose()?;
@@ -1479,8 +1523,50 @@ async fn run() -> Result<i32, CommandError> {
                     default_placement: default_placement.map(|value| value.as_str().to_owned()),
                     max_agents,
                     max_cost_micros,
+                    max_run_cost_micros,
                 };
                 commands::goals_create(&client, project, &request, json, &mut stdout).await?;
+                Ok(0)
+            }
+            GoalsCommand::Update {
+                id,
+                name,
+                status,
+                default_placement,
+                max_agents,
+                max_cost,
+                max_run_cost,
+                image,
+                orchestrator_model,
+                json,
+            } => {
+                let max_cost_micros = max_cost
+                    .map(|value| {
+                        i64::try_from(value).map_err(|_| {
+                            CommandError::InvalidArgument("max cost is too large".to_owned())
+                        })
+                    })
+                    .transpose()?
+                    .map(Some);
+                let max_run_cost_micros = max_run_cost
+                    .map(|value| {
+                        i64::try_from(value).map_err(|_| {
+                            CommandError::InvalidArgument("max run cost is too large".to_owned())
+                        })
+                    })
+                    .transpose()?
+                    .map(Some);
+                let request = UpdateGoalRequest {
+                    name,
+                    status,
+                    default_placement: default_placement.map(|value| value.as_str().to_owned()),
+                    max_agents,
+                    max_cost_micros,
+                    max_run_cost_micros,
+                    image: image.map(Some),
+                    orchestrator_model: orchestrator_model.map(Some),
+                };
+                commands::goals_update(&client, id, &request, json, &mut stdout).await?;
                 Ok(0)
             }
             GoalsCommand::Show { id, json } => {
@@ -2066,6 +2152,8 @@ mod cli_tests {
             "3",
             "--max-cost",
             "2.5",
+            "--max-run-cost",
+            "1.25",
         ])
         .expect("parses");
         match cli.command {
@@ -2077,6 +2165,7 @@ mod cli_tests {
                         minion,
                         max_agents,
                         max_cost,
+                        max_run_cost,
                         ..
                     },
             } => {
@@ -2085,8 +2174,30 @@ mod cli_tests {
                 assert_eq!(minion.as_deref(), Some("default"));
                 assert_eq!(max_agents, Some(3));
                 assert_eq!(max_cost, Some(2_500_000));
+                assert_eq!(max_run_cost, Some(1_250_000));
             }
             _ => panic!("expected goals create"),
+        }
+        let cli = Cli::try_parse_from([
+            "sf",
+            "goals",
+            "update",
+            &goal.to_string(),
+            "--max-run-cost",
+            "0.75",
+        ])
+        .expect("parses update");
+        match cli.command {
+            Command::Goals {
+                command:
+                    GoalsCommand::Update {
+                        id, max_run_cost, ..
+                    },
+            } => {
+                assert_eq!(id, goal);
+                assert_eq!(max_run_cost, Some(750_000));
+            }
+            _ => panic!("expected goals update"),
         }
         let cli = Cli::try_parse_from([
             "sf",
