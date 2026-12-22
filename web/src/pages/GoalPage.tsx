@@ -7,8 +7,11 @@ import {
 } from '@tanstack/react-router'
 import {
   useCallback,
+  useLayoutEffect,
   useMemo,
+  useRef,
   useState,
+  type CSSProperties,
 } from 'react'
 import {
   cancelGoalThread,
@@ -33,6 +36,7 @@ import { GoalThreadChat } from '../components/goals/GoalThreadChat'
 import { StartAgentDialog } from '../components/goals/StartAgentDialog'
 import { Badge } from '../components/ui/badge'
 import { Button } from '../components/ui/button'
+import { SplitHandle } from '../components/ui/split-handle'
 import { Tabs } from '../components/ui/tabs'
 import { useChatSession } from '../hooks/useChatSession'
 import { useDocumentVisible } from '../hooks/useDocumentVisible'
@@ -53,6 +57,12 @@ import {
   sessionStatusLabel,
   sessionStatusVariant,
 } from '../lib/format'
+import {
+  DEFAULT_SPLIT,
+  clampSplit,
+  readSplit,
+  writeSplit,
+} from '../lib/split'
 import type {
   GoalAgent,
   GoalStatus,
@@ -76,6 +86,15 @@ interface GoalChatProps {
   goalId: string
   sessionId: string
   fallbackStatus: SessionStatus
+}
+
+function readInitialSplit(): number {
+  if (typeof window === 'undefined') return DEFAULT_SPLIT
+  try {
+    return readSplit(window.localStorage)
+  } catch {
+    return DEFAULT_SPLIT
+  }
 }
 
 function GoalChat({
@@ -167,6 +186,39 @@ export function GoalPage() {
     task: GoalTask | null
   } | null>(null)
   const [statusError, setStatusError] = useState<string | null>(null)
+  const [splitFraction, setSplitFraction] = useState(readInitialSplit)
+  const [containerWidth, setContainerWidth] = useState(0)
+  const layoutRef = useRef<HTMLDivElement | null>(null)
+  const [layoutNode, setLayoutNode] = useState<HTMLDivElement | null>(null)
+  const setLayoutRef = useCallback((node: HTMLDivElement | null) => {
+    layoutRef.current = node
+    setLayoutNode(node)
+    if (node) setContainerWidth(node.getBoundingClientRect().width)
+  }, [])
+  const previewSplit = useCallback((next: number) => {
+    layoutRef.current?.style.setProperty(
+      '--goal-chat-width',
+      `${next * 100}%`,
+    )
+  }, [])
+  const commitSplit = useCallback((next: number) => {
+    setSplitFraction(next)
+    try {
+      writeSplit(window.localStorage, next)
+    } catch {
+      return
+    }
+  }, [])
+
+  useLayoutEffect(() => {
+    if (!layoutNode) return
+    const observer = new ResizeObserver((entries) => {
+      const entry = entries[0]
+      if (entry) setContainerWidth(entry.contentRect.width)
+    })
+    observer.observe(layoutNode)
+    return () => observer.disconnect()
+  }, [layoutNode])
 
   const agentsQuery = useQuery({
     queryKey: ['goal-agents', apiKey, goalId],
@@ -458,6 +510,14 @@ export function GoalPage() {
     )
   }
 
+  const effectiveSplit =
+    containerWidth > 0
+      ? clampSplit(splitFraction, containerWidth)
+      : splitFraction
+  const layoutStyle = {
+    '--goal-chat-width': `${effectiveSplit * 100}%`,
+  } as CSSProperties
+
   return (
     <div className="flex h-[calc(100dvh-4rem)] min-h-0 w-full flex-col overflow-hidden bg-bg text-fg md:h-dvh">
       <GoalStatusStrip
@@ -483,11 +543,15 @@ export function GoalPage() {
         }}
       />
 
-      <div className="flex min-h-0 flex-1 flex-col lg:flex-row">
+      <div
+        ref={setLayoutRef}
+        style={layoutStyle}
+        className="relative flex min-h-0 flex-1 flex-col lg:flex-row"
+      >
         {selectedAgent ? (
           <section
             aria-label="Agent chat"
-            className="flex min-h-0 w-full flex-col bg-bg lg:w-[46%] lg:shrink-0 lg:border-r lg:border-line"
+            className="flex min-h-0 w-full flex-col bg-bg lg:w-[var(--goal-chat-width)] lg:shrink-0 lg:min-w-0"
           >
             <div className="flex flex-none items-center gap-2 border-b border-line px-3 py-2">
               <Button
@@ -533,7 +597,7 @@ export function GoalPage() {
         ) : (
           <section
             aria-label="Goal chat"
-            className="flex min-h-0 w-full flex-col border-b border-line bg-bg lg:w-[46%] lg:flex-1 lg:border-r lg:border-b-0"
+            className="flex min-h-0 w-full flex-col border-b border-line bg-bg lg:w-[var(--goal-chat-width)] lg:shrink-0 lg:min-w-0 lg:border-b-0"
           >
             <div className="flex flex-none items-center justify-between border-b border-line px-4 py-2 sm:px-6">
               <span className="label-mono">Thread</span>
@@ -547,6 +611,13 @@ export function GoalPage() {
             />
           </section>
         )}
+
+        <SplitHandle
+          fraction={effectiveSplit}
+          containerWidth={containerWidth}
+          onPreview={previewSplit}
+          onCommit={commitSplit}
+        />
 
         <section
           aria-label="Goal panel"

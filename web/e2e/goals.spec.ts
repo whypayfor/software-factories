@@ -1990,4 +1990,94 @@ test.describe('goals web UI', () => {
     }
   })
 
+  test('goal split: drag, persist, reset, keyboard and mobile', async ({
+    page,
+    request,
+  }) => {
+    const cfg = stack()
+    await signInWithApiKey(page)
+    const created = await request.post(
+      `${cfg.baseURL}/v1/projects/default/goals`,
+      {
+        headers: authHeaders(),
+        data: { name: 'Split goal', visibility: 'private' },
+      },
+    )
+    expect(created.status(), await created.text()).toBe(201)
+    const goalId = ((await created.json()) as { id: string }).id
+
+    await page.setViewportSize({ width: 1440, height: 900 })
+    await page.goto(`${cfg.baseURL}/p/default/goals/${goalId}`)
+    const heading = page.getByRole('heading', {
+      name: 'Split goal',
+      exact: true,
+    })
+    await expect(heading).toBeVisible()
+
+    const chat = page.getByRole('region', { name: 'Goal chat' })
+    const divider = page.getByRole('separator', {
+      name: 'Resize chat and panel',
+    })
+    await expect(divider).toBeVisible()
+    const initialBox = await chat.boundingBox()
+    const dividerBox = await divider.boundingBox()
+    expect(initialBox).not.toBeNull()
+    expect(dividerBox).not.toBeNull()
+    if (!initialBox || !dividerBox) throw new Error('missing layout boxes')
+
+    const startX = dividerBox.x + dividerBox.width / 2
+    const startY = dividerBox.y + dividerBox.height / 2
+    await page.mouse.move(startX, startY)
+    await page.mouse.down()
+    await page.mouse.move(startX - 120, startY, { steps: 5 })
+    await page.mouse.up()
+    await expect
+      .poll(async () => (await chat.boundingBox())?.width ?? 0)
+      .toBeLessThan(initialBox.width - 80)
+    const draggedBox = await chat.boundingBox()
+    expect(draggedBox).not.toBeNull()
+    if (!draggedBox) throw new Error('missing dragged box')
+
+    await page.reload()
+    await expect(heading).toBeVisible()
+    await expect
+      .poll(async () => {
+        const box = await chat.boundingBox()
+        return box ? Math.abs(box.width - draggedBox.width) : Number.POSITIVE_INFINITY
+      })
+      .toBeLessThan(3)
+
+    const reloadedDividerBox = await divider.boundingBox()
+    expect(reloadedDividerBox).not.toBeNull()
+    if (!reloadedDividerBox) throw new Error('missing divider box')
+    await page.mouse.dblclick(
+      reloadedDividerBox.x + reloadedDividerBox.width / 2,
+      reloadedDividerBox.y + reloadedDividerBox.height / 2,
+    )
+    await expect
+      .poll(async () => {
+        const box = await chat.boundingBox()
+        return box
+          ? Math.abs(box.width - initialBox.width)
+          : Number.POSITIVE_INFINITY
+      })
+      .toBeLessThan(2)
+
+    const beforeArrow = await chat.boundingBox()
+    expect(beforeArrow).not.toBeNull()
+    if (!beforeArrow) throw new Error('missing chat box before arrow')
+    await divider.focus()
+    await divider.press('ArrowLeft')
+    await expect
+      .poll(async () => {
+        const box = await chat.boundingBox()
+        return beforeArrow.width - (box?.width ?? beforeArrow.width)
+      })
+      .toBeGreaterThan(10)
+
+    await page.setViewportSize({ width: 380, height: 800 })
+    await expect(divider).toBeHidden()
+    await expectNoHorizontalScroll(page)
+  })
+
 })
