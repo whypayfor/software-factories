@@ -76,6 +76,15 @@ impl LoginTokens {
         Self { db }
     }
 
+    /// Returns `email` normalized the same way as login email lookups.
+    pub async fn normalize_email(&self, email: &str) -> StoreResult<String> {
+        sqlx::query_scalar("SELECT lower($1)")
+            .bind(email)
+            .fetch_one(self.db.pool())
+            .await
+            .store()
+    }
+
     /// Checks `email` and `password` and issues a login token scoped to an org.
     ///
     /// When `org_slug` is `None`, the user must belong to exactly one org.

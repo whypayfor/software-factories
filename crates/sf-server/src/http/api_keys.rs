@@ -119,11 +119,16 @@ pub(super) async fn create(
     if name.len() > 200 {
         return Err(ApiError::BadRequest("key name is too long".to_owned()));
     }
+    let scopes = auth
+        .key_scope_restriction(&state)
+        .await?
+        .map(|scopes| scopes.into_iter().collect());
     let created = ApiKeys::new(state.db.clone())
         .create_user_key_audited(
             org,
             user,
             name,
+            scopes,
             request.expires_at,
             AuditActor::from_principal(auth.0.principal),
             &auth.audit_context(None, None),
@@ -170,6 +175,8 @@ pub(super) async fn revoke(
 mod tests {
     use axum::http::StatusCode;
     use serde_json::{Value, json};
+    use sf_core::authz::{Permission, Principal};
+    use sf_db::ApiKeys;
 
     use crate::http::test_support::{send_json, test_env};
 
@@ -382,5 +389,36 @@ mod tests {
         let (status, _) =
             send_json(&env.state, "GET", "/v1/whoami", Some(&env.member_key), None).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn personal_key_creation_inherits_caller_key_scopes() {
+        let Some(env) = test_env().await else { return };
+        let (_, scoped) = ApiKeys::new(env.db.clone())
+            .create(
+                env.org,
+                Principal::User(env.member_user),
+                "narrow",
+                Some(vec![Permission::ApiKeysManageOwn]),
+                None,
+            )
+            .await
+            .expect("creates scoped key");
+
+        let (status, created) = send_json(
+            &env.state,
+            "POST",
+            "/v1/api-keys",
+            Some(&scoped),
+            Some(&json!({"name": "narrow-child"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "response was {created}");
+        assert_eq!(created["scopes"], json!(["api_keys.manage_own"]));
+        let child = created["key"].as_str().expect("child key").to_owned();
+
+        let (status, whoami) = send_json(&env.state, "GET", "/v1/whoami", Some(&child), None).await;
+        assert_eq!(status, StatusCode::OK, "response was {whoami}");
+        assert_eq!(whoami["permissions"], json!(["api_keys.manage_own"]));
     }
 }

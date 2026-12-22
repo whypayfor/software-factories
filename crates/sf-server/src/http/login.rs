@@ -101,7 +101,7 @@ pub(super) async fn login(
 ) -> Result<Json<LoginResponse>, ApiError> {
     let Json(request) =
         payload.map_err(|_| ApiError::BadRequest("invalid request body".to_owned()))?;
-    let email_key = request.email.to_lowercase();
+    let email_key = state.login_tokens.normalize_email(&request.email).await?;
     let context = meta.audit_context();
     if state.login_limiter.is_locked(&email_key) {
         record_login_failed(
@@ -377,6 +377,40 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK, "body was {body}");
+    }
+
+    #[tokio::test]
+    async fn unicode_email_variant_cannot_bypass_lockout() {
+        let Some(env) = test_env().await else { return };
+        set_test_password(&env, "viewer@example.com").await;
+
+        for attempt in 0..10 {
+            let (status, body) = login(
+                &env,
+                json!({"email": "vİewer@example.com", "password": "wrong-password"}),
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::UNAUTHORIZED,
+                "attempt {attempt} was {body}"
+            );
+        }
+        let (status, body) = login(
+            &env,
+            json!({"email": "viewer@example.com", "password": PASSWORD}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "body was {body}");
+        assert_eq!(
+            body,
+            json!({
+                "error": {
+                    "code": "too_many_attempts",
+                    "message": "too many attempts",
+                }
+            })
+        );
     }
 
     #[tokio::test]
