@@ -124,7 +124,7 @@ export function SplitHandle({
   }
 
   function handleDoubleClick() {
-    onCommit(clampSplit(DEFAULT_SPLIT, containerWidth))
+    onCommit(DEFAULT_SPLIT)
   }
 
   function handleKeyDown(event: ReactKeyboardEvent<HTMLDivElement>) {

@@ -74,7 +74,7 @@ export function handleSplitKey(
     case 'End':
       return max
     case 'Enter':
-      return clampSplit(DEFAULT_SPLIT, containerWidth)
+      return DEFAULT_SPLIT
     default:
       return null
   }
