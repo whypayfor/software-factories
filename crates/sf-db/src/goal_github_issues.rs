@@ -137,7 +137,46 @@ impl GoalGithubIssueStore {
         context: &AuditContext,
         new: NewGoalGithubIssue,
     ) -> Result<GoalGithubIssueRecord, GoalError> {
+        self.insert_audited(actor, context, new, None).await
+    }
+
+    /// Records a successful call and consumes its reservation in one transaction.
+    pub async fn record_reserved_audited(
+        &self,
+        actor: AuditActor,
+        context: &AuditContext,
+        new: NewGoalGithubIssue,
+        reservation_id: i64,
+    ) -> Result<GoalGithubIssueRecord, GoalError> {
+        self.insert_audited(actor, context, new, Some(reservation_id))
+            .await
+    }
+
+    async fn insert_audited(
+        &self,
+        actor: AuditActor,
+        context: &AuditContext,
+        new: NewGoalGithubIssue,
+        reservation_id: Option<i64>,
+    ) -> Result<GoalGithubIssueRecord, GoalError> {
         let mut tx = self.db.pool().begin().await.store()?;
+        let _: Option<uuid::Uuid> =
+            sqlx::query_scalar("SELECT id FROM goals WHERE id = $1 FOR UPDATE")
+                .bind(new.goal_id.as_uuid())
+                .fetch_optional(&mut *tx)
+                .await
+                .store()?;
+        if let Some(reservation_id) = reservation_id {
+            sqlx::query(
+                "DELETE FROM goal_github_issue_reservations
+                 WHERE id = $1 AND goal_id = $2",
+            )
+            .bind(reservation_id)
+            .bind(new.goal_id.as_uuid())
+            .execute(&mut *tx)
+            .await
+            .store()?;
+        }
         let task_number: Option<i32> = match new.task_id {
             Some(task_id) => sqlx::query_scalar(
                 "SELECT number
@@ -201,6 +240,102 @@ impl GoalGithubIssueStore {
             .await?;
         tx.commit().await.store()?;
         Ok(record)
+    }
+
+    /// Reserves one issue or comment call against a goal's rolling limit.
+    ///
+    /// Serializes reservations per goal, counts recorded rows in the window
+    /// plus live reservations, and returns the reservation id when the call
+    /// may go ahead.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn reserve(
+        &self,
+        goal_id: GoalId,
+        kind: GoalGithubIssueKind,
+        limit: i64,
+        window_start: OffsetDateTime,
+        now: OffsetDateTime,
+        expires_at: OffsetDateTime,
+    ) -> Result<Option<i64>, GoalError> {
+        let mut tx = self.db.pool().begin().await.store()?;
+        let locked: Option<uuid::Uuid> =
+            sqlx::query_scalar("SELECT id FROM goals WHERE id = $1 FOR UPDATE")
+                .bind(goal_id.as_uuid())
+                .fetch_optional(&mut *tx)
+                .await
+                .store()?;
+        if locked.is_none() {
+            return Err(GoalError::NotFound);
+        }
+        sqlx::query(
+            "DELETE FROM goal_github_issue_reservations
+             WHERE goal_id = $1 AND kind = $2 AND expires_at <= $3",
+        )
+        .bind(goal_id.as_uuid())
+        .bind(kind.as_str())
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .store()?;
+        let recorded: i64 = sqlx::query_scalar(
+            "SELECT count(*)::bigint
+             FROM goal_github_issues
+             WHERE goal_id = $1 AND kind = $2 AND created_at > $3",
+        )
+        .bind(goal_id.as_uuid())
+        .bind(kind.as_str())
+        .bind(window_start)
+        .fetch_one(&mut *tx)
+        .await
+        .store()?;
+        let reserved: i64 = sqlx::query_scalar(
+            "SELECT count(*)::bigint
+             FROM goal_github_issue_reservations
+             WHERE goal_id = $1 AND kind = $2 AND expires_at > $3",
+        )
+        .bind(goal_id.as_uuid())
+        .bind(kind.as_str())
+        .bind(now)
+        .fetch_one(&mut *tx)
+        .await
+        .store()?;
+        if recorded.saturating_add(reserved) >= limit {
+            tx.commit().await.store()?;
+            return Ok(None);
+        }
+        let reservation_id: i64 = sqlx::query_scalar(
+            "INSERT INTO goal_github_issue_reservations
+             (goal_id, kind, created_at, expires_at)
+             VALUES ($1, $2, $3, $4)
+             RETURNING id",
+        )
+        .bind(goal_id.as_uuid())
+        .bind(kind.as_str())
+        .bind(now)
+        .bind(expires_at)
+        .fetch_one(&mut *tx)
+        .await
+        .store()?;
+        tx.commit().await.store()?;
+        Ok(Some(reservation_id))
+    }
+
+    /// Releases an unused reservation after a refused or failed call.
+    pub async fn release_reservation(
+        &self,
+        goal_id: GoalId,
+        reservation_id: i64,
+    ) -> Result<(), GoalError> {
+        sqlx::query(
+            "DELETE FROM goal_github_issue_reservations
+             WHERE id = $1 AND goal_id = $2",
+        )
+        .bind(reservation_id)
+        .bind(goal_id.as_uuid())
+        .execute(self.db.pool())
+        .await
+        .store()?;
+        Ok(())
     }
 
     /// Counts calls of one kind for a goal since `since`.

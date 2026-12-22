@@ -29,6 +29,7 @@ pub(crate) const MAX_LABEL_CHARS: usize = 50;
 pub(crate) const ISSUE_LIMIT_24H: i64 = 20;
 /// Comments one goal may post in a rolling 24 hours.
 pub(crate) const COMMENT_LIMIT_24H: i64 = 100;
+const RESERVATION_TTL: TimeDuration = TimeDuration::minutes(5);
 const ISSUES_PERMISSION_MESSAGE: &str = "the GitHub App does not have the issues permission; an instance admin must add \"Issues: read and write\" in the app's settings on GitHub and the organisation must accept it";
 const UNKNOWN_OUTCOME_MESSAGE: &str =
     "could not reach GitHub; the issue may or may not exist, check the repository before retrying";
@@ -427,14 +428,17 @@ pub(crate) async fn create_issue(
     let requested_repository = format!("{owner}/{repo_name}");
     let store = GoalGithubIssueStore::new(state.db.clone());
     let now = OffsetDateTime::now_utc();
-    let count = store
-        .count_since(
+    let Some(reservation_id) = store
+        .reserve(
             goal_id,
             GoalGithubIssueKind::Issue,
+            ISSUE_LIMIT_24H,
             now - TimeDuration::hours(24),
+            now,
+            now + RESERVATION_TTL,
         )
-        .await?;
-    if count >= ISSUE_LIMIT_24H {
+        .await?
+    else {
         audit_refusal(
             &state.audit,
             org,
@@ -449,8 +453,15 @@ pub(crate) async fn create_issue(
             reason: "issue_limit_reached",
             message: refusal_message("issue_limit_reached"),
         });
-    }
-    let access = authorize_access(state, org, goal_id, owner, repo_name, actor, context).await?;
+    };
+    let access = match authorize_access(state, org, goal_id, owner, repo_name, actor, context).await
+    {
+        Ok(access) => access,
+        Err(error) => {
+            store.release_reservation(goal_id, reservation_id).await?;
+            return Err(error);
+        }
+    };
     let issue = match access
         .client
         .create_issue(
@@ -464,13 +475,16 @@ pub(crate) async fn create_issue(
         .await
     {
         Ok(issue) => issue,
-        Err(IssueRequestError::Refused { message }) => {
-            return Err(IssueError::GithubRefused { message });
+        Err(error) => {
+            store.release_reservation(goal_id, reservation_id).await?;
+            return Err(match error {
+                IssueRequestError::Refused { message } => IssueError::GithubRefused { message },
+                IssueRequestError::Unknown(_) => IssueError::UnknownOutcome,
+            });
         }
-        Err(IssueRequestError::Unknown(_)) => return Err(IssueError::UnknownOutcome),
     };
     let record = store
-        .record_audited(
+        .record_reserved_audited(
             actor,
             context,
             NewGoalGithubIssue {
@@ -485,6 +499,7 @@ pub(crate) async fn create_issue(
                 title: Some(issue.title),
                 created_at: OffsetDateTime::now_utc(),
             },
+            reservation_id,
         )
         .await?;
     Ok(record)
@@ -512,14 +527,17 @@ pub(crate) async fn comment_on_issue(
     let requested_repository = format!("{owner}/{repo_name}");
     let store = GoalGithubIssueStore::new(state.db.clone());
     let now = OffsetDateTime::now_utc();
-    let count = store
-        .count_since(
+    let Some(reservation_id) = store
+        .reserve(
             goal_id,
             GoalGithubIssueKind::Comment,
+            COMMENT_LIMIT_24H,
             now - TimeDuration::hours(24),
+            now,
+            now + RESERVATION_TTL,
         )
-        .await?;
-    if count >= COMMENT_LIMIT_24H {
+        .await?
+    else {
         audit_refusal(
             &state.audit,
             org,
@@ -534,8 +552,15 @@ pub(crate) async fn comment_on_issue(
             reason: "comment_limit_reached",
             message: refusal_message("comment_limit_reached"),
         });
-    }
-    let access = authorize_access(state, org, goal_id, owner, repo_name, actor, context).await?;
+    };
+    let access = match authorize_access(state, org, goal_id, owner, repo_name, actor, context).await
+    {
+        Ok(access) => access,
+        Err(error) => {
+            store.release_reservation(goal_id, reservation_id).await?;
+            return Err(error);
+        }
+    };
     let comment = match access
         .client
         .create_issue_comment(
@@ -548,13 +573,16 @@ pub(crate) async fn comment_on_issue(
         .await
     {
         Ok(comment) => comment,
-        Err(IssueRequestError::Refused { message }) => {
-            return Err(IssueError::GithubRefused { message });
+        Err(error) => {
+            store.release_reservation(goal_id, reservation_id).await?;
+            return Err(match error {
+                IssueRequestError::Refused { message } => IssueError::GithubRefused { message },
+                IssueRequestError::Unknown(_) => IssueError::UnknownOutcome,
+            });
         }
-        Err(IssueRequestError::Unknown(_)) => return Err(IssueError::UnknownOutcome),
     };
     let record = store
-        .record_audited(
+        .record_reserved_audited(
             actor,
             context,
             NewGoalGithubIssue {
@@ -569,6 +597,7 @@ pub(crate) async fn comment_on_issue(
                 title: None,
                 created_at: OffsetDateTime::now_utc(),
             },
+            reservation_id,
         )
         .await?;
     Ok(record)
