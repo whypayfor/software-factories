@@ -57,5 +57,9 @@ is first run. Code signing will be added later.
   by the loopback proxy. The page origin is limited to
   `http://127.0.0.1:<port>`; other links open in the system browser.
 
+- Theme choices and the downloaded speech model in the webview's own storage,
+  which is kept per origin. The proxy therefore listens on port 27653, or
+  27654 or 27655 when that is taken, and only then on a random port.
+
 Uninstalling the app removes the installed files. Credential Manager entries
 and the app data and log directories are left in place.

@@ -105,6 +105,7 @@ async fn start_proxy(
         instance,
         store,
         http: reqwest::Client::new(),
+        preferred_ports: Vec::new(),
     })
     .await
     .expect("proxy starts")

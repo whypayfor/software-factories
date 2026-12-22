@@ -19,6 +19,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         instance: None,
         store: Arc::new(MemoryCredentialStore::new()),
         http: reqwest::Client::new(),
+        preferred_ports: Vec::new(),
     })
     .await?;
     println!("{}", proxy.launch_url());

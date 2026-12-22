@@ -79,6 +79,10 @@ pub struct ProxyConfig {
     pub store: Arc<dyn CredentialStore>,
     /// The HTTP client used for upstream requests.
     pub http: reqwest::Client,
+    /// Loopback ports to try in order before letting the system choose one.
+    ///
+    /// Webviews store page data per origin, which includes the port, so a stable port keeps it.
+    pub preferred_ports: Vec<u16>,
 }
 
 /// A handle that requests a running desktop proxy to shut down.
@@ -152,7 +156,7 @@ impl DesktopProxy {
         if let Some(instance) = &config.instance {
             instances.set_active(instance);
         }
-        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let listener = bind_loopback(&config.preferred_ports).await?;
         let port = listener.local_addr()?.port();
         let mut random = [0u8; 32];
         rand::fill(&mut random);
@@ -190,6 +194,18 @@ impl DesktopProxy {
             task: Some(task),
         })
     }
+}
+
+async fn bind_loopback(preferred_ports: &[u16]) -> std::io::Result<TcpListener> {
+    for port in preferred_ports {
+        match TcpListener::bind(("127.0.0.1", *port)).await {
+            Ok(listener) => return Ok(listener),
+            Err(error) => {
+                tracing::warn!(port, error = %error, "preferred desktop proxy port is unavailable");
+            }
+        }
+    }
+    TcpListener::bind("127.0.0.1:0").await
 }
 
 struct AppState {
@@ -1144,7 +1160,28 @@ fn content_type_for(path: &Path) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::{escape_script_text, inject_script};
+    use super::{bind_loopback, escape_script_text, inject_script};
+
+    #[tokio::test]
+    async fn preferred_ports_are_tried_in_order_before_a_random_one() {
+        let taken = bind_loopback(&[]).await.expect("binds a random port");
+        let taken_port = taken.local_addr().expect("has address").port();
+        let free = bind_loopback(&[]).await.expect("binds a random port");
+        let free_port = free.local_addr().expect("has address").port();
+        drop(free);
+
+        let second = bind_loopback(&[taken_port, free_port])
+            .await
+            .expect("falls through to the free port");
+        assert_eq!(second.local_addr().expect("has address").port(), free_port);
+
+        let random = bind_loopback(&[taken_port, free_port])
+            .await
+            .expect("falls back to a random port");
+        let random_port = random.local_addr().expect("has address").port();
+        assert_ne!(random_port, taken_port);
+        assert_ne!(random_port, free_port);
+    }
 
     #[test]
     fn every_script_in_the_page_carries_the_nonce() {
