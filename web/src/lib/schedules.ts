@@ -202,7 +202,26 @@ const SHORT_WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'] as cons
 
 export interface ParsedScheduledMessage {
   title: string
+  runNumber: number | null
   prompt: string
+}
+
+function stripRunIntro(rest: string): {
+  runNumber: number | null
+  prompt: string
+} {
+  const runMatch = /^Run (\d+)\.(?:\n|$)/.exec(rest)
+  if (!runMatch) return { runNumber: null, prompt: rest }
+  const runNumber = Number(runMatch[1])
+  if (!Number.isSafeInteger(runNumber) || runNumber < 1) {
+    return { runNumber: null, prompt: rest }
+  }
+  let prompt = rest.slice(runMatch[0].length)
+  const previous = /^Previous run \(\d+, \d{4}-\d{2}-\d{2}\):[^\n]*(?:\n|$)/.exec(
+    prompt,
+  )
+  if (previous) prompt = prompt.slice(previous[0].length)
+  return { runNumber, prompt }
 }
 
 export function parseScheduledMessage(
@@ -211,9 +230,10 @@ export function parseScheduledMessage(
   const match = /^\[schedule "([^"\n]+)"\] ([\s\S]*)$/.exec(text)
   if (!match) return null
   const title = match[1]
-  const prompt = match[2]
-  if (!title || prompt === undefined) return null
-  return { title, prompt }
+  const rest = match[2]
+  if (!title || rest === undefined) return null
+  const { runNumber, prompt } = stripRunIntro(rest)
+  return { title, runNumber, prompt }
 }
 
 function pad2(value: number): string {
@@ -563,6 +583,8 @@ export function scheduleOutcomeLabel(outcome: GoalScheduleOutcome): string {
       return 'Skipped: goal budget reached'
     case 'skipped_goal_inactive':
       return 'Skipped: goal was not active'
+    case 'skipped_running':
+      return 'Skipped: the previous run was still going'
     case 'failed':
       return 'Failed'
   }

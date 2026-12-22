@@ -275,6 +275,9 @@ function ScheduleForm({
       void queryClient.invalidateQueries({
         queryKey: ['goal-schedules', apiKey, goal.id],
       })
+      void queryClient.invalidateQueries({
+        queryKey: ['goal', apiKey, goal.id],
+      })
       if (saved.webhook_path) {
         setWebhookUrl(
           scheduleWebhookUrl(instanceOrigin(), saved.webhook_path),
@@ -683,6 +686,9 @@ export function GoalSchedulesTab({
       void queryClient.invalidateQueries({
         queryKey: ['goal-schedules', apiKey, goal.id],
       })
+      void queryClient.invalidateQueries({
+        queryKey: ['goal', apiKey, goal.id],
+      })
     },
     onError: (cause, input) => {
       setActionError({
@@ -728,6 +734,12 @@ export function GoalSchedulesTab({
       void queryClient.invalidateQueries({
         queryKey: ['goal', apiKey, goal.id],
       })
+      void queryClient.invalidateQueries({
+        queryKey: ['goal-runs', apiKey, goal.id],
+      })
+      void queryClient.invalidateQueries({
+        queryKey: ['goal-run', apiKey, goal.id],
+      })
     },
     onError: (cause, schedule) => {
       setActionError({
@@ -750,6 +762,9 @@ export function GoalSchedulesTab({
       )
       void queryClient.invalidateQueries({
         queryKey: ['goal-schedules', apiKey, goal.id],
+      })
+      void queryClient.invalidateQueries({
+        queryKey: ['goal', apiKey, goal.id],
       })
     },
     onError: (cause) => {

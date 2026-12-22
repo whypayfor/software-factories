@@ -1,3 +1,4 @@
+import type { ReactNode } from 'react'
 import type { Principal } from '../types'
 import {
   groupTranscriptSteps,
@@ -29,6 +30,7 @@ interface ChatTranscriptProps {
   onDecide: (approvalId: string, allowed: boolean) => void
   compactToolLabel?: (call: ToolCallItem) => string | null
   projectSlug?: string
+  renderScheduleRunLink?: (runNumber: number) => ReactNode
 }
 
 function principalLabel(principal: Principal): string {
@@ -313,6 +315,7 @@ export function ChatTranscript({
   onDecide,
   compactToolLabel,
   projectSlug,
+  renderScheduleRunLink,
 }: ChatTranscriptProps) {
   const memoriesHref = `/p/${projectSlug ?? currentPathSlug() ?? 'default'}/settings/memories`
   if (entries.length === 0) {
@@ -548,9 +551,19 @@ export function ChatTranscript({
       case 'schedule':
         return (
           <div key={entry.id} role="status" className="space-y-1">
-            <span className="font-mono text-[10px] text-mut">
-              {`Scheduled · ${entry.title}`}
-            </span>
+            <div className="flex flex-wrap items-center gap-2 font-mono text-[10px] text-mut">
+              <span>{`Scheduled · ${entry.title}`}</span>
+              {entry.runNumber !== null ? (
+                <>
+                  <span aria-hidden="true">·</span>
+                  {renderScheduleRunLink ? (
+                    renderScheduleRunLink(entry.runNumber)
+                  ) : (
+                    <span>#{entry.runNumber}</span>
+                  )}
+                </>
+              ) : null}
+            </div>
             <div className="rounded-[4px] border border-line bg-panel2/40 px-3 py-2 text-[12px] text-mut">
               <MarkdownContent text={entry.text} />
             </div>
