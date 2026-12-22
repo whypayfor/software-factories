@@ -780,8 +780,8 @@ test.describe('memories settings', () => {
         ),
       ).toBeVisible({ timeout: 10000 })
       await expect(
-        page.getByText('Wrote 0 memories.', { exact: true }),
-      ).toBeVisible()
+        page.getByText(/^Wrote \d+/),
+      ).toHaveCount(0)
       await expect.poll(() => listRequests).toBeGreaterThan(listRequestsBeforeRun)
       await page.unroute('**/v1/organisation/memories/digest')
       await page.unroute('**/v1/organisation/memories?*')

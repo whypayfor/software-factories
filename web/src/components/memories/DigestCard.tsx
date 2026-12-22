@@ -141,7 +141,6 @@ export function OrganisationDigestCard({
   return (
     <Card>
       <CardContent className="space-y-3 p-4">
-        <div className="label-mono">Digest</div>
         {digestQuery.isPending ? (
           <p className="text-[12px] text-mut">Loading...</p>
         ) : null}
@@ -225,11 +224,13 @@ export function OrganisationDigestCard({
                       {memoryDigestStatusText(settings.last_run.status)} ·{' '}
                       {formatMemoryDateTime(settings.last_run.started_at)}
                     </p>
-                    <p>
-                      {memoryDigestMemoriesWrittenText(
-                        settings.last_run.memories_written,
-                      )}
-                    </p>
+                    {settings.last_run.status === 'completed' ? (
+                      <p>
+                        {memoryDigestMemoriesWrittenText(
+                          settings.last_run.memories_written,
+                        )}
+                      </p>
+                    ) : null}
                     {settings.last_run.status === 'failed' &&
                     settings.last_run.detail ? (
                       <p className="text-bad">{settings.last_run.detail}</p>
