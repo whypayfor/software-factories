@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+umask 077
 
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 e2e_dir="${SF_E2E_DIR:-/tmp/sfn-e2e}"
@@ -12,6 +13,19 @@ sf_bin="$root/target/debug/sf"
 kernel="$root/.sf/guest/vmlinux"
 rootfs="$root/.sf/guest/rootfs.ext4"
 web_dist="$root/web/dist"
+
+ensure_e2e_dir() {
+  if [ -L "$e2e_dir" ] || { [ -e "$e2e_dir" ] && [ ! -d "$e2e_dir" ]; }; then
+    echo "$e2e_dir is not a directory" >&2
+    exit 1
+  fi
+  if [ -d "$e2e_dir" ] && [ ! -O "$e2e_dir" ]; then
+    echo "$e2e_dir is not owned by the current user" >&2
+    exit 1
+  fi
+  mkdir -p "$e2e_dir"
+  chmod 0700 "$e2e_dir"
+}
 
 kill_state_firecrackers() {
   local state_dir="${1:-}"
@@ -45,10 +59,16 @@ wait_for_pids_exit() {
 }
 
 stop_stack() {
-  local run_dir=""
-  if [ -f "$env_file" ]; then
-    source "$env_file"
-    run_dir="${SF_E2E_RUN_DIR:-}"
+  ensure_e2e_dir
+  local run_dir="" e2e_db=""
+  if [ -f "$env_file" ] && [ ! -L "$env_file" ] && [ -O "$env_file" ]; then
+    local key value
+    while IFS='=' read -r key value; do
+      case "$key" in
+        SF_E2E_RUN_DIR) run_dir="$value" ;;
+        SF_E2E_DB) e2e_db="$value" ;;
+      esac
+    done < "$env_file"
   fi
   if [ -f "$pid_file" ]; then
     while IFS=' ' read -r name pid; do
@@ -67,16 +87,18 @@ stop_stack() {
     wait_for_pids_exit 20
     rm -f "$pid_file"
   fi
-  if [ -n "$run_dir" ]; then
+  if [[ "$run_dir" =~ ^"$e2e_dir"/run-[A-Za-z0-9._-]+$ ]]; then
     kill_state_firecrackers "$run_dir/node"
+  else
+    run_dir=""
   fi
   if [ -f "$env_file" ]; then
-    if [ -n "${SF_E2E_DB:-}" ]; then
-      dropdb -h /tmp/sf-pg --if-exists --force "$SF_E2E_DB" >/dev/null 2>&1 || true
+    if [ -n "$e2e_db" ]; then
+      dropdb -h /tmp/sf-pg --if-exists --force "$e2e_db" >/dev/null 2>&1 || true
     fi
-    case "${SF_E2E_RUN_DIR:-}" in
-      "$e2e_dir"/run-*) rm -rf "$SF_E2E_RUN_DIR" ;;
-    esac
+    if [ -n "$run_dir" ]; then
+      rm -rf -- "$run_dir"
+    fi
     rm -f "$env_file"
   fi
   rm -f "$skip_file"
@@ -134,7 +156,7 @@ wait_for_log() {
 }
 
 start_stack() {
-  mkdir -p "$e2e_dir"
+  ensure_e2e_dir
   rm -f "$skip_file" "$env_file"
   stop_stack
   rm -rf "$log_dir"
