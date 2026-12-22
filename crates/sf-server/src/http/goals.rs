@@ -715,7 +715,7 @@ fn is_goal_member(goal: &GoalRecord, auth: &Auth) -> bool {
     matches!(auth.0.principal, Principal::User(user) if goal.members.iter().any(|member| member.user == user))
 }
 
-fn can_view_goal(goal: &GoalRecord, auth: &Auth) -> bool {
+pub(super) fn can_view_goal(goal: &GoalRecord, auth: &Auth) -> bool {
     if auth
         .0
         .can(Permission::GoalsManageAll, Some(goal.project_id))
