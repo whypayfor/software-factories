@@ -77,7 +77,8 @@ pub use goal_files::{
     DEFAULT_DIR_MODE, DEFAULT_FILE_MODE, DEFAULT_QUOTA_BYTES, DEFAULT_QUOTA_ENTRIES,
     GoalFileAuthor, GoalFileEntry, GoalFileError, GoalFileGcStats, GoalFileKind, GoalFilePage,
     GoalFileStore, GoalFileUploadRecord, GoalFileUsage, MAX_GOAL_FILE_BYTES, MAX_LIST_LIMIT,
-    NewGoalUpload, PRESIGN_TTL, StartedUpload, goal_file_object_key, validate_goal_file_path,
+    NewGoalUpload, PRESIGN_TTL, StartedUpload, goal_file_object_key, goal_file_staging_key,
+    validate_goal_file_path,
 };
 pub use goal_github_issues::{
     GoalGithubIssueKind, GoalGithubIssueRecord, GoalGithubIssueStore, NewGoalGithubIssue,

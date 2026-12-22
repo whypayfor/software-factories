@@ -171,6 +171,11 @@ pub trait BlobStore: Send + Sync + 'static {
         body: BoxStream<'static, StoreResult<Bytes>>,
     ) -> StoreResult<()>;
 
+    /// Copies `source` to `destination` without buffering the object in memory,
+    /// failing with [`StoreError::Conflict`] when `destination` already exists
+    /// and [`StoreError::NotFound`] when `source` is missing.
+    async fn copy_if_not_exists(&self, source: &str, destination: &str) -> StoreResult<()>;
+
     /// Returns the size of the object stored under `key`.
     async fn size(&self, key: &str) -> StoreResult<u64>;
 

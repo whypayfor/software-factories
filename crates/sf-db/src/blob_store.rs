@@ -7,7 +7,7 @@ use bytes::Bytes;
 use futures::{StreamExt, stream::BoxStream};
 use object_store::{
     ObjectStore, ObjectStoreExt, PutMultipartOptions, WriteMultipart,
-    aws::{AmazonS3, AmazonS3Builder},
+    aws::{AmazonS3, AmazonS3Builder, S3CopyIfNotExists},
     path::Path as ObjectPath,
     signer::{Method, Signer},
 };
@@ -86,7 +86,8 @@ impl S3BlobStore {
             .with_bucket_name(config.bucket)
             .with_region(config.region)
             .with_access_key_id(access_key_id)
-            .with_secret_access_key(secret_access_key);
+            .with_secret_access_key(secret_access_key)
+            .with_copy_if_not_exists(S3CopyIfNotExists::Multipart);
         if let Some(token) = session_token {
             builder = builder.with_token(token);
         }
@@ -262,6 +263,28 @@ impl BlobStore for FsBlobStore {
         Ok(())
     }
 
+    async fn copy_if_not_exists(&self, source: &str, destination: &str) -> StoreResult<()> {
+        let source_path = self.path_for(source)?;
+        let destination_path = self.path_for(destination)?;
+        match tokio::fs::metadata(&source_path).await {
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Err(StoreError::NotFound);
+            }
+            Err(err) => return Err(backend(err)),
+        }
+        let parent = destination_path.parent().unwrap_or(&self.root);
+        tokio::fs::create_dir_all(parent).await.map_err(backend)?;
+        match tokio::fs::hard_link(&source_path, &destination_path).await {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                Err(StoreError::Conflict("object already exists".to_owned()))
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Err(StoreError::NotFound),
+            Err(err) => Err(backend(err)),
+        }
+    }
+
     async fn size(&self, key: &str) -> StoreResult<u64> {
         let path = self.path_for(key)?;
         match tokio::fs::metadata(&path).await {
@@ -369,6 +392,20 @@ impl BlobStore for S3BlobStore {
         Ok(())
     }
 
+    async fn copy_if_not_exists(&self, source: &str, destination: &str) -> StoreResult<()> {
+        let source = self.path_for(source)?;
+        let destination = self.path_for(destination)?;
+        match self.store.copy_if_not_exists(&source, &destination).await {
+            Ok(()) => Ok(()),
+            Err(object_store::Error::NotFound { .. }) => Err(StoreError::NotFound),
+            Err(object_store::Error::AlreadyExists { .. })
+            | Err(object_store::Error::Precondition { .. }) => {
+                Err(StoreError::Conflict("object already exists".to_owned()))
+            }
+            Err(error) => Err(map_store_error(error)),
+        }
+    }
+
     async fn size(&self, key: &str) -> StoreResult<u64> {
         let path = self.path_for(key)?;
         self.store
@@ -420,6 +457,7 @@ mod tests {
         let run = Uuid::now_v7().simple().to_string();
         let key = format!("tests/{run}/blob.bin");
         let streamed_key = format!("tests/{run}/streamed.bin");
+        let copied_key = format!("tests/{run}/copied.bin");
         let failed_key = format!("tests/{run}/failed.bin");
 
         assert!(matches!(store.get(&key).await, Err(StoreError::NotFound)));
@@ -499,6 +537,43 @@ mod tests {
             Bytes::from_static(b"replaced")
         );
 
+        store
+            .copy_if_not_exists(&streamed_key, &copied_key)
+            .await
+            .expect("copy succeeds");
+        store
+            .put(&streamed_key, Bytes::from_static(b"changed source"))
+            .await
+            .expect("overwrite source succeeds");
+        assert_eq!(
+            store.get(&copied_key).await.expect("get copy succeeds"),
+            Bytes::from_static(b"replaced")
+        );
+        let error = store
+            .copy_if_not_exists(&streamed_key, &copied_key)
+            .await
+            .expect_err("copying onto an existing key fails");
+        assert!(matches!(error, StoreError::Conflict(_)));
+        assert_eq!(
+            store.get(&copied_key).await.expect("get copy succeeds"),
+            Bytes::from_static(b"replaced")
+        );
+        let error = store
+            .copy_if_not_exists(&failed_key, &format!("tests/{run}/missing.bin"))
+            .await
+            .expect_err("copying a missing source fails");
+        assert!(matches!(error, StoreError::NotFound));
+        store
+            .put_stream(
+                &streamed_key,
+                chunk_stream(vec![
+                    Ok(Bytes::from_static(b"re")),
+                    Ok(Bytes::from_static(b"placed")),
+                ]),
+            )
+            .await
+            .expect("streamed overwrite succeeds");
+
         let error = store
             .put_stream(
                 &failed_key,
@@ -549,6 +624,7 @@ mod tests {
 
         store.delete(&key).await.expect("delete succeeds");
         store.delete(&streamed_key).await.expect("delete succeeds");
+        store.delete(&copied_key).await.expect("delete succeeds");
         assert!(matches!(store.get(&key).await, Err(StoreError::NotFound)));
         assert!(matches!(store.size(&key).await, Err(StoreError::NotFound)));
         assert!(matches!(
@@ -685,6 +761,14 @@ mod tests {
             assert!(
                 is_invalid_key(store.presign_put(&key, Duration::from_secs(60)).await),
                 "presign_put should reject {key:?}"
+            );
+            assert!(
+                is_invalid_key(store.copy_if_not_exists(&key, "valid/dest").await),
+                "copy_if_not_exists should reject source {key:?}"
+            );
+            assert!(
+                is_invalid_key(store.copy_if_not_exists("valid/source", &key).await),
+                "copy_if_not_exists should reject destination {key:?}"
             );
         }
 

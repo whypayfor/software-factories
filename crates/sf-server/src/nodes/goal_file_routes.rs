@@ -545,7 +545,7 @@ mod tests {
         session::SessionStatus,
         store::{BlobStore, StoreResult},
     };
-    use sf_db::{NewSession, insert_test_node};
+    use sf_db::{NewSession, goal_file_staging_key, insert_test_node};
     use sha2::{Digest, Sha256};
     use sqlx::Row;
     use tower::ServiceExt;
@@ -1194,6 +1194,10 @@ mod tests {
             self.inner.put_stream(key, body).await
         }
 
+        async fn copy_if_not_exists(&self, source: &str, destination: &str) -> StoreResult<()> {
+            self.inner.copy_if_not_exists(source, destination).await
+        }
+
         async fn size(&self, key: &str) -> StoreResult<u64> {
             self.inner.size(key).await
         }
@@ -1269,7 +1273,7 @@ mod tests {
             .state
             .blob_store
             .put(
-                &goal_file_object_key(fixture.goal, object_id),
+                &goal_file_staging_key(fixture.goal, object_id),
                 Bytes::copy_from_slice(data),
             )
             .await
