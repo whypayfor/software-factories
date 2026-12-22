@@ -25,7 +25,7 @@ use crate::{
 
 const MAX_NAME_CHARS: usize = 200;
 const MAX_TASK_TITLE_CHARS: usize = 500;
-const FRESH_TTL_SECS: u64 = 3600;
+const FRESH_TTL_SECS: u64 = 12 * 60 * 60;
 const SHARED_IDLE_SUSPEND_SECS: u64 = 1800;
 const MAX_WAKEUP_RESULT_CHARS: usize = 2000;
 const MAX_WAKEUP_LAST_MESSAGE_CHARS: usize = 1000;

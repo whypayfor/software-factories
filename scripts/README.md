@@ -20,7 +20,8 @@ Builds a development guest image for the Firecracker backend:
 - `.sf/guest/vmlinux` — guest kernel (Firecracker's CI kernel, x86_64).
 - `.sf/guest/rootfs.ext4` — root filesystem with static busybox, `sf-guest` as
   init, the development toolchain and the OpenCode agent with their Nix
-  closures.
+  closures. The toolchain includes Rust and Postgres, at the versions
+  the repository's own `nix develop` shell uses.
 
 This is a development image, not the product's default environment: it has no
 package manager and no network interface. Agents reach the inference gateway
