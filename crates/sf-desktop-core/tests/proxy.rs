@@ -24,6 +24,7 @@ use futures::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use sf_desktop_core::{
     CredentialStore, DesktopProxy, InstanceUrl, MemoryCredentialStore, ProxyConfig, RunningProxy,
+    ZoomLevel,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -99,13 +100,16 @@ async fn start_proxy(
     instance: Option<InstanceUrl>,
     store: Arc<dyn CredentialStore>,
 ) -> RunningProxy {
+    let zoom_path = instances_path.with_file_name("zoom.json");
     DesktopProxy::start(ProxyConfig {
         web_dir: web_dir.to_path_buf(),
         instances_path,
+        zoom_path,
         instance,
         store,
         http: reqwest::Client::new(),
         preferred_ports: Vec::new(),
+        on_zoom: Arc::new(|_level: ZoomLevel| {}),
     })
     .await
     .expect("proxy starts")
@@ -290,7 +294,7 @@ async fn static_files_inject_script_csp_and_refuse_traversal() {
     );
     let body = response.text().await.expect("index body");
     assert!(body.contains(&format!(
-        "<script nonce=\"{nonce}\">window.__SF_DESKTOP__={{\"instanceUrl\":\"https://example.test\",\"connected\":false}}</script></head>"
+        "<script nonce=\"{nonce}\">window.__SF_DESKTOP__={{\"instanceUrl\":\"https://example.test\",\"connected\":false,\"zoom\":100}}</script></head>"
     )));
 
     let second = client
@@ -900,6 +904,145 @@ async fn whoami_handler(headers: HeaderMap) -> Response {
 
 async fn anything_handler() -> &'static str {
     "anything"
+}
+
+#[tokio::test]
+async fn zoom_route_saves_calls_callback_and_updates_injected_value() {
+    let dir = web_fixture("zoom");
+    let instances_path = dir.path.join("instances.json");
+    let zoom_path = dir.path.join("zoom.json");
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let callback_calls = Arc::clone(&calls);
+    let on_zoom: Arc<dyn Fn(ZoomLevel) + Send + Sync> = Arc::new(move |level| {
+        callback_calls
+            .lock()
+            .expect("calls lock not poisoned")
+            .push(level);
+    });
+    let store: Arc<dyn CredentialStore> = Arc::new(MemoryCredentialStore::new());
+    let proxy = DesktopProxy::start(ProxyConfig {
+        web_dir: dir.path.clone(),
+        instances_path,
+        zoom_path: zoom_path.clone(),
+        instance: None,
+        store,
+        http: reqwest::Client::new(),
+        preferred_ports: Vec::new(),
+        on_zoom,
+    })
+    .await
+    .expect("proxy starts");
+    let client = no_redirect_client();
+    let (_, cookie) = enter(&client, &proxy).await;
+    let zoom_url = proxy_url(&proxy, "/desktop/zoom");
+
+    let response = client
+        .get(proxy_url(&proxy, "/"))
+        .header(header::COOKIE, &cookie)
+        .send()
+        .await
+        .expect("index responds");
+    let body = response.text().await.expect("index body");
+    assert!(body.contains("\"zoom\":100"));
+
+    let response = client
+        .post(&zoom_url)
+        .json(&json!({"percent": 125}))
+        .send()
+        .await
+        .expect("missing cookie responds");
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert!(!zoom_path.exists());
+    assert!(calls.lock().expect("calls lock not poisoned").is_empty());
+
+    let response = client
+        .get(&zoom_url)
+        .header(header::COOKIE, &cookie)
+        .send()
+        .await
+        .expect("wrong method responds");
+    assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+    assert!(!zoom_path.exists());
+    assert!(calls.lock().expect("calls lock not poisoned").is_empty());
+
+    let response = client
+        .post(&zoom_url)
+        .header(header::COOKIE, &cookie)
+        .json(&json!({"percent": 123}))
+        .send()
+        .await
+        .expect("unsupported percent responds");
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert!(!zoom_path.exists());
+    assert!(calls.lock().expect("calls lock not poisoned").is_empty());
+
+    let response = client
+        .post(&zoom_url)
+        .header(header::COOKIE, &cookie)
+        .json(&json!({"percent": 125}))
+        .send()
+        .await
+        .expect("valid zoom responds");
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        calls.lock().expect("calls lock not poisoned").as_slice(),
+        &[ZoomLevel::Percent125]
+    );
+    let saved: Value =
+        serde_json::from_str(&std::fs::read_to_string(&zoom_path).expect("zoom saved"))
+            .expect("zoom json parses");
+    assert_eq!(saved, json!({"percent": 125}));
+
+    let response = client
+        .get(proxy_url(&proxy, "/"))
+        .header(header::COOKIE, &cookie)
+        .send()
+        .await
+        .expect("index responds after change");
+    let body = response.text().await.expect("index body");
+    assert!(body.contains("\"zoom\":125"));
+}
+
+#[tokio::test]
+async fn zoom_save_failure_returns_500_without_calling_the_callback() {
+    let dir = web_fixture("zoom-fail");
+    let instances_path = dir.path.join("instances.json");
+    let blocked = dir.path.join("blocked");
+    std::fs::write(&blocked, "not a directory").expect("writes blocking file");
+    let zoom_path = blocked.join("zoom.json");
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let callback_calls = Arc::clone(&calls);
+    let on_zoom: Arc<dyn Fn(ZoomLevel) + Send + Sync> = Arc::new(move |level| {
+        callback_calls
+            .lock()
+            .expect("calls lock not poisoned")
+            .push(level);
+    });
+    let store: Arc<dyn CredentialStore> = Arc::new(MemoryCredentialStore::new());
+    let proxy = DesktopProxy::start(ProxyConfig {
+        web_dir: dir.path.clone(),
+        instances_path,
+        zoom_path,
+        instance: None,
+        store,
+        http: reqwest::Client::new(),
+        preferred_ports: Vec::new(),
+        on_zoom,
+    })
+    .await
+    .expect("proxy starts");
+    let client = no_redirect_client();
+    let (_, cookie) = enter(&client, &proxy).await;
+
+    let response = client
+        .post(proxy_url(&proxy, "/desktop/zoom"))
+        .header(header::COOKIE, &cookie)
+        .json(&json!({"percent": 150}))
+        .send()
+        .await
+        .expect("failed save responds");
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(calls.lock().expect("calls lock not poisoned").is_empty());
 }
 
 #[tokio::test]

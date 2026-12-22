@@ -4,7 +4,7 @@
 
 use std::{path::PathBuf, sync::Arc};
 
-use sf_desktop_core::{DesktopProxy, MemoryCredentialStore, ProxyConfig};
+use sf_desktop_core::{DesktopProxy, MemoryCredentialStore, ProxyConfig, ZoomLevel};
 use tokio::io::AsyncReadExt;
 
 #[tokio::main]
@@ -13,13 +13,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (Some(web_dir), Some(data_dir)) = (args.next(), args.next()) else {
         return Err("usage: serve <web-dir> <data-dir>".into());
     };
+    let data_dir = PathBuf::from(data_dir);
     let proxy = DesktopProxy::start(ProxyConfig {
         web_dir: PathBuf::from(web_dir),
-        instances_path: PathBuf::from(data_dir).join("instances.json"),
+        instances_path: data_dir.join("instances.json"),
+        zoom_path: data_dir.join("zoom.json"),
         instance: None,
         store: Arc::new(MemoryCredentialStore::new()),
         http: reqwest::Client::new(),
         preferred_ports: Vec::new(),
+        on_zoom: Arc::new(|_level: ZoomLevel| {}),
     })
     .await?;
     println!("{}", proxy.launch_url());

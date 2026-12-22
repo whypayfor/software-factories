@@ -12,6 +12,7 @@ function stack(): StackConfig {
 interface DesktopInfoState {
   instanceUrl: string
   connected: boolean
+  zoom: number
 }
 
 interface DesktopInstanceState {
@@ -92,6 +93,7 @@ function injectedInfo(state: DesktopEmulationState): DesktopInfoState {
   return {
     instanceUrl: state.active,
     connected: state.active !== '' && state.tokens.has(state.active),
+    zoom: 100,
   }
 }
 
@@ -571,5 +573,26 @@ test.describe('desktop mode', () => {
 
     await expectNoCredentialStorage(page)
     expect(desktop.leakedApiKey).toBe(false)
+  })
+
+  test('normal browser appearance has no text size control', async ({
+    page,
+  }) => {
+    const cfg = stack()
+    await page.goto(cfg.baseURL)
+    await page.getByRole('button', { name: 'Use an API key instead' }).click()
+    await page.getByLabel('API key').fill(cfg.apiKey)
+    await page.getByRole('button', { name: 'Sign in' }).click()
+    await expect(page).toHaveURL(/\/p\/default$/)
+
+    await page
+      .getByRole('complementary', { name: 'Sidebar' })
+      .getByRole('link', { name: 'Settings' })
+      .click()
+    await expect(page).toHaveURL(/\/p\/default\/settings$/)
+    await expect(page.getByRole('group', { name: 'Text size' })).toHaveCount(0)
+    await expect(
+      page.getByRole('heading', { name: 'Text size' }),
+    ).toHaveCount(0)
   })
 })
