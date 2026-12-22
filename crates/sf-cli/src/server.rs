@@ -575,7 +575,11 @@ mod tests {
             validate_provider_base_url(Some("https://example.test/v1")).expect("valid url"),
             Some("https://example.test/v1")
         );
-        assert!(validate_provider_base_url(None).expect("absent url").is_none());
+        assert!(
+            validate_provider_base_url(None)
+                .expect("absent url")
+                .is_none()
+        );
         for invalid in [
             "https://user:supersecret@example.test/v1",
             "https://example.test/v1?api_key=supersecret",
@@ -583,7 +587,10 @@ mod tests {
             "ftp://example.test",
             "not a url",
         ] {
-            assert!(validate_provider_base_url(Some(invalid)).is_err(), "{invalid}");
+            assert!(
+                validate_provider_base_url(Some(invalid)).is_err(),
+                "{invalid}"
+            );
         }
     }
 

@@ -375,13 +375,7 @@ fn is_credential_key(key: &str) -> bool {
     };
     if matches!(
         last.as_str(),
-        "password"
-            | "passwd"
-            | "passphrase"
-            | "secret"
-            | "token"
-            | "credential"
-            | "credentials"
+        "password" | "passwd" | "passphrase" | "secret" | "token" | "credential" | "credentials"
     ) {
         return true;
     }
