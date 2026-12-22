@@ -221,6 +221,15 @@ fn validate_base_url(
             "base_url must be an http(s) url".to_owned(),
         ));
     }
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err(ApiError::BadRequest(
+            "base_url must not include credentials, a query or a fragment".to_owned(),
+        ));
+    }
     Ok(Some(base_url.to_owned()))
 }
 
@@ -991,6 +1000,27 @@ mod tests {
                 models.clone(),
             ),
             ("ok", "openai", Some("not a url"), SECRET, models.clone()),
+            (
+                "ok",
+                "openai",
+                Some("https://user:supersecret@example.test/v1"),
+                SECRET,
+                models.clone(),
+            ),
+            (
+                "ok",
+                "openai",
+                Some("https://example.test/v1?api_key=supersecret"),
+                SECRET,
+                models.clone(),
+            ),
+            (
+                "ok",
+                "openai",
+                Some("https://example.test/v1#supersecret"),
+                SECRET,
+                models.clone(),
+            ),
             ("ok", "openai", None, SECRET, json!([])),
             (
                 "ok",
