@@ -1024,7 +1024,7 @@ async fn start_control() -> Option<ControlEnv> {
         default_egress: EgressDefault::Allow,
         workspace_dir: "/workspace".to_owned(),
         web_dir: None,
-        allow_private_providers: false,
+        allow_private_providers: true,
         voice_dir: temp.path.join("voice"),
         voice_dir_override: false,
     };
