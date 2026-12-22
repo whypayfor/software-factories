@@ -3512,6 +3512,7 @@ mod tests {
                             "default_placement",
                             "max_agents",
                             "max_cost_micros",
+                            "max_run_cost_micros",
                         ],
                         Some("api_key"),
                         Some(org),
@@ -4455,6 +4456,153 @@ mod tests {
                         AuditActor::User(owner),
                         goal_id,
                         vec!["schedule_id", "reason"],
+                        Some("api_key"),
+                        Some(org),
+                    ),
+                )
+            }
+            AuditAction::GoalRunStarted => {
+                let goal_id = env.create_private_goal("Audit run started").await;
+                let goal_uuid: GoalId = goal_id.parse().expect("goal id");
+                let (status, created) = send_json(
+                    &env.env.state,
+                    "POST",
+                    &format!("/v1/goals/{goal_id}/schedules"),
+                    Some(&env.env.owner_key),
+                    Some(&json!({
+                        "title": "Audit run",
+                        "cron": "0 9 * * 1-5",
+                        "prompt": "Check CI",
+                    })),
+                )
+                .await;
+                assert_eq!(status, StatusCode::CREATED, "response was {created}");
+                let schedule_id: sf_db::ScheduleId = created["id"]
+                    .as_str()
+                    .expect("schedule id")
+                    .parse()
+                    .expect("schedule id parses");
+                let session = env
+                    .env
+                    .create_session(
+                        env.env.org,
+                        env.env.project,
+                        env.env.owner_user,
+                        "Audit orchestrator",
+                    )
+                    .await;
+                sqlx::query(
+                    "UPDATE sessions
+                     SET goal_id = $2, goal_role = 'orchestrator', status = 'idle'
+                     WHERE id = $1",
+                )
+                .bind(session.id.as_uuid())
+                .bind(goal_uuid.as_uuid())
+                .execute(env.env.db.pool())
+                .await
+                .expect("marks orchestrator");
+                let attempt = sf_db::GoalScheduleStore::new(env.env.db.clone())
+                    .fire_at(
+                        env.env.org,
+                        goal_uuid,
+                        schedule_id,
+                        sf_db::ScheduleTrigger::Manual,
+                        None,
+                        None,
+                        OffsetDateTime::now_utc(),
+                        None,
+                        None,
+                    )
+                    .await
+                    .expect("fires schedule");
+                assert!(matches!(
+                    attempt,
+                    sf_db::goal_schedules::ScheduleFireAttempt::Fired(_)
+                ));
+                (
+                    db,
+                    expected(
+                        AuditActor::User(owner),
+                        goal_id,
+                        vec!["run_id", "number", "schedule_id", "trigger"],
+                        None,
+                        Some(org),
+                    ),
+                )
+            }
+            AuditAction::GoalRunEnded => {
+                let goal_id = env.create_private_goal("Audit run ended").await;
+                let goal_uuid: GoalId = goal_id.parse().expect("goal id");
+                let (status, created) = send_json(
+                    &env.env.state,
+                    "POST",
+                    &format!("/v1/goals/{goal_id}/schedules"),
+                    Some(&env.env.owner_key),
+                    Some(&json!({
+                        "title": "Audit run",
+                        "cron": "0 9 * * 1-5",
+                        "prompt": "Check CI",
+                    })),
+                )
+                .await;
+                assert_eq!(status, StatusCode::CREATED, "response was {created}");
+                let schedule_id: sf_db::ScheduleId = created["id"]
+                    .as_str()
+                    .expect("schedule id")
+                    .parse()
+                    .expect("schedule id parses");
+                let session = env
+                    .env
+                    .create_session(
+                        env.env.org,
+                        env.env.project,
+                        env.env.owner_user,
+                        "Audit orchestrator",
+                    )
+                    .await;
+                sqlx::query(
+                    "UPDATE sessions
+                     SET goal_id = $2, goal_role = 'orchestrator', status = 'idle'
+                     WHERE id = $1",
+                )
+                .bind(session.id.as_uuid())
+                .bind(goal_uuid.as_uuid())
+                .execute(env.env.db.pool())
+                .await
+                .expect("marks orchestrator");
+                let attempt = sf_db::GoalScheduleStore::new(env.env.db.clone())
+                    .fire_at(
+                        env.env.org,
+                        goal_uuid,
+                        schedule_id,
+                        sf_db::ScheduleTrigger::Manual,
+                        None,
+                        None,
+                        OffsetDateTime::now_utc(),
+                        None,
+                        None,
+                    )
+                    .await
+                    .expect("fires schedule");
+                assert!(matches!(
+                    attempt,
+                    sf_db::goal_schedules::ScheduleFireAttempt::Fired(_)
+                ));
+                let (status, updated) = send_json(
+                    &env.env.state,
+                    "PATCH",
+                    &format!("/v1/goals/{goal_id}"),
+                    Some(&env.env.owner_key),
+                    Some(&json!({"status": "done"})),
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK, "response was {updated}");
+                (
+                    db,
+                    expected(
+                        AuditActor::User(owner),
+                        goal_id,
+                        vec!["run_id", "number", "status", "cost_micros"],
                         Some("api_key"),
                         Some(org),
                     ),

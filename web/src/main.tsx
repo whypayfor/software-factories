@@ -7,6 +7,8 @@ import { createRoot } from 'react-dom/client'
 import { AppearanceProvider } from './appearance'
 import { AuthProvider } from './auth'
 import './index.css'
+import { isDesktop } from './lib/desktop'
+import { stepZoom, zoomKeyAction } from './lib/zoom'
 import { router } from './router'
 
 const queryClient = new QueryClient({
@@ -16,6 +18,20 @@ const queryClient = new QueryClient({
     },
   },
 })
+
+if (isDesktop()) {
+  window.addEventListener(
+    'keydown',
+    (event) => {
+      const action = zoomKeyAction(event)
+      if (action === null) return
+      event.preventDefault()
+      event.stopPropagation()
+      void stepZoom(action)
+    },
+    { capture: true },
+  )
+}
 
 const container = document.getElementById('root')
 if (!container) {

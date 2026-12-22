@@ -43,6 +43,7 @@ const BOARD_TOOLS = [
   'agent_start',
   'agent_message',
   'agent_stop',
+  'run_finish',
 ] as const
 
 type BoardTool = (typeof BOARD_TOOLS)[number]
@@ -115,6 +116,11 @@ export function describeBoardToolCall(
     case 'agent_stop': {
       const agent = agentIdIn(output)
       return agent ? `Stopped agent ${agent}` : 'Stopped an agent'
+    }
+    case 'run_finish': {
+      const run = /\brun (\d+)\b/.exec(output)?.[1]
+      if (run) return `Finished run #${run}`
+      return output === '' ? 'Finishing the run' : 'Finished the run'
     }
   }
 }

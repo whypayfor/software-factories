@@ -333,6 +333,16 @@ impl BlobStore for MemoryBlobStore {
         Ok(())
     }
 
+    async fn copy_if_not_exists(&self, source: &str, destination: &str) -> StoreResult<()> {
+        let mut guard = lock(&self.blobs);
+        let data = guard.get(source).cloned().ok_or(StoreError::NotFound)?;
+        if guard.contains_key(destination) {
+            return Err(StoreError::Conflict("object already exists".to_owned()));
+        }
+        guard.insert(destination.to_owned(), data);
+        Ok(())
+    }
+
     async fn size(&self, key: &str) -> StoreResult<u64> {
         lock(&self.blobs)
             .get(key)

@@ -100,6 +100,12 @@ if [ "${SF_GUEST_TOOLS:-auto}" != "none" ]; then
     'jq|pkgs.jq'
     'gcc|pkgs.gcc'
     'gnumake|pkgs.gnumake'
+    'pkg-config|pkgs.pkg-config'
+    'cargo|pkgs.cargo'
+    'rustc|pkgs.rustc'
+    'clippy|pkgs.clippy'
+    'rustfmt|pkgs.rustfmt'
+    'postgresql|pkgs.postgresql_17'
   )
   build_expr="let pkgs = $pkgs_expr; in ["
   eval_expr="let pkgs = $pkgs_expr; in builtins.concatStringsSep \"\n\" (map (entry: entry.name + \"=\" + entry.path) ["

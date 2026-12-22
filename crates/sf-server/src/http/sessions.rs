@@ -175,6 +175,34 @@ fn session_owned_by(session: &Session, extras: &SessionExtras, auth: &Auth) -> b
     }
 }
 
+async fn load_goal_for_session(
+    state: &AppState,
+    session: &Session,
+    extras: &SessionExtras,
+) -> Result<Option<sf_db::GoalRecord>, ApiError> {
+    let Some(goal_id) = extras.goal_id else {
+        return Ok(None);
+    };
+    let goal = state
+        .goal_store()
+        .get(session.org_id, goal_id)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    Ok(Some(goal))
+}
+
+async fn session_manageable(
+    state: &AppState,
+    auth: &Auth,
+    session: &Session,
+    extras: &SessionExtras,
+) -> Result<bool, ApiError> {
+    if let Some(goal) = load_goal_for_session(state, session, extras).await? {
+        return Ok(super::goals::can_change_goal(&goal, auth));
+    }
+    Ok(session_owned_by(session, extras, auth))
+}
+
 async fn load_session(
     state: &AppState,
     auth: &Auth,
@@ -188,6 +216,13 @@ async fn load_session(
         return Err(ApiError::NotFound);
     }
     let extras = state.sessions.extras(id).await?.unwrap_or_default();
+    let goal = load_goal_for_session(state, &session, &extras).await?;
+    if goal
+        .as_ref()
+        .is_some_and(|goal| !super::goals::can_view_goal(goal, auth))
+    {
+        return Err(ApiError::NotFound);
+    }
     if auth
         .0
         .can(Permission::SessionsViewAll, Some(session.project_id))
@@ -195,13 +230,11 @@ async fn load_session(
         return Ok((session, extras));
     }
     auth.require(Permission::SessionsViewOwn, Some(session.project_id))?;
-    if session_owned_by(&session, &extras, auth) {
-        return Ok((session, extras));
-    }
-    if let Some(goal_id) = extras.goal_id
-        && let Some(goal) = state.goal_store().get(session.org_id, goal_id).await?
-        && super::goals::can_change_goal(&goal, auth)
-    {
+    let owned = match &goal {
+        Some(goal) => super::goals::can_change_goal(goal, auth),
+        None => session_owned_by(&session, &extras, auth),
+    };
+    if owned {
         return Ok((session, extras));
     }
     Err(ApiError::NotFound)
@@ -229,6 +262,14 @@ pub(super) async fn list(
     let mut responses = Vec::new();
     for session in sessions {
         let extras = state.sessions.extras(session.id).await?.unwrap_or_default();
+        if let Some(goal_id) = extras.goal_id {
+            let Some(goal) = state.goal_store().get(session.org_id, goal_id).await? else {
+                continue;
+            };
+            if !super::goals::can_view_goal(&goal, &auth) {
+                continue;
+            }
+        }
         if !include_goals && extras.goal_id.is_some() {
             continue;
         }
@@ -616,7 +657,7 @@ async fn load_managed_session(
         return Err(ApiError::Forbidden);
     }
     let extras = state.sessions.extras(session.id).await?.unwrap_or_default();
-    if !session_owned_by(&session, &extras, auth)
+    if !session_manageable(state, auth, &session, &extras).await?
         && !auth
             .0
             .can(Permission::SessionsManageAll, Some(session.project_id))
@@ -865,7 +906,7 @@ pub(super) async fn decide_approval(
     if !auth
         .0
         .can(Permission::ApprovalsDecide, Some(session.project_id))
-        && !session_owned_by(&session, &extras, &auth)
+        && !session_manageable(&state, &auth, &session, &extras).await?
     {
         crate::audit::record_denied(
             &state.audit,

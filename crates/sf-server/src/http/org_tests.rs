@@ -1905,3 +1905,151 @@ async fn every_listed_mutation_writes_one_audit_event_with_its_action() {
         1
     );
 }
+
+#[tokio::test]
+async fn admin_cannot_invite_into_owner_granting_team() {
+    let Some(env) = test_env().await else { return };
+    let (_, admin_key) = make_user(&env, "admin-invite@example.com", BuiltinRole::Admin).await;
+    let team = create_team(&env, &env.owner_key, "owners").await;
+    let (status, _) = send_json(
+        &env.state,
+        "PUT",
+        "/v1/role-bindings",
+        Some(&env.owner_key),
+        Some(&json!({
+            "subject": {"kind": "team", "id": team.to_string()},
+            "scope": {"kind": "org", "id": env.org.to_string()},
+            "role": "owner",
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, body) = send_json(
+        &env.state,
+        "POST",
+        "/v1/invites",
+        Some(&admin_key),
+        Some(&json!({
+            "email": "escalated@example.com",
+            "role": "viewer",
+            "teams": [team.to_string()],
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "response was {body}");
+
+    let (status, body) = send_json(
+        &env.state,
+        "POST",
+        "/v1/invites",
+        Some(&admin_key),
+        Some(&json!({"email": "plain@example.com", "role": "viewer"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "response was {body}");
+}
+
+#[tokio::test]
+async fn admin_cannot_create_key_for_owner_bound_service_account() {
+    let Some(env) = test_env().await else { return };
+    let (_, admin_key) = make_user(&env, "admin-sa@example.com", BuiltinRole::Admin).await;
+    let (status, account) = send_json(
+        &env.state,
+        "POST",
+        "/v1/service-accounts",
+        Some(&env.owner_key),
+        Some(&json!({"name": "owner-bot"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "response was {account}");
+    let account_id = account["id"].as_str().expect("id").to_owned();
+    let (status, _) = send_json(
+        &env.state,
+        "PUT",
+        "/v1/role-bindings",
+        Some(&env.owner_key),
+        Some(&json!({
+            "subject": {"kind": "service_account", "id": account_id},
+            "scope": {"kind": "org", "id": env.org.to_string()},
+            "role": "owner",
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, body) = send_json(
+        &env.state,
+        "POST",
+        &format!("/v1/service-accounts/{account_id}/api-keys"),
+        Some(&admin_key),
+        Some(&json!({"name": "stolen"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "response was {body}");
+
+    let (status, body) = send_json(
+        &env.state,
+        "POST",
+        &format!("/v1/service-accounts/{account_id}/api-keys"),
+        Some(&env.owner_key),
+        Some(&json!({"name": "owner-issued"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "response was {body}");
+}
+
+#[tokio::test]
+async fn scoped_key_cannot_widen_service_account_key_scopes() {
+    let Some(env) = test_env().await else { return };
+    let (admin_user, _) = make_user(&env, "admin-scoped@example.com", BuiltinRole::Admin).await;
+    let scoped = scoped_key(&env, admin_user, vec![Permission::ApiKeysManageAll]).await;
+    let (status, account) = send_json(
+        &env.state,
+        "POST",
+        "/v1/service-accounts",
+        Some(&env.owner_key),
+        Some(&json!({"name": "admin-bot"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "response was {account}");
+    let account_id = account["id"].as_str().expect("id").to_owned();
+    let (status, _) = send_json(
+        &env.state,
+        "PUT",
+        "/v1/role-bindings",
+        Some(&env.owner_key),
+        Some(&json!({
+            "subject": {"kind": "service_account", "id": account_id},
+            "scope": {"kind": "org", "id": env.org.to_string()},
+            "role": "admin",
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, created) = send_json(
+        &env.state,
+        "POST",
+        &format!("/v1/service-accounts/{account_id}/api-keys"),
+        Some(&scoped),
+        Some(&json!({"name": "inherited"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "response was {created}");
+    assert_eq!(created["scopes"], json!(["api_keys.manage_all"]));
+    let key = created["key"].as_str().expect("key").to_owned();
+    let (status, whoami) = send_json(&env.state, "GET", "/v1/whoami", Some(&key), None).await;
+    assert_eq!(status, StatusCode::OK, "response was {whoami}");
+    assert_eq!(whoami["permissions"], json!(["api_keys.manage_all"]));
+
+    let (status, body) = send_json(
+        &env.state,
+        "POST",
+        &format!("/v1/service-accounts/{account_id}/api-keys"),
+        Some(&scoped),
+        Some(&json!({"name": "wide", "scopes": ["computers.manage"]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "response was {body}");
+}

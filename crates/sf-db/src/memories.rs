@@ -287,35 +287,142 @@ fn contains_aws_access_key(text: &str) -> bool {
 
 fn contains_credential_assignment(text: &str) -> bool {
     let lowered = text.to_ascii_lowercase();
-    for keyword in ["password", "passwd", "secret", "token", "api_key"] {
-        for (index, _) in lowered.match_indices(keyword) {
-            if !token_boundary_before(&lowered, index) {
-                continue;
-            }
-            let mut chars = lowered[index + keyword.len()..].chars().peekable();
-            while matches!(chars.peek(), Some(' ' | '\t')) {
-                chars.next();
-            }
-            if !matches!(chars.next(), Some('=' | ':')) {
-                continue;
-            }
-            while chars.peek().is_some_and(|ch| ch.is_whitespace()) {
-                chars.next();
-            }
-            let mut value_chars = 0usize;
-            while let Some(ch) = chars.peek().copied() {
-                if ch.is_whitespace() {
-                    break;
-                }
-                value_chars += 1;
-                chars.next();
-            }
-            if value_chars >= 8 {
-                return true;
-            }
+    for (index, ch) in lowered.char_indices() {
+        if !matches!(ch, '=' | ':') {
+            continue;
+        }
+        let Some(key) = assignment_key(text, &lowered, index) else {
+            continue;
+        };
+        if !is_credential_key(&key) {
+            continue;
+        }
+        if assignment_value_len(&lowered, index + ch.len_utf8()) >= MIN_ASSIGNMENT_VALUE_CHARS {
+            return true;
         }
     }
     false
+}
+
+/// Fewest characters after a credential assignment for the value to count as a secret.
+const MIN_ASSIGNMENT_VALUE_CHARS: usize = 8;
+
+fn assignment_key(original: &str, lowered: &str, delimiter: usize) -> Option<String> {
+    let mut end = delimiter;
+    while let Some((index, ch)) = lowered[..end].char_indices().next_back() {
+        if matches!(ch, ' ' | '\t') {
+            end = index;
+        } else {
+            break;
+        }
+    }
+    if let Some((index, ch)) = lowered[..end].char_indices().next_back()
+        && matches!(ch, '"' | '\'' | '`')
+    {
+        end = index;
+    }
+    let mut start = end;
+    while let Some((index, ch)) = lowered[..start].char_indices().next_back() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.') {
+            start = index;
+        } else {
+            break;
+        }
+    }
+    if start == end {
+        return None;
+    }
+    original.get(start..end).map(str::to_owned)
+}
+
+fn key_components(key: &str) -> Vec<String> {
+    let chars: Vec<char> = key.chars().collect();
+    let mut components = Vec::new();
+    let mut current = String::new();
+    for (index, ch) in chars.iter().copied().enumerate() {
+        if matches!(ch, '_' | '-' | '.') {
+            push_key_component(&mut components, &mut current);
+            continue;
+        }
+        if ch.is_ascii_uppercase() && !current.is_empty() {
+            let previous = chars[index - 1];
+            let next_is_lower = chars
+                .get(index + 1)
+                .is_some_and(|next| next.is_ascii_lowercase());
+            if previous.is_ascii_lowercase()
+                || previous.is_ascii_digit()
+                || (previous.is_ascii_uppercase() && next_is_lower)
+            {
+                push_key_component(&mut components, &mut current);
+            }
+        }
+        current.push(ch.to_ascii_lowercase());
+    }
+    push_key_component(&mut components, &mut current);
+    components
+}
+
+fn push_key_component(components: &mut Vec<String>, current: &mut String) {
+    if !current.is_empty() {
+        components.push(std::mem::take(current));
+    }
+}
+
+fn is_credential_key(key: &str) -> bool {
+    let components = key_components(key);
+    let Some(last) = components.last() else {
+        return false;
+    };
+    if matches!(
+        last.as_str(),
+        "password" | "passwd" | "passphrase" | "secret" | "token" | "credential" | "credentials"
+    ) {
+        return true;
+    }
+    if components.len() == 1 {
+        return matches!(
+            last.as_str(),
+            "apikey" | "privatekey" | "accesskey" | "secretkey"
+        ) || ["password", "passwd", "passphrase", "secret", "token"]
+            .iter()
+            .any(|word| last.ends_with(word));
+    }
+    let previous = &components[components.len() - 2];
+    matches!(
+        (previous.as_str(), last.as_str()),
+        ("api", "key") | ("private", "key") | ("access", "key") | ("secret", "key")
+    )
+}
+
+fn assignment_value_len(lowered: &str, start: usize) -> usize {
+    let mut chars = lowered[start..].chars().peekable();
+    while chars.peek().is_some_and(|ch| ch.is_whitespace()) {
+        chars.next();
+    }
+    let Some(first) = chars.peek().copied() else {
+        return 0;
+    };
+    if matches!(first, '"' | '\'' | '`') {
+        chars.next();
+        let mut count = 0usize;
+        for ch in chars {
+            if ch == first || matches!(ch, '\n' | '\r') {
+                break;
+            }
+            if !ch.is_whitespace() {
+                count += 1;
+            }
+        }
+        return count;
+    }
+    let mut count = 0usize;
+    for ch in chars {
+        if ch.is_whitespace() || matches!(ch, ',' | ';' | '}' | ']' | ')' | '"' | '\'') {
+            break;
+        }
+        count += 1;
+    }
+    count
 }
 
 fn memory_from_row(row: &PgRow) -> Result<MemoryRecord, MemoryError> {
@@ -933,6 +1040,20 @@ mod tests {
             "secret = supersecret123",
             "TOKEN: supersecret123",
             "api_key=supersecret123",
+            "{\"password\":\"supersecret123\"}",
+            "{\"api_key\": \"supersecret123\"}",
+            "{\"client_secret\": \"supersecret123\"}",
+            "client_secret: supersecret123",
+            "access_token=supersecret123",
+            "refresh_token = supersecret123",
+            "secret_key = supersecret123",
+            "private_key: supersecret123",
+            "apiKey: supersecret123",
+            "clientSecret: supersecret123",
+            "accessToken=supersecret123",
+            "x-api-key: supersecret123",
+            "{\"secret\":\"supersecret123\"}",
+            "'password': 'supersecret123'",
         ] {
             assert!(looks_like_secret(text), "expected secret shape: {text}");
         }
@@ -949,6 +1070,13 @@ mod tests {
             "Use the task-oriented workflow for release checks.",
             "We use sk-learn pipelines for the ranking model.",
             "Tokens that start with ghp_ belong to GitHub.",
+            "The token budget = 128000 per session.",
+            "The password policy: minimum length is twelve characters.",
+            "The apiKeyName = production-key is only a label.",
+            "The secret name = deployment-notes is not the value.",
+            "token_id=12345678 is only an identifier.",
+            "api_key_id=12345678 is only an identifier.",
+            "secret_name = deployment-notes is only a label.",
         ] {
             assert!(!looks_like_secret(text), "false positive: {text}");
         }

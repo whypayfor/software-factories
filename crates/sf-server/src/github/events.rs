@@ -24,6 +24,7 @@ use super::{
 use crate::{audit::record_now, goals::ScheduleRunner, http::AppState};
 
 const POLL_INTERVAL: Duration = Duration::from_secs(120);
+const POLL_LEASE: time::Duration = time::Duration::minutes(5);
 const MAX_EVENTS_PER_PASS: usize = 5;
 const TOKEN_REFRESH_MARGIN: time::Duration = time::Duration::minutes(5);
 
@@ -345,6 +346,40 @@ impl GithubEventPoller {
     }
 
     async fn poll_schedule(
+        &self,
+        poll: &GithubSchedulePoll,
+        now: OffsetDateTime,
+    ) -> Result<usize, ScheduleGithubError> {
+        let store = self.store();
+        let claim_now = OffsetDateTime::now_utc();
+        let lease_until = claim_now + POLL_LEASE;
+        if !store
+            .claim_github_poll_lease(poll.schedule_id, claim_now, lease_until)
+            .await?
+        {
+            return Ok(0);
+        }
+        let result = self.poll_claimed(poll, now).await;
+        if let Err(error) = store
+            .release_github_poll_lease(poll.schedule_id, lease_until)
+            .await
+        {
+            return match result {
+                Ok(_) => Err(ScheduleGithubError::from(error)),
+                Err(original) => {
+                    warn!(
+                        schedule_id = %poll.schedule_id,
+                        error = %error,
+                        "failed to release github poll lease"
+                    );
+                    Err(original)
+                }
+            };
+        }
+        result
+    }
+
+    async fn poll_claimed(
         &self,
         poll: &GithubSchedulePoll,
         now: OffsetDateTime,

@@ -1,6 +1,6 @@
 # Goals
 
-How goals work behind the [goal page](frontend.md). Decisions 30 to 34 in [decisions.md](../decisions.md) are the short form.
+How goals work behind the [goal page](frontend.md). Decisions 30 to 34 and 42 in [decisions.md](../decisions.md) are the short form.
 
 ## The shape
 
@@ -28,6 +28,7 @@ Every model named anywhere a session is created, or on a goal's orchestrator, mu
 | Goal | Name, project, private or shared, the minion it runs as (shared only), status, image, limits (agents at once, spend), default placement. |
 | Member | A person on the goal. A private goal has exactly one, its creator. |
 | Task | Numbered per goal (`T-1`). Title, description, status, the tasks it depends on, the agent working on it, and the result the agent handed back. |
+| Run | One numbered firing of the goal's schedules. Title, schedule, trigger (`schedule`, `manual`, `webhook` or `github`), status (`running`, `done`, `needs_person`, `unfinished`, `limit_reached`), one-line summary, Markdown report, start and end cost, and the tasks created while it was open. |
 | Agent | A session that belongs to the goal, as `orchestrator` or `agent`, optionally tied to one task. |
 | Pull request | Repository, number, branch, state (`opening`, `unknown`, `open`, `closed`, `merged` or `failed`), draft flag, checks, review, the task, the agent that opened it, the request id and request kept for an unknown outcome, and an error sentence once failed. Created by the server on an agent's request. |
 | File | An object in the goal's file store. |
@@ -59,13 +60,18 @@ Enforced by the server on every request, whoever makes it:
 
 - agents running at once (default 5), including idle agents;
 - total spend of the goal's sessions, when set;
+- spend of each run while it is open (`max_run_cost_micros`), when set;
 - the minion's and organisation's budgets, as for any session.
 
 A request over a limit is refused with a reason the orchestrator can read and act on.
 
+## Runs
+
+A repeating goal is a goal with schedules; each delivered firing is a run and the previous run's summary is the orchestrator's memory between runs. A delivered firing opens a numbered run unless one is open: if the open run still has work going on (a live non-orchestrator agent that is not idle, an orchestrator that is running, or an undelivered wake-up), a `schedule` or `manual` firing is skipped as `skipped_running` without counting as a miss while a `webhook` or `github` firing joins the open run; an open run with nothing going on is closed `unfinished` before the new run opens. Skipped and failed firings open and close nothing. Every task created while a run is open carries its run id and never changes later. The orchestrator calls `run_finish` with a one-line summary of 1–200 characters, a Markdown report of up to 20,000 characters and a `needs_person` flag, closing the run `done` or `needs_person`; credentials are refused in both texts. After its `[schedule "…"]` tag, the opening message says `Run <number>.` and, when an earlier finished run exists, `Previous run (<number>, <date>): <summary>`. A run's cost is the goal's total session cost minus its start cost, so it includes the orchestrator; when an open run reaches `max_run_cost_micros`, agent starts are refused and the 15-second schedule loop stops the goal's live agents, cancels the orchestrator's current turn and closes the run `limit_reached` with the summary `Stopped at the limit of $X`, leaving the goal active. Until the next run opens or a person writes in the thread, the orchestrator may not start or message agents. Setting the goal `done` or `archived` closes its open run `unfinished`; pausing leaves it open. `board_read` reports the open run with its cost and limit, up to five finished runs, and each task's run number. `GET /v1/goals/{id}/runs` pages runs newest first and `GET /v1/goals/{id}/runs/{number}` returns one with its report and tasks; goal responses carry `current_run`, `run_count` and `next_run_at`, and task responses carry `run_number`.
+
 ## Agent lifetime
 
-A goal agent does not end when its turn finishes. It stays idle and keeps its slot until it is stopped (`agent_stop`, the session cancel route or another stop), fails, or has been idle for 30 minutes, when the server ends it as `completed`. A task whose agent is stopped by the orchestrator or by a person with the cancel route keeps its status; only an agent that fails or ends on the idle limit moves an `in_progress` task, to `blocked` or `in_review`. `agent_stop` returns the task's current status. A fresh computer is destroyed when its agent ends. A turn whose model call fails is reported as failed, as is a turn that produced no assistant output and no tool call at all: the transcript gets an error event, the inbox item is `failed`, and the goal wake-up says `turn failed: <reason>`.
+A goal agent does not end when its turn finishes. It stays idle and keeps its slot until it is stopped (`agent_stop`, the session cancel route or another stop), fails, or has been idle for 30 minutes, when the server ends it as `completed`. A fresh computer is destroyed 12 hours after it was created even if its agent is still working. A task whose agent is stopped by the orchestrator or by a person with the cancel route keeps its status; only an agent that fails or ends on the idle limit moves an `in_progress` task, to `blocked` or `in_review`. `agent_stop` returns the task's current status. A fresh computer is destroyed when its agent ends. A turn whose model call fails is reported as failed, as is a turn that produced no assistant output and no tool call at all: the transcript gets an error event, the inbox item is `failed`, and the goal wake-up says `turn failed: <reason>`.
 
 ## Orchestrator tools
 
@@ -77,6 +83,7 @@ The orchestrator and the goal's agents reach the board through an MCP endpoint o
 | `task_create`, `task_update`: create, edit, reorder and cancel tasks | yes | no |
 | `agent_start`: start an agent on a task (prompt, model, placement, instructions) | yes | no |
 | `agent_message`, `agent_stop`: message or stop an agent | yes | no |
+| `run_finish`: close the open run with a summary, Markdown report and `needs_person` flag | yes | no |
 | `task_report`: update the status and result of its own task | no | yes |
 | `ask_orchestrator`: ask the orchestrator a question | no | yes |
 | `pull_request_open`: open a pull request for a pushed branch | yes | yes |

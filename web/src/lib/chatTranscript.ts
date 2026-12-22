@@ -86,6 +86,7 @@ export interface ChatScheduleEntry {
   kind: 'schedule'
   id: string
   title: string
+  runNumber: number | null
   text: string
 }
 
@@ -440,6 +441,7 @@ export function buildChatEntries(
             kind: 'schedule',
             id: item.id,
             title: scheduled.title,
+            runNumber: scheduled.runNumber,
             text: scheduled.prompt,
           })
         } else {

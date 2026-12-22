@@ -1,4 +1,4 @@
-import { createElement } from 'react'
+import { createElement, type ReactNode } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
 import type { ChatEntry } from '../lib/chatTranscript'
@@ -10,6 +10,7 @@ function renderTranscript(
     expandedCalls?: Record<string, boolean>
     expandedGroups?: Record<string, boolean>
     projectSlug?: string
+    renderScheduleRunLink?: (runNumber: number) => ReactNode
   } = {},
 ): string {
   return renderToStaticMarkup(
@@ -24,6 +25,9 @@ function renderTranscript(
       onOpenFile: () => undefined,
       onDecide: () => undefined,
       ...(options.projectSlug ? { projectSlug: options.projectSlug } : {}),
+      ...(options.renderScheduleRunLink
+        ? { renderScheduleRunLink: options.renderScheduleRunLink }
+        : {}),
     }),
   )
 }
@@ -105,11 +109,38 @@ describe('ChatTranscript messages', () => {
         kind: 'schedule',
         id: 'notice-8-0',
         title: 'Daily CI',
+        runNumber: null,
         text: 'Check the CI board',
       },
     ])
     expect(html).toContain('Scheduled · Daily CI')
     expect(html).toContain('Check the CI board')
+  })
+
+  it('links a scheduled run number to its run', () => {
+    const html = renderTranscript(
+      [
+        {
+          kind: 'schedule',
+          id: 'notice-9-0',
+          title: 'Daily CI',
+          runNumber: 3,
+          text: 'Check the CI board',
+        },
+      ],
+      {
+        renderScheduleRunLink: (runNumber) =>
+          createElement(
+            'a',
+            { href: `/p/default/goals/g1?run=${runNumber}` },
+            `#${runNumber}`,
+          ),
+      },
+    )
+    expect(html).toContain('Scheduled · Daily CI')
+    expect(html).toContain('href="/p/default/goals/g1?run=3"')
+    expect(html).toContain('#3')
+    expect(html).not.toContain('Previous run')
   })
 
   it('keeps raw HTML inert in messages', () => {

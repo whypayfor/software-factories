@@ -700,6 +700,9 @@ impl GoalPullRequestStore {
     }
 
     /// Records that the reconciler looked once and found nothing yet.
+    ///
+    /// Only the first look is counted, so concurrent pollers cannot skip the
+    /// second look by both incrementing the same attempt.
     pub async fn record_reconcile_attempt(
         &self,
         id: PullRequestId,
@@ -708,7 +711,7 @@ impl GoalPullRequestStore {
         sqlx::query(
             "UPDATE goal_pull_requests
              SET reconcile_attempts = reconcile_attempts + 1, reconcile_checked_at = $2
-             WHERE id = $1",
+             WHERE id = $1 AND state = 'unknown' AND reconcile_attempts = 0",
         )
         .bind(id.as_uuid())
         .bind(checked_at)
@@ -727,6 +730,10 @@ impl GoalPullRequestStore {
     ) -> Result<GoalPullRequestRecord, GoalError> {
         let mut tx = self.db.pool().begin().await.store()?;
         let record = lock_record(&mut tx, id).await?;
+        if record.state != PullRequestState::Unknown {
+            tx.rollback().await.store()?;
+            return Ok(record);
+        }
         sqlx::query(
             "UPDATE goal_pull_requests
              SET state = 'open', number = $2, node_id = $3, head_sha = $4, url = $5,
@@ -776,6 +783,10 @@ impl GoalPullRequestStore {
     ) -> Result<GoalPullRequestRecord, GoalError> {
         let mut tx = self.db.pool().begin().await.store()?;
         let record = lock_record(&mut tx, id).await?;
+        if record.state != PullRequestState::Unknown {
+            tx.rollback().await.store()?;
+            return Ok(record);
+        }
         let reason = "no open pull request was found on GitHub after two checks";
         sqlx::query(
             "UPDATE goal_pull_requests
@@ -811,38 +822,41 @@ impl GoalPullRequestStore {
         self.get_by_id(id).await?.ok_or(GoalError::NotFound)
     }
 
-    /// Applies a polled state update and queues one wake-up per changed kind.
+    /// Applies a polled state update and queues one wake-up per real change.
+    ///
+    /// `wakeups` builds the wake-up lines from the row locked in this
+    /// transaction, not from the caller's earlier snapshot, so concurrent
+    /// pollers cannot queue the same change twice. Older snapshots are ignored
+    /// and a merged record never regresses.
     #[allow(clippy::too_many_arguments)]
-    pub async fn apply_poll_update(
+    pub async fn apply_poll_update<F>(
         &self,
         org: OrgId,
         id: PullRequestId,
         value: PolledPullRequestUpdate,
-        wakeups: &[String],
-    ) -> Result<GoalPullRequestRecord, GoalError> {
+        wakeups: F,
+    ) -> Result<GoalPullRequestRecord, GoalError>
+    where
+        F: FnOnce(&GoalPullRequestRecord) -> Vec<String> + Send,
+    {
         let mut tx = self.db.pool().begin().await.store()?;
-        let row = sqlx::query(
-            "SELECT p.id, p.goal_id, p.task_id, p.session_id
-             FROM goal_pull_requests p
-             JOIN goals g ON g.id = p.goal_id
-             WHERE p.id = $1 AND g.org_id = $2
-             FOR UPDATE OF p",
-        )
+        let row = sqlx::query(record_sql!(
+            "FROM goal_pull_requests p JOIN goals g ON g.id = p.goal_id LEFT JOIN goal_tasks t ON t.id = p.task_id WHERE p.id = $1 AND g.org_id = $2 FOR UPDATE OF p"
+        ))
         .bind(id.as_uuid())
         .bind(org.as_uuid())
         .fetch_optional(&mut *tx)
         .await
         .store()?
         .ok_or(GoalError::NotFound)?;
-        let goal_id = GoalId::from_uuid(row.try_get::<Uuid, _>("goal_id").store()?);
-        let task_id = row
-            .try_get::<Option<Uuid>, _>("task_id")
-            .store()?
-            .map(GoalTaskId::from_uuid);
-        let session_id = row
-            .try_get::<Option<Uuid>, _>("session_id")
-            .store()?
-            .map(SessionId::from_uuid);
+        let record = record_from_row(&row)?;
+        if value.synced_at < record.synced_at
+            || (record.state == PullRequestState::Merged && value.state != PullRequestState::Merged)
+        {
+            tx.rollback().await.store()?;
+            return Ok(record);
+        }
+        let lines = wakeups(&record);
         sqlx::query(
             "UPDATE goal_pull_requests
              SET state = $2, draft = $3, review = $4, checks = $5, head_sha = $6,
@@ -862,13 +876,13 @@ impl GoalPullRequestStore {
         .execute(&mut *tx)
         .await
         .store()?;
-        for line in wakeups {
+        for line in &lines {
             insert_wakeup_tx(
                 &mut tx,
-                goal_id,
+                record.goal_id,
                 WakeupKind::PullRequestChanged,
-                session_id,
-                task_id,
+                record.session_id,
+                record.task_id,
                 line,
             )
             .await?;

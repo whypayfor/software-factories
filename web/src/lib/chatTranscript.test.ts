@@ -625,6 +625,7 @@ describe('chat transcript grouping reducer', () => {
         kind: 'schedule',
         id: 'notice-1-0',
         title: 'Daily CI',
+        runNumber: null,
         text: 'Check the CI board',
       },
     ])

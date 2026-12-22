@@ -4,7 +4,15 @@ import {
   applyTaskMove,
   buildCreateGoalRequest,
   canContinueGoalSetup,
+  formatRunDuration,
+  goalBoardTasks,
+  goalLatestRunNumber,
   goalPollInterval,
+  goalRunDurationLabel,
+  goalRunStatusLabel,
+  goalRunSummary,
+  goalTaskCountsForRun,
+  goalTaskRunLabel,
   goalPullRequestChecksLabel,
   goalPullRequestReviewLabel,
   goalPullRequestSentence,
@@ -21,6 +29,7 @@ import {
   writeGoalSetupPreferences,
   type GoalSetupStorage,
 } from './goals'
+import type { GoalRunStatus, GoalTaskStatus } from '../types'
 
 function memoryStorage(initial: Record<string, string> = {}): GoalSetupStorage {
   const values = new Map(Object.entries(initial))
@@ -275,5 +284,131 @@ describe('goal pull request presentation', () => {
     expect(
       goalPullRequestSentence({ state: 'open', failure_reason: null }),
     ).toBeNull()
+  })
+})
+
+
+describe('goal runs and task filtering', () => {
+  it('uses the open run number, else the latest run count', () => {
+    expect(goalLatestRunNumber({ current_run: null, run_count: 0 })).toBeNull()
+    expect(goalLatestRunNumber({ current_run: null, run_count: 4 })).toBe(4)
+    expect(
+      goalLatestRunNumber({
+        current_run: {
+          number: 2,
+          title: 'Daily',
+          started_at: '2026-12-22T09:00:00Z',
+          cost_micros: 0,
+        },
+        run_count: 5,
+      }),
+    ).toBe(2)
+  })
+
+  it('shows only the latest run, tasks with no run and unfinished older tasks', () => {
+    const make = (
+      number: number,
+      runNumber: number | null,
+      status: GoalTaskStatus,
+    ) => ({ number, run_number: runNumber, status })
+    const tasks = [
+      make(1, 1, 'done'),
+      make(2, 2, 'in_review'),
+      make(3, 2, 'done'),
+      make(4, 3, 'done'),
+      make(5, 3, 'in_progress'),
+      make(6, null, 'todo'),
+      make(7, 2, 'cancelled'),
+    ]
+    expect(goalBoardTasks(tasks, 3).map((task) => task.number)).toEqual([
+      2, 4, 5, 6,
+    ])
+    expect(goalBoardTasks(tasks, null).map((task) => task.number)).toEqual([
+      1, 2, 3, 4, 5, 6, 7,
+    ])
+    expect(goalTaskRunLabel(tasks[1]!, 3)).toBe('Run 2')
+    expect(goalTaskRunLabel(tasks[4]!, 3)).toBeNull()
+    expect(goalTaskRunLabel(tasks[5]!, 3)).toBeNull()
+  })
+
+  it('counts tasks only for the selected run', () => {
+    const tasks = [
+      { run_number: 2, status: 'done' as const },
+      { run_number: 2, status: 'in_progress' as const },
+      { run_number: 3, status: 'todo' as const },
+    ]
+    expect(goalTaskCountsForRun(tasks, 2)).toEqual({
+      todo: 0,
+      in_progress: 1,
+      blocked: 0,
+      in_review: 0,
+      done: 1,
+      cancelled: 0,
+    })
+  })
+
+  it('formats run durations and running elapsed time', () => {
+    expect(formatRunDuration(0)).toBe('0s')
+    expect(formatRunDuration(45)).toBe('45s')
+    expect(formatRunDuration(60)).toBe('1m')
+    expect(formatRunDuration(125)).toBe('2m 5s')
+    expect(formatRunDuration(3600)).toBe('1h')
+    expect(formatRunDuration(3660)).toBe('1h 1m')
+    expect(formatRunDuration(90_000)).toBe('1d 1h')
+    expect(
+      goalRunDurationLabel({
+        status: 'done',
+        started_at: '2026-12-22T09:00:00Z',
+        ended_at: '2026-12-22T09:02:05Z',
+      }),
+    ).toBe('2m 5s')
+    expect(
+      goalRunDurationLabel(
+        {
+          status: 'running',
+          started_at: '2026-12-22T09:00:00Z',
+          ended_at: null,
+        },
+        new Date('2026-12-22T09:00:42Z').getTime(),
+      ),
+    ).toBe('42s')
+  })
+
+  it('labels and summarises each run status', () => {
+    const statuses: GoalRunStatus[] = [
+      'running',
+      'done',
+      'needs_person',
+      'unfinished',
+      'limit_reached',
+    ]
+    expect(statuses.map(goalRunStatusLabel)).toEqual([
+      'Running',
+      'Done',
+      'Needs you',
+      'Unfinished',
+      'Limit reached',
+    ])
+    expect(
+      goalRunSummary({
+        status: 'running',
+        title: 'Daily check',
+        summary: '',
+      }),
+    ).toBe('Daily check')
+    expect(
+      goalRunSummary({
+        status: 'done',
+        title: 'Daily check',
+        summary: 'All clear',
+      }),
+    ).toBe('All clear')
+    expect(
+      goalRunSummary({
+        status: 'unfinished',
+        title: 'Daily check',
+        summary: '',
+      }),
+    ).toBe('Daily check')
   })
 })

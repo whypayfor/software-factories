@@ -40,6 +40,7 @@ use tokio_tungstenite::{
 
 use crate::{
     CredentialError, CredentialStore, InstanceEntry, InstanceList, InstanceListError, InstanceUrl,
+    ZoomLevel,
 };
 
 const COOKIE_NAME: &str = "sf_desktop";
@@ -73,6 +74,8 @@ pub struct ProxyConfig {
     pub web_dir: PathBuf,
     /// The path of the instance list JSON file.
     pub instances_path: PathBuf,
+    /// The path of the saved text size JSON file.
+    pub zoom_path: PathBuf,
     /// The instance to use initially, or none.
     pub instance: Option<InstanceUrl>,
     /// The credential store holding instance tokens.
@@ -83,6 +86,8 @@ pub struct ProxyConfig {
     ///
     /// Webviews store page data per origin, which includes the port, so a stable port keeps it.
     pub preferred_ports: Vec<u16>,
+    /// Called after a new text size has been saved.
+    pub on_zoom: Arc<dyn Fn(ZoomLevel) + Send + Sync>,
 }
 
 /// A handle that requests a running desktop proxy to shut down.
@@ -162,6 +167,7 @@ impl DesktopProxy {
         rand::fill(&mut random);
         let secret = URL_SAFE_NO_PAD.encode(random);
         let launch_url = format!("http://127.0.0.1:{port}/desktop/enter?k={secret}");
+        let zoom = ZoomLevel::load(&config.zoom_path);
         let state = AppState {
             inner: Arc::new(Inner {
                 port,
@@ -169,7 +175,9 @@ impl DesktopProxy {
                 web_dir: config.web_dir,
                 store: config.store,
                 http: config.http,
-                mutable: Mutex::new(Mutable { instances }),
+                zoom_path: config.zoom_path,
+                on_zoom: config.on_zoom,
+                mutable: Mutex::new(Mutable { instances, zoom }),
             }),
         };
         let app = Router::new().fallback(handle).with_state(state);
@@ -226,11 +234,14 @@ struct Inner {
     web_dir: PathBuf,
     store: Arc<dyn CredentialStore>,
     http: reqwest::Client,
+    zoom_path: PathBuf,
+    on_zoom: Arc<dyn Fn(ZoomLevel) + Send + Sync>,
     mutable: Mutex<Mutable>,
 }
 
 struct Mutable {
     instances: InstanceList,
+    zoom: ZoomLevel,
 }
 
 impl AppState {
@@ -253,10 +264,15 @@ async fn handle(State(state): State<AppState>, request: Request<Body>) -> Respon
     if !cookie_allowed(request.headers(), &state.inner.secret) {
         return StatusCode::FORBIDDEN.into_response();
     }
+    let method = request.method().clone();
+    let require_origin = is_websocket_upgrade(request.headers())
+        || !matches!(method.as_str(), "GET" | "HEAD" | "OPTIONS");
+    if !request_headers_allowed(request.headers(), state.inner.port, require_origin) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     if path == "/v1" || path.starts_with("/v1/") {
         return forward(&state, request).await;
     }
-    let method = request.method().clone();
     if path == "/desktop/state" {
         if method != Method::GET {
             return StatusCode::METHOD_NOT_ALLOWED.into_response();
@@ -277,6 +293,12 @@ async fn handle(State(state): State<AppState>, request: Request<Body>) -> Respon
             return StatusCode::METHOD_NOT_ALLOWED.into_response();
         }
         return set_token(&state, request).await;
+    }
+    if path == "/desktop/zoom" {
+        if method != Method::POST {
+            return StatusCode::METHOD_NOT_ALLOWED.into_response();
+        }
+        return set_zoom(&state, request).await;
     }
     if path == "/desktop" || path.starts_with("/desktop/") {
         return json_error(StatusCode::NOT_FOUND, "not_found");
@@ -322,6 +344,61 @@ fn host_allowed(headers: &HeaderMap, port: u16) -> bool {
     };
     let host = host.to_ascii_lowercase();
     host == format!("127.0.0.1:{port}") || host == format!("localhost:{port}")
+}
+
+fn url_is_proxy_origin(url: &url::Url, port: u16) -> bool {
+    url.scheme() == "http"
+        && matches!(url.host_str(), Some("127.0.0.1" | "localhost"))
+        && url.port_or_known_default() == Some(port)
+        && url.username().is_empty()
+        && url.password().is_none()
+}
+
+fn origin_header_allowed(headers: &HeaderMap, port: u16) -> bool {
+    let Some(value) = headers
+        .get(header::ORIGIN)
+        .and_then(|value| value.to_str().ok())
+    else {
+        return false;
+    };
+    let Ok(url) = url::Url::parse(value) else {
+        return false;
+    };
+    url_is_proxy_origin(&url, port)
+        && url.path() == "/"
+        && url.query().is_none()
+        && url.fragment().is_none()
+}
+
+fn request_headers_allowed(headers: &HeaderMap, port: u16, require_origin: bool) -> bool {
+    if headers.contains_key(header::ORIGIN) {
+        if !origin_header_allowed(headers, port) {
+            return false;
+        }
+    } else if require_origin {
+        return false;
+    }
+    if let Some(value) = headers.get(header::REFERER) {
+        let Ok(text) = value.to_str() else {
+            return false;
+        };
+        let Ok(url) = url::Url::parse(text) else {
+            return false;
+        };
+        if !url_is_proxy_origin(&url, port) {
+            return false;
+        }
+    }
+    if let Some(value) = headers.get("sec-fetch-site") {
+        let Ok(value) = value.to_str() else {
+            return false;
+        };
+        let value = value.trim();
+        if !value.eq_ignore_ascii_case("same-origin") && !value.eq_ignore_ascii_case("none") {
+            return false;
+        }
+    }
+    true
 }
 
 fn cookie_allowed(headers: &HeaderMap, secret: &str) -> bool {
@@ -393,6 +470,11 @@ struct AddInstanceRequest {
 #[derive(Deserialize)]
 struct SetTokenRequest {
     token: String,
+}
+
+#[derive(Deserialize)]
+struct SetZoomRequest {
+    percent: u16,
 }
 
 async fn read_json<T: for<'de> Deserialize<'de>>(request: Request<Body>) -> Result<T, Response> {
@@ -512,6 +594,27 @@ async fn set_token(state: &AppState, request: Request<Body>) -> Response {
         return json_error(StatusCode::INTERNAL_SERVER_ERROR, "credential_store");
     }
     desktop_state_response(state)
+}
+
+async fn set_zoom(state: &AppState, request: Request<Body>) -> Response {
+    let body: SetZoomRequest = match read_json(request).await {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    let level = match ZoomLevel::try_from(body.percent) {
+        Ok(level) => level,
+        Err(_) => return json_error(StatusCode::BAD_REQUEST, "invalid_zoom"),
+    };
+    {
+        let mut guard = state.lock();
+        if let Err(error) = level.save(&state.inner.zoom_path) {
+            tracing::error!(error = %error, "failed to save zoom file");
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, "zoom");
+        }
+        guard.zoom = level;
+    }
+    (state.inner.on_zoom)(level);
+    StatusCode::NO_CONTENT.into_response()
 }
 
 fn is_websocket_upgrade(headers: &HeaderMap) -> bool {
@@ -897,12 +1000,13 @@ enum StaticError {
 struct StaticIdentity {
     instance_url: String,
     connected: bool,
+    zoom: u16,
 }
 
 fn static_identity(state: &AppState) -> StaticIdentity {
-    let active = {
+    let (active, zoom) = {
         let guard = state.lock();
-        guard.instances.active().cloned()
+        (guard.instances.active().cloned(), guard.zoom.percent())
     };
     let connected = match &active {
         Some(instance) => state.inner.store.get(instance).ok().flatten().is_some(),
@@ -913,6 +1017,7 @@ fn static_identity(state: &AppState) -> StaticIdentity {
             .map(|instance| instance.to_string())
             .unwrap_or_default(),
         connected,
+        zoom,
     }
 }
 
@@ -988,8 +1093,14 @@ async fn render_file(state: &AppState, relative: &Path, bytes: Vec<u8>, head: bo
     let body_bytes = if is_index {
         let identity = static_identity(state);
         match String::from_utf8(bytes) {
-            Ok(html) => inject_script(&html, &nonce, &identity.instance_url, identity.connected)
-                .into_bytes(),
+            Ok(html) => inject_script(
+                &html,
+                &nonce,
+                &identity.instance_url,
+                identity.connected,
+                identity.zoom,
+            )
+            .into_bytes(),
             Err(error) => error.into_bytes(),
         }
     } else {
@@ -1029,13 +1140,19 @@ fn content_security_policy(port: u16, nonce: &str) -> String {
     )
 }
 
-fn inject_script(html: &str, nonce: &str, instance_url: &str, connected: bool) -> String {
+fn inject_script(
+    html: &str,
+    nonce: &str,
+    instance_url: &str,
+    connected: bool,
+    zoom: u16,
+) -> String {
     let html = html.replace("<script", &format!("<script nonce=\"{nonce}\""));
     let escaped_url =
         serde_json::to_string(instance_url).expect("serializing a string cannot fail");
     let escaped_url = escape_script_text(&escaped_url);
     let script = format!(
-        "<script nonce=\"{nonce}\">window.__SF_DESKTOP__={{\"instanceUrl\":{escaped_url},\"connected\":{connected}}}</script>"
+        "<script nonce=\"{nonce}\">window.__SF_DESKTOP__={{\"instanceUrl\":{escaped_url},\"connected\":{connected},\"zoom\":{zoom}}}</script>"
     );
     match html.find("</head>") {
         Some(index) => {
@@ -1186,7 +1303,7 @@ mod tests {
     #[test]
     fn every_script_in_the_page_carries_the_nonce() {
         let html = "<html><head><script>a()</script><script type=\"module\" src=\"/a.js\"></script></head></html>";
-        let output = inject_script(html, "abc", "https://example.test", false);
+        let output = inject_script(html, "abc", "https://example.test", false, 100);
         assert_eq!(output.matches("<script").count(), 3);
         assert_eq!(output.matches("<script nonce=\"abc\"").count(), 3);
     }
@@ -1195,7 +1312,7 @@ mod tests {
     fn injected_script_escapes_html_breaking_characters() {
         let html = "<html><head><title>app</title></head><body></body></html>";
         let url = "https://example.test/</script><script>alert(\"x\")</script>&";
-        let output = inject_script(html, "abc", url, true);
+        let output = inject_script(html, "abc", url, true, 125);
         assert!(!output.contains("</script><script>alert"));
         assert!(output.contains("\\u003c/script\\u003e"));
         assert!(output.contains("\\u0026"));
@@ -1209,6 +1326,7 @@ mod tests {
             serde_json::from_str(&output[start..end]).expect("script json parses");
         assert_eq!(value["instanceUrl"], url);
         assert_eq!(value["connected"], true);
+        assert_eq!(value["zoom"], 125);
         assert_eq!(escape_script_text("<"), "\\u003c");
     }
 }

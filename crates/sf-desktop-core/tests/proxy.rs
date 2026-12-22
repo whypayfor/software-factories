@@ -24,6 +24,7 @@ use futures::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use sf_desktop_core::{
     CredentialStore, DesktopProxy, InstanceUrl, MemoryCredentialStore, ProxyConfig, RunningProxy,
+    ZoomLevel,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -99,13 +100,16 @@ async fn start_proxy(
     instance: Option<InstanceUrl>,
     store: Arc<dyn CredentialStore>,
 ) -> RunningProxy {
+    let zoom_path = instances_path.with_file_name("zoom.json");
     DesktopProxy::start(ProxyConfig {
         web_dir: web_dir.to_path_buf(),
         instances_path,
+        zoom_path,
         instance,
         store,
         http: reqwest::Client::new(),
         preferred_ports: Vec::new(),
+        on_zoom: Arc::new(|_level: ZoomLevel| {}),
     })
     .await
     .expect("proxy starts")
@@ -147,6 +151,10 @@ async fn enter(client: &reqwest::Client, proxy: &RunningProxy) -> (String, Strin
 
 fn proxy_url(proxy: &RunningProxy, path: &str) -> String {
     format!("http://127.0.0.1:{}{path}", proxy.port())
+}
+
+fn proxy_origin(proxy: &RunningProxy) -> String {
+    format!("http://127.0.0.1:{}", proxy.port())
 }
 
 async fn raw_request(port: u16, request: &str) -> (u16, String) {
@@ -245,6 +253,117 @@ async fn launch_secret_guards_routes_cookie_and_host() {
 }
 
 #[tokio::test]
+async fn cross_origin_requests_and_websockets_are_rejected() {
+    let dir = web_fixture("origin");
+    let instances_path = dir.path.join("instances.json");
+    let store: Arc<dyn CredentialStore> = Arc::new(MemoryCredentialStore::new());
+    let proxy = start_proxy(&dir.path, instances_path, None, store).await;
+    let client = no_redirect_client();
+    let (_, cookie) = enter(&client, &proxy).await;
+    let port = proxy.port();
+    let same_origin = proxy_origin(&proxy);
+    let other_port = if port == u16::MAX { port - 1 } else { port + 1 };
+    let cross_origin = format!("http://127.0.0.1:{other_port}");
+
+    let body = json!({"url": "http://127.0.0.1:9", "label": "Injected"});
+    for origin in [
+        cross_origin.clone(),
+        format!("http://localhost:{other_port}"),
+        "https://evil.example".to_owned(),
+        "null".to_owned(),
+    ] {
+        let response = client
+            .post(proxy_url(&proxy, "/desktop/instance"))
+            .header(header::COOKIE, &cookie)
+            .header(header::ORIGIN, &origin)
+            .json(&body)
+            .send()
+            .await
+            .expect("cross-origin instance responds");
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "origin {origin}");
+    }
+
+    let response = client
+        .post(proxy_url(&proxy, "/desktop/instance"))
+        .header(header::COOKIE, &cookie)
+        .json(&body)
+        .send()
+        .await
+        .expect("missing-origin instance responds");
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+    let response = client
+        .post(proxy_url(&proxy, "/desktop/token"))
+        .header(header::COOKIE, &cookie)
+        .header(header::ORIGIN, &cross_origin)
+        .json(&json!({"token": "stolen"}))
+        .send()
+        .await
+        .expect("cross-origin token responds");
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+    let response = client
+        .delete(proxy_url(
+            &proxy,
+            "/desktop/instance?url=http%3A%2F%2F127.0.0.1%3A9",
+        ))
+        .header(header::COOKIE, &cookie)
+        .header(header::ORIGIN, &cross_origin)
+        .send()
+        .await
+        .expect("cross-origin delete responds");
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+    let response = client
+        .get(proxy_url(&proxy, "/desktop/state"))
+        .header(header::COOKIE, &cookie)
+        .header("sec-fetch-site", "same-site")
+        .send()
+        .await
+        .expect("same-site get responds");
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+    let response = client
+        .get(proxy_url(&proxy, "/desktop/state"))
+        .header(header::COOKIE, &cookie)
+        .header(header::REFERER, format!("{cross_origin}/attack.html"))
+        .send()
+        .await
+        .expect("cross-origin referer responds");
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+    let response = client
+        .get(proxy_url(&proxy, "/desktop/state"))
+        .header(header::COOKIE, &cookie)
+        .header(header::ORIGIN, &same_origin)
+        .header(header::REFERER, format!("{same_origin}/settings"))
+        .header("sec-fetch-site", "same-origin")
+        .send()
+        .await
+        .expect("same-origin state responds");
+    assert_eq!(response.status(), StatusCode::OK);
+    let state = response.json::<Value>().await.expect("state json");
+    assert_eq!(state["instances"], json!([]));
+
+    let ws_with_origin = |origin: Option<&str>| {
+        let mut request = format!(
+            "GET /v1/ws HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+        );
+        if let Some(origin) = origin {
+            request.push_str(&format!("Origin: {origin}\r\n"));
+        }
+        request.push_str("\r\n");
+        request
+    };
+    let (status, _) = raw_request(port, &ws_with_origin(Some(&cross_origin))).await;
+    assert_eq!(status, 403);
+    let (status, _) = raw_request(port, &ws_with_origin(None)).await;
+    assert_eq!(status, 403);
+    let (status, _) = raw_request(port, &ws_with_origin(Some(&same_origin))).await;
+    assert_eq!(status, 503);
+}
+
+#[tokio::test]
 async fn static_files_inject_script_csp_and_refuse_traversal() {
     let dir = web_fixture("static");
     let instances_path = dir.path.join("instances.json");
@@ -290,7 +409,7 @@ async fn static_files_inject_script_csp_and_refuse_traversal() {
     );
     let body = response.text().await.expect("index body");
     assert!(body.contains(&format!(
-        "<script nonce=\"{nonce}\">window.__SF_DESKTOP__={{\"instanceUrl\":\"https://example.test\",\"connected\":false}}</script></head>"
+        "<script nonce=\"{nonce}\">window.__SF_DESKTOP__={{\"instanceUrl\":\"https://example.test\",\"connected\":false,\"zoom\":100}}</script></head>"
     )));
 
     let second = client
@@ -430,9 +549,11 @@ async fn forwarding_preserves_request_and_strips_credentials_and_hop_headers() {
     let client = no_redirect_client();
     let (_, cookie) = enter(&client, &proxy).await;
 
+    let origin = proxy_origin(&proxy);
     let response = client
         .post(proxy_url(&proxy, "/v1/echo?x=1&y=two"))
         .header(header::COOKIE, &cookie)
+        .header(header::ORIGIN, &origin)
         .header(header::AUTHORIZATION, "Bearer page-token")
         .header("x-custom", "value")
         .body("payload")
@@ -646,6 +767,10 @@ async fn ws_connect(
         header::AUTHORIZATION,
         HeaderValue::from_static("Bearer page-token"),
     );
+    request.headers_mut().insert(
+        header::ORIGIN,
+        HeaderValue::from_str(&proxy_origin(proxy)).expect("origin header"),
+    );
     let (client, response) = connect_async(request).await.expect("ws connects");
     assert_eq!(response.status(), StatusCode::SWITCHING_PROTOCOLS);
     client
@@ -819,10 +944,12 @@ async fn login_logout_and_unauthorized_responses_manage_tokens() {
     let proxy = start_proxy(&dir.path, instances_path, Some(instance.clone()), store_dyn).await;
     let client = no_redirect_client();
     let (_, cookie) = enter(&client, &proxy).await;
+    let origin = proxy_origin(&proxy);
 
     let response = client
         .post(proxy_url(&proxy, "/v1/auth/login"))
         .header(header::COOKIE, &cookie)
+        .header(header::ORIGIN, &origin)
         .json(&json!({"email": "a@example.com", "password": "right"}))
         .send()
         .await
@@ -845,6 +972,7 @@ async fn login_logout_and_unauthorized_responses_manage_tokens() {
     let response = client
         .post(proxy_url(&proxy, "/v1/auth/logout"))
         .header(header::COOKIE, &cookie)
+        .header(header::ORIGIN, &origin)
         .send()
         .await
         .expect("logout responds");
@@ -872,6 +1000,7 @@ async fn login_logout_and_unauthorized_responses_manage_tokens() {
     let response = client
         .post(proxy_url(&proxy, "/v1/auth/login"))
         .header(header::COOKIE, &cookie)
+        .header(header::ORIGIN, &origin)
         .json(&json!({"email": "a@example.com", "password": "wrong"}))
         .send()
         .await
@@ -903,6 +1032,148 @@ async fn anything_handler() -> &'static str {
 }
 
 #[tokio::test]
+async fn zoom_route_saves_calls_callback_and_updates_injected_value() {
+    let dir = web_fixture("zoom");
+    let instances_path = dir.path.join("instances.json");
+    let zoom_path = dir.path.join("zoom.json");
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let callback_calls = Arc::clone(&calls);
+    let on_zoom: Arc<dyn Fn(ZoomLevel) + Send + Sync> = Arc::new(move |level| {
+        callback_calls
+            .lock()
+            .expect("calls lock not poisoned")
+            .push(level);
+    });
+    let store: Arc<dyn CredentialStore> = Arc::new(MemoryCredentialStore::new());
+    let proxy = DesktopProxy::start(ProxyConfig {
+        web_dir: dir.path.clone(),
+        instances_path,
+        zoom_path: zoom_path.clone(),
+        instance: None,
+        store,
+        http: reqwest::Client::new(),
+        preferred_ports: Vec::new(),
+        on_zoom,
+    })
+    .await
+    .expect("proxy starts");
+    let client = no_redirect_client();
+    let (_, cookie) = enter(&client, &proxy).await;
+    let zoom_url = proxy_url(&proxy, "/desktop/zoom");
+
+    let response = client
+        .get(proxy_url(&proxy, "/"))
+        .header(header::COOKIE, &cookie)
+        .send()
+        .await
+        .expect("index responds");
+    let body = response.text().await.expect("index body");
+    assert!(body.contains("\"zoom\":100"));
+
+    let response = client
+        .post(&zoom_url)
+        .json(&json!({"percent": 125}))
+        .send()
+        .await
+        .expect("missing cookie responds");
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert!(!zoom_path.exists());
+    assert!(calls.lock().expect("calls lock not poisoned").is_empty());
+
+    let response = client
+        .get(&zoom_url)
+        .header(header::COOKIE, &cookie)
+        .send()
+        .await
+        .expect("wrong method responds");
+    assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+    assert!(!zoom_path.exists());
+    assert!(calls.lock().expect("calls lock not poisoned").is_empty());
+
+    let response = client
+        .post(&zoom_url)
+        .header(header::COOKIE, &cookie)
+        .header(header::ORIGIN, proxy_origin(&proxy))
+        .json(&json!({"percent": 123}))
+        .send()
+        .await
+        .expect("unsupported percent responds");
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert!(!zoom_path.exists());
+    assert!(calls.lock().expect("calls lock not poisoned").is_empty());
+
+    let response = client
+        .post(&zoom_url)
+        .header(header::COOKIE, &cookie)
+        .header(header::ORIGIN, proxy_origin(&proxy))
+        .json(&json!({"percent": 125}))
+        .send()
+        .await
+        .expect("valid zoom responds");
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        calls.lock().expect("calls lock not poisoned").as_slice(),
+        &[ZoomLevel::Percent125]
+    );
+    let saved: Value =
+        serde_json::from_str(&std::fs::read_to_string(&zoom_path).expect("zoom saved"))
+            .expect("zoom json parses");
+    assert_eq!(saved, json!({"percent": 125}));
+
+    let response = client
+        .get(proxy_url(&proxy, "/"))
+        .header(header::COOKIE, &cookie)
+        .send()
+        .await
+        .expect("index responds after change");
+    let body = response.text().await.expect("index body");
+    assert!(body.contains("\"zoom\":125"));
+}
+
+#[tokio::test]
+async fn zoom_save_failure_returns_500_without_calling_the_callback() {
+    let dir = web_fixture("zoom-fail");
+    let instances_path = dir.path.join("instances.json");
+    let blocked = dir.path.join("blocked");
+    std::fs::write(&blocked, "not a directory").expect("writes blocking file");
+    let zoom_path = blocked.join("zoom.json");
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let callback_calls = Arc::clone(&calls);
+    let on_zoom: Arc<dyn Fn(ZoomLevel) + Send + Sync> = Arc::new(move |level| {
+        callback_calls
+            .lock()
+            .expect("calls lock not poisoned")
+            .push(level);
+    });
+    let store: Arc<dyn CredentialStore> = Arc::new(MemoryCredentialStore::new());
+    let proxy = DesktopProxy::start(ProxyConfig {
+        web_dir: dir.path.clone(),
+        instances_path,
+        zoom_path,
+        instance: None,
+        store,
+        http: reqwest::Client::new(),
+        preferred_ports: Vec::new(),
+        on_zoom,
+    })
+    .await
+    .expect("proxy starts");
+    let client = no_redirect_client();
+    let (_, cookie) = enter(&client, &proxy).await;
+
+    let response = client
+        .post(proxy_url(&proxy, "/desktop/zoom"))
+        .header(header::COOKIE, &cookie)
+        .header(header::ORIGIN, proxy_origin(&proxy))
+        .json(&json!({"percent": 150}))
+        .send()
+        .await
+        .expect("failed save responds");
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(calls.lock().expect("calls lock not poisoned").is_empty());
+}
+
+#[tokio::test]
 async fn desktop_routes_manage_instances_tokens_and_errors() {
     let dir = web_fixture("desktop");
     let instances_path = dir.path.join("instances.json");
@@ -915,6 +1186,7 @@ async fn desktop_routes_manage_instances_tokens_and_errors() {
     let proxy = start_proxy(&dir.path, instances_path.clone(), None, store_dyn).await;
     let client = no_redirect_client();
     let (_, cookie) = enter(&client, &proxy).await;
+    let origin = proxy_origin(&proxy);
 
     let response = client
         .get(proxy_url(&proxy, "/desktop/state"))
@@ -943,6 +1215,7 @@ async fn desktop_routes_manage_instances_tokens_and_errors() {
     let response = client
         .post(proxy_url(&proxy, "/desktop/instance"))
         .header(header::COOKIE, &cookie)
+        .header(header::ORIGIN, &origin)
         .json(&json!({"url": "http://example.com", "label": "Bad"}))
         .send()
         .await
@@ -959,6 +1232,7 @@ async fn desktop_routes_manage_instances_tokens_and_errors() {
     let response = client
         .post(proxy_url(&proxy, "/desktop/instance"))
         .header(header::COOKIE, &cookie)
+        .header(header::ORIGIN, &origin)
         .json(&json!({"url": instance.as_str(), "label": "Fake"}))
         .send()
         .await
@@ -977,6 +1251,7 @@ async fn desktop_routes_manage_instances_tokens_and_errors() {
     let response = client
         .post(proxy_url(&proxy, "/desktop/token"))
         .header(header::COOKIE, &cookie)
+        .header(header::ORIGIN, &origin)
         .json(&json!({"token": "bad-key"}))
         .send()
         .await
@@ -991,6 +1266,7 @@ async fn desktop_routes_manage_instances_tokens_and_errors() {
     let response = client
         .post(proxy_url(&proxy, "/desktop/token"))
         .header(header::COOKIE, &cookie)
+        .header(header::ORIGIN, &origin)
         .json(&json!({"token": "good-key"}))
         .send()
         .await
@@ -1038,6 +1314,7 @@ async fn desktop_routes_manage_instances_tokens_and_errors() {
             &format!("/desktop/instance?url={encoded}"),
         ))
         .header(header::COOKIE, &cookie)
+        .header(header::ORIGIN, &origin)
         .send()
         .await
         .expect("delete responds");
@@ -1113,9 +1390,11 @@ async fn captured_tracing_logs_never_include_tokens_or_launch_secret() {
     let (secret, cookie) = enter(&no_redirect_client(), &proxy).await;
 
     let client = no_redirect_client();
+    let origin = proxy_origin(&proxy);
     let response = client
         .post(proxy_url(&proxy, "/v1/auth/login"))
         .header(header::COOKIE, &cookie)
+        .header(header::ORIGIN, &origin)
         .json(&json!({"email": "a@example.com", "password": "right"}))
         .send()
         .await
