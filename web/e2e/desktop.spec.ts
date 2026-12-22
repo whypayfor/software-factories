@@ -590,6 +590,7 @@ test.describe('desktop mode', () => {
       .getByRole('link', { name: 'Settings' })
       .click()
     await expect(page).toHaveURL(/\/p\/default\/settings$/)
+    await expect(page.getByRole('group', { name: 'Mode' })).toBeVisible()
     await expect(page.getByRole('group', { name: 'Text size' })).toHaveCount(0)
     await expect(
       page.getByRole('heading', { name: 'Text size' }),
