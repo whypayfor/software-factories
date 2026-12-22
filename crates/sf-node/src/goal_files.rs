@@ -2,6 +2,7 @@
 
 use std::{
     collections::HashMap,
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
@@ -88,6 +89,7 @@ impl GoalFileRelayConfig {
 /// One chunk cache key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 struct ChunkKey {
+    computer: ComputerId,
     object_id: GoalFileObjectId,
     index: u64,
 }
@@ -106,15 +108,34 @@ struct CacheState {
 
 fn parse_chunk_file_name(name: &str) -> Option<ChunkKey> {
     let stem = name.strip_suffix(".chunk")?;
-    let (object_hex, index_text) = stem.rsplit_once('-')?;
-    if object_hex.len() != 32 || !object_hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+    let (rest, index_text) = stem.rsplit_once('-')?;
+    let (computer_hex, object_hex) = rest.split_once('-')?;
+    if computer_hex.len() != 32
+        || !computer_hex.bytes().all(|byte| byte.is_ascii_hexdigit())
+        || object_hex.len() != 32
+        || !object_hex.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
         return None;
     }
     let index = index_text.parse::<u64>().ok()?;
+    let computer = format!("cmp_{computer_hex}").parse::<ComputerId>().ok()?;
     let object_id = format!("gfo_{object_hex}")
         .parse::<GoalFileObjectId>()
         .ok()?;
-    Some(ChunkKey { object_id, index })
+    Some(ChunkKey {
+        computer,
+        object_id,
+        index,
+    })
+}
+
+fn chunk_file_name(key: ChunkKey) -> String {
+    format!(
+        "{}-{}-{}.chunk",
+        key.computer.as_uuid().simple(),
+        key.object_id.as_uuid().simple(),
+        key.index
+    )
 }
 
 fn rescan_cache(dir: &Path, capacity_bytes: u64) -> CacheState {
@@ -128,10 +149,10 @@ fn rescan_cache(dir: &Path, capacity_bytes: u64) -> CacheState {
             let Some(key) = parse_chunk_file_name(name) else {
                 continue;
             };
-            let Ok(metadata) = entry.metadata() else {
+            let Ok(metadata) = std::fs::symlink_metadata(entry.path()) else {
                 continue;
             };
-            if !metadata.is_file() {
+            if !metadata.file_type().is_file() {
                 continue;
             }
             let modified = metadata
@@ -174,11 +195,7 @@ fn rescan_cache(dir: &Path, capacity_bytes: u64) -> CacheState {
         }
     }
     for key in evicted {
-        let _ = std::fs::remove_file(dir.join(format!(
-            "{}-{}.chunk",
-            key.object_id.as_uuid().simple(),
-            key.index
-        )));
+        let _ = std::fs::remove_file(dir.join(chunk_file_name(key)));
     }
     state
 }
@@ -202,6 +219,14 @@ impl ChunkCache {
     pub fn new(dir: impl Into<PathBuf>, capacity_bytes: u64) -> std::io::Result<Self> {
         let dir = dir.into();
         std::fs::create_dir_all(&dir)?;
+        let metadata = std::fs::symlink_metadata(&dir)?;
+        if !metadata.file_type().is_dir() {
+            return Err(std::io::Error::other(format!(
+                "goal chunk cache {} is not a directory",
+                dir.display()
+            )));
+        }
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
         let state = rescan_cache(&dir, capacity_bytes);
         Ok(Self {
             inner: Arc::new(ChunkCacheInner {
@@ -228,32 +253,44 @@ impl ChunkCache {
 
     /// Returns whether `key` is currently cached.
     #[cfg(test)]
-    fn contains(&self, object_id: GoalFileObjectId, index: u64) -> bool {
-        lock(&self.inner.state)
-            .entries
-            .contains_key(&ChunkKey { object_id, index })
+    fn contains(&self, computer: ComputerId, object_id: GoalFileObjectId, index: u64) -> bool {
+        lock(&self.inner.state).entries.contains_key(&ChunkKey {
+            computer,
+            object_id,
+            index,
+        })
     }
 
     fn chunk_path(&self, key: ChunkKey) -> PathBuf {
-        self.inner.dir.join(format!(
-            "{}-{}.chunk",
-            key.object_id.as_uuid().simple(),
-            key.index
-        ))
+        self.inner.dir.join(chunk_file_name(key))
     }
 
     async fn read_cached(&self, key: ChunkKey) -> Option<Bytes> {
         let path = self.chunk_path(key);
-        match tokio::fs::read(&path).await {
-            Ok(bytes) => Some(Bytes::from(bytes)),
-            Err(_) => {
-                let mut state = lock(&self.inner.state);
-                if let Some(entry) = state.entries.remove(&key) {
-                    state.total_bytes = state.total_bytes.saturating_sub(entry.size);
-                }
-                None
+        let bytes = async {
+            let mut file = tokio::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(nix::libc::O_NOFOLLOW)
+                .open(&path)
+                .await
+                .ok()?;
+            let metadata = file.metadata().await.ok()?;
+            if !metadata.is_file() || metadata.len() > GOAL_FILE_CHUNK_BYTES {
+                return None;
+            }
+            let capacity = usize::try_from(metadata.len()).ok()?;
+            let mut bytes = Vec::with_capacity(capacity);
+            file.read_to_end(&mut bytes).await.ok()?;
+            Some(Bytes::from(bytes))
+        }
+        .await;
+        if bytes.is_none() {
+            let mut state = lock(&self.inner.state);
+            if let Some(entry) = state.entries.remove(&key) {
+                state.total_bytes = state.total_bytes.saturating_sub(entry.size);
             }
         }
+        bytes
     }
 
     fn touch(&self, key: ChunkKey) -> bool {
@@ -289,7 +326,29 @@ impl ChunkCache {
             return;
         }
         let path = self.chunk_path(key);
-        if let Err(error) = tokio::fs::write(&path, bytes).await {
+        let mut random = [0_u8; 16];
+        rand::fill(&mut random);
+        let temp_path = self.inner.dir.join(format!(
+            ".tmp-{}-{:032x}",
+            std::process::id(),
+            u128::from_le_bytes(random)
+        ));
+        let written = async {
+            let mut file = tokio::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .custom_flags(nix::libc::O_NOFOLLOW)
+                .open(&temp_path)
+                .await?;
+            file.write_all(bytes).await?;
+            file.flush().await?;
+            drop(file);
+            tokio::fs::rename(&temp_path, &path).await
+        }
+        .await;
+        if let Err(error) = written {
+            let _ = tokio::fs::remove_file(&temp_path).await;
             tracing::warn!(
                 path = %path.display(),
                 error = %error,
@@ -338,6 +397,7 @@ impl ChunkCache {
 
     async fn get_or_fetch<F, Fut>(
         &self,
+        computer: ComputerId,
         object_id: GoalFileObjectId,
         index: u64,
         fetch: F,
@@ -346,7 +406,11 @@ impl ChunkCache {
         F: Fn() -> Fut,
         Fut: std::future::Future<Output = Result<Bytes, GoalFileError>>,
     {
-        let key = ChunkKey { object_id, index };
+        let key = ChunkKey {
+            computer,
+            object_id,
+            index,
+        };
         loop {
             if self.touch(key) {
                 if let Some(bytes) = self.read_cached(key).await {
@@ -402,7 +466,23 @@ struct PendingUpload {
     computer: ComputerId,
     path: String,
     size: u64,
+    sha256: [u8; 32],
+    base_version: Option<u64>,
+    mode: Option<u32>,
+    session_id: Option<SessionId>,
     stage: UploadStage,
+}
+
+impl PendingUpload {
+    fn matches(&self, computer: ComputerId, request: &WriteRequest) -> bool {
+        self.computer == computer
+            && self.path == request.path
+            && self.size == request.size
+            && self.sha256 == request.sha256
+            && self.base_version == request.base_version
+            && self.mode == request.mode
+            && self.session_id == request.session_id
+    }
 }
 
 struct RelayInner {
@@ -785,7 +865,7 @@ impl GoalFileRelay {
         let bytes = self
             .inner
             .cache
-            .get_or_fetch(object_id, index, move || {
+            .get_or_fetch(computer, object_id, index, move || {
                 let relay = relay.clone();
                 async move { relay.fetch_chunk(computer, object_id, index).await }
             })
@@ -830,14 +910,9 @@ impl GoalFileRelay {
     ) -> Result<GoalFileEntry, GoalFileError> {
         let existing = {
             let uploads = lock(&self.inner.uploads);
-            uploads.get(&request.upload_id).map(|upload| {
-                (
-                    upload.computer == computer
-                        && upload.path == request.path
-                        && upload.size == request.size,
-                    upload.stage.clone(),
-                )
-            })
+            uploads
+                .get(&request.upload_id)
+                .map(|upload| (upload.matches(computer, &request), upload.stage.clone()))
         };
         if let Some((false, _)) = existing {
             let _ = drain_exact(&mut reader, request.size).await;
@@ -916,6 +991,10 @@ impl GoalFileRelay {
                 computer,
                 path: request.path.clone(),
                 size: request.size,
+                sha256: request.sha256,
+                base_version: request.base_version,
+                mode: request.mode,
+                session_id: request.session_id,
                 stage: UploadStage::Begun {
                     server_upload_id: started.upload_id,
                     direct: started.direct,
@@ -1246,30 +1325,31 @@ mod tests {
     async fn cache_evicts_least_recently_used_chunks() {
         let dir = temp_dir("evict");
         let cache = ChunkCache::new(&dir, 16).expect("cache");
+        let computer = ComputerId::new();
         let object = GoalFileObjectId::new();
         let fetch = |byte: u8| move || async move { Ok(Bytes::from(vec![byte; 8])) };
         let first = cache
-            .get_or_fetch(object, 0, fetch(1))
+            .get_or_fetch(computer, object, 0, fetch(1))
             .await
             .expect("first chunk");
         assert_eq!(first.len(), 8);
         cache
-            .get_or_fetch(object, 1, fetch(2))
+            .get_or_fetch(computer, object, 1, fetch(2))
             .await
             .expect("second chunk");
         assert_eq!(cache.cached_bytes(), 16);
         cache
-            .get_or_fetch(object, 0, fetch(9))
+            .get_or_fetch(computer, object, 0, fetch(9))
             .await
             .expect("cached first chunk");
         cache
-            .get_or_fetch(object, 2, fetch(3))
+            .get_or_fetch(computer, object, 2, fetch(3))
             .await
             .expect("third chunk");
         assert_eq!(cache.cached_bytes(), 16);
-        assert!(cache.contains(object, 0));
-        assert!(!cache.contains(object, 1));
-        assert!(cache.contains(object, 2));
+        assert!(cache.contains(computer, object, 0));
+        assert!(!cache.contains(computer, object, 1));
+        assert!(cache.contains(computer, object, 2));
         assert_eq!(cache.fetch_count(), 3);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1278,6 +1358,7 @@ mod tests {
     async fn concurrent_readers_of_one_chunk_fetch_it_once() {
         let dir = temp_dir("concurrent");
         let cache = ChunkCache::new(&dir, 1024).expect("cache");
+        let computer = ComputerId::new();
         let object = GoalFileObjectId::new();
         let calls = Arc::new(AtomicU64::new(0));
         let mut handles = Vec::new();
@@ -1286,7 +1367,7 @@ mod tests {
             let calls = Arc::clone(&calls);
             handles.push(tokio::spawn(async move {
                 cache
-                    .get_or_fetch(object, 0, || {
+                    .get_or_fetch(computer, object, 0, || {
                         let calls = Arc::clone(&calls);
                         async move {
                             calls.fetch_add(1, Ordering::SeqCst);
@@ -1313,14 +1394,19 @@ mod tests {
     async fn failed_fetch_is_not_cached_and_a_later_reader_retries() {
         let dir = temp_dir("retry");
         let cache = ChunkCache::new(&dir, 1024).expect("cache");
+        let computer = ComputerId::new();
         let object = GoalFileObjectId::new();
         let failed = cache
-            .get_or_fetch(object, 0, || async { Err(GoalFileError::Unavailable) })
+            .get_or_fetch(computer, object, 0, || async {
+                Err(GoalFileError::Unavailable)
+            })
             .await;
         assert_eq!(failed, Err(GoalFileError::Unavailable));
-        assert!(!cache.contains(object, 0));
+        assert!(!cache.contains(computer, object, 0));
         let bytes = cache
-            .get_or_fetch(object, 0, || async { Ok(Bytes::from_static(b"ok")) })
+            .get_or_fetch(computer, object, 0, || async {
+                Ok(Bytes::from_static(b"ok"))
+            })
             .await
             .expect("retry");
         assert_eq!(bytes, Bytes::from_static(b"ok"));
@@ -1343,13 +1429,14 @@ mod tests {
     #[tokio::test]
     async fn rescan_enforces_cache_limit_on_prefilled_directory() {
         let dir = temp_dir("rescan");
+        let computer = ComputerId::new();
         let object = GoalFileObjectId::new();
         {
             let cache = ChunkCache::new(&dir, 1024).expect("cache");
             for index in 0..4_u64 {
                 let byte = u8::try_from(index).expect("index");
                 cache
-                    .get_or_fetch(object, index, move || async move {
+                    .get_or_fetch(computer, object, index, move || async move {
                         Ok(Bytes::from(vec![byte; 8]))
                     })
                     .await
@@ -1366,14 +1453,182 @@ mod tests {
             .count();
         assert_eq!(chunk_files, 2);
         let kept = (0..4_u64)
-            .find(|index| cache.contains(object, *index))
+            .find(|index| cache.contains(computer, object, *index))
             .expect("kept chunk");
         let bytes = cache
-            .get_or_fetch(object, kept, || async { Err(GoalFileError::Unavailable) })
+            .get_or_fetch(computer, object, kept, || async {
+                Err(GoalFileError::Unavailable)
+            })
             .await
             .expect("cached chunk remains readable");
         assert_eq!(bytes.len(), 8);
         assert_eq!(cache.fetch_count(), 0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn cache_keys_include_the_computer() {
+        let dir = temp_dir("computer-key");
+        let cache = ChunkCache::new(&dir, 1024).expect("cache");
+        let first = ComputerId::new();
+        let second = ComputerId::new();
+        let object = GoalFileObjectId::new();
+        assert_eq!(
+            cache
+                .get_or_fetch(first, object, 0, || async {
+                    Ok(Bytes::from_static(b"first"))
+                })
+                .await
+                .expect("first chunk"),
+            Bytes::from_static(b"first")
+        );
+        assert_eq!(
+            cache
+                .get_or_fetch(second, object, 0, || async {
+                    Ok(Bytes::from_static(b"second"))
+                })
+                .await
+                .expect("second chunk"),
+            Bytes::from_static(b"second")
+        );
+        assert!(cache.contains(first, object, 0));
+        assert!(cache.contains(second, object, 0));
+        assert_eq!(cache.fetch_count(), 2);
+        assert_eq!(
+            cache
+                .get_or_fetch(first, object, 0, || async {
+                    Err(GoalFileError::Unavailable)
+                })
+                .await
+                .expect("cached first chunk"),
+            Bytes::from_static(b"first")
+        );
+        assert_eq!(
+            cache
+                .get_or_fetch(second, object, 0, || async {
+                    Err(GoalFileError::Unavailable)
+                })
+                .await
+                .expect("cached second chunk"),
+            Bytes::from_static(b"second")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn cache_rejects_and_replaces_symlinked_chunks() {
+        let dir = temp_dir("symlink");
+        let cache = ChunkCache::new(&dir, 1024).expect("cache");
+        assert_eq!(
+            std::fs::metadata(&dir)
+                .expect("cache metadata")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        let computer = ComputerId::new();
+        let object = GoalFileObjectId::new();
+        let key = ChunkKey {
+            computer,
+            object_id: object,
+            index: 0,
+        };
+        let chunk_path = cache.chunk_path(key);
+        let secret = dir.join("secret.txt");
+        std::fs::write(&secret, b"node secret").expect("write secret");
+        std::os::unix::fs::symlink(&secret, &chunk_path).expect("symlink chunk");
+        let before = cache.cached_bytes();
+        let bytes = cache
+            .get_or_fetch(computer, object, 0, || async {
+                Ok(Bytes::from_static(b"fresh"))
+            })
+            .await
+            .expect("fetch chunk");
+        assert_eq!(bytes, Bytes::from_static(b"fresh"));
+        assert_eq!(std::fs::read(&secret).expect("read secret"), b"node secret");
+        assert!(
+            std::fs::symlink_metadata(&chunk_path)
+                .expect("chunk metadata")
+                .file_type()
+                .is_file()
+        );
+        assert_eq!(std::fs::read(&chunk_path).expect("chunk bytes"), b"fresh");
+        assert_eq!(cache.cached_bytes(), before + 5);
+
+        let _ = std::fs::remove_file(&chunk_path);
+        std::os::unix::fs::symlink(&secret, &chunk_path).expect("symlink cached chunk");
+        let bytes = cache
+            .get_or_fetch(computer, object, 0, || async {
+                Ok(Bytes::from_static(b"refetched"))
+            })
+            .await
+            .expect("refetch chunk");
+        assert_eq!(bytes, Bytes::from_static(b"refetched"));
+        assert_eq!(std::fs::read(&secret).expect("read secret"), b"node secret");
+        assert_eq!(cache.fetch_count(), 2);
+
+        drop(cache);
+        let _ = std::fs::remove_file(&chunk_path);
+        std::os::unix::fs::symlink(&secret, &chunk_path).expect("symlink rescanned chunk");
+        let rescanned = ChunkCache::new(&dir, 1024).expect("rescan cache");
+        assert_eq!(rescanned.cached_bytes(), 0);
+        assert!(!rescanned.contains(computer, object, 0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pending_upload_reuse_requires_the_full_request_to_match() {
+        let computer = ComputerId::new();
+        let upload_id = GoalUploadId::new();
+        let request = WriteRequest {
+            path: "/goal/file.txt".to_owned(),
+            base_version: Some(3),
+            size: 5,
+            sha256: [7; 32],
+            mode: Some(0o640),
+            upload_id,
+            session_id: Some(SessionId::new()),
+        };
+        let pending = PendingUpload {
+            computer,
+            path: request.path.clone(),
+            size: request.size,
+            sha256: request.sha256,
+            base_version: request.base_version,
+            mode: request.mode,
+            session_id: request.session_id,
+            stage: UploadStage::Uploaded {
+                server_upload_id: GoalUploadId::new(),
+            },
+        };
+        assert!(pending.matches(computer, &request));
+        assert!(!pending.matches(ComputerId::new(), &request));
+        let mut changed = WriteRequest {
+            path: request.path.clone(),
+            base_version: request.base_version,
+            size: request.size,
+            sha256: request.sha256,
+            mode: request.mode,
+            upload_id,
+            session_id: request.session_id,
+        };
+        changed.path.push('x');
+        assert!(!pending.matches(computer, &changed));
+        changed.path = request.path.clone();
+        changed.size += 1;
+        assert!(!pending.matches(computer, &changed));
+        changed.size = request.size;
+        changed.sha256[0] ^= 1;
+        assert!(!pending.matches(computer, &changed));
+        changed.sha256 = request.sha256;
+        changed.base_version = Some(4);
+        assert!(!pending.matches(computer, &changed));
+        changed.base_version = request.base_version;
+        changed.mode = Some(0o600);
+        assert!(!pending.matches(computer, &changed));
+        changed.mode = request.mode;
+        changed.session_id = None;
+        assert!(!pending.matches(computer, &changed));
     }
 }

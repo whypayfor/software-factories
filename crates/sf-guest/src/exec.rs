@@ -1,7 +1,7 @@
 //! Process execution, terminals and signals.
 
 use std::collections::BTreeMap;
-use std::os::unix::fs::chown;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 
@@ -37,15 +37,53 @@ pub(crate) struct ExecSpec {
     pub(crate) done_tx: mpsc::Sender<u32>,
 }
 
+/// Ensures `cwd` exists as a directory using the caller's filesystem credentials.
+pub(crate) fn ensure_working_dir_as_caller(cwd: &str) -> Result<(), std::io::Error> {
+    create_working_dir(cwd).map(drop)
+}
+
 /// Ensures `cwd` exists as a directory, creating missing components owned by
 /// `user` when provided.
 pub(crate) fn ensure_working_dir(cwd: &str, user: Option<RunUser>) -> Result<(), String> {
+    let created = create_working_dir(cwd).map_err(|error| error.to_string())?;
+    if let Some(user) = user {
+        for dir in created {
+            chown_created_dir(&dir, user).map_err(|error| {
+                format!(
+                    "failed to create working directory {}: {error}",
+                    dir.display()
+                )
+            })?;
+        }
+    }
+    Ok(())
+}
+
+fn chown_created_dir(dir: &Path, user: RunUser) -> Result<(), std::io::Error> {
+    let handle = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW)
+        .open(dir)?;
+    nix::unistd::fchown(
+        &handle,
+        Some(nix::unistd::Uid::from_raw(user.uid)),
+        Some(nix::unistd::Gid::from_raw(user.gid)),
+    )
+    .map_err(|error| std::io::Error::from_raw_os_error(error as i32))
+}
+
+fn create_working_dir(cwd: &str) -> Result<Vec<PathBuf>, std::io::Error> {
     let requested = Path::new(cwd);
     let path: PathBuf = if requested.is_absolute() {
         requested.to_path_buf()
     } else {
         std::env::current_dir()
-            .map_err(|error| format!("failed to create working directory {cwd}: {error}"))?
+            .map_err(|error| {
+                std::io::Error::new(
+                    error.kind(),
+                    format!("failed to create working directory {cwd}: {error}"),
+                )
+            })?
             .join(requested)
     };
     let mut missing = Vec::new();
@@ -55,41 +93,43 @@ pub(crate) fn ensure_working_dir(cwd: &str, user: Option<RunUser>) -> Result<(),
             break;
         }
         if cursor.exists() {
-            return Err(format!(
-                "failed to create working directory {}: not a directory",
-                path.display()
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotADirectory,
+                format!(
+                    "failed to create working directory {}: not a directory",
+                    path.display()
+                ),
             ));
         }
         missing.push(cursor.to_path_buf());
         let Some(parent) = cursor.parent() else {
-            return Err(format!(
-                "failed to create working directory {}: no parent directory",
-                path.display()
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!(
+                    "failed to create working directory {}: no parent directory",
+                    path.display()
+                ),
             ));
         };
         cursor = parent;
     }
+    let mut created = Vec::new();
     for dir in missing.into_iter().rev() {
         match std::fs::create_dir(&dir) {
-            Ok(()) => {}
+            Ok(()) => created.push(dir),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && dir.is_dir() => {}
             Err(error) => {
-                return Err(format!(
-                    "failed to create working directory {}: {error}",
-                    path.display()
+                return Err(std::io::Error::new(
+                    error.kind(),
+                    format!(
+                        "failed to create working directory {}: {error}",
+                        path.display()
+                    ),
                 ));
             }
         }
-        if let Some(user) = user
-            && let Err(error) = chown(&dir, Some(user.uid), Some(user.gid))
-        {
-            return Err(format!(
-                "failed to create working directory {}: {error}",
-                path.display()
-            ));
-        }
     }
-    Ok(())
+    Ok(created)
 }
 
 /// Spawns a process for an exec request.
@@ -537,6 +577,35 @@ mod tests {
         let error = ensure_working_dir(target_text, None).expect_err("cannot create under a file");
         assert!(error.contains(target_text), "error was {error:?}");
         assert!(!error.contains("spawn"), "error was {error:?}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn chown_created_dir_refuses_symlinks() {
+        if nix::unistd::geteuid().as_raw() != 0 {
+            return;
+        }
+        let base = temp_dir("symlink-owner");
+        let target = base.join("target");
+        std::fs::create_dir(&target).expect("create target dir");
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&target, &link).expect("create symlink");
+        let before = std::fs::metadata(&target).expect("target metadata");
+        let error = chown_created_dir(
+            &link,
+            RunUser {
+                uid: 65_534,
+                gid: 65_534,
+            },
+        )
+        .expect_err("symlink must be refused");
+        assert!(matches!(
+            error.raw_os_error(),
+            Some(code) if code == nix::libc::ELOOP || code == nix::libc::ENOTDIR
+        ));
+        let after = std::fs::metadata(&target).expect("target metadata");
+        assert_eq!(after.uid(), before.uid());
+        assert_eq!(after.gid(), before.gid());
         let _ = std::fs::remove_dir_all(&base);
     }
 }
