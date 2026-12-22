@@ -65,6 +65,17 @@ function hasToolResultFor(messages, callId) {
   })
 }
 
+function hasToolResultAfterLastUser(messages, callId) {
+  let lastUser = -1
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    if (messages[i] && messages[i].role === 'user') {
+      lastUser = i
+      break
+    }
+  }
+  return hasToolResultFor(messages.slice(lastUser + 1), callId)
+}
+
 function isTitleRequest(messages) {
   return messages.some(
     (message) =>
@@ -264,6 +275,14 @@ const server = http.createServer((req, res) => {
     const wantsGoalPlan = !titleRequest && prompt.includes('plan-goal')
     const wantsGoalAgent =
       !titleRequest && prompt.includes('goal-agent')
+    const wantsRunFinish =
+      !titleRequest && prompt.includes('call-run-finish')
+    const runFinishNeeds = prompt.includes('run-finish-needs')
+    const runFinishSummary =
+      /run-finish-summary:\s*([^\n]+)/.exec(prompt)?.[1]?.trim() ||
+      'Run finished'
+    const runFinishTask =
+      /run-finish-task:\s*([^\n]+)/.exec(prompt)?.[1]?.trim() || ''
     const agentModel =
       process.env.FAKE_PROVIDER_AGENT_MODEL ?? 'fake/fake-model'
     const stream = body.stream !== false
@@ -319,6 +338,38 @@ const server = http.createServer((req, res) => {
       replyText = wantsSlow
         ? 'Slow response from the fake provider. '.repeat(24)
         : 'The shell command finished.'
+    } else if (
+      wantsRunFinish &&
+      runFinishTask !== '' &&
+      !hasToolResultAfterLastUser(messages, 'call_goal_run_task')
+    ) {
+      toolCall = {
+        name: pickNamedTool(
+          body,
+          ['task_create', 'goal_task_create'],
+          'task_create',
+        ),
+        args: {
+          title: runFinishTask,
+          description: 'Created by a scheduled run',
+        },
+        id: 'call_goal_run_task',
+      }
+    } else if (
+      wantsRunFinish &&
+      !hasToolResultAfterLastUser(messages, 'call_goal_run_finish')
+    ) {
+      toolCall = {
+        name: pickNamedTool(body, ['run_finish'], 'run_finish'),
+        args: {
+          summary: runFinishSummary,
+          report: '## Run report\n\nThe **scheduled** check finished.',
+          needs_person: runFinishNeeds,
+        },
+        id: 'call_goal_run_finish',
+      }
+    } else if (wantsRunFinish) {
+      replyText = 'Finished the run.'
     } else if (wantsGoalPlan && !hasToolResultFor(messages, 'call_goal_task_create')) {
       toolCall = {
         name: pickNamedTool(body, ['task_create', 'goal_task_create'], 'task_create'),

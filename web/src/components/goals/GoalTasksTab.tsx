@@ -9,6 +9,9 @@ import {
 } from 'react'
 import { createGoalTask, updateGoalTask } from '../../api'
 import {
+  goalBoardTasks,
+  goalLatestRunNumber,
+  goalTaskRunLabel,
   goalTaskStatusLabel,
   goalTaskStatusVariant,
   moveTaskRequest,
@@ -100,6 +103,12 @@ function TaskEditor({
       void queryClient.invalidateQueries({
         queryKey: ['goal-agents', apiKey, goal.id],
       })
+      void queryClient.invalidateQueries({
+        queryKey: ['goal-runs', apiKey, goal.id],
+      })
+      void queryClient.invalidateQueries({
+        queryKey: ['goal-run', apiKey, goal.id],
+      })
       onClose()
     },
     onError: (cause) => {
@@ -145,7 +154,7 @@ function TaskEditor({
           onChange={setDescription}
         />
       </div>
-      <div className="grid gap-3 sm:grid-cols-[160px_1fr]">
+      <div className="grid gap-3 @xl:grid-cols-[160px_1fr]">
         <div className="space-y-1.5">
           <Label htmlFor={`${titleId}-status`}>Status</Label>
           <select
@@ -258,6 +267,11 @@ export function GoalTasksTab({
   const [createError, setCreateError] = useState<string | null>(null)
   const [orderError, setOrderError] = useState<string | null>(null)
   const [selectedNumber, setSelectedNumber] = useState<number | null>(null)
+  const latestRunNumber = goalLatestRunNumber(goal)
+  const boardTasks = useMemo(
+    () => goalBoardTasks(tasks, latestRunNumber),
+    [tasks, latestRunNumber],
+  )
 
   useEffect(() => {
     if (focusAddToken > 0) addInputRef.current?.focus()
@@ -278,6 +292,12 @@ export function GoalTasksTab({
       void queryClient.invalidateQueries({
         queryKey: ['goal-agents', apiKey, goal.id],
       })
+      void queryClient.invalidateQueries({
+        queryKey: ['goal-runs', apiKey, goal.id],
+      })
+      void queryClient.invalidateQueries({
+        queryKey: ['goal-run', apiKey, goal.id],
+      })
     },
     onError: (cause) => {
       setCreateError(updateGoalErrorMessage(cause, 'Could not add the task.'))
@@ -297,6 +317,12 @@ export function GoalTasksTab({
       void queryClient.invalidateQueries({
         queryKey: ['goal-tasks', apiKey, goal.id],
       })
+      void queryClient.invalidateQueries({
+        queryKey: ['goal-runs', apiKey, goal.id],
+      })
+      void queryClient.invalidateQueries({
+        queryKey: ['goal-run', apiKey, goal.id],
+      })
     },
     onError: (cause) => {
       setOrderError(updateGoalErrorMessage(cause, 'Could not reorder tasks.'))
@@ -312,14 +338,14 @@ export function GoalTasksTab({
   }
 
   function moveTask(index: number, direction: 'up' | 'down') {
-    const move = moveTaskRequest(tasks, index, direction)
+    const move = moveTaskRequest(boardTasks, index, direction)
     if (!move || moveMutation.isPending) return
     setOrderError(null)
     moveMutation.mutate(move)
   }
 
   return (
-    <div className="flex h-full min-h-0 flex-col">
+    <div className="@container flex h-full min-h-0 flex-col">
       <div className="min-h-0 flex-1 overflow-y-auto px-3 py-3">
         {pending ? (
           <p className="text-[12px] text-mut">Loading tasks...</p>
@@ -334,18 +360,21 @@ export function GoalTasksTab({
             {orderError}
           </p>
         ) : null}
-        {!pending && !error && tasks.length === 0 ? (
+        {!pending && !error && boardTasks.length === 0 ? (
           <p className="pb-2 text-[12px] text-mut">
-            No tasks yet. Add the first task below.
+            {latestRunNumber !== null && tasks.length > 0
+              ? 'No tasks in the current run. Finished tasks from earlier runs are under Runs.'
+              : 'No tasks yet. Add the first task below.'}
           </p>
         ) : null}
 
         <ol className="space-y-2">
-          {tasks.map((task, index) => {
+          {boardTasks.map((task, index) => {
             const agent = task.agent
               ? agents.find((entry) => entry.id === task.agent?.session_id)
               : null
             const selected = selectedNumber === task.number
+            const runLabel = goalTaskRunLabel(task, latestRunNumber)
             return (
               <li
                 key={task.number}
@@ -357,6 +386,11 @@ export function GoalTasksTab({
                     <span className="shrink-0 font-mono text-[10.5px] text-mut">
                       T-{task.number}
                     </span>
+                    {runLabel ? (
+                      <span className="shrink-0 rounded-[2px] border border-line bg-panel2 px-1 font-mono text-[9.5px] text-mut">
+                        {runLabel}
+                      </span>
+                    ) : null}
                     <div className="min-w-0 flex-1">
                       <button
                         type="button"
@@ -436,7 +470,8 @@ export function GoalTasksTab({
                       aria-label={`Move T-${task.number} down`}
                       title="Move down"
                       disabled={
-                        index === tasks.length - 1 || moveMutation.isPending
+                        index === boardTasks.length - 1 ||
+                        moveMutation.isPending
                       }
                       onClick={() => moveTask(index, 'down')}
                       className="h-6 px-1.5"
@@ -473,7 +508,11 @@ export function GoalTasksTab({
                     apiKey={apiKey}
                     goal={goal}
                     task={task}
-                    allTasks={tasks}
+                    allTasks={tasks.filter(
+                      (entry) =>
+                        boardTasks.includes(entry) ||
+                        task.depends_on.includes(entry.number),
+                    )}
                     onClose={() => setSelectedNumber(null)}
                   />
                 ) : null}

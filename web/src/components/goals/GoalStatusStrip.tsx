@@ -1,22 +1,26 @@
 import { Link } from '@tanstack/react-router'
 import {
+  goalLatestRunNumber,
+  goalTaskCountsForRun,
   goalTaskProgress,
   goalVisibilityDescription,
   goalWaitingCount,
 } from '../../lib/goals'
+import { formatDateTime } from '../../lib/format'
 import {
   orchestratorStatusLabel,
   type OrchestratorState,
 } from '../../lib/goalThread'
 import { formatCost } from '../../lib/money'
 import { cn } from '../../lib/utils'
-import type { Goal, GoalStatus, MinionRecord } from '../../types'
+import type { Goal, GoalStatus, GoalTask, MinionRecord } from '../../types'
 
 const STATUS_OPTIONS: readonly GoalStatus[] = ['active', 'paused', 'done']
 
 interface GoalStatusStripProps {
   slug: string
   goal: Goal
+  tasks: GoalTask[]
   minions: readonly MinionRecord[]
   statusPending: boolean
   error: string | null
@@ -28,8 +32,18 @@ interface GoalStatusStripProps {
   onReview: () => void
 }
 
-function TaskStatusBar({ goal }: { goal: Goal }) {
-  const counts = goal.counts.tasks
+function TaskStatusBar({
+  goal,
+  tasks,
+}: {
+  goal: Goal
+  tasks: GoalTask[]
+}) {
+  const latestRunNumber = goalLatestRunNumber(goal)
+  const counts =
+    latestRunNumber === null
+      ? goal.counts.tasks
+      : goalTaskCountsForRun(tasks, latestRunNumber)
   const progress = goalTaskProgress(counts)
   const segments = [
     { key: 'done', label: 'done', count: counts.done, className: 'bg-ok' },
@@ -95,6 +109,7 @@ function TaskStatusBar({ goal }: { goal: Goal }) {
 export function GoalStatusStrip({
   slug,
   goal,
+  tasks,
   minions,
   statusPending,
   error,
@@ -161,7 +176,7 @@ export function GoalStatusStrip({
             ))}
           </select>
 
-          <TaskStatusBar goal={goal} />
+          <TaskStatusBar goal={goal} tasks={tasks} />
 
           <span className="font-mono text-[10.5px] whitespace-nowrap text-mut">
             Agents{' '}
@@ -178,6 +193,15 @@ export function GoalStatusStrip({
               ? ` / ${formatCost(goal.max_cost_micros)}`
               : ''}
           </span>
+
+          {goal.next_run_at && goal.status === 'active' ? (
+            <span
+              title={formatDateTime(goal.next_run_at)}
+              className="font-mono text-[10.5px] text-mut"
+            >
+              Next run {formatDateTime(goal.next_run_at)}
+            </span>
+          ) : null}
 
           {waiting > 0 ? (
             <button

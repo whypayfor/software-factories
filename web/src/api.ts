@@ -37,6 +37,8 @@ import type {
   GoalMember,
   GoalMessage,
   GoalPullRequest,
+  GoalRunDetail,
+  GoalRunPage,
   GoalSchedule,
   GoalScheduleRun,
   GoalTask,
@@ -1290,6 +1292,31 @@ export function updateGoalTask(
     apiKey,
     `/v1/goals/${encodeURIComponent(goalId)}/tasks/${taskNumber}`,
     { method: 'PATCH', body: JSON.stringify(body) },
+  )
+}
+
+export async function listGoalRuns(
+  apiKey: string,
+  goalId: string,
+  before?: number,
+): Promise<GoalRunPage> {
+  const params = new URLSearchParams()
+  if (before !== undefined) params.set('before', String(before))
+  const query = params.toString()
+  return request<GoalRunPage>(
+    apiKey,
+    `/v1/goals/${encodeURIComponent(goalId)}/runs${query ? `?${query}` : ''}`,
+  )
+}
+
+export function getGoalRun(
+  apiKey: string,
+  goalId: string,
+  number: number,
+): Promise<GoalRunDetail> {
+  return request<GoalRunDetail>(
+    apiKey,
+    `/v1/goals/${encodeURIComponent(goalId)}/runs/${number}`,
   )
 }
 

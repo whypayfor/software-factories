@@ -58,6 +58,9 @@ export function GoalSettingsTab({
   const [spendCap, setSpendCap] = useState(() =>
     dollarInput(goal.max_cost_micros),
   )
+  const [runLimit, setRunLimit] = useState(() =>
+    dollarInput(goal.max_run_cost_micros),
+  )
   const [limitsError, setLimitsError] = useState<string | null>(null)
   const [limitsSaved, setLimitsSaved] = useState(false)
   const [placement, setPlacement] = useState<Placement>(
@@ -130,11 +133,15 @@ export function GoalSettingsTab({
   })
 
   const limitsMutation = useMutation({
-    mutationFn: (body: { max_agents: number; max_cost_micros: number | null }) =>
-      updateGoal(apiKey ?? '', goal.id, body),
+    mutationFn: (body: {
+      max_agents: number
+      max_cost_micros: number | null
+      max_run_cost_micros: number | null
+    }) => updateGoal(apiKey ?? '', goal.id, body),
     onSuccess: (saved) => {
       setMaxAgents(String(saved.max_agents))
       setSpendCap(dollarInput(saved.max_cost_micros))
+      setRunLimit(dollarInput(saved.max_run_cost_micros))
       setLimitsError(null)
       setLimitsSaved(true)
       invalidateGoal()
@@ -253,16 +260,22 @@ export function GoalSettingsTab({
       return
     }
     let micros: number | null
+    let runMicros: number | null
     try {
       micros = parseDollarsToMicros(spendCap)
+      runMicros = parseDollarsToMicros(runLimit)
     } catch (error) {
       setLimitsError(
-        error instanceof Error ? error.message : 'invalid spend cap',
+        error instanceof Error ? error.message : 'invalid spend limit',
       )
       return
     }
     setLimitsError(null)
-    limitsMutation.mutate({ max_agents: agents, max_cost_micros: micros })
+    limitsMutation.mutate({
+      max_agents: agents,
+      max_cost_micros: micros,
+      max_run_cost_micros: runMicros,
+    })
   }
 
   function handleAddMember(event: FormEvent<HTMLFormElement>) {
@@ -280,7 +293,7 @@ export function GoalSettingsTab({
   }
 
   return (
-    <div className="h-full min-h-0 overflow-y-auto px-3 py-3">
+    <div className="@container h-full min-h-0 overflow-y-auto px-3 py-3">
       <div className="space-y-3">
         <Card>
           <CardContent className="space-y-3 p-4">
@@ -334,7 +347,7 @@ export function GoalSettingsTab({
               </p>
             </div>
             <form onSubmit={handleLimits} className="space-y-3">
-              <div className="grid gap-3 sm:grid-cols-2">
+              <div className="grid gap-3 @md:grid-cols-3">
                 <div className="space-y-1.5">
                   <Label htmlFor="goal-settings-max-agents">
                     Agents at once
@@ -354,15 +367,31 @@ export function GoalSettingsTab({
                 </div>
                 <div className="space-y-1.5">
                   <Label htmlFor="goal-settings-spend-cap">
-                    Spend cap in dollars (optional)
+                    Limit for the whole goal
                   </Label>
                   <Input
                     id="goal-settings-spend-cap"
                     inputMode="decimal"
                     value={spendCap}
-                    placeholder="No cap"
+                    placeholder="No limit"
                     onChange={(event) => {
                       setSpendCap(event.target.value)
+                      setLimitsSaved(false)
+                      setLimitsError(null)
+                    }}
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <Label htmlFor="goal-settings-run-limit">
+                    Limit per run
+                  </Label>
+                  <Input
+                    id="goal-settings-run-limit"
+                    inputMode="decimal"
+                    value={runLimit}
+                    placeholder="No limit"
+                    onChange={(event) => {
+                      setRunLimit(event.target.value)
                       setLimitsSaved(false)
                       setLimitsError(null)
                     }}

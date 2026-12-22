@@ -1,4 +1,5 @@
 import { useMutation, useQueryClient } from '@tanstack/react-query'
+import { Link } from '@tanstack/react-router'
 import {
   useCallback,
   useEffect,
@@ -7,6 +8,7 @@ import {
   useState,
   type FormEvent,
   type KeyboardEvent as ReactKeyboardEvent,
+  type ReactNode,
 } from 'react'
 import { postGoalMessage } from '../../api'
 import { useSessionStream } from '../../hooks/useSessionStream'
@@ -34,7 +36,9 @@ import { Textarea } from '../ui/textarea'
 
 interface GoalThreadChatProps {
   apiKey: string | null
+  slug: string
   goal: Goal
+  onOpenRun: () => void
   thread: GoalThread | undefined
   pending: boolean
   error: unknown
@@ -44,10 +48,12 @@ function ThreadOrchestratorSession({
   apiKey,
   session,
   onEvent,
+  renderScheduleRunLink,
 }: {
   apiKey: string | null
   session: GoalThreadSession
   onEvent?: (event: SessionEvent) => void
+  renderScheduleRunLink?: (runNumber: number) => ReactNode
 }) {
   const [state, dispatch] = useReducer(chatReducer, null, () =>
     initialChatState(false),
@@ -76,19 +82,32 @@ function ThreadOrchestratorSession({
       onOpenFile={() => undefined}
       onDecide={() => undefined}
       compactToolLabel={describeBoardToolCall}
+      renderScheduleRunLink={renderScheduleRunLink}
     />
   )
 }
 
-function PendingMessage({ message }: { message: GoalMessage }) {
+function PendingMessage({
+  message,
+  renderScheduleRunLink,
+}: {
+  message: GoalMessage
+  renderScheduleRunLink: (runNumber: number) => ReactNode
+}) {
   if (message.kind === 'schedule') {
     const parsed = parseScheduledMessage(message.text)
     const title = message.schedule_title ?? parsed?.title ?? 'Schedule'
     const prompt = parsed?.prompt ?? message.text
     return (
       <div role="status" className="space-y-1">
-        <div className="flex items-center gap-2 font-mono text-[10px] text-mut">
+        <div className="flex flex-wrap items-center gap-2 font-mono text-[10px] text-mut">
           <span>{`Scheduled · ${title}`}</span>
+          {parsed?.runNumber != null ? (
+            <>
+              <span aria-hidden="true">·</span>
+              {renderScheduleRunLink(parsed.runNumber)}
+            </>
+          ) : null}
           <span aria-hidden="true">·</span>
           <span className="text-warn">waiting</span>
         </div>
@@ -114,7 +133,9 @@ function PendingMessage({ message }: { message: GoalMessage }) {
 
 export function GoalThreadChat({
   apiKey,
+  slug,
   goal,
+  onOpenRun,
   thread,
   pending,
   error,
@@ -195,6 +216,15 @@ export function GoalThreadChat({
         void queryClient.invalidateQueries({
           queryKey: ['goal', apiKey, goal.id],
         })
+        void queryClient.invalidateQueries({
+          queryKey: ['goal-schedules', apiKey, goal.id],
+        })
+        void queryClient.invalidateQueries({
+          queryKey: ['goal-runs', apiKey, goal.id],
+        })
+        void queryClient.invalidateQueries({
+          queryKey: ['goal-run', apiKey, goal.id],
+        })
       }
       if (
         event.type === 'tool.call' &&
@@ -223,6 +253,12 @@ export function GoalThreadChat({
           queryKey: ['goal-thread', apiKey, goal.id],
         })
         void queryClient.invalidateQueries({
+          queryKey: ['goal-runs', apiKey, goal.id],
+        })
+        void queryClient.invalidateQueries({
+          queryKey: ['goal-run', apiKey, goal.id],
+        })
+        void queryClient.invalidateQueries({
           queryKey: ['goal', apiKey, goal.id],
         })
         void queryClient.invalidateQueries({
@@ -240,6 +276,20 @@ export function GoalThreadChat({
   )
 
   const empty = sessions.length === 0 && pendingMessages.length === 0
+
+  function renderScheduleRunLink(runNumber: number): ReactNode {
+    return (
+      <Link
+        to="/p/$slug/goals/$goalId"
+        params={{ slug, goalId: goal.id }}
+        search={(prev) => ({ ...prev, run: runNumber })}
+        onClick={onOpenRun}
+        className="text-acc underline-offset-2 outline-none hover:underline focus-visible:ring-1 focus-visible:ring-acc"
+      >
+        {`#${runNumber}`}
+      </Link>
+    )
+  }
 
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col">
@@ -296,11 +346,16 @@ export function GoalThreadChat({
                   apiKey={apiKey}
                   session={session}
                   onEvent={handleThreadEvent}
+                  renderScheduleRunLink={renderScheduleRunLink}
                 />
               </div>
             ))}
             {pendingMessages.map((message) => (
-              <PendingMessage key={message.id} message={message} />
+              <PendingMessage
+                key={message.id}
+                message={message}
+                renderScheduleRunLink={renderScheduleRunLink}
+              />
             ))}
           </div>
         </div>
