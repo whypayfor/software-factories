@@ -1093,6 +1093,7 @@ async fn zoom_route_saves_calls_callback_and_updates_injected_value() {
     let response = client
         .post(&zoom_url)
         .header(header::COOKIE, &cookie)
+        .header(header::ORIGIN, proxy_origin(&proxy))
         .json(&json!({"percent": 123}))
         .send()
         .await
@@ -1104,6 +1105,7 @@ async fn zoom_route_saves_calls_callback_and_updates_injected_value() {
     let response = client
         .post(&zoom_url)
         .header(header::COOKIE, &cookie)
+        .header(header::ORIGIN, proxy_origin(&proxy))
         .json(&json!({"percent": 125}))
         .send()
         .await
@@ -1162,6 +1164,7 @@ async fn zoom_save_failure_returns_500_without_calling_the_callback() {
     let response = client
         .post(proxy_url(&proxy, "/desktop/zoom"))
         .header(header::COOKIE, &cookie)
+        .header(header::ORIGIN, proxy_origin(&proxy))
         .json(&json!({"percent": 150}))
         .send()
         .await
