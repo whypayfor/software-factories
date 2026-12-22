@@ -207,7 +207,7 @@ function GoalFileTextDialog({
 }
 
 const ROW_GRID =
-  'grid items-center gap-x-1.5 px-2 grid-cols-[minmax(0,1fr)_auto] sm:grid-cols-[minmax(0,1fr)_52px_48px_58px_minmax(0,104px)_auto]'
+  'grid items-center gap-x-1.5 px-2 grid-cols-[minmax(0,1fr)_auto] @xl:grid-cols-[minmax(0,1fr)_52px_48px_58px_minmax(0,104px)_auto]'
 
 export function GoalFilesTab({
   apiKey,
@@ -614,7 +614,7 @@ export function GoalFilesTab({
 
       <div className="flex min-h-0 flex-1">
         {filePath === null ? (
-        <div className="min-w-0 flex-1 overflow-y-auto">
+        <div className="@container min-w-0 flex-1 overflow-y-auto">
           {filesQuery.isError ? (
             <div className="flex flex-wrap items-center gap-2 p-3 font-mono text-[10.5px] text-bad">
               <span role="alert">
@@ -647,7 +647,7 @@ export function GoalFilesTab({
               <div
                 className={cn(
                   ROW_GRID,
-                  'hidden border-b border-line py-1 font-mono text-[9.5px] tracking-[0.09em] text-mut uppercase sm:grid',
+                  'hidden border-b border-line py-1 font-mono text-[9.5px] tracking-[0.09em] text-mut uppercase @xl:grid',
                 )}
               >
                 <span>Name</span>
@@ -687,28 +687,28 @@ export function GoalFilesTab({
                         )}
                       >
                         <span className="block truncate">{entry.name}</span>
-                        <span className="mt-0.5 flex flex-wrap gap-x-2 font-mono text-[10px] text-mut sm:hidden">
+                        <span className="mt-0.5 flex flex-wrap gap-x-2 font-mono text-[10px] text-mut @xl:hidden">
                           <span>{sizeText}</span>
                           <time dateTime={entry.modified_at} title={time.exact}>
                             {time.relative}
                           </time>
                         </span>
                       </button>
-                      <span className="hidden truncate font-mono text-[10px] text-mut sm:block">
+                      <span className="hidden truncate font-mono text-[10px] text-mut @xl:block">
                         {isDir ? 'Folder' : 'File'}
                       </span>
-                      <span className="hidden truncate font-mono text-[10px] text-mut sm:block">
+                      <span className="hidden truncate font-mono text-[10px] text-mut @xl:block">
                         {sizeText}
                       </span>
-                      <span className="hidden truncate font-mono text-[10px] text-mut sm:block">
+                      <span className="hidden truncate font-mono text-[10px] text-mut @xl:block">
                         <time dateTime={entry.modified_at} title={time.exact}>
                           {time.relative}
                         </time>
                       </span>
-                      <span className="hidden min-w-0 truncate font-mono text-[10px] text-mut sm:block">
+                      <span className="col-start-1 row-start-2 block min-w-0 truncate font-mono text-[10px] text-mut @xl:col-start-auto @xl:row-start-auto">
                         {renderAuthor(entry)}
                       </span>
-                      <div className="flex items-center justify-end gap-0.5">
+                      <div className="col-start-2 row-start-1 flex items-center justify-end gap-0.5 @xl:col-start-auto @xl:row-start-auto">
                         {canWrite ? (
                           <>
                             <Button
