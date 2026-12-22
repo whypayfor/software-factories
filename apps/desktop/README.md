@@ -39,6 +39,14 @@ The crate is not a member of the root Cargo workspace because Tauri needs
 system WebView libraries the Linux workspace build does not use. It has its
 own `Cargo.lock`.
 
+## Releases
+
+Publishing a GitHub release with a tag such as `v1.2.3` builds the installer
+with that version and attaches it as `factories-desktop-windows-x64.exe`, with
+its SHA-256 next to it. The newest one is always at
+<https://github.com/whypayfor/software-factories/releases/latest/download/factories-desktop-windows-x64.exe>.
+The app does not update itself: run the newer installer over the old one.
+
 The installer is unsigned for now, so Windows SmartScreen will warn when it
 is first run. Code signing will be added later.
 
