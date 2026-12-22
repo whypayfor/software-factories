@@ -1331,6 +1331,7 @@ mod tests {
                     default_placement: Placement::Fresh,
                     max_agents: 5,
                     max_cost_micros: None,
+                    max_run_cost_micros: None,
                 },
                 &AuditContext::default(),
             )

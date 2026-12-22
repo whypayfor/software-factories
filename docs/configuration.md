@@ -163,6 +163,14 @@ See [audit.md](audit.md) for the event shape and every recorded action.
 | `sf teams add-member <TEAM_ID> <USER_ID>` | — | Add a user to a team. |
 | `sf teams remove-member <TEAM_ID> <USER_ID>` | — | Remove a user from a team. |
 
+### `sf goals`
+
+| Command | Arguments and flags | Description |
+|---|---|---|
+| `sf goals create <NAME>` | `--visibility <private\|shared>`, `--minion <ID>`, `--image <IMAGE>`, `--default-placement <fresh\|shared>`, `--max-agents <N>`, `--max-cost <USD>`, `--max-run-cost <USD>`, `--json` | Create a goal. `--max-cost` caps the goal's total spend and `--max-run-cost` caps each run's spend, in US dollars up to six decimal places. |
+| `sf goals update <ID>` | `--name <NAME>`, `--status <active\|paused\|done\|archived>`, `--default-placement <fresh\|shared>`, `--max-agents <N>`, `--max-cost <USD>`, `--max-run-cost <USD>`, `--image <IMAGE>`, `--orchestrator-model <MODEL>`, `--json` | Change the given fields of a goal. |
+| `sf goals show <ID>` | `--json` | Show one goal, including its run count, open run and next scheduled firing. |
+
 ### `sf projects`
 
 | Command | Arguments and flags | Description |
