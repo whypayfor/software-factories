@@ -883,7 +883,7 @@ impl MemoryDigestStore {
         let cutoff = now - time::Duration::days(DIGEST_WINDOW_DAYS);
         let rows = sqlx::query(
             "SELECT g.id, g.name, g.status, g.created_at,
-                    COALESCE(NULLIF(u.display_name, ''), 'Someone') AS creator_name
+                    COALESCE(NULLIF(btrim(split_part(u.display_name, '@', 1)), ''), 'Someone') AS creator_name
              FROM goals g
              JOIN users u ON u.id = g.created_by
              WHERE g.org_id = $1
@@ -916,7 +916,7 @@ impl MemoryDigestStore {
             let creator_name: String = row.try_get("creator_name").map_err(from_sql)?;
             let people_rows = sqlx::query(
                 "SELECT DISTINCT
-                        COALESCE(NULLIF(u.display_name, ''), 'Someone') AS name
+                        COALESCE(NULLIF(btrim(split_part(u.display_name, '@', 1)), ''), 'Someone') AS name
                  FROM goal_wakeups w
                  JOIN users u ON u.id = w.author_user_id
                  WHERE w.goal_id = $1
@@ -1255,7 +1255,7 @@ mod tests {
             .await
             .expect("creates alice");
         let bob = tenancy
-            .create_user("bob@example.com", "Bob", false)
+            .create_user("bob@example.com", "bob@example.com", false)
             .await
             .expect("creates bob");
         let minion_id: Uuid =
@@ -1388,12 +1388,12 @@ mod tests {
         let goal = &goals[0];
         assert_eq!(goal.name, "Recent shared");
         assert_eq!(goal.creator_name, "Alice");
-        assert_eq!(goal.thread_people, vec!["Bob".to_owned()]);
+        assert_eq!(goal.thread_people, vec!["bob".to_owned()]);
         assert_eq!(goal.tasks.len(), MAX_DIGEST_TASKS);
         assert_eq!(goal.pull_requests.len(), MAX_DIGEST_PULL_REQUESTS);
         let text = render_digest_input(&goals);
         assert!(text.contains("Recent shared"));
-        assert!(text.contains("Bob"));
+        assert!(text.contains("bob"));
         assert!(text.contains("Task 1"));
         assert!(text.contains("acme/web: PR 1 [open]"));
         assert!(!text.contains("Private work"));
