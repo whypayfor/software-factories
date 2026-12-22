@@ -63,6 +63,7 @@ describe('desktop info', () => {
     const info = {
       instanceUrl: 'https://factories.example.com',
       connected: true,
+      zoom: 125,
     }
     stubWindow(info)
     expect(desktopInfo()).toEqual(info)
@@ -71,7 +72,7 @@ describe('desktop info', () => {
   })
 
   it('keeps an empty instance address until one is configured', () => {
-    stubWindow({ instanceUrl: '', connected: false })
+    stubWindow({ instanceUrl: '', connected: false, zoom: 100 })
     expect(isDesktop()).toBe(true)
     expect(instanceOrigin()).toBe('')
   })

@@ -47,6 +47,9 @@ is first run. Code signing will be added later.
 - `instances.json` in the app data directory,
   `%APPDATA%\dev.whypayfor.factories\instances.json`. It holds saved instance
   URLs, labels, account emails and the active instance, never tokens.
+- `zoom.json` in the app data directory,
+  `%APPDATA%\dev.whypayfor.factories\zoom.json`. It holds the chosen text size
+  as `{"percent":125}`, and defaults to 100 when missing or invalid.
 - Instance bearer tokens in the Windows Credential Manager under the service
   `sf-desktop`, with the normalised instance URL as the account name.
 - `desktop.log` in the app log directory,

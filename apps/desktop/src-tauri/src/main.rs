@@ -11,7 +11,9 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use sf_desktop_core::{DesktopProxy, InstanceList, ProxyConfig, RunningProxy, ShutdownHandle};
+use sf_desktop_core::{
+    DesktopProxy, InstanceList, ProxyConfig, RunningProxy, ShutdownHandle, ZoomLevel,
+};
 use tauri::{
     Manager, RunEvent, Url, WebviewUrl, WebviewWindowBuilder, WindowEvent, path::BaseDirectory,
     webview::NewWindowResponse,
@@ -20,7 +22,7 @@ use tauri::{
 use crate::{
     credentials::KeyringCredentialStore,
     navigation::{NavigationAction, navigation_action, open_external},
-    paths::{instances_path, log_path},
+    paths::{instances_path, log_path, zoom_path},
 };
 
 const WINDOW_LABEL: &str = "main";
@@ -93,6 +95,8 @@ fn setup(app: &mut tauri::App) -> Result<()> {
         .resolve(WEB_RESOURCE_DIR, BaseDirectory::Resource)
         .context("failed to resolve web ui resource directory")?;
     let instances_path = instances_path(&data_dir);
+    let zoom_path = zoom_path(&data_dir);
+    let zoom = ZoomLevel::load(&zoom_path);
     let active = {
         let list = InstanceList::load(&instances_path).context("failed to load instance list")?;
         list.active().cloned()
@@ -102,14 +106,33 @@ fn setup(app: &mut tauri::App) -> Result<()> {
     let http = reqwest::Client::builder()
         .build()
         .context("failed to build http client")?;
+    let zoom_handle = app.handle().clone();
+    let on_zoom: Arc<dyn Fn(ZoomLevel) + Send + Sync> = Arc::new(move |level| {
+        let Some(window) = zoom_handle.get_webview_window(WINDOW_LABEL) else {
+            tracing::warn!(
+                percent = level.percent(),
+                "main window is missing while applying text size"
+            );
+            return;
+        };
+        if let Err(error) = window.set_zoom(level.factor()) {
+            tracing::warn!(
+                percent = level.percent(),
+                error = %error,
+                "failed to apply text size"
+            );
+        }
+    });
     let proxy = runtime
         .block_on(DesktopProxy::start(ProxyConfig {
             web_dir,
             instances_path,
+            zoom_path,
             instance: active,
             store,
             http,
             preferred_ports: PREFERRED_PORTS.to_vec(),
+            on_zoom,
         }))
         .context("failed to start desktop proxy")?;
     let port = proxy.port();
@@ -150,6 +173,13 @@ fn setup(app: &mut tauri::App) -> Result<()> {
         })
         .build()
         .context("failed to create main window")?;
+    if let Err(error) = window.set_zoom(zoom.factor()) {
+        tracing::warn!(
+            percent = zoom.percent(),
+            error = %error,
+            "failed to apply saved text size"
+        );
+    }
     drop(window);
     tracing::info!("main window created");
     Ok(())
