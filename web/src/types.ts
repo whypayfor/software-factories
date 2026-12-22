@@ -1204,9 +1204,12 @@ export interface MemoryAuthor {
   name: string
 }
 
+export type MemoryKind = 'manual' | 'generated'
+
 export interface MemoryRecord {
   id: string
   scope: MemoryScope
+  kind: MemoryKind
   text: string
   author: MemoryAuthor | null
   source_session_id: string | null
@@ -1224,6 +1227,24 @@ export interface MemorySettings {
   instance_enabled: boolean
   organisation_enabled: boolean
   enabled: boolean
+}
+
+export type MemoryDigestStatus = 'running' | 'completed' | 'skipped' | 'failed'
+
+export interface MemoryDigestRun {
+  id: string
+  status: MemoryDigestStatus
+  started_at: string
+  finished_at: string | null
+  memories_written: number
+  detail: string | null
+  session_id: string | null
+}
+
+export interface MemoryDigestSettings {
+  enabled: boolean
+  model: string | null
+  last_run: MemoryDigestRun | null
 }
 
 export type MemoryExportScope = 'user' | 'organisation'

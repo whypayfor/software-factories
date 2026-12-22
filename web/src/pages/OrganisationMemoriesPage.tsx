@@ -6,6 +6,7 @@ import {
   setOrganisationMemoriesEnabled,
 } from '../api'
 import { useAuth } from '../auth'
+import { OrganisationDigestCard } from '../components/memories/DigestCard'
 import { MemoriesManager } from '../components/memories/MemoriesManager'
 import { MemoryDisabledCard } from '../components/memories/MemoryDataCard'
 import { Card, CardContent } from '../components/ui/card'
@@ -151,6 +152,11 @@ export function OrganisationMemoriesPage() {
                   </CardContent>
                 </Card>
               ) : null}
+              <OrganisationDigestCard
+                slug={slug}
+                organisationName={organisationName}
+                canManage={canManage}
+              />
               <MemoriesManager
                 slug={slug}
                 view="organisation"
