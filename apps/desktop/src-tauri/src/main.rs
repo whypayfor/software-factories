@@ -26,6 +26,7 @@ use crate::{
 const WINDOW_LABEL: &str = "main";
 const WINDOW_TITLE: &str = "Factories";
 const WEB_RESOURCE_DIR: &str = "web";
+const PREFERRED_PORTS: [u16; 3] = [27653, 27654, 27655];
 
 struct DesktopState {
     shutdown: ShutdownHandle,
@@ -108,6 +109,7 @@ fn setup(app: &mut tauri::App) -> Result<()> {
             instance: active,
             store,
             http,
+            preferred_ports: PREFERRED_PORTS.to_vec(),
         }))
         .context("failed to start desktop proxy")?;
     let port = proxy.port();
