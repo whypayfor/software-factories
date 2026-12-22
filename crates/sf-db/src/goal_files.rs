@@ -964,10 +964,7 @@ impl GoalFileStore {
                 return Err(error);
             }
         };
-        if let Err(error) = tx.commit().await {
-            let _ = self.blobs.delete(&key).await;
-            return Err(GoalFileError::from(store_error(error)));
-        }
+        tx.commit().await.store()?;
         Ok(GoalFileEntry {
             path: path.to_owned(),
             parent,
@@ -1540,6 +1537,10 @@ impl GoalFileStore {
     }
 
     /// Commits an uploaded object to its path, enforcing quotas again.
+    ///
+    /// The object is copied and hashed while only the upload is locked, so a large file does not
+    /// block the rest of the goal. When the outcome of the database commit is unknown the object
+    /// is kept, because the commit may have succeeded.
     #[allow(clippy::too_many_arguments)]
     pub async fn commit_upload_audited(
         &self,
@@ -1572,7 +1573,6 @@ impl GoalFileStore {
         let parent = parent_of(&upload.path);
         let final_key = goal_file_object_key(goal_id, upload.object_id);
         let mut tx = self.db.pool().begin().await.store()?;
-        let goal = lock_goal(&mut tx, goal_id).await?;
         let locked_row = sqlx::query(
             "SELECT id, goal_id, object_id, path, declared_size, declared_sha256, size,
                     server_sha256, mode, base_version, direct, session_id, created_at,
@@ -1594,21 +1594,6 @@ impl GoalFileStore {
             return self.committed_entry(goal_id, &locked).await;
         }
         let commit_result: Result<GoalFileEntry, GoalFileError> = async {
-            ensure_parent_dir(&mut tx, goal_id, &parent).await?;
-            let existing = load_entry_tx(&mut tx, goal_id, &locked.path).await?;
-            if let Some(entry) = &existing
-                && entry.kind != GoalFileKind::File
-            {
-                return Err(GoalFileError::Conflict("path is a directory".to_owned()));
-            }
-            check_file_quota(
-                &mut tx,
-                goal_id,
-                &goal,
-                existing.as_ref(),
-                locked.declared_size,
-            )
-            .await?;
             match self
                 .blobs
                 .copy_if_not_exists(&staging_key, &final_key)
@@ -1624,6 +1609,22 @@ impl GoalFileStore {
                 Err(error) => return Err(GoalFileError::from(error)),
             }
             let (size, sha256) = self.verify_upload_object(goal_id, &locked).await?;
+            let goal = lock_goal(&mut tx, goal_id).await?;
+            ensure_parent_dir(&mut tx, goal_id, &parent).await?;
+            let existing = load_entry_tx(&mut tx, goal_id, &locked.path).await?;
+            if let Some(entry) = &existing
+                && entry.kind != GoalFileKind::File
+            {
+                return Err(GoalFileError::Conflict("path is a directory".to_owned()));
+            }
+            check_file_quota(
+                &mut tx,
+                goal_id,
+                &goal,
+                existing.as_ref(),
+                locked.declared_size,
+            )
+            .await?;
             let version = next_version(&mut tx, goal_id).await?;
             if let Some(entry) = &existing {
                 release_object(&mut tx, goal_id, entry.object_id).await?;
@@ -1744,10 +1745,7 @@ impl GoalFileStore {
                 return Err(error);
             }
         };
-        if let Err(error) = tx.commit().await {
-            let _ = self.blobs.delete(&final_key).await;
-            return Err(GoalFileError::from(store_error(error)));
-        }
+        tx.commit().await.store()?;
         let _ = self.blobs.delete(&staging_key).await;
         Ok(entry)
     }
