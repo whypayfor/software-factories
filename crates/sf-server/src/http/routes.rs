@@ -254,6 +254,8 @@ pub(super) fn router(state: AppState) -> Router {
             "/v1/goals/{id}/tasks/{number}",
             axum::routing::patch(goals::update_task),
         )
+        .route("/v1/goals/{id}/runs", get(goals::list_goal_runs))
+        .route("/v1/goals/{id}/runs/{number}", get(goals::get_goal_run))
         .route(
             "/v1/goals/{id}/agents",
             get(goals::list_agents).post(goals::start_agent),

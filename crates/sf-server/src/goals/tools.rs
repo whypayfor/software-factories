@@ -117,6 +117,23 @@ fn issue_comment_tool() -> Value {
     })
 }
 
+fn run_finish_tool() -> Value {
+    json!({
+        "name": "run_finish",
+        "description": "Finish the current scheduled run with a one-line summary and a Markdown report.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "summary": {"type": "string"},
+                "report": {"type": "string"},
+                "needs_person": {"type": "boolean"},
+            },
+            "required": ["summary", "report", "needs_person"],
+            "additionalProperties": false,
+        },
+    })
+}
+
 fn orchestrator_tools() -> Vec<Value> {
     vec![
         board_read_tool(),
@@ -201,6 +218,7 @@ fn orchestrator_tools() -> Vec<Value> {
                 "additionalProperties": false,
             },
         }),
+        run_finish_tool(),
         json!({
             "name": "schedule_create",
             "description": "Create a saved schedule on the goal from a five-field UTC cron expression, a webhook, a GitHub repository event trigger, or any combination.",
@@ -572,6 +590,10 @@ async fn board_read(state: &AppState, caller: &ToolCaller) -> Result<String, Too
         .list_for_goal(caller.org, caller.goal.id)
         .await
         .map_err(map_goal_error)?;
+    let last_runs = GoalScheduleStore::new(state.db.clone())
+        .list_finished_goal_runs(caller.org, caller.goal.id, 5)
+        .await
+        .map_err(map_goal_error)?;
     let tasks_json: Vec<Value> = tasks
         .into_iter()
         .map(|task| {
@@ -582,6 +604,7 @@ async fn board_read(state: &AppState, caller: &ToolCaller) -> Result<String, Too
                 "depends_on": task.depends_on,
                 "agent": task.agent.map(|agent| agent.session_id.to_string()),
                 "result": task.result,
+                "run": task.run_number,
             })
         })
         .collect();
@@ -598,6 +621,26 @@ async fn board_read(state: &AppState, caller: &ToolCaller) -> Result<String, Too
             })
         })
         .collect();
+    let current_run = goal.current_run.as_ref().map_or(Value::Null, |run| {
+        json!({
+            "number": run.number,
+            "title": run.title,
+            "started_at": rfc3339(run.started_at),
+            "cost_micros": run.cost_micros,
+            "limit_micros": goal.max_run_cost_micros,
+        })
+    });
+    let last_runs: Vec<Value> = last_runs
+        .into_iter()
+        .map(|run| {
+            json!({
+                "number": run.number,
+                "date": rfc3339(run.ended_at.unwrap_or(run.started_at)),
+                "status": run.status.as_str(),
+                "summary": run.summary,
+            })
+        })
+        .collect();
     let body = json!({
         "goal": {
             "name": goal.name,
@@ -605,8 +648,11 @@ async fn board_read(state: &AppState, caller: &ToolCaller) -> Result<String, Too
             "max_agents": goal.max_agents,
             "agents_live": goal.counts.agents_running,
             "max_cost_micros": goal.max_cost_micros,
+            "max_run_cost_micros": goal.max_run_cost_micros,
             "cost_micros": goal.counts.cost_micros,
         },
+        "run": current_run,
+        "last_runs": last_runs,
         "tasks": tasks_json,
         "agents": agents_json,
         "pull_requests": pull_requests
@@ -714,12 +760,29 @@ async fn task_update(
     Ok(format!("updated T-{}", task.number))
 }
 
+async fn ensure_not_stopped_at_limit(
+    state: &AppState,
+    caller: &ToolCaller,
+) -> Result<(), ToolError> {
+    match GoalScheduleStore::new(state.db.clone())
+        .stopped_at_limit(caller.goal.id)
+        .await
+        .map_err(map_goal_error)?
+    {
+        Some(number) => Err(ToolError::Failed(format!(
+            "run {number} was stopped at its spend limit; start nothing more until the next run or until a person asks"
+        ))),
+        None => Ok(()),
+    }
+}
+
 async fn agent_start(
     state: &AppState,
     caller: &ToolCaller,
     args: &Map<String, Value>,
 ) -> Result<String, ToolError> {
     ensure_role(caller, GoalRole::Orchestrator, "agent_start")?;
+    ensure_not_stopped_at_limit(state, caller).await?;
     let prompt = required_string(args, "prompt")?;
     let placement_raw = optional_string(args, "placement")?;
     let placement = match placement_raw.as_deref() {
@@ -786,6 +849,7 @@ async fn agent_message(
     args: &Map<String, Value>,
 ) -> Result<String, ToolError> {
     ensure_role(caller, GoalRole::Orchestrator, "agent_message")?;
+    ensure_not_stopped_at_limit(state, caller).await?;
     let raw_agent = required_string(args, "agent")?;
     let agent_id: SessionId = raw_agent
         .parse()
@@ -1214,6 +1278,35 @@ fn run_json(run: &GoalScheduleRunRecord) -> Value {
     })
 }
 
+async fn run_finish(
+    state: &AppState,
+    caller: &ToolCaller,
+    args: &Map<String, Value>,
+) -> Result<String, ToolError> {
+    ensure_role(caller, GoalRole::Orchestrator, "run_finish")?;
+    let summary = required_string(args, "summary")?;
+    let report = required_string(args, "report")?;
+    let needs_person = optional_bool(args, "needs_person")?
+        .ok_or_else(|| ToolError::Failed("needs_person is required".to_owned()))?;
+    let run = GoalScheduleStore::new(state.db.clone())
+        .finish_open_run_audited(
+            caller.org,
+            AuditActor::Agent(caller.session_id),
+            caller.goal.id,
+            &summary,
+            &report,
+            needs_person,
+            &context_for(caller),
+        )
+        .await
+        .map_err(map_goal_error)?;
+    Ok(format!(
+        "finished run {} as {}",
+        run.number,
+        run.status.as_str()
+    ))
+}
+
 async fn schedule_create(
     state: &AppState,
     caller: &ToolCaller,
@@ -1353,6 +1446,7 @@ pub(crate) async fn call(
         "agent_start" => agent_start(state, caller, &args).await,
         "agent_message" => agent_message(state, caller, &args).await,
         "agent_stop" => agent_stop(state, caller, &args).await,
+        "run_finish" => run_finish(state, caller, &args).await,
         "schedule_create" => schedule_create(state, caller, &args).await,
         "schedule_list" => schedule_list(state, caller).await,
         "schedule_update" => schedule_update(state, caller, &args).await,

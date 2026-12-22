@@ -336,7 +336,7 @@ pub struct TaskCounts {
 }
 
 impl TaskCounts {
-    fn add(&mut self, status: TaskStatus, count: i64) {
+    pub(crate) fn add(&mut self, status: TaskStatus, count: i64) {
         match status {
             TaskStatus::Todo => self.todo = count,
             TaskStatus::InProgress => self.in_progress = count,
@@ -374,6 +374,19 @@ pub struct GoalMemberRecord {
     pub added_at: OffsetDateTime,
 }
 
+/// The open run of a goal with its current cost.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CurrentGoalRun {
+    /// Run number within the goal.
+    pub number: i32,
+    /// Run title.
+    pub title: String,
+    /// When the run opened.
+    pub started_at: OffsetDateTime,
+    /// Cost of the run so far in micro-dollars.
+    pub cost_micros: i64,
+}
+
 /// A goal row with its members and counts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GoalRecord {
@@ -401,6 +414,8 @@ pub struct GoalRecord {
     pub max_agents: i32,
     /// Total spend cap in micro-dollars.
     pub max_cost_micros: Option<i64>,
+    /// Spend cap per run in micro-dollars.
+    pub max_run_cost_micros: Option<i64>,
     /// Persistent computer shared by shared-placement agents.
     pub shared_computer_id: Option<ComputerId>,
     /// Next task number to allocate.
@@ -417,6 +432,12 @@ pub struct GoalRecord {
     pub members: Vec<GoalMemberRecord>,
     /// Task and agent counts.
     pub counts: GoalCounts,
+    /// Open run, when one exists.
+    pub current_run: Option<CurrentGoalRun>,
+    /// Total number of runs of the goal.
+    pub run_count: i64,
+    /// Earliest next firing among enabled schedules.
+    pub next_run_at: Option<OffsetDateTime>,
 }
 
 /// Fields needed to create a goal.
@@ -440,6 +461,8 @@ pub struct NewGoal {
     pub max_agents: i32,
     /// Total spend cap in micro-dollars.
     pub max_cost_micros: Option<i64>,
+    /// Spend cap per run in micro-dollars.
+    pub max_run_cost_micros: Option<i64>,
 }
 
 /// Fields to change on a goal. Omitted fields stay unchanged.
@@ -455,6 +478,8 @@ pub struct UpdateGoal {
     pub max_agents: Option<i32>,
     /// New spend cap; `Some(None)` clears it.
     pub max_cost_micros: Option<Option<i64>>,
+    /// New per-run spend cap; `Some(None)` clears it.
+    pub max_run_cost_micros: Option<Option<i64>>,
     /// New image; `Some(None)` clears it.
     pub image: Option<Option<String>>,
     /// New orchestrator model; `Some(None)` clears it.
@@ -505,6 +530,8 @@ pub struct GoalTaskRecord {
     pub agent: Option<TaskAgentRecord>,
     /// Latest tracked pull request for the task, when any.
     pub pull_request: Option<crate::pull_requests::GoalTaskPullRequestRecord>,
+    /// Run number the task was created in, when a run was open.
+    pub run_number: Option<i32>,
 }
 
 /// Fields needed to create a task.
@@ -714,8 +741,8 @@ impl GoalStore {
         let row = sqlx::query(
             "SELECT id, org_id, project_id, name, visibility, minion_id, status, image,
                     orchestrator_model, default_placement, max_agents, max_cost_micros,
-                    shared_computer_id, next_task_number, created_by, created_at, updated_at,
-                    closed_at
+                    max_run_cost_micros, shared_computer_id, next_task_number, created_by,
+                    created_at, updated_at, closed_at
              FROM goals
              WHERE id = $1 AND org_id = $2",
         )
@@ -737,8 +764,8 @@ impl GoalStore {
         let rows = sqlx::query(
             "SELECT id, org_id, project_id, name, visibility, minion_id, status, image,
                     orchestrator_model, default_placement, max_agents, max_cost_micros,
-                    shared_computer_id, next_task_number, created_by, created_at, updated_at,
-                    closed_at
+                    max_run_cost_micros, shared_computer_id, next_task_number, created_by,
+                    created_at, updated_at, closed_at
              FROM goals
              WHERE project_id = $1
              ORDER BY created_at DESC, id DESC",
@@ -759,6 +786,48 @@ impl GoalStore {
     async fn fill_goal(&self, goal: &mut GoalRecord) -> Result<(), GoalError> {
         goal.members = self.members_for(goal.id).await?;
         goal.counts = self.counts_for(goal.id).await?;
+        goal.run_count =
+            sqlx::query_scalar("SELECT count(*)::bigint FROM goal_runs WHERE goal_id = $1")
+                .bind(goal.id.as_uuid())
+                .fetch_one(self.db.pool())
+                .await
+                .store()?;
+        let run = sqlx::query(
+            "SELECT r.number, r.title, r.started_at,
+                    CASE
+                        WHEN r.cost_end_micros IS NOT NULL THEN
+                            r.cost_end_micros - r.cost_start_micros
+                        ELSE (SELECT COALESCE(sum(s.cost_micros), 0)::bigint
+                              FROM sessions s WHERE s.goal_id = r.goal_id)
+                             - r.cost_start_micros
+                    END AS cost_micros
+             FROM goal_runs r
+             WHERE r.goal_id = $1 AND r.status = 'running'
+             ORDER BY r.number DESC
+             LIMIT 1",
+        )
+        .bind(goal.id.as_uuid())
+        .fetch_optional(self.db.pool())
+        .await
+        .store()?;
+        goal.current_run = match run {
+            Some(row) => Some(CurrentGoalRun {
+                number: row.try_get("number").store()?,
+                title: row.try_get("title").store()?,
+                started_at: row.try_get("started_at").store()?,
+                cost_micros: row.try_get("cost_micros").store()?,
+            }),
+            None => None,
+        };
+        goal.next_run_at = sqlx::query_scalar(
+            "SELECT min(next_run_at)
+             FROM goal_schedules
+             WHERE goal_id = $1 AND enabled AND next_run_at IS NOT NULL",
+        )
+        .bind(goal.id.as_uuid())
+        .fetch_one(self.db.pool())
+        .await
+        .store()?;
         Ok(())
     }
 
@@ -851,6 +920,13 @@ impl GoalStore {
                 "max_cost_micros must not be negative".to_owned(),
             ));
         }
+        if let Some(cost) = new.max_run_cost_micros
+            && cost < 0
+        {
+            return Err(GoalError::BadRequest(
+                "max_run_cost_micros must not be negative".to_owned(),
+            ));
+        }
         match (new.visibility, new.minion_id) {
             (GoalVisibility::Shared, None) => {
                 return Err(GoalError::BadRequest(
@@ -869,8 +945,9 @@ impl GoalStore {
         sqlx::query(
             "INSERT INTO goals
              (id, org_id, project_id, name, visibility, minion_id, status, image,
-              orchestrator_model, default_placement, max_agents, max_cost_micros, created_by)
-             VALUES ($1, $2, $3, $4, $5, $6, 'active', $7, $8, $9, $10, $11, $12)",
+              orchestrator_model, default_placement, max_agents, max_cost_micros,
+              max_run_cost_micros, created_by)
+             VALUES ($1, $2, $3, $4, $5, $6, 'active', $7, $8, $9, $10, $11, $12, $13)",
         )
         .bind(id.as_uuid())
         .bind(org.as_uuid())
@@ -883,6 +960,7 @@ impl GoalStore {
         .bind(new.default_placement.as_str())
         .bind(new.max_agents)
         .bind(new.max_cost_micros)
+        .bind(new.max_run_cost_micros)
         .bind(created_by.as_uuid())
         .execute(&mut *tx)
         .await
@@ -912,6 +990,7 @@ impl GoalStore {
                     "default_placement": new.default_placement.as_str(),
                     "max_agents": new.max_agents,
                     "max_cost_micros": new.max_cost_micros,
+                    "max_run_cost_micros": new.max_run_cost_micros,
                 }),
                 context,
             )
@@ -942,6 +1021,13 @@ impl GoalStore {
                 "max_cost_micros must not be negative".to_owned(),
             ));
         }
+        if let Some(Some(cost)) = update.max_run_cost_micros
+            && cost < 0
+        {
+            return Err(GoalError::BadRequest(
+                "max_run_cost_micros must not be negative".to_owned(),
+            ));
+        }
         let orchestrator_model_update = match &update.orchestrator_model {
             Some(Some(model)) => Some(Some(validate_orchestrator_model(model)?)),
             Some(None) => Some(None),
@@ -951,8 +1037,8 @@ impl GoalStore {
         let row = sqlx::query(
             "SELECT id, org_id, project_id, name, visibility, minion_id, status, image,
                     orchestrator_model, default_placement, max_agents, max_cost_micros,
-                    shared_computer_id, next_task_number, created_by, created_at, updated_at,
-                    closed_at
+                    max_run_cost_micros, shared_computer_id, next_task_number, created_by,
+                    created_at, updated_at, closed_at
              FROM goals
              WHERE id = $1 AND org_id = $2
              FOR UPDATE",
@@ -976,6 +1062,10 @@ impl GoalStore {
         let new_max_cost = match update.max_cost_micros {
             Some(value) => value,
             None => existing.max_cost_micros,
+        };
+        let new_max_run_cost = match update.max_run_cost_micros {
+            Some(value) => value,
+            None => existing.max_run_cost_micros,
         };
         let new_image = match update.image {
             Some(value) => value,
@@ -1001,6 +1091,9 @@ impl GoalStore {
         if new_max_cost != existing.max_cost_micros {
             changed.push("max_cost_micros");
         }
+        if new_max_run_cost != existing.max_run_cost_micros {
+            changed.push("max_run_cost_micros");
+        }
         if new_image != existing.image {
             changed.push("image");
         }
@@ -1020,6 +1113,7 @@ impl GoalStore {
                  max_cost_micros = $6,
                  image = $7,
                  orchestrator_model = $8,
+                 max_run_cost_micros = $9,
                  updated_at = now(),
                  closed_at = CASE
                      WHEN $3 IN ('done', 'archived') THEN COALESCE(closed_at, now())
@@ -1035,6 +1129,7 @@ impl GoalStore {
         .bind(new_max_cost)
         .bind(&new_image)
         .bind(&new_orchestrator_model)
+        .bind(new_max_run_cost)
         .execute(&mut *tx)
         .await
         .store()?;
@@ -1069,6 +1164,13 @@ impl GoalStore {
             );
             after.insert("max_cost_micros".to_owned(), json!(new_max_cost));
         }
+        if new_max_run_cost != existing.max_run_cost_micros {
+            before.insert(
+                "max_run_cost_micros".to_owned(),
+                json!(existing.max_run_cost_micros),
+            );
+            after.insert("max_run_cost_micros".to_owned(), json!(new_max_run_cost));
+        }
         if new_image != existing.image {
             before.insert("image".to_owned(), json!(existing.image));
             after.insert("image".to_owned(), json!(new_image));
@@ -1101,6 +1203,21 @@ impl GoalStore {
         if new_status == GoalStatus::Archived && existing.status != GoalStatus::Archived {
             crate::goal_schedules::disable_schedules_on_archive(
                 &mut tx, &self.db, org, id, actor, context,
+            )
+            .await?;
+        }
+        if matches!(new_status, GoalStatus::Done | GoalStatus::Archived) {
+            crate::goal_schedules::close_open_run_tx(
+                &self.db,
+                &mut tx,
+                org,
+                id,
+                crate::goal_schedules::GoalRunStatus::Unfinished,
+                "",
+                "",
+                OffsetDateTime::now_utc(),
+                actor,
+                context,
             )
             .await?;
         }
@@ -1238,10 +1355,11 @@ impl GoalStore {
             "SELECT t.id, t.goal_id, t.number, t.title, t.description, t.status,
                     t.position, t.result, t.session_id, t.created_by_user_id,
                     t.created_by_session_id, t.created_at, t.updated_at,
-                    s.status AS agent_status
+                    s.status AS agent_status, r.number AS run_number
              FROM goal_tasks t
              JOIN goals g ON g.id = t.goal_id
              LEFT JOIN sessions s ON s.id = t.session_id
+             LEFT JOIN goal_runs r ON r.id = t.run_id
              WHERE t.goal_id = $1 AND g.org_id = $2
              ORDER BY t.position ASC, t.id ASC",
         )
@@ -1371,11 +1489,21 @@ impl GoalStore {
         .execute(&mut *tx)
         .await
         .store()?;
+        let run_id: Option<Uuid> = sqlx::query_scalar(
+            "SELECT id
+             FROM goal_runs
+             WHERE goal_id = $1 AND status = 'running'
+             LIMIT 1",
+        )
+        .bind(goal_id.as_uuid())
+        .fetch_optional(&mut *tx)
+        .await
+        .store()?;
         sqlx::query(
             "INSERT INTO goal_tasks
              (id, goal_id, number, title, description, status, position, result,
-              created_by_user_id, created_by_session_id)
-             VALUES ($1, $2, $3, $4, $5, 'todo', $6, '', $7, $8)",
+              created_by_user_id, created_by_session_id, run_id)
+             VALUES ($1, $2, $3, $4, $5, 'todo', $6, '', $7, $8, $9)",
         )
         .bind(id.as_uuid())
         .bind(goal_id.as_uuid())
@@ -1385,6 +1513,7 @@ impl GoalStore {
         .bind(position)
         .bind(created_by_user_id.map(|value| value.as_uuid()))
         .bind(created_by_session_id.map(|value| value.as_uuid()))
+        .bind(run_id)
         .execute(&mut *tx)
         .await
         .store()?;
@@ -1452,9 +1581,10 @@ impl GoalStore {
             "SELECT t.id, t.goal_id, t.number, t.title, t.description, t.status,
                     t.position, t.result, t.session_id, t.created_by_user_id,
                     t.created_by_session_id, t.created_at, t.updated_at,
-                    s.status AS agent_status
+                    s.status AS agent_status, r.number AS run_number
              FROM goal_tasks t
              LEFT JOIN sessions s ON s.id = t.session_id
+             LEFT JOIN goal_runs r ON r.id = t.run_id
              WHERE t.goal_id = $1 AND t.number = $2
              FOR UPDATE OF t",
         )
@@ -1615,10 +1745,11 @@ impl GoalStore {
             "SELECT t.id, t.goal_id, t.number, t.title, t.description, t.status,
                     t.position, t.result, t.session_id, t.created_by_user_id,
                     t.created_by_session_id, t.created_at, t.updated_at,
-                    s.status AS agent_status
+                    s.status AS agent_status, r.number AS run_number
              FROM goal_tasks t
              JOIN goals g ON g.id = t.goal_id
              LEFT JOIN sessions s ON s.id = t.session_id
+             LEFT JOIN goal_runs r ON r.id = t.run_id
              WHERE t.goal_id = $1 AND g.org_id = $2 AND t.number = $3",
         )
         .bind(goal_id.as_uuid())
@@ -1716,7 +1847,8 @@ impl GoalStore {
     ) -> Result<StartedAgent, GoalError> {
         let mut tx = self.db.pool().begin().await.store()?;
         let goal_row = sqlx::query(
-            "SELECT project_id, status, max_agents, max_cost_micros, shared_computer_id
+            "SELECT project_id, status, max_agents, max_cost_micros, max_run_cost_micros,
+                    shared_computer_id
              FROM goals
              WHERE id = $1 AND org_id = $2
              FOR UPDATE",
@@ -1734,6 +1866,7 @@ impl GoalStore {
         }
         let max_agents: i32 = goal_row.try_get("max_agents").store()?;
         let max_cost_micros: Option<i64> = goal_row.try_get("max_cost_micros").store()?;
+        let max_run_cost_micros: Option<i64> = goal_row.try_get("max_run_cost_micros").store()?;
         let shared_computer_id = goal_row
             .try_get::<Option<Uuid>, _>("shared_computer_id")
             .store()?
@@ -1761,6 +1894,23 @@ impl GoalStore {
         .fetch_one(&mut *tx)
         .await
         .store()?;
+        if let Some(limit) = max_run_cost_micros {
+            let open_run_cost_start: Option<i64> = sqlx::query_scalar(
+                "SELECT cost_start_micros
+                 FROM goal_runs
+                 WHERE goal_id = $1 AND status = 'running'
+                 LIMIT 1",
+            )
+            .bind(goal_id.as_uuid())
+            .fetch_optional(&mut *tx)
+            .await
+            .store()?;
+            if open_run_cost_start.is_some_and(|start| cost_micros.saturating_sub(start) >= limit) {
+                return Err(GoalError::Conflict(
+                    "max_run_cost_micros limit reached".to_owned(),
+                ));
+            }
+        }
         let mut policy = request.policy.clone();
         if let Some(limit) = max_cost_micros {
             if cost_micros >= limit {
@@ -2856,6 +3006,7 @@ fn goal_base_from_row(row: &PgRow) -> Result<GoalRecord, GoalError> {
         default_placement: Placement::from_db(&placement_name)?,
         max_agents: row.try_get("max_agents").store()?,
         max_cost_micros: row.try_get("max_cost_micros").store()?,
+        max_run_cost_micros: row.try_get("max_run_cost_micros").store()?,
         shared_computer_id: row
             .try_get::<Option<Uuid>, _>("shared_computer_id")
             .store()?
@@ -2867,6 +3018,9 @@ fn goal_base_from_row(row: &PgRow) -> Result<GoalRecord, GoalError> {
         closed_at: row.try_get("closed_at").store()?,
         members: Vec::new(),
         counts: GoalCounts::default(),
+        current_run: None,
+        run_count: 0,
+        next_run_at: None,
     })
 }
 
@@ -2909,6 +3063,7 @@ fn task_from_row(row: &PgRow) -> Result<GoalTaskRecord, GoalError> {
         depends_on: Vec::new(),
         agent,
         pull_request: None,
+        run_number: row.try_get("run_number").store()?,
     })
 }
 

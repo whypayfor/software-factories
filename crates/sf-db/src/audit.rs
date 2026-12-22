@@ -300,6 +300,10 @@ pub enum AuditAction {
     GoalScheduleDisabled,
     /// A schedule's webhook token was replaced.
     GoalScheduleWebhookRotated,
+    /// A goal run was opened by a schedule firing.
+    GoalRunStarted,
+    /// A goal run ended.
+    GoalRunEnded,
     /// An installation access token was minted for goal computers.
     GithubTokenIssued,
     /// The server opened a pull request on a goal's board.
@@ -431,6 +435,8 @@ impl AuditAction {
         Self::GoalScheduleDeleted,
         Self::GoalScheduleDisabled,
         Self::GoalScheduleWebhookRotated,
+        Self::GoalRunStarted,
+        Self::GoalRunEnded,
         Self::GithubTokenIssued,
         Self::PullRequestOpened,
         Self::PullRequestOpenRefused,
@@ -555,6 +561,8 @@ impl AuditAction {
             Self::GoalScheduleDeleted => "goal.schedule_deleted",
             Self::GoalScheduleDisabled => "goal.schedule_disabled",
             Self::GoalScheduleWebhookRotated => "goal.schedule_webhook_rotated",
+            Self::GoalRunStarted => "goal.run_started",
+            Self::GoalRunEnded => "goal.run_ended",
             Self::GithubTokenIssued => "github.token_issued",
             Self::PullRequestOpened => "pull_request.opened",
             Self::PullRequestOpenRefused => "pull_request.open_refused",
