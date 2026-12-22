@@ -988,7 +988,7 @@ impl PullRequestPoller {
                                 continue;
                             };
                             if let Some(node) = by_id.get(node_id) {
-                                self.apply_polled(installation.org_id, record, node, now)
+                                self.apply_polled(installation.org_id, record.id, node, now)
                                     .await?;
                                 changed += 1;
                             }
@@ -1063,7 +1063,7 @@ impl PullRequestPoller {
     async fn apply_polled(
         &self,
         org: OrgId,
-        record: GoalPullRequestRecord,
+        id: PullRequestId,
         node: &PolledPullRequest,
         now: OffsetDateTime,
     ) -> Result<(), PullRequestSyncError> {
@@ -1096,44 +1096,10 @@ impl PullRequestPoller {
             Some("PENDING" | "EXPECTED") => PullRequestChecks::Pending,
             _ => PullRequestChecks::None,
         };
-        let prefix = match record.task_number {
-            Some(task) => format!(
-                "T-{task}'s pull request {}#{}",
-                record.repository,
-                record.number.unwrap_or_default()
-            ),
-            None => format!(
-                "pull request {}#{}",
-                record.repository,
-                record.number.unwrap_or_default()
-            ),
-        };
-        let mut wakeups = Vec::new();
-        if new_state == PullRequestState::Merged && record.state != PullRequestState::Merged {
-            wakeups.push(format!("{prefix}: merged"));
-        } else if new_state == PullRequestState::Closed && record.state != PullRequestState::Closed
-        {
-            wakeups.push(format!("{prefix}: closed"));
-        }
-        if new_checks == PullRequestChecks::Failure && record.checks != PullRequestChecks::Failure {
-            wakeups.push(format!("{prefix}: checks failed"));
-        } else if new_checks == PullRequestChecks::Success
-            && record.checks != PullRequestChecks::Success
-        {
-            wakeups.push(format!("{prefix}: checks passed"));
-        }
-        if new_review == PullRequestReview::Approved && record.review != PullRequestReview::Approved
-        {
-            wakeups.push(format!("{prefix}: review approved"));
-        } else if new_review == PullRequestReview::ChangesRequested
-            && record.review != PullRequestReview::ChangesRequested
-        {
-            wakeups.push(format!("{prefix}: changes requested"));
-        }
         self.prs
             .apply_poll_update(
                 org,
-                record.id,
+                id,
                 PolledPullRequestUpdate {
                     state: new_state,
                     draft: node.draft,
@@ -1144,7 +1110,49 @@ impl PullRequestPoller {
                     url: Some(node.url.clone()),
                     synced_at: now,
                 },
-                &wakeups,
+                |current| {
+                    let prefix = match current.task_number {
+                        Some(task) => format!(
+                            "T-{task}'s pull request {}#{}",
+                            current.repository,
+                            current.number.unwrap_or_default()
+                        ),
+                        None => format!(
+                            "pull request {}#{}",
+                            current.repository,
+                            current.number.unwrap_or_default()
+                        ),
+                    };
+                    let mut wakeups = Vec::new();
+                    if new_state == PullRequestState::Merged
+                        && current.state != PullRequestState::Merged
+                    {
+                        wakeups.push(format!("{prefix}: merged"));
+                    } else if new_state == PullRequestState::Closed
+                        && current.state != PullRequestState::Closed
+                    {
+                        wakeups.push(format!("{prefix}: closed"));
+                    }
+                    if new_checks == PullRequestChecks::Failure
+                        && current.checks != PullRequestChecks::Failure
+                    {
+                        wakeups.push(format!("{prefix}: checks failed"));
+                    } else if new_checks == PullRequestChecks::Success
+                        && current.checks != PullRequestChecks::Success
+                    {
+                        wakeups.push(format!("{prefix}: checks passed"));
+                    }
+                    if new_review == PullRequestReview::Approved
+                        && current.review != PullRequestReview::Approved
+                    {
+                        wakeups.push(format!("{prefix}: review approved"));
+                    } else if new_review == PullRequestReview::ChangesRequested
+                        && current.review != PullRequestReview::ChangesRequested
+                    {
+                        wakeups.push(format!("{prefix}: changes requested"));
+                    }
+                    wakeups
+                },
             )
             .await?;
         Ok(())
@@ -1213,7 +1221,7 @@ impl PullRequestPoller {
             .await
             .map_err(|error| PullRequestSyncError::Github(error.to_string()))?;
         if let Some(node) = response.nodes.iter().find(|node| node.node_id == node_id) {
-            self.apply_polled(org, record, node, now).await?;
+            self.apply_polled(org, record.id, node, now).await?;
         }
         self.prs
             .get(org, goal_id, id)
@@ -1882,6 +1890,70 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reconcile_attempts_and_transitions_ignore_duplicate_callers() {
+        let Some(env) = test_env().await else { return };
+        let fake = FakeServer::start().await;
+        link_github(&env, &fake, false).await;
+        fake.fake
+            .add_repository(REPO, 901, "main", &["ghost", "retry"]);
+        let goal = create_goal(&env, "Reconcile duplicates").await;
+        fake.fake
+            .queue_pull_request_outcome(FakePullRequestOutcome::ServerErrorWithoutCreate);
+        let (status, unknown) = post_open(
+            &env,
+            goal,
+            &env.owner_key,
+            json!({"repository": REPO, "head": "ghost", "title": "Ghost PR"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "response was {unknown}");
+        let id: PullRequestId = unknown["id"].as_str().expect("id").parse().expect("parses");
+        let store = GoalPullRequestStore::new(env.db.clone());
+        let now = datetime!(2026-12-17 00:00:00 UTC);
+        store
+            .record_reconcile_attempt(id, now)
+            .await
+            .expect("records first attempt");
+        store
+            .record_reconcile_attempt(id, now + TimeDuration::seconds(1))
+            .await
+            .expect("ignores duplicate attempt");
+        let attempted = goal_record(&env, goal, id).await;
+        assert_eq!(attempted.reconcile_attempts, 1);
+        assert_eq!(attempted.reconcile_checked_at, Some(now));
+        store
+            .mark_reconciled_open(
+                env.org,
+                id,
+                ReconciledPullRequest {
+                    number: 7,
+                    node_id: "PR_7".to_owned(),
+                    head_sha: "abc123".to_owned(),
+                    url: format!("{}/acme/repo/pull/7", fake.base_url),
+                    title: "Ghost PR".to_owned(),
+                    draft: false,
+                    synced_at: now + TimeDuration::seconds(61),
+                },
+            )
+            .await
+            .expect("marks open");
+        store
+            .mark_reconcile_failed(env.org, id, now + TimeDuration::seconds(122))
+            .await
+            .expect("ignores failed transition after open");
+        let reconciled = goal_record(&env, goal, id).await;
+        assert_eq!(reconciled.state, PullRequestState::Open);
+        assert_eq!(reconciled.failure_reason, None);
+        let audit_count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM audit_events WHERE action = 'pull_request.reconciled'",
+        )
+        .fetch_one(env.db.pool())
+        .await
+        .expect("counts reconciled audit");
+        assert_eq!(audit_count, 1);
+    }
+
+    #[tokio::test]
     async fn poller_updates_each_change_once_and_queues_one_wakeup_per_change() {
         let Some(env) = test_env().await else { return };
         let fake = FakeServer::start().await;
@@ -1947,7 +2019,7 @@ mod tests {
             GoalPullRequestStore::new(env.db.clone()),
             env.state.audit.clone(),
         );
-        let mut now = datetime!(2026-12-17 00:00:00 UTC);
+        let mut now = OffsetDateTime::now_utc();
         poller.set_time(now);
         poller.poll_once().await.expect("initial poll");
         assert!(wakeup_lines(&env, goal).await.is_empty());
@@ -2041,6 +2113,101 @@ mod tests {
                 "T-2's pull request acme/repo#2: closed".to_owned(),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn stale_poller_snapshot_does_not_duplicate_wakeups_or_regress_merged_state() {
+        let Some(env) = test_env().await else { return };
+        let fake = FakeServer::start().await;
+        link_github(&env, &fake, false).await;
+        fake.fake.add_repository(REPO, 901, "main", &["feature"]);
+        let goal = create_goal(&env, "Stale snapshots").await;
+        create_task(&env, goal, "Task").await;
+        let (status, opened) = post_open(
+            &env,
+            goal,
+            &env.owner_key,
+            json!({"repository": REPO, "head": "feature", "title": "Snapshot PR", "task": 1}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "response was {opened}");
+        let id: PullRequestId = opened["id"].as_str().expect("id").parse().expect("parses");
+        let record = goal_record(&env, goal, id).await;
+        let node_id = record.node_id.clone().expect("node id");
+        let poller = PullRequestPoller::new(
+            env.state.github_store(),
+            GoalPullRequestStore::new(env.db.clone()),
+            env.state.audit.clone(),
+        );
+        let now = OffsetDateTime::now_utc() + TimeDuration::seconds(1);
+        let merged = PolledPullRequest {
+            node_id: node_id.clone(),
+            number: 1,
+            url: format!("{}/acme/repo/pull/1", fake.base_url),
+            state: "closed".to_owned(),
+            merged: true,
+            draft: false,
+            review_decision: Some("APPROVED".to_owned()),
+            head_sha: "abc123".to_owned(),
+            checks_state: Some("FAILURE".to_owned()),
+        };
+        poller
+            .apply_polled(env.org, id, &merged, now)
+            .await
+            .expect("applies merged state");
+        poller
+            .apply_polled(env.org, id, &merged, now)
+            .await
+            .expect("applies concurrent duplicate snapshot");
+        assert_eq!(
+            wakeup_lines(&env, goal).await,
+            vec![
+                "T-1's pull request acme/repo#1: merged".to_owned(),
+                "T-1's pull request acme/repo#1: checks failed".to_owned(),
+                "T-1's pull request acme/repo#1: review approved".to_owned(),
+            ]
+        );
+        let newer_merged = PolledPullRequest {
+            checks_state: Some("SUCCESS".to_owned()),
+            review_decision: Some("CHANGES_REQUESTED".to_owned()),
+            head_sha: "def456".to_owned(),
+            ..merged.clone()
+        };
+        poller
+            .apply_polled(env.org, id, &newer_merged, now + TimeDuration::seconds(122))
+            .await
+            .expect("applies newer merged state");
+        let stale_merged = PolledPullRequest {
+            checks_state: Some("FAILURE".to_owned()),
+            review_decision: Some("APPROVED".to_owned()),
+            head_sha: "abc123".to_owned(),
+            ..merged.clone()
+        };
+        poller
+            .apply_polled(env.org, id, &stale_merged, now + TimeDuration::seconds(61))
+            .await
+            .expect("ignores older snapshot");
+        let stale_open = PolledPullRequest {
+            node_id,
+            number: 1,
+            url: format!("{}/acme/repo/pull/1", fake.base_url),
+            state: "open".to_owned(),
+            merged: false,
+            draft: false,
+            review_decision: None,
+            head_sha: "old".to_owned(),
+            checks_state: None,
+        };
+        poller
+            .apply_polled(env.org, id, &stale_open, now + TimeDuration::seconds(183))
+            .await
+            .expect("ignores open snapshot for merged pull request");
+        let after = goal_record(&env, goal, id).await;
+        assert_eq!(after.state, PullRequestState::Merged);
+        assert_eq!(after.checks, PullRequestChecks::Success);
+        assert_eq!(after.review, PullRequestReview::ChangesRequested);
+        assert_eq!(after.head_sha, "def456");
+        assert_eq!(wakeup_lines(&env, goal).await.len(), 5);
     }
 
     #[tokio::test]

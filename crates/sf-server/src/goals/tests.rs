@@ -3488,6 +3488,153 @@ async fn issue_and_comment_limits_count_only_rows_within_24_hours() {
     assert_eq!(fake.fake.comment_requests().len(), 1);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_issue_tool_calls_cannot_exceed_daily_limit() {
+    let Some(env) = test_env().await else { return };
+    let fake = FakeServer::start().await;
+    link_issue_github(&env, &fake, false, true).await;
+    fake.fake
+        .add_repository("acme/tool-repo", 902, "main", &["feature"]);
+    let goal = create_goal(
+        &env,
+        json!({"name": "Concurrent issue limits", "visibility": "private"}),
+    )
+    .await;
+    let agent = insert_goal_session(&env, goal, "agent", SessionStatus::Idle, None).await;
+    let state = mcp_state(&env);
+    let token = valid_token(agent);
+    let now = OffsetDateTime::now_utc();
+    for number in 0..19 {
+        seed_goal_issue(&env, goal, agent, "issue", number, now - Duration::hours(1)).await;
+    }
+    fake.fake.block_next_token();
+    let first_state = state.clone();
+    let first_token = token.clone();
+    let first = tokio::spawn(async move {
+        tool_call(
+            &first_state,
+            &first_token,
+            "issue_create",
+            json!({"repository": "acme/tool-repo", "title": "Concurrent first"}),
+        )
+        .await
+    });
+    fake.fake.wait_token_started().await;
+    let (is_error, text) = tool_call(
+        &state,
+        &token,
+        "issue_create",
+        json!({"repository": "acme/tool-repo", "title": "Concurrent second"}),
+    )
+    .await;
+    assert!(is_error, "second concurrent call was {text}");
+    assert!(text.contains("20"), "text was {text}");
+    assert!(text.contains("issues"), "text was {text}");
+    fake.fake.release_token();
+    let (is_error, text) = first.await.expect("join task");
+    assert!(!is_error, "first concurrent call was {text}");
+    assert!(text.starts_with("created issue"), "text was {text}");
+    let count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM goal_github_issues
+         WHERE goal_id = $1 AND kind = 'issue'",
+    )
+    .bind(goal.as_uuid())
+    .fetch_one(env.db.pool())
+    .await
+    .expect("counts issue rows");
+    assert_eq!(count, 20);
+    assert_eq!(fake.fake.issue_requests().len(), 1);
+    let reasons: Vec<String> = sqlx::query_scalar(
+        "SELECT detail->>'reason' FROM audit_events
+         WHERE action = 'github.issue_refused'
+         ORDER BY id ASC",
+    )
+    .fetch_all(env.db.pool())
+    .await
+    .expect("reads refusal audit");
+    assert_eq!(reasons, vec!["issue_limit_reached".to_owned()]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_comment_tool_calls_cannot_exceed_daily_limit() {
+    let Some(env) = test_env().await else { return };
+    let fake = FakeServer::start().await;
+    link_issue_github(&env, &fake, false, true).await;
+    fake.fake
+        .add_repository("acme/tool-repo", 902, "main", &["feature"]);
+    fake.fake
+        .add_issue("acme/tool-repo", 1, "Comment target", "alice");
+    let goal = create_goal(
+        &env,
+        json!({"name": "Concurrent comment limits", "visibility": "private"}),
+    )
+    .await;
+    let agent = insert_goal_session(&env, goal, "agent", SessionStatus::Idle, None).await;
+    let state = mcp_state(&env);
+    let token = valid_token(agent);
+    let now = OffsetDateTime::now_utc();
+    for number in 0..99 {
+        seed_goal_issue(
+            &env,
+            goal,
+            agent,
+            "comment",
+            number,
+            now - Duration::hours(1),
+        )
+        .await;
+    }
+    fake.fake.block_next_token();
+    let first_state = state.clone();
+    let first_token = token.clone();
+    let first = tokio::spawn(async move {
+        tool_call(
+            &first_state,
+            &first_token,
+            "issue_comment",
+            json!({"repository": "acme/tool-repo", "number": 1, "body": "Concurrent first"}),
+        )
+        .await
+    });
+    fake.fake.wait_token_started().await;
+    let (is_error, text) = tool_call(
+        &state,
+        &token,
+        "issue_comment",
+        json!({"repository": "acme/tool-repo", "number": 1, "body": "Concurrent second"}),
+    )
+    .await;
+    assert!(is_error, "second concurrent call was {text}");
+    assert!(text.contains("100"), "text was {text}");
+    assert!(text.contains("comments"), "text was {text}");
+    fake.fake.release_token();
+    let (is_error, text) = first.await.expect("join task");
+    assert!(!is_error, "first concurrent call was {text}");
+    assert!(
+        text.contains("/acme/tool-repo/issues/1#issuecomment-"),
+        "text was {text}"
+    );
+    let count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM goal_github_issues
+         WHERE goal_id = $1 AND kind = 'comment'",
+    )
+    .bind(goal.as_uuid())
+    .fetch_one(env.db.pool())
+    .await
+    .expect("counts comment rows");
+    assert_eq!(count, 100);
+    assert_eq!(fake.fake.comment_requests().len(), 1);
+    let reasons: Vec<String> = sqlx::query_scalar(
+        "SELECT detail->>'reason' FROM audit_events
+         WHERE action = 'github.issue_refused'
+         ORDER BY id ASC",
+    )
+    .fetch_all(env.db.pool())
+    .await
+    .expect("reads refusal audit");
+    assert_eq!(reasons, vec!["comment_limit_reached".to_owned()]);
+}
+
 #[tokio::test]
 async fn issue_github_failures_map_to_refused_or_unknown_without_records() {
     let Some(env) = test_env().await else { return };
@@ -5773,6 +5920,55 @@ async fn github_seven_new_issues_fire_five_then_two_oldest_first() {
     let texts = wakeup_texts(&env, goal, "schedule").await;
     assert_eq!(texts.len(), 2);
     assert!(texts[1].contains("number: 6"), "text was {}", texts[1]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_github_pollers_fire_each_event_once() {
+    let Some(env) = test_env().await else { return };
+    let fake = FakeServer::start().await;
+    link_schedule_github(&env, &fake).await;
+    fake.fake
+        .add_repository("acme/repo", 956, "main", &["feature"]);
+    let goal = create_goal(
+        &env,
+        json!({
+            "name": "Concurrent poll goal",
+            "visibility": "private",
+            "orchestrator_model": "test/model",
+        }),
+    )
+    .await;
+    insert_goal_session(&env, goal, "orchestrator", SessionStatus::Idle, None).await;
+    let schedule_id =
+        create_github_schedule(&env, goal, "Issues", "Check", "repo", &["issue_opened"]).await;
+    let baseline = schedule_github_poller(&env);
+    assert_eq!(baseline.poll_once().await.expect("baseline"), 0);
+    fake.fake.add_issue("acme/repo", 1, "New issue", "alice");
+    fake.fake.block_next_issue_list();
+    let first_state = env.state.clone();
+    let first = tokio::spawn(async move {
+        crate::github::events::GithubEventPoller::new(first_state)
+            .poll_once()
+            .await
+    });
+    fake.fake.wait_issue_list_started().await;
+    let second = schedule_github_poller(&env);
+    let fired_by_second = second.poll_once().await.expect("second poller");
+    assert_eq!(fired_by_second, 0);
+    fake.fake.release_issue_list();
+    let fired_by_first = first.await.expect("join task").expect("first poller");
+    assert_eq!(fired_by_first, 1);
+    let store = GoalScheduleStore::new(env.db.clone());
+    let runs = store.list_runs(schedule_id, 10).await.expect("runs");
+    assert_eq!(runs.len(), 1);
+    let texts = wakeup_texts(&env, goal, "schedule").await;
+    assert_eq!(texts.len(), 1);
+    let cursor = store
+        .github_cursor(schedule_id)
+        .await
+        .expect("reads cursor")
+        .expect("cursor exists");
+    assert_eq!(cursor.last_issue_number, Some(1));
 }
 
 #[tokio::test]

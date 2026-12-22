@@ -29,6 +29,8 @@ pub(crate) struct FakeGithub {
     inner: Arc<Mutex<FakeState>>,
     token_started: Arc<Notify>,
     token_release: Arc<Notify>,
+    issue_list_started: Arc<Notify>,
+    issue_list_release: Arc<Notify>,
 }
 
 #[derive(Default)]
@@ -46,6 +48,7 @@ struct FakeState {
     repository_details: BTreeMap<String, (i64, String)>,
     repository_branches: BTreeMap<String, BTreeSet<String>>,
     block_next_token: bool,
+    block_next_issue_list: bool,
     pull_requests: Vec<FakePullRequest>,
     pull_request_outcomes: VecDeque<FakePullRequestOutcome>,
     pull_request_requests: Vec<Value>,
@@ -207,6 +210,8 @@ impl FakeGithub {
             inner: Arc::new(Mutex::new(FakeState::default())),
             token_started: Arc::new(Notify::new()),
             token_release: Arc::new(Notify::new()),
+            issue_list_started: Arc::new(Notify::new()),
+            issue_list_release: Arc::new(Notify::new()),
         }
     }
 
@@ -545,6 +550,21 @@ impl FakeGithub {
         self.token_release.notify_one();
     }
 
+    /// Blocks the next issue-list request until [`Self::release_issue_list`] is called.
+    pub(crate) fn block_next_issue_list(&self) {
+        self.inner.lock().expect("fake lock").block_next_issue_list = true;
+    }
+
+    /// Waits until a blocked issue-list request has reached the fake.
+    pub(crate) async fn wait_issue_list_started(&self) {
+        self.issue_list_started.notified().await;
+    }
+
+    /// Releases an issue-list request blocked by [`Self::block_next_issue_list`].
+    pub(crate) fn release_issue_list(&self) {
+        self.issue_list_release.notify_one();
+    }
+
     /// Sets the repositories returned by `GET /installation/repositories`.
     pub(crate) fn set_repositories(&self, repositories: Vec<Value>) {
         self.inner.lock().expect("fake lock").repositories = repositories;
@@ -828,6 +848,18 @@ async fn list_issues(
             failure_status(status),
             Json(json!({"message": "fake failure"})),
         );
+    }
+    let block = {
+        let mut state = fake.inner.lock().expect("fake lock");
+        let block = state.block_next_issue_list;
+        if block {
+            state.block_next_issue_list = false;
+        }
+        block
+    };
+    if block {
+        fake.issue_list_started.notify_one();
+        fake.issue_list_release.notified().await;
     }
     let state = fake.inner.lock().expect("fake lock");
     if !token_authorized(&state, &headers) {

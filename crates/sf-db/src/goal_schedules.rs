@@ -1603,6 +1603,53 @@ impl GoalScheduleStore {
         Ok(())
     }
 
+    /// Tries to claim the GitHub polling lease for one schedule.
+    ///
+    /// Returns `true` when the caller now holds the lease until
+    /// `lease_until`; a concurrent poller sees `false` until that time or a
+    /// release.
+    pub async fn claim_github_poll_lease(
+        &self,
+        schedule_id: ScheduleId,
+        now: OffsetDateTime,
+        lease_until: OffsetDateTime,
+    ) -> Result<bool, GoalError> {
+        let claimed: Option<Uuid> = sqlx::query_scalar(
+            "INSERT INTO goal_schedule_github_poll_leases (schedule_id, lease_until)
+             SELECT $1, $2
+             WHERE EXISTS (SELECT 1 FROM goal_schedules WHERE id = $1)
+             ON CONFLICT (schedule_id) DO UPDATE
+             SET lease_until = EXCLUDED.lease_until
+             WHERE goal_schedule_github_poll_leases.lease_until <= $3
+             RETURNING schedule_id",
+        )
+        .bind(schedule_id.as_uuid())
+        .bind(lease_until)
+        .bind(now)
+        .fetch_optional(self.db.pool())
+        .await
+        .store()?;
+        Ok(claimed.is_some())
+    }
+
+    /// Releases a GitHub polling lease held until `lease_until`.
+    pub async fn release_github_poll_lease(
+        &self,
+        schedule_id: ScheduleId,
+        lease_until: OffsetDateTime,
+    ) -> Result<(), GoalError> {
+        sqlx::query(
+            "DELETE FROM goal_schedule_github_poll_leases
+             WHERE schedule_id = $1 AND lease_until = $2",
+        )
+        .bind(schedule_id.as_uuid())
+        .bind(lease_until)
+        .execute(self.db.pool())
+        .await
+        .store()?;
+        Ok(())
+    }
+
     /// Fires one schedule, recording the run and rewriting its next run.
     #[allow(clippy::too_many_arguments)]
     pub async fn fire_at(
