@@ -16,6 +16,7 @@ import {
   type MemoryView,
 } from '../../lib/memories'
 import type { MemoryRecord } from '../../types'
+import { Badge } from '../ui/badge'
 import { Button } from '../ui/button'
 import { Card, CardContent } from '../ui/card'
 import { Textarea } from '../ui/textarea'
@@ -127,6 +128,9 @@ export function MemoryRow({
             </p>
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-mut">
+                {memory.kind === 'generated' ? (
+                  <Badge variant="outline">Generated</Badge>
+                ) : null}
                 {memory.source_session_id ? (
                   <Link
                     to="/p/$slug/sessions/$sessionId"
@@ -142,6 +146,7 @@ export function MemoryRow({
                   <span>{memorySourceLabel(memory, view)}</span>
                 )}
                 {view === 'organisation' &&
+                memory.kind !== 'generated' &&
                 memory.source_session_id &&
                 memory.author ? (
                   <span>{memory.author.name}</span>
@@ -150,14 +155,16 @@ export function MemoryRow({
               </div>
               {canManage ? (
                 <div className="flex flex-wrap gap-1.5">
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    onClick={startEdit}
-                  >
-                    Edit
-                  </Button>
+                  {memory.kind !== 'generated' ? (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      onClick={startEdit}
+                    >
+                      Edit
+                    </Button>
+                  ) : null}
                   <Button
                     type="button"
                     variant="destructive"

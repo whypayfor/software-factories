@@ -51,6 +51,8 @@ import type {
   LoginRequest,
   LoginResponse,
   Member,
+  MemoryDigestRun,
+  MemoryDigestSettings,
   MemoryListQuery,
   MemoryRecord,
   MemorySettings,
@@ -1798,4 +1800,35 @@ export function setInstanceMemoriesEnabled(
     method: 'PUT',
     body: JSON.stringify({ enabled }),
   })
+}
+
+export function getOrganisationDigest(
+  apiKey: string,
+): Promise<MemoryDigestSettings> {
+  return request<MemoryDigestSettings>(
+    apiKey,
+    '/v1/organisation/memories/digest',
+  )
+}
+
+export function setOrganisationDigest(
+  apiKey: string,
+  enabled: boolean,
+  model: string | null,
+): Promise<MemoryDigestSettings> {
+  return request<MemoryDigestSettings>(
+    apiKey,
+    '/v1/organisation/memories/digest',
+    { method: 'PUT', body: JSON.stringify({ enabled, model }) },
+  )
+}
+
+export function runOrganisationDigest(
+  apiKey: string,
+): Promise<MemoryDigestRun> {
+  return request<MemoryDigestRun>(
+    apiKey,
+    '/v1/organisation/memories/digest/run',
+    { method: 'POST' },
+  )
 }

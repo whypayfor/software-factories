@@ -859,7 +859,7 @@ pub(super) async fn set_digest(
         )));
     }
     let model = match requested_model {
-        Some(model) => {
+        Some(model) if request.enabled => {
             let available = crate::goals::models::available_models(&state, org)
                 .await
                 .map_err(MemoryHttpError::from)?;
@@ -867,6 +867,7 @@ pub(super) async fn set_digest(
                 .map_err(ApiError::BadRequest)?;
             Some(normalized)
         }
+        Some(model) => Some(model.to_owned()),
         None => None,
     };
     MemoryDigestStore::new(state.db.clone())
@@ -2519,6 +2520,18 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::CONFLICT, "response was {conflict}");
         assert_eq!(conflict["error"]["code"], "digest_running");
+
+        let (status, body) = send_json(
+            &env.state,
+            "PUT",
+            "/v1/organisation/memories/digest",
+            Some(&env.owner_key),
+            Some(&json!({"enabled": false, "model": "removed/model"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "response was {body}");
+        assert_eq!(body["enabled"], false);
+        assert_eq!(body["model"], "removed/model");
 
         let (status, body) = send_json(
             &env.state,

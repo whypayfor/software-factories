@@ -1,3 +1,5 @@
+import { execFileSync } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import {
   test,
@@ -117,6 +119,98 @@ test.describe('memories settings', () => {
       headers: authHeaders(),
       data: { enabled: true },
     })
+  }
+
+  async function resetDigest(request: APIRequestContext): Promise<void> {
+    const cfg = stack()
+    await request.put(`${cfg.baseURL}/v1/organisation/memories/digest`, {
+      headers: authHeaders(),
+      data: { enabled: false, model: null },
+    })
+  }
+
+  async function grantDefaultOrg(
+    request: APIRequestContext,
+    providerId: string,
+  ): Promise<void> {
+    const cfg = stack()
+    const whoami = await request.get(`${cfg.baseURL}/v1/whoami`, {
+      headers: authHeaders(),
+    })
+    expect(whoami.status(), await whoami.text()).toBe(200)
+    const { org } = (await whoami.json()) as { org: string }
+    const granted = await request.put(
+      `${cfg.baseURL}/v1/instance/providers/${providerId}/access`,
+      {
+        headers: authHeaders(),
+        data: {
+          all_orgs: false,
+          orgs: [{ org_id: org, models: null }],
+        },
+      },
+    )
+    expect(granted.status(), await granted.text()).toBe(200)
+  }
+
+  async function ensureProvider(request: APIRequestContext): Promise<void> {
+    const cfg = stack()
+    const listed = await request.get(`${cfg.baseURL}/v1/instance/providers`, {
+      headers: authHeaders(),
+    })
+    expect(listed.status(), await listed.text()).toBe(200)
+    const body = (await listed.json()) as {
+      providers: Array<{ id: string; enabled: boolean }>
+    }
+    if (body.providers.some((provider) => provider.enabled)) return
+    const disabled = body.providers[0]
+    if (disabled) {
+      const patched = await request.patch(
+        `${cfg.baseURL}/v1/instance/providers/${disabled.id}`,
+        { headers: authHeaders(), data: { enabled: true } },
+      )
+      expect(patched.status(), await patched.text()).toBe(200)
+      await grantDefaultOrg(request, disabled.id)
+      return
+    }
+    const created = await request.post(`${cfg.baseURL}/v1/instance/providers`, {
+      headers: authHeaders(),
+      data: {
+        name: 'fake',
+        kind: 'openai-compatible',
+        base_url: `${cfg.fakeURL}/v1`,
+        api_key: 'fake-key-not-real',
+        models: [
+          {
+            model: 'fake-model',
+            input: 1000,
+            cached_input: 0,
+            output: 1000,
+          },
+        ],
+      },
+    })
+    expect(created.status(), await created.text()).toBe(201)
+    const provider = (await created.json()) as { id: string }
+    await grantDefaultOrg(request, provider.id)
+  }
+
+  function insertGeneratedMemory(
+    db: string,
+    orgId: string,
+    memoryId: string,
+    text: string,
+  ): void {
+    const escaped = text.replace(/'/g, "''")
+    execFileSync('psql', [
+      '-h',
+      '/tmp/sf-pg',
+      '-d',
+      db,
+      '-v',
+      'ON_ERROR_STOP=1',
+      '-c',
+      `INSERT INTO memories (id, org_id, scope, owner_user_id, text, created_by_user_id, kind) VALUES ('${memoryId}', '${orgId}', 'org', NULL, '${escaped}', NULL, 'generated')`,
+    ])
   }
 
   test('adds, searches, edits and deletes a personal memory and explains errors', async ({
@@ -520,6 +614,263 @@ test.describe('memories settings', () => {
     } finally {
       if (member) await member.close()
       await restoreSwitches(request)
+      await deleteMemoriesMatching(
+        request,
+        '/v1/organisation/memories',
+        `${stamp}`,
+      )
+      await removeMemberByEmail(request, email)
+    }
+  })
+
+  test('manages the digest, runs it and shows generated memories read-only', async ({
+    page,
+    browser,
+    request,
+  }) => {
+    const cfg = stack()
+    const stamp = Date.now()
+    const email = `e2e-digest-${stamp}@example.com`
+    const generatedId = randomUUID()
+    const generatedText = `Generated digest fact ${stamp}`
+    let member: { page: Page; close: () => Promise<void> } | null = null
+
+    try {
+      await restoreSwitches(request)
+      await resetDigest(request)
+      await ensureProvider(request)
+
+      const whoamiResponse = await request.get(`${cfg.baseURL}/v1/whoami`, {
+        headers: authHeaders(),
+      })
+      expect(whoamiResponse.status(), await whoamiResponse.text()).toBe(200)
+      const whoami = (await whoamiResponse.json()) as {
+        org: string | null
+        org_name: string | null
+      }
+      expect(whoami.org).not.toBeNull()
+      const orgId = (whoami.org ?? '').replace(/^org_/, '')
+      expect(orgId).not.toBe('')
+      const organisationName = whoami.org_name ?? 'default'
+
+      const modelsResponse = await request.get(`${cfg.baseURL}/v1/models`, {
+        headers: authHeaders(),
+      })
+      expect(modelsResponse.status(), await modelsResponse.text()).toBe(200)
+      const modelsBody = (await modelsResponse.json()) as {
+        models: Array<{ id: string }>
+      }
+      const model = modelsBody.models[0]?.id ?? ''
+      expect(model).not.toBe('')
+
+      await signInWithApiKey(page)
+      await page.setViewportSize({ width: 390, height: 844 })
+      await page.goto(`${cfg.baseURL}/p/default/settings/organisation-memories`)
+      await expect(
+        page.getByRole('heading', { name: 'Organisation memories' }),
+      ).toBeVisible()
+
+      const digestSwitch = page.getByRole('switch', {
+        name: 'Digest of shared work',
+      })
+      await expect(digestSwitch).toBeVisible()
+      await expect(digestSwitch).toBeDisabled()
+      await expect(
+        page.getByText(
+          `Once a day, an agent reads the shared goals of the last 14 days and writes short memories about who is working on what and how it relates. Everyone in ${organisationName} can read them, including about shared goals they are not a member of. Private goals, chats and message text are never read. Each run costs at most $0.50.`,
+          { exact: true },
+        ),
+      ).toBeVisible()
+      const overflow = await page.evaluate(
+        () =>
+          document.documentElement.scrollWidth -
+          document.documentElement.clientWidth,
+      )
+      expect(overflow).toBeLessThanOrEqual(0)
+      await expect(
+        page.getByText('Choose a model first.', { exact: true }),
+      ).toBeVisible()
+      const runNow = page.getByRole('button', { name: 'Run now' })
+      await expect(runNow).toBeDisabled()
+
+      const modelButton = page.getByRole('button', { name: 'Digest model' })
+      await modelButton.click()
+      await page.getByRole('option', { name: model, exact: true }).click()
+      await expect(digestSwitch).toBeEnabled()
+      await expect(
+        page.getByText('Choose a model first.', { exact: true }),
+      ).toHaveCount(0)
+
+      await digestSwitch.click()
+      await expect(digestSwitch).toBeChecked()
+      await expect(runNow).toBeEnabled()
+
+      let postSeen = false
+      let digestPolls = 0
+      let listRequests = 0
+      await page.route(
+        '**/v1/organisation/memories/digest',
+        async (route) => {
+          if (route.request().method() !== 'GET' || !postSeen) {
+            await route.continue()
+            return
+          }
+          digestPolls += 1
+          const now = new Date().toISOString()
+          const running = digestPolls < 2
+          await route.fulfill({
+            status: 200,
+            contentType: 'application/json',
+            body: JSON.stringify({
+              enabled: true,
+              model,
+              last_run: {
+                id: 'mdig_0123456789abcdef0123456789abcdef',
+                status: running ? 'running' : 'skipped',
+                started_at: now,
+                finished_at: running ? null : now,
+                memories_written: 0,
+                detail: null,
+                session_id: null,
+              },
+            }),
+          })
+        },
+      )
+      await page.route(
+        '**/v1/organisation/memories?*',
+        async (route) => {
+          if (route.request().method() === 'GET') listRequests += 1
+          await route.continue()
+        },
+      )
+      await page.route(
+        '**/v1/organisation/memories/digest/run',
+        async (route) => {
+          if (route.request().method() !== 'POST') {
+            await route.continue()
+            return
+          }
+          postSeen = true
+          const now = new Date().toISOString()
+          await route.fulfill({
+            status: 201,
+            contentType: 'application/json',
+            body: JSON.stringify({
+              id: 'mdig_0123456789abcdef0123456789abcdef',
+              status: 'running',
+              started_at: now,
+              finished_at: null,
+              memories_written: 0,
+              detail: null,
+              session_id: null,
+            }),
+          })
+        },
+      )
+      const listRequestsBeforeRun = listRequests
+      await runNow.click()
+      await expect(
+        page.getByText(/Last run: Running ·/),
+      ).toBeVisible()
+      await expect(runNow).toBeDisabled()
+      await expect(
+        page.getByText(
+          /Last run: Skipped: no shared work in the last 14 days/,
+        ),
+      ).toBeVisible({ timeout: 10000 })
+      await expect(
+        page.getByText(/^Wrote \d+/),
+      ).toHaveCount(0)
+      await expect.poll(() => listRequests).toBeGreaterThan(listRequestsBeforeRun)
+      await page.unroute('**/v1/organisation/memories/digest')
+      await page.unroute('**/v1/organisation/memories?*')
+      await page.unroute('**/v1/organisation/memories/digest/run')
+
+      await page.reload()
+      const reloadedSwitch = page.getByRole('switch', {
+        name: 'Digest of shared work',
+      })
+      await expect(reloadedSwitch).toBeChecked()
+      await expect(
+        page.getByRole('button', { name: 'Digest model' }),
+      ).toContainText(model)
+      await reloadedSwitch.click()
+      await expect(reloadedSwitch).not.toBeChecked()
+
+      const digestResponse = await request.get(
+        `${cfg.baseURL}/v1/organisation/memories/digest`,
+        { headers: authHeaders() },
+      )
+      expect(digestResponse.status(), await digestResponse.text()).toBe(200)
+      const digestBody = (await digestResponse.json()) as {
+        enabled: boolean
+        model: string | null
+      }
+      expect(digestBody.enabled).toBe(false)
+      expect(digestBody.model).toBe(model)
+
+      insertGeneratedMemory(cfg.db, orgId, generatedId, generatedText)
+      await page.reload()
+      const generatedRow = page
+        .getByRole('group', { name: 'Memory' })
+        .filter({ hasText: generatedText })
+      await expect(generatedRow).toBeVisible()
+      await expect(
+        generatedRow.getByText('Generated', { exact: true }),
+      ).toBeVisible()
+      await expect(
+        generatedRow.getByText('Generated by an agent', { exact: true }),
+      ).toBeVisible()
+      await expect(
+        generatedRow.getByRole('button', { name: 'Edit' }),
+      ).toHaveCount(0)
+      await expect(
+        generatedRow.getByRole('button', { name: 'Delete' }),
+      ).toBeVisible()
+
+      member = await inviteMember(
+        browser,
+        request,
+        email,
+        'E2E Digest Member',
+        'e2e-memories-password',
+      )
+      await member.page.goto(
+        `${cfg.baseURL}/p/default/settings/organisation-memories`,
+      )
+      await expect(
+        member.page.getByRole('heading', { name: 'Organisation memories' }),
+      ).toBeVisible()
+      await expect(
+        member.page.getByText(
+          'Digest of shared work is off. Last run: never.',
+          { exact: true },
+        ),
+      ).toBeVisible()
+      await expect(
+        member.page.getByRole('switch', { name: 'Digest of shared work' }),
+      ).toHaveCount(0)
+      await expect(
+        member.page.getByRole('button', { name: 'Digest model' }),
+      ).toHaveCount(0)
+      await expect(
+        member.page.getByRole('button', { name: 'Run now' }),
+      ).toHaveCount(0)
+      const memberGeneratedRow = member.page
+        .getByRole('group', { name: 'Memory' })
+        .filter({ hasText: generatedText })
+      await expect(memberGeneratedRow).toBeVisible()
+      await expect(
+        memberGeneratedRow.getByText('Generated', { exact: true }),
+      ).toBeVisible()
+      await expect(
+        memberGeneratedRow.getByRole('button', { name: 'Edit' }),
+      ).toHaveCount(0)
+    } finally {
+      if (member) await member.close()
+      await restoreSwitches(request)
+      await resetDigest(request)
       await deleteMemoriesMatching(
         request,
         '/v1/organisation/memories',
