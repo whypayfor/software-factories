@@ -1149,12 +1149,14 @@ mod tests {
             WAIT_TIMEOUT,
         )
         .await;
-        assert!(
-            env.env.state.hub.buffered_tunnel_bytes() < 4 * 1024 * 1024,
-            "control plane buffered too much for a stalled client"
-        );
         wait_until(
-            || async { env.env.state.hub.open_tunnel_count(id) == 0 },
+            || async {
+                assert!(
+                    env.env.state.hub.buffered_tunnel_bytes() < 4 * 1024 * 1024,
+                    "control plane buffered too much for a stalled client"
+                );
+                env.env.state.hub.open_tunnel_count(id) == 0
+            },
             WAIT_TIMEOUT,
         )
         .await;
