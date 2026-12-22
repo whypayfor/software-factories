@@ -321,10 +321,16 @@ struct StreamStats {
     too_large: bool,
 }
 
-/// Returns the blob store key for a goal file object.
+/// Returns the blob store key for a committed goal file object.
 #[must_use]
 pub fn goal_file_object_key(goal_id: GoalId, object_id: GoalFileObjectId) -> String {
     format!("goals/{goal_id}/objects/{object_id}")
+}
+
+/// Returns the blob store key for an upload's client-writable staging object.
+#[must_use]
+pub fn goal_file_staging_key(goal_id: GoalId, object_id: GoalFileObjectId) -> String {
+    format!("goals/{goal_id}/staging/{object_id}")
 }
 
 /// Validates and accepts a path within a goal.
@@ -1266,7 +1272,7 @@ impl GoalFileStore {
         let parent = parent_of(&new.path);
         let object_id = GoalFileObjectId::new();
         let upload_id = GoalUploadId::new();
-        let key = goal_file_object_key(goal_id, object_id);
+        let key = goal_file_staging_key(goal_id, object_id);
         let put_url = self
             .blobs
             .presign_put(&key, PRESIGN_TTL)
@@ -1385,7 +1391,7 @@ impl GoalFileStore {
                 "upload expects a presigned put".to_owned(),
             ));
         }
-        let key = goal_file_object_key(goal_id, upload.object_id);
+        let key = goal_file_staging_key(goal_id, upload.object_id);
         let stats = Arc::new(Mutex::new(StreamStats {
             hasher: Some(Sha256::new()),
             size: 0,
@@ -1410,7 +1416,7 @@ impl GoalFileStore {
             return Err(GoalFileError::from(error));
         }
         let size_i64 = version_i64(size)?;
-        sqlx::query(
+        let updated = sqlx::query(
             "UPDATE goal_file_uploads
              SET size = $3, server_sha256 = $4
              WHERE id = $1 AND goal_id = $2 AND committed_at IS NULL",
@@ -1422,6 +1428,12 @@ impl GoalFileStore {
         .execute(self.db.pool())
         .await
         .store()?;
+        if updated.rows_affected() == 0 {
+            let _ = self.blobs.delete(&key).await;
+            return Err(GoalFileError::Conflict(
+                "upload already committed".to_owned(),
+            ));
+        }
         Ok(GoalFileUploadRecord {
             upload_id,
             object_id: upload.object_id,
@@ -1437,49 +1449,13 @@ impl GoalFileStore {
         upload: &UploadRow,
     ) -> Result<(u64, Option<Vec<u8>>), GoalFileError> {
         let key = goal_file_object_key(goal_id, upload.object_id);
-        if upload.direct {
-            let mut offset = 0_u64;
-            let mut total = 0_u64;
-            let mut hasher = Sha256::new();
-            loop {
-                let end = offset.saturating_add(HASH_CHUNK_BYTES);
-                let chunk = match self.blobs.get_range(&key, offset..end).await {
-                    Ok(chunk) => chunk,
-                    Err(StoreError::NotFound) => {
-                        return Err(GoalFileError::Conflict(
-                            "uploaded object is missing".to_owned(),
-                        ));
-                    }
-                    Err(error) => return Err(GoalFileError::from(error)),
-                };
-                if chunk.is_empty() {
-                    break;
-                }
-                hasher.update(&chunk);
-                let len = chunk.len() as u64;
-                total = total.saturating_add(len);
-                offset = offset.saturating_add(len);
-                if total > MAX_GOAL_FILE_BYTES {
-                    return Err(GoalFileError::TooLarge);
-                }
-            }
-            if total != upload.declared_size {
-                return Err(GoalFileError::Conflict(
-                    "uploaded size does not match declared size".to_owned(),
-                ));
-            }
-            let sha = hasher.finalize().to_vec();
-            if let Some(declared) = &upload.declared_sha256
-                && declared.as_slice() != sha.as_slice()
-            {
-                return Err(GoalFileError::Conflict(
-                    "uploaded sha256 does not match".to_owned(),
-                ));
-            }
-            Ok((total, Some(sha)))
-        } else {
-            let size = match self.blobs.size(&key).await {
-                Ok(size) => size,
+        let mut offset = 0_u64;
+        let mut total = 0_u64;
+        let mut hasher = Sha256::new();
+        loop {
+            let end = offset.saturating_add(HASH_CHUNK_BYTES);
+            let chunk = match self.blobs.get_range(&key, offset..end).await {
+                Ok(chunk) => chunk,
                 Err(StoreError::NotFound) => {
                     return Err(GoalFileError::Conflict(
                         "uploaded object is missing".to_owned(),
@@ -1487,16 +1463,31 @@ impl GoalFileStore {
                 }
                 Err(error) => return Err(GoalFileError::from(error)),
             };
-            if size != upload.declared_size {
-                return Err(GoalFileError::Conflict(
-                    "uploaded size does not match declared size".to_owned(),
-                ));
+            if chunk.is_empty() {
+                break;
             }
-            if size > MAX_GOAL_FILE_BYTES {
+            hasher.update(&chunk);
+            let len = chunk.len() as u64;
+            total = total.saturating_add(len);
+            offset = offset.saturating_add(len);
+            if total > MAX_GOAL_FILE_BYTES {
                 return Err(GoalFileError::TooLarge);
             }
-            Ok((size, upload.declared_sha256.clone()))
         }
+        if total != upload.declared_size {
+            return Err(GoalFileError::Conflict(
+                "uploaded size does not match declared size".to_owned(),
+            ));
+        }
+        let sha = hasher.finalize().to_vec();
+        if let Some(declared) = &upload.declared_sha256
+            && declared.as_slice() != sha.as_slice()
+        {
+            return Err(GoalFileError::Conflict(
+                "uploaded sha256 does not match".to_owned(),
+            ));
+        }
+        Ok((total, Some(sha)))
     }
 
     async fn committed_entry(
@@ -1573,11 +1564,13 @@ impl GoalFileStore {
         .store()?
         .ok_or(GoalFileError::NotFound)?;
         let upload = upload_from_row(&row)?;
+        let staging_key = goal_file_staging_key(goal_id, upload.object_id);
         if upload.committed_at.is_some() {
+            let _ = self.blobs.delete(&staging_key).await;
             return self.committed_entry(goal_id, &upload).await;
         }
-        let (size, sha256) = self.verify_upload_object(goal_id, &upload).await?;
         let parent = parent_of(&upload.path);
+        let final_key = goal_file_object_key(goal_id, upload.object_id);
         let mut tx = self.db.pool().begin().await.store()?;
         let goal = lock_goal(&mut tx, goal_id).await?;
         let locked_row = sqlx::query(
@@ -1597,128 +1590,166 @@ impl GoalFileStore {
         let locked = upload_from_row(&locked_row)?;
         if locked.committed_at.is_some() {
             tx.commit().await.store()?;
+            let _ = self.blobs.delete(&staging_key).await;
             return self.committed_entry(goal_id, &locked).await;
         }
-        ensure_parent_dir(&mut tx, goal_id, &parent).await?;
-        let existing = load_entry_tx(&mut tx, goal_id, &upload.path).await?;
-        if let Some(entry) = &existing
-            && entry.kind != GoalFileKind::File
-        {
-            return Err(GoalFileError::Conflict("path is a directory".to_owned()));
+        let commit_result: Result<GoalFileEntry, GoalFileError> = async {
+            ensure_parent_dir(&mut tx, goal_id, &parent).await?;
+            let existing = load_entry_tx(&mut tx, goal_id, &locked.path).await?;
+            if let Some(entry) = &existing
+                && entry.kind != GoalFileKind::File
+            {
+                return Err(GoalFileError::Conflict("path is a directory".to_owned()));
+            }
+            check_file_quota(
+                &mut tx,
+                goal_id,
+                &goal,
+                existing.as_ref(),
+                locked.declared_size,
+            )
+            .await?;
+            match self
+                .blobs
+                .copy_if_not_exists(&staging_key, &final_key)
+                .await
+            {
+                Ok(()) => {}
+                Err(StoreError::Conflict(_)) => {}
+                Err(StoreError::NotFound) => {
+                    return Err(GoalFileError::Conflict(
+                        "uploaded object is missing".to_owned(),
+                    ));
+                }
+                Err(error) => return Err(GoalFileError::from(error)),
+            }
+            let (size, sha256) = self.verify_upload_object(goal_id, &locked).await?;
+            let version = next_version(&mut tx, goal_id).await?;
+            if let Some(entry) = &existing {
+                release_object(&mut tx, goal_id, entry.object_id).await?;
+            }
+            let size_i64 = version_i64(size)?;
+            let updated = sqlx::query(
+                "UPDATE goal_file_objects
+                 SET size = $2, committed_at = now()
+                 WHERE id = $1 AND goal_id = $3 AND committed_at IS NULL",
+            )
+            .bind(locked.object_id.as_uuid())
+            .bind(size_i64)
+            .bind(goal_id.as_uuid())
+            .execute(&mut *tx)
+            .await
+            .store()?;
+            if updated.rows_affected() == 0 {
+                return Err(GoalFileError::Conflict(
+                    "uploaded object was already committed".to_owned(),
+                ));
+            }
+            let mode = locked.mode.unwrap_or_else(|| {
+                existing
+                    .as_ref()
+                    .map_or(DEFAULT_FILE_MODE, |entry| entry.mode)
+            });
+            let mode_i32 = i32::try_from(mode)
+                .map_err(|error| GoalFileError::Store(StoreError::Backend(Box::new(error))))?;
+            let recorded_base = base_version.or(locked.base_version);
+            let base_i64 = recorded_base.map(version_i64).transpose()?;
+            let modified_at: OffsetDateTime = sqlx::query_scalar(
+                "INSERT INTO goal_files
+                 (goal_id, path, parent, kind, object_id, size, sha256, mode, version,
+                  base_version, modified_at, modified_by_session, modified_by_user,
+                  modified_by_computer)
+                 VALUES ($1, $2, $3, 'file', $4, $5, $6, $7, $8, $9, now(), $10, $11, $12)
+                 ON CONFLICT (goal_id, path) DO UPDATE SET
+                     parent = EXCLUDED.parent,
+                     kind = 'file',
+                     object_id = EXCLUDED.object_id,
+                     size = EXCLUDED.size,
+                     sha256 = EXCLUDED.sha256,
+                     mode = EXCLUDED.mode,
+                     version = EXCLUDED.version,
+                     base_version = EXCLUDED.base_version,
+                     modified_at = now(),
+                     modified_by_session = EXCLUDED.modified_by_session,
+                     modified_by_user = EXCLUDED.modified_by_user,
+                     modified_by_computer = EXCLUDED.modified_by_computer
+                 RETURNING modified_at",
+            )
+            .bind(goal_id.as_uuid())
+            .bind(&locked.path)
+            .bind(&parent)
+            .bind(locked.object_id.as_uuid())
+            .bind(size_i64)
+            .bind(&sha256)
+            .bind(mode_i32)
+            .bind(version_i64(version)?)
+            .bind(base_i64)
+            .bind(author.session.map(|id| id.as_uuid()))
+            .bind(author.user.map(|id| id.as_uuid()))
+            .bind(author.computer.map(|id| id.as_uuid()))
+            .fetch_one(&mut *tx)
+            .await
+            .store()?;
+            sqlx::query(
+                "UPDATE goal_file_uploads
+                 SET size = $3, server_sha256 = COALESCE($4, server_sha256),
+                     committed_at = now(), committed_version = $5
+                 WHERE id = $1 AND goal_id = $2 AND committed_at IS NULL",
+            )
+            .bind(upload_id.as_uuid())
+            .bind(goal_id.as_uuid())
+            .bind(size_i64)
+            .bind(&sha256)
+            .bind(version_i64(version)?)
+            .execute(&mut *tx)
+            .await
+            .store()?;
+            record_change(
+                &self.db,
+                &mut tx,
+                goal.org_id,
+                actor,
+                AuditAction::GoalFileWritten,
+                goal_id,
+                serde_json::json!({
+                    "path": locked.path,
+                    "size": size,
+                    "version": version,
+                }),
+                context,
+            )
+            .await?;
+            Ok(GoalFileEntry {
+                path: locked.path,
+                parent,
+                kind: GoalFileKind::File,
+                object_id: Some(locked.object_id),
+                size,
+                sha256,
+                mode,
+                version,
+                base_version: recorded_base,
+                modified_at,
+                modified_by_session: author.session,
+                modified_by_user: author.user,
+                modified_by_computer: author.computer,
+                modified_by_task_number: None,
+            })
         }
-        check_file_quota(&mut tx, goal_id, &goal, existing.as_ref(), size).await?;
-        let version = next_version(&mut tx, goal_id).await?;
-        if let Some(entry) = &existing {
-            release_object(&mut tx, goal_id, entry.object_id).await?;
+        .await;
+        let entry = match commit_result {
+            Ok(entry) => entry,
+            Err(error) => {
+                let _ = self.blobs.delete(&final_key).await;
+                return Err(error);
+            }
+        };
+        if let Err(error) = tx.commit().await {
+            let _ = self.blobs.delete(&final_key).await;
+            return Err(GoalFileError::from(store_error(error)));
         }
-        let size_i64 = version_i64(size)?;
-        let updated = sqlx::query(
-            "UPDATE goal_file_objects
-             SET size = $2, committed_at = now()
-             WHERE id = $1 AND goal_id = $3 AND committed_at IS NULL",
-        )
-        .bind(upload.object_id.as_uuid())
-        .bind(size_i64)
-        .bind(goal_id.as_uuid())
-        .execute(&mut *tx)
-        .await
-        .store()?;
-        if updated.rows_affected() == 0 {
-            return Err(GoalFileError::Conflict(
-                "uploaded object was already committed".to_owned(),
-            ));
-        }
-        let mode = upload.mode.unwrap_or_else(|| {
-            existing
-                .as_ref()
-                .map_or(DEFAULT_FILE_MODE, |entry| entry.mode)
-        });
-        let mode_i32 = i32::try_from(mode)
-            .map_err(|error| GoalFileError::Store(StoreError::Backend(Box::new(error))))?;
-        let recorded_base = base_version.or(upload.base_version);
-        let base_i64 = recorded_base.map(version_i64).transpose()?;
-        let modified_at: OffsetDateTime = sqlx::query_scalar(
-            "INSERT INTO goal_files
-             (goal_id, path, parent, kind, object_id, size, sha256, mode, version,
-              base_version, modified_at, modified_by_session, modified_by_user,
-              modified_by_computer)
-             VALUES ($1, $2, $3, 'file', $4, $5, $6, $7, $8, $9, now(), $10, $11, $12)
-             ON CONFLICT (goal_id, path) DO UPDATE SET
-                 parent = EXCLUDED.parent,
-                 kind = 'file',
-                 object_id = EXCLUDED.object_id,
-                 size = EXCLUDED.size,
-                 sha256 = EXCLUDED.sha256,
-                 mode = EXCLUDED.mode,
-                 version = EXCLUDED.version,
-                 base_version = EXCLUDED.base_version,
-                 modified_at = now(),
-                 modified_by_session = EXCLUDED.modified_by_session,
-                 modified_by_user = EXCLUDED.modified_by_user,
-                 modified_by_computer = EXCLUDED.modified_by_computer
-             RETURNING modified_at",
-        )
-        .bind(goal_id.as_uuid())
-        .bind(&upload.path)
-        .bind(&parent)
-        .bind(upload.object_id.as_uuid())
-        .bind(size_i64)
-        .bind(&sha256)
-        .bind(mode_i32)
-        .bind(version_i64(version)?)
-        .bind(base_i64)
-        .bind(author.session.map(|id| id.as_uuid()))
-        .bind(author.user.map(|id| id.as_uuid()))
-        .bind(author.computer.map(|id| id.as_uuid()))
-        .fetch_one(&mut *tx)
-        .await
-        .store()?;
-        sqlx::query(
-            "UPDATE goal_file_uploads
-             SET size = $3, server_sha256 = COALESCE($4, server_sha256),
-                 committed_at = now(), committed_version = $5
-             WHERE id = $1 AND goal_id = $2 AND committed_at IS NULL",
-        )
-        .bind(upload_id.as_uuid())
-        .bind(goal_id.as_uuid())
-        .bind(size_i64)
-        .bind(&sha256)
-        .bind(version_i64(version)?)
-        .execute(&mut *tx)
-        .await
-        .store()?;
-        record_change(
-            &self.db,
-            &mut tx,
-            goal.org_id,
-            actor,
-            AuditAction::GoalFileWritten,
-            goal_id,
-            serde_json::json!({
-                "path": upload.path,
-                "size": size,
-                "version": version,
-            }),
-            context,
-        )
-        .await?;
-        tx.commit().await.store()?;
-        Ok(GoalFileEntry {
-            path: upload.path,
-            parent,
-            kind: GoalFileKind::File,
-            object_id: Some(upload.object_id),
-            size,
-            sha256,
-            mode,
-            version,
-            base_version: recorded_base,
-            modified_at,
-            modified_by_session: author.session,
-            modified_by_user: author.user,
-            modified_by_computer: author.computer,
-            modified_by_task_number: None,
-        })
+        let _ = self.blobs.delete(&staging_key).await;
+        Ok(entry)
     }
 
     /// Streams content into a new object and commits it, creating missing parents.
@@ -2067,7 +2098,12 @@ impl GoalFileStore {
         for row in &released {
             let object_id = GoalFileObjectId::from_uuid(row.try_get::<Uuid, _>("id").store()?);
             let goal_id = GoalId::from_uuid(row.try_get::<Uuid, _>("goal_id").store()?);
+            let staging_key = goal_file_staging_key(goal_id, object_id);
             let key = goal_file_object_key(goal_id, object_id);
+            self.blobs
+                .delete(&staging_key)
+                .await
+                .map_err(GoalFileError::from)?;
             self.blobs.delete(&key).await.map_err(GoalFileError::from)?;
             sqlx::query(
                 "DELETE FROM goal_file_objects
@@ -2097,7 +2133,12 @@ impl GoalFileStore {
             let object_id =
                 GoalFileObjectId::from_uuid(row.try_get::<Uuid, _>("object_id").store()?);
             let goal_id = GoalId::from_uuid(row.try_get::<Uuid, _>("goal_id").store()?);
+            let staging_key = goal_file_staging_key(goal_id, object_id);
             let key = goal_file_object_key(goal_id, object_id);
+            self.blobs
+                .delete(&staging_key)
+                .await
+                .map_err(GoalFileError::from)?;
             self.blobs.delete(&key).await.map_err(GoalFileError::from)?;
             let mut tx = self.db.pool().begin().await.store()?;
             sqlx::query(
@@ -2125,13 +2166,38 @@ impl GoalFileStore {
             tx.commit().await.store()?;
             stats.uploads += 1;
         }
+        let committed_uploads = sqlx::query(
+            "SELECT goal_id, object_id
+             FROM goal_file_uploads
+             WHERE committed_at IS NOT NULL
+               AND created_at > now() - interval '24 hours'
+             ORDER BY id ASC
+             LIMIT $1",
+        )
+        .bind(GC_BATCH)
+        .fetch_all(self.db.pool())
+        .await
+        .store()?;
+        for row in &committed_uploads {
+            let goal_id = GoalId::from_uuid(row.try_get::<Uuid, _>("goal_id").store()?);
+            let object_id =
+                GoalFileObjectId::from_uuid(row.try_get::<Uuid, _>("object_id").store()?);
+            let staging_key = goal_file_staging_key(goal_id, object_id);
+            self.blobs
+                .delete(&staging_key)
+                .await
+                .map_err(GoalFileError::from)?;
+        }
         Ok(stats)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
 
     use async_trait::async_trait;
     use bytes::Bytes;
@@ -2141,6 +2207,7 @@ mod tests {
         store::{BlobStore, StoreResult},
     };
     use sha2::{Digest, Sha256};
+    use tokio::sync::Notify;
 
     use super::*;
     use crate::{
@@ -2251,7 +2318,7 @@ mod tests {
             if started.put_url.is_some() {
                 self.blobs
                     .put(
-                        &goal_file_object_key(self.goal, started.object_id),
+                        &goal_file_staging_key(self.goal, started.object_id),
                         Bytes::copy_from_slice(data),
                     )
                     .await
@@ -3057,7 +3124,7 @@ mod tests {
         fixture
             .blobs
             .put(
-                &goal_file_object_key(fixture.goal, stale.object_id),
+                &goal_file_staging_key(fixture.goal, stale.object_id),
                 Bytes::from_static(b"s"),
             )
             .await
@@ -3065,7 +3132,15 @@ mod tests {
         fixture
             .blobs
             .put(
-                &goal_file_object_key(fixture.goal, fresh.object_id),
+                &goal_file_object_key(fixture.goal, stale.object_id),
+                Bytes::from_static(b"failed final"),
+            )
+            .await
+            .expect("put stale final");
+        fixture
+            .blobs
+            .put(
+                &goal_file_staging_key(fixture.goal, fresh.object_id),
                 Bytes::from_static(b"f"),
             )
             .await
@@ -3103,7 +3178,12 @@ mod tests {
             fixture.blobs.get(&stale_key).await,
             Err(StoreError::NotFound)
         ));
-        let fresh_key = goal_file_object_key(fixture.goal, fresh.object_id);
+        let stale_staging_key = goal_file_staging_key(fixture.goal, stale.object_id);
+        assert!(matches!(
+            fixture.blobs.get(&stale_staging_key).await,
+            Err(StoreError::NotFound)
+        ));
+        let fresh_key = goal_file_staging_key(fixture.goal, fresh.object_id);
         assert!(fixture.blobs.get(&fresh_key).await.is_ok());
         let old_rows: i64 =
             sqlx::query_scalar("SELECT count(*) FROM goal_file_objects WHERE id = $1")
@@ -3135,6 +3215,164 @@ mod tests {
         assert_eq!(fresh_rows, 1);
     }
 
+    struct HookedStore {
+        inner: MemoryBlobStore,
+        final_key: String,
+        content_len: u64,
+        paused: AtomicBool,
+        observe_put: AtomicBool,
+        read_paused: Notify,
+        allow_commit: Notify,
+        put_done: Notify,
+    }
+
+    impl HookedStore {
+        fn new(final_key: String, content_len: u64) -> Self {
+            Self {
+                inner: MemoryBlobStore::default(),
+                final_key,
+                content_len,
+                paused: AtomicBool::new(false),
+                observe_put: AtomicBool::new(false),
+                read_paused: Notify::new(),
+                allow_commit: Notify::new(),
+                put_done: Notify::new(),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl BlobStore for HookedStore {
+        async fn put(&self, key: &str, data: Bytes) -> StoreResult<()> {
+            self.inner.put(key, data).await
+        }
+
+        async fn get(&self, key: &str) -> StoreResult<Bytes> {
+            self.inner.get(key).await
+        }
+
+        async fn delete(&self, key: &str) -> StoreResult<()> {
+            self.inner.delete(key).await
+        }
+
+        async fn get_range(&self, key: &str, range: std::ops::Range<u64>) -> StoreResult<Bytes> {
+            if key == self.final_key
+                && range.start >= self.content_len
+                && !self.paused.swap(true, Ordering::SeqCst)
+            {
+                self.read_paused.notify_one();
+                self.allow_commit.notified().await;
+            }
+            self.inner.get_range(key, range).await
+        }
+
+        async fn put_stream(
+            &self,
+            key: &str,
+            body: BoxStream<'static, StoreResult<Bytes>>,
+        ) -> StoreResult<()> {
+            let result = self.inner.put_stream(key, body).await;
+            if result.is_ok() && self.observe_put.swap(false, Ordering::SeqCst) {
+                self.put_done.notify_one();
+            }
+            result
+        }
+
+        async fn copy_if_not_exists(&self, source: &str, destination: &str) -> StoreResult<()> {
+            self.inner.copy_if_not_exists(source, destination).await
+        }
+
+        async fn size(&self, key: &str) -> StoreResult<u64> {
+            self.inner.size(key).await
+        }
+
+        async fn presign_get(&self, key: &str, _ttl: Duration) -> StoreResult<Option<String>> {
+            Ok(Some(format!("https://blobs.test/get/{key}")))
+        }
+
+        async fn presign_put(&self, key: &str, _ttl: Duration) -> StoreResult<Option<String>> {
+            Ok(Some(format!("https://blobs.test/put/{key}")))
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_direct_upload_cannot_change_committed_content() {
+        let Some(fixture) = fixture().await else {
+            return;
+        };
+        let data = b"committed contents";
+        let racing = b"racing upload";
+        let sha: [u8; 32] = Sha256::digest(data).into();
+        let started = fixture
+            .store
+            .begin_upload(
+                fixture.goal,
+                NewGoalUpload {
+                    path: "/race.txt".to_owned(),
+                    size: data.len() as u64,
+                    sha256: Some(sha),
+                    mode: None,
+                    base_version: None,
+                    session_id: None,
+                },
+            )
+            .await
+            .expect("begin");
+        assert!(started.put_url.is_none());
+        let final_key = goal_file_object_key(fixture.goal, started.object_id);
+        let hooked = Arc::new(HookedStore::new(final_key.clone(), data.len() as u64));
+        let store = GoalFileStore::new(fixture.db.clone(), hooked.clone());
+        store
+            .put_upload_stream(
+                fixture.goal,
+                started.upload_id,
+                stream::iter(vec![Ok(Bytes::copy_from_slice(data))]).boxed(),
+            )
+            .await
+            .expect("initial upload");
+        let goal = fixture.goal;
+        let upload_id = started.upload_id;
+        let user = fixture.user;
+        let commit_store = store.clone();
+        let commit_task = tokio::spawn(async move {
+            commit_store
+                .commit_upload_audited(
+                    goal,
+                    upload_id,
+                    None,
+                    GoalFileAuthor::user(user),
+                    AuditActor::User(user),
+                    &AuditContext::default(),
+                )
+                .await
+        });
+        hooked.read_paused.notified().await;
+        hooked.observe_put.store(true, Ordering::SeqCst);
+        let upload_store = store.clone();
+        let uploader = tokio::spawn(async move {
+            upload_store
+                .put_upload_stream(
+                    goal,
+                    upload_id,
+                    stream::iter(vec![Ok(Bytes::copy_from_slice(racing))]).boxed(),
+                )
+                .await
+        });
+        hooked.put_done.notified().await;
+        hooked.allow_commit.notify_one();
+        let entry = commit_task.await.expect("commit task").expect("commit");
+        let upload_result = uploader.await.expect("upload task");
+        assert!(matches!(upload_result, Err(GoalFileError::Conflict(_))));
+        assert_eq!(entry.size, data.len() as u64);
+        assert_eq!(entry.sha256.as_deref(), Some(sha.as_slice()));
+        let final_bytes = hooked.inner.get(&final_key).await.expect("final exists");
+        assert_eq!(final_bytes.as_ref(), data);
+        let stat = store.stat(goal, "/race.txt").await.expect("stat");
+        assert_eq!(stat.sha256.as_deref(), Some(sha.as_slice()));
+        assert_eq!(stat.object_id, Some(started.object_id));
+        assert_eq!(stat.version, entry.version);
+    }
+
     struct PresignStore {
         inner: MemoryBlobStore,
     }
@@ -3163,6 +3401,10 @@ mod tests {
             body: BoxStream<'static, StoreResult<Bytes>>,
         ) -> StoreResult<()> {
             self.inner.put_stream(key, body).await
+        }
+
+        async fn copy_if_not_exists(&self, source: &str, destination: &str) -> StoreResult<()> {
+            self.inner.copy_if_not_exists(source, destination).await
         }
 
         async fn size(&self, key: &str) -> StoreResult<u64> {
@@ -3204,7 +3446,10 @@ mod tests {
             .await
             .expect("begin");
         let url = started.put_url.clone().expect("presigned url");
+        let staging_key = goal_file_staging_key(fixture.goal, started.object_id);
+        let final_key = goal_file_object_key(fixture.goal, started.object_id);
         assert!(url.starts_with("https://blobs.test/put/"));
+        assert!(url.ends_with(&staging_key));
         let error = store
             .put_upload_stream(
                 fixture.goal,
@@ -3215,10 +3460,7 @@ mod tests {
             .expect_err("direct put refused");
         assert!(matches!(error, GoalFileError::Conflict(_)));
         blobs
-            .put(
-                &goal_file_object_key(fixture.goal, started.object_id),
-                Bytes::copy_from_slice(data),
-            )
+            .put(&staging_key, Bytes::copy_from_slice(data))
             .await
             .expect("put object");
         let entry = store
@@ -3233,13 +3475,51 @@ mod tests {
             .await
             .expect("commit");
         assert_eq!(entry.size, data.len() as u64);
-        let fetched = blobs
-            .get(&goal_file_object_key(
-                fixture.goal,
-                entry.object_id.expect("object"),
-            ))
-            .await
-            .expect("get");
+        let fetched = blobs.get(&final_key).await.expect("get");
         assert_eq!(fetched.as_ref(), data);
+        assert!(matches!(
+            blobs.get(&staging_key).await,
+            Err(StoreError::NotFound)
+        ));
+        let before_replay = store
+            .stat(fixture.goal, "/presigned.txt")
+            .await
+            .expect("stat");
+        blobs
+            .put(&staging_key, Bytes::from_static(b"replayed bytes"))
+            .await
+            .expect("replay presigned key");
+        let after_replay = store
+            .stat(fixture.goal, "/presigned.txt")
+            .await
+            .expect("stat");
+        assert_eq!(before_replay, after_replay);
+        let fetched = blobs.get(&final_key).await.expect("get after replay");
+        assert_eq!(fetched.as_ref(), data);
+        let recommitted = store
+            .commit_upload_audited(
+                fixture.goal,
+                started.upload_id,
+                None,
+                GoalFileAuthor::user(fixture.user),
+                AuditActor::User(fixture.user),
+                &AuditContext::default(),
+            )
+            .await
+            .expect("idempotent commit");
+        assert_eq!(recommitted.sha256, entry.sha256);
+        let fetched = blobs.get(&final_key).await.expect("get after recommit");
+        assert_eq!(fetched.as_ref(), data);
+        let stats = store.gc_once().await.expect("gc");
+        assert_eq!(stats.objects, 0);
+        assert_eq!(stats.uploads, 0);
+        assert!(matches!(
+            blobs.get(&staging_key).await,
+            Err(StoreError::NotFound)
+        ));
+        assert_eq!(
+            blobs.get(&final_key).await.expect("get after gc").as_ref(),
+            data
+        );
     }
 }
