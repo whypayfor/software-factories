@@ -79,6 +79,14 @@ pub(super) fn router(state: AppState) -> Router {
             put(memories::set_org_settings),
         )
         .route(
+            "/v1/organisation/memories/digest",
+            get(memories::get_digest).put(memories::set_digest),
+        )
+        .route(
+            "/v1/organisation/memories/digest/run",
+            post(memories::run_digest),
+        )
+        .route(
             "/v1/organisation/memories/{id}",
             axum::routing::patch(memories::update_org).delete(memories::delete_org),
         )

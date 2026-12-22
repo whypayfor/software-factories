@@ -36,7 +36,7 @@ use crate::{
         router as api_router,
         web::{self, WebSource},
     },
-    memories::{MemoryMcpState, router as memory_router},
+    memories::{DigestRunner, MemoryMcpState, router as memory_router},
     nodes::{HubConfig, NodeHub, router as node_router},
     pg::{PgAuthenticator, PgGatewayBackend, PgNodeRegistry},
 };
@@ -137,6 +137,7 @@ pub struct Server {
     suspender: Suspender,
     wakeup_deliverer: WakeupDeliverer,
     schedule_runner: ScheduleRunner,
+    digest_runner: DigestRunner,
     github_event_poller: GithubEventPoller,
     goal_file_gc: GoalFileGc,
     secret_delivery: Arc<SecretDeliverer>,
@@ -193,6 +194,11 @@ impl Server {
         let schedules_task = tokio::spawn(async move {
             schedule_runner.run(schedules_shutdown).await;
         });
+        let digest_shutdown = shutdown.clone();
+        let digest_runner = self.digest_runner;
+        let digest_task = tokio::spawn(async move {
+            digest_runner.run(digest_shutdown).await;
+        });
         let github_events_shutdown = shutdown.clone();
         let github_event_poller = self.github_event_poller;
         let github_events_task = tokio::spawn(async move {
@@ -235,6 +241,7 @@ impl Server {
         let _ = suspender_task.await;
         let _ = wakeups_task.await;
         let _ = schedules_task.await;
+        let _ = digest_task.await;
         let _ = github_events_task.await;
         let _ = gc_task.await;
         let _ = refresh_task.await;
@@ -483,6 +490,7 @@ pub async fn build(config: ServerConfig) -> Result<Server, AppError> {
         state.audit.clone(),
     );
     let schedule_runner = ScheduleRunner::new(state.clone());
+    let digest_runner = DigestRunner::new(state.clone());
     let github_event_poller = GithubEventPoller::new(state.clone());
     let memory_state = MemoryMcpState::new(state.clone(), Arc::clone(&signer));
     let goal_state = GoalMcpState::new(state.clone(), signer);
@@ -510,6 +518,7 @@ pub async fn build(config: ServerConfig) -> Result<Server, AppError> {
         suspender,
         wakeup_deliverer,
         schedule_runner,
+        digest_runner,
         github_event_poller,
         goal_file_gc,
         secret_delivery,

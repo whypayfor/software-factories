@@ -126,6 +126,12 @@ pub enum AuditAction {
     MemoriesDeletedAll,
     /// An organisation's memories setting was updated.
     MemoriesOrganisationSettingUpdated,
+    /// An organisation's memory digest setting was updated.
+    MemoriesDigestSettingUpdated,
+    /// An organisation memory digest run was started.
+    MemoriesDigestRunStarted,
+    /// An organisation memory digest was published.
+    MemoriesDigestPublished,
     /// Credit was added to or removed from an org.
     CreditGranted,
     /// A session was created.
@@ -338,6 +344,9 @@ impl AuditAction {
         Self::MemoriesExported,
         Self::MemoriesDeletedAll,
         Self::MemoriesOrganisationSettingUpdated,
+        Self::MemoriesDigestSettingUpdated,
+        Self::MemoriesDigestRunStarted,
+        Self::MemoriesDigestPublished,
         Self::CreditGranted,
         Self::SessionCreated,
         Self::SessionCancelled,
@@ -459,6 +468,9 @@ impl AuditAction {
             Self::MemoriesExported => "memories.exported",
             Self::MemoriesDeletedAll => "memories.deleted_all",
             Self::MemoriesOrganisationSettingUpdated => "memories.organisation_setting_updated",
+            Self::MemoriesDigestSettingUpdated => "memories.digest_setting_updated",
+            Self::MemoriesDigestRunStarted => "memories.digest_run_started",
+            Self::MemoriesDigestPublished => "memories.digest_published",
             Self::CreditGranted => "credit.granted",
             Self::SessionCreated => "session.created",
             Self::SessionCancelled => "session.cancelled",

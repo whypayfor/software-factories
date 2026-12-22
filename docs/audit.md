@@ -158,6 +158,9 @@ sf audit verify
 | `memories.exported` | user id for personal memories, org id for organisation memories | `scope` (`user` or `organisation`), `count`. Never the memory text. |
 | `memories.deleted_all` | user id for personal memories, org id for organisation memories | `scope` (`user` or `organisation`), `count`. Never the memory text. |
 | `memories.organisation_setting_updated` | org id | `enabled`. Written only when the value changes. |
+| `memories.digest_setting_updated` | org id | `enabled`, `model`. Written only when the value changes, including when three consecutive failed runs turn the digest off. |
+| `memories.digest_run_started` | org id | `run_id`, `trigger` (`schedule` or `manual`). |
+| `memories.digest_published` | org id | `run_id`, `count`. Never the memory text. |
 | `credit.granted` | org id | `delta_micros`, `before_micros`, `after_micros`. |
 | `session.created` | session id | `model`, `computer_id`, `spend_cap_micros`, `existing_computer`, `manifest_requested_sha256`, and `requested_by` when it runs as a minion. Never the instructions text. |
 | `session.cancelled` | session id | none. |

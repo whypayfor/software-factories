@@ -647,8 +647,8 @@ mod tests {
     };
     use sf_db::{
         ApiKeys, AuditAction, AuditActor, AuditContext, AuditCredential, Computers, Db,
-        GithubAccountKind, ModelPriceRow, NewGithubApp, NewGithubInstallation, ProviderKind,
-        Sessions, Tenancy, test_db,
+        DigestTrigger, GithubAccountKind, MemoryDigestStore, ModelPriceRow, NewGithubApp,
+        NewGithubInstallation, ProviderKind, Sessions, Tenancy, test_db,
     };
     use sf_proto::{
         GatewayApi, PROTOCOL_VERSION,
@@ -4770,6 +4770,114 @@ mod tests {
                         org.to_string(),
                         vec!["enabled"],
                         Some("api_key"),
+                        Some(org),
+                    ),
+                )
+            }
+            AuditAction::MemoriesDigestSettingUpdated => {
+                let (status, body) = send_json(
+                    &env.env.state,
+                    "PUT",
+                    "/v1/organisation/memories/digest",
+                    Some(&env.env.owner_key),
+                    Some(&json!({"enabled": true, "model": "test/model"})),
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK, "response was {body}");
+                (
+                    db,
+                    expected(
+                        AuditActor::User(owner),
+                        org.to_string(),
+                        vec!["enabled", "model"],
+                        Some("api_key"),
+                        Some(org),
+                    ),
+                )
+            }
+            AuditAction::MemoriesDigestRunStarted => {
+                sqlx::query(
+                    "UPDATE orgs
+                     SET memories_enabled = true, memories_digest_enabled = true,
+                         memories_digest_model = 'test/model'
+                     WHERE id = $1",
+                )
+                .bind(org.as_uuid())
+                .execute(env.env.db.pool())
+                .await
+                .expect("enables digest");
+                let (status, body) = send_json(
+                    &env.env.state,
+                    "POST",
+                    "/v1/organisation/memories/digest/run",
+                    Some(&env.env.owner_key),
+                    None,
+                )
+                .await;
+                assert_eq!(status, StatusCode::CREATED, "response was {body}");
+                (
+                    db,
+                    expected(
+                        AuditActor::User(owner),
+                        org.to_string(),
+                        vec!["run_id", "trigger"],
+                        Some("api_key"),
+                        Some(org),
+                    ),
+                )
+            }
+            AuditAction::MemoriesDigestPublished => {
+                sqlx::query(
+                    "UPDATE orgs
+                     SET memories_enabled = true, memories_digest_enabled = true,
+                         memories_digest_model = 'test/model'
+                     WHERE id = $1",
+                )
+                .bind(org.as_uuid())
+                .execute(env.env.db.pool())
+                .await
+                .expect("enables digest");
+                let store = MemoryDigestStore::new(env.env.db.clone());
+                let now = time::OffsetDateTime::now_utc();
+                let run = store
+                    .start_run_audited(
+                        org,
+                        DigestTrigger::Manual,
+                        now,
+                        true,
+                        AuditActor::System,
+                        &AuditContext::default(),
+                    )
+                    .await
+                    .expect("starts run")
+                    .expect("run created");
+                let session = env
+                    .env
+                    .create_session(org, env.env.project, owner, "Digest audit")
+                    .await;
+                store
+                    .attach_session(run.id, session.id)
+                    .await
+                    .expect("attaches session");
+                store
+                    .publish_audited(
+                        org,
+                        run.id,
+                        session.id,
+                        &["Digest audit entry".to_owned()],
+                        AuditActor::Agent(session.id),
+                        &AuditContext::default(),
+                        now,
+                    )
+                    .await
+                    .expect("publishes digest");
+                (
+                    db,
+                    expected(
+                        AuditActor::Agent(session.id),
+                        org.to_string(),
+                        vec!["run_id", "count"],
+                        None,
                         Some(org),
                     ),
                 )
