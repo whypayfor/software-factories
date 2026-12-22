@@ -64,6 +64,22 @@ fn is_public_ipv6(address: Ipv6Addr) -> bool {
     if segments[0] == 0x2001 && segments[1] == 0x0db8 {
         return false;
     }
+    if segments[0] == 0x0100 && segments[1] == 0 && segments[2] == 0 && segments[3] == 0 {
+        return false;
+    }
+    if segments[0] == 0x0064 && segments[1] == 0xff9b && segments[2] == 0x0001 {
+        return false;
+    }
+    if segments[0] == 0x2001
+        && (segments[1] == 0x0000
+            || (segments[1] == 0x0002 && segments[2] == 0)
+            || matches!(segments[1] & 0xfff0, 0x0010 | 0x0020))
+    {
+        return false;
+    }
+    if segments[0] == 0x3fff && (segments[1] & 0xf000) == 0 {
+        return false;
+    }
     let embedded = if segments[..6] == [0, 0, 0, 0, 0, 0]
         || (segments[0] == 0x0064 && segments[1] == 0xff9b && segments[2..6] == [0, 0, 0, 0])
     {
@@ -122,6 +138,16 @@ mod tests {
             "::ffff:192.0.2.1",
             "::ffff:198.51.100.1",
             "::ffff:203.0.113.1",
+            "100::1",
+            "64:ff9b:1::a9fe:a9fe",
+            "2001::1",
+            "2001:2::1",
+            "2001:10::1",
+            "2001:1f::1",
+            "2001:20::1",
+            "2001:2f::1",
+            "3fff::1",
+            "3fff:fff::1",
         ];
         for address in non_public {
             let parsed: IpAddr = address.parse().expect("parse address");

@@ -534,22 +534,33 @@ async fn proxy_connection(
             let _ = copy_bidirectional(stream.as_mut(), &mut upstream).await;
             Decision::Allowed
         }
-        RequestKind::Http { forwarded_head } => {
-            let forwarded = async {
-                upstream.write_all(&forwarded_head).await?;
-                if !leftover.is_empty() {
-                    upstream.write_all(&leftover).await?;
+        RequestKind::Http {
+            forwarded_head,
+            framing,
+            request,
+        } => {
+            let client = PrefixedStream::new(stream, leftover);
+            match relay_plain_http(
+                client,
+                upstream,
+                forwarded_head,
+                framing,
+                &request,
+                proxy.timeouts,
+            )
+            .await
+            {
+                Ok(()) => Decision::Allowed,
+                Err(error) => {
+                    tracing::debug!(
+                        computer_id = %computer,
+                        host = %host,
+                        error = %error,
+                        "plain http relay ended with error"
+                    );
+                    Decision::UpstreamFailed
                 }
-                Ok::<(), std::io::Error>(())
             }
-            .await;
-            if forwarded.is_err() {
-                let _ =
-                    write_response(stream, "502 Bad Gateway", "upstream connection failed\n").await;
-                return Decision::UpstreamFailed;
-            }
-            let _ = copy_bidirectional(stream.as_mut(), &mut upstream).await;
-            Decision::Allowed
         }
     }
 }
@@ -1459,6 +1470,224 @@ where
     let _ = upstream.shutdown().await;
 }
 
+async fn relay_plain_http<C, U>(
+    client_stream: C,
+    upstream_stream: U,
+    forwarded_head: Vec<u8>,
+    framing: RequestBodyFraming,
+    request: &TunnelRequest,
+    timeouts: TunnelTimeouts,
+) -> std::io::Result<()>
+where
+    C: AsyncRead + AsyncWrite + Unpin,
+    U: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut client = HttpConn::new(client_stream);
+    let mut upstream = HttpConn::new(upstream_stream);
+    let expect_continue = !matches!(
+        framing,
+        RequestBodyFraming::None | RequestBodyFraming::ContentLength(0)
+    ) && header_value(&request.head.headers, "expect")
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("100-continue"));
+    let mut interim_sent = false;
+    if expect_continue {
+        if upstream.write_all(&forwarded_head).await.is_err() {
+            let _ = write_tunnel_response(
+                &mut client,
+                "502 Bad Gateway",
+                "upstream connection failed\n",
+            )
+            .await;
+            return Ok(());
+        }
+        upstream.flush().await?;
+        let deadline = tokio::time::Instant::now() + timeouts.expect_continue;
+        let start = match &framing {
+            RequestBodyFraming::ContentLength(length) => {
+                wait_for_expect_content_length(
+                    &mut client,
+                    &mut upstream,
+                    *length,
+                    deadline,
+                    &mut interim_sent,
+                )
+                .await
+            }
+            RequestBodyFraming::Chunked => {
+                wait_for_expect_chunked(&mut client, &mut upstream, deadline, &mut interim_sent)
+                    .await
+            }
+            _ => Ok(ExpectStart::Ready(None)),
+        };
+        let start = match start {
+            Ok(start) => start,
+            Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
+                refuse_tunnel(
+                    &mut client,
+                    &mut upstream,
+                    "400 Bad Request",
+                    "bad request\n",
+                )
+                .await?;
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        match start {
+            ExpectStart::Ready(prefetched) => match &framing {
+                RequestBodyFraming::ContentLength(length) => {
+                    let mut remaining = *length;
+                    if let Some(bytes) = prefetched {
+                        remaining = remaining.saturating_sub(bytes.len() as u64);
+                        upstream.write_all(&bytes).await?;
+                    }
+                    copy_exact_to(&mut client, &mut upstream, remaining).await?;
+                    upstream.flush().await?;
+                }
+                RequestBodyFraming::Chunked => {
+                    if let Err(error) =
+                        relay_chunked_request(&mut client, &mut upstream, None, prefetched).await
+                    {
+                        if error.kind() == std::io::ErrorKind::InvalidData {
+                            refuse_tunnel(
+                                &mut client,
+                                &mut upstream,
+                                "400 Bad Request",
+                                "bad request\n",
+                            )
+                            .await?;
+                            return Ok(());
+                        }
+                        return Err(error);
+                    }
+                    upstream.flush().await?;
+                }
+                _ => {}
+            },
+            ExpectStart::Final(head, response) => {
+                let outcome =
+                    handle_response(&mut upstream, &mut client, head, &response, request, true)
+                        .await?;
+                if matches!(outcome, ResponseOutcome::Upgrade) {
+                    run_upgrade(client, upstream).await?;
+                } else {
+                    close_tunnel(&mut client, &mut upstream).await;
+                }
+                return Ok(());
+            }
+        }
+    } else if matches!(framing, RequestBodyFraming::Chunked) {
+        let first_line = match client.read_line(8192).await {
+            Ok(line) if parse_chunk_size(&line).is_ok() => line,
+            Ok(_) => {
+                refuse_tunnel(
+                    &mut client,
+                    &mut upstream,
+                    "400 Bad Request",
+                    "bad request\n",
+                )
+                .await?;
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        if upstream.write_all(&forwarded_head).await.is_err() {
+            let _ = write_tunnel_response(
+                &mut client,
+                "502 Bad Gateway",
+                "upstream connection failed\n",
+            )
+            .await;
+            return Ok(());
+        }
+        upstream.flush().await?;
+        if let Err(error) =
+            relay_chunked_request(&mut client, &mut upstream, None, Some(first_line)).await
+        {
+            if error.kind() == std::io::ErrorKind::InvalidData {
+                refuse_tunnel(
+                    &mut client,
+                    &mut upstream,
+                    "400 Bad Request",
+                    "bad request\n",
+                )
+                .await?;
+                return Ok(());
+            }
+            return Err(error);
+        }
+        upstream.flush().await?;
+    } else {
+        if upstream.write_all(&forwarded_head).await.is_err() {
+            let _ = write_tunnel_response(
+                &mut client,
+                "502 Bad Gateway",
+                "upstream connection failed\n",
+            )
+            .await;
+            return Ok(());
+        }
+        upstream.flush().await?;
+        if let Err(error) = forward_body(&mut client, &mut upstream, &framing, None).await {
+            if error.kind() == std::io::ErrorKind::InvalidData {
+                refuse_tunnel(
+                    &mut client,
+                    &mut upstream,
+                    "400 Bad Request",
+                    "bad request\n",
+                )
+                .await?;
+                return Ok(());
+            }
+            return Err(error);
+        }
+        upstream.flush().await?;
+    }
+    let (head_bytes, response) = loop {
+        let head =
+            match tokio::time::timeout(timeouts.response, upstream.read_response_head()).await {
+                Ok(Ok(head)) => head,
+                Ok(Err(error)) => return Err(error),
+                Err(_) => {
+                    if !interim_sent {
+                        let _ = write_tunnel_response(
+                            &mut client,
+                            "504 Gateway Timeout",
+                            "upstream response timed out\n",
+                        )
+                        .await;
+                    }
+                    close_tunnel(&mut client, &mut upstream).await;
+                    return Ok(());
+                }
+            };
+        let response =
+            parse_tunnel_response(&head).map_err(|()| invalid_data("bad response head"))?;
+        if (100..200).contains(&response.status) && response.status != 101 {
+            client.write_all(&head).await?;
+            client.flush().await?;
+            interim_sent = true;
+            continue;
+        }
+        break (head, response);
+    };
+    let outcome = handle_response(
+        &mut upstream,
+        &mut client,
+        head_bytes,
+        &response,
+        request,
+        true,
+    )
+    .await?;
+    if matches!(outcome, ResponseOutcome::Upgrade) {
+        run_upgrade(client, upstream).await?;
+    } else {
+        close_tunnel(&mut client, &mut upstream).await;
+    }
+    Ok(())
+}
+
 async fn handle_response<C, U>(
     upstream: &mut HttpConn<U>,
     client: &mut HttpConn<C>,
@@ -2002,33 +2231,28 @@ struct ProxyRequest {
 
 enum RequestKind {
     Connect,
-    Http { forwarded_head: Vec<u8> },
+    Http {
+        forwarded_head: Vec<u8>,
+        framing: RequestBodyFraming,
+        request: TunnelRequest,
+    },
 }
 
 fn parse_request(head: &[u8], leftover: Vec<u8>) -> Result<ProxyRequest, ()> {
-    let Some(body) = head.strip_suffix(b"\r\n\r\n") else {
-        return Err(());
-    };
-    let lines = split_crlf(body);
-    let (request_line, header_lines) = lines.split_first().ok_or(())?;
-    let request_line = std::str::from_utf8(request_line).map_err(|_| ())?;
-    let mut parts = request_line.split(' ');
+    let parsed = parse_http_head(head)?;
+    let start = std::str::from_utf8(&parsed.start_line).map_err(|_| ())?;
+    let mut parts = start.split(' ');
     let method = parts.next().ok_or(())?;
     let target = parts.next().ok_or(())?;
     let version = parts.next().ok_or(())?;
-    if parts.next().is_some() || method.is_empty() || target.is_empty() {
+    if parts.next().is_some()
+        || method.is_empty()
+        || target.is_empty()
+        || !method.bytes().all(is_token_byte)
+        || target.bytes().any(|byte| byte <= 0x20 || byte == 0x7f)
+        || (version != "HTTP/1.1" && version != "HTTP/1.0")
+    {
         return Err(());
-    }
-    if version != "HTTP/1.1" && version != "HTTP/1.0" {
-        return Err(());
-    }
-    for line in header_lines {
-        let Some(colon) = line.iter().position(|byte| *byte == b':') else {
-            return Err(());
-        };
-        if colon == 0 || line[..colon].iter().any(u8::is_ascii_whitespace) {
-            return Err(());
-        }
     }
     if method == "CONNECT" {
         let (host, port) = parse_authority(target).ok_or(())?;
@@ -2053,6 +2277,9 @@ fn parse_request(head: &[u8], leftover: Vec<u8>) -> Result<ProxyRequest, ()> {
         None => return Err(()),
     };
     let port = url.port_or_known_default().unwrap_or(80);
+    if !plain_request_host_matches(&parsed.headers, &host, port) {
+        return Err(());
+    }
     let mut origin = url.path().to_owned();
     if origin.is_empty() {
         origin.push('/');
@@ -2061,32 +2288,55 @@ fn parse_request(head: &[u8], leftover: Vec<u8>) -> Result<ProxyRequest, ()> {
         origin.push('?');
         origin.push_str(query);
     }
-    let mut forwarded_head = Vec::with_capacity(head.len() + 32);
-    forwarded_head.extend_from_slice(method.as_bytes());
-    forwarded_head.push(b' ');
-    forwarded_head.extend_from_slice(origin.as_bytes());
-    forwarded_head.push(b' ');
-    forwarded_head.extend_from_slice(version.as_bytes());
-    forwarded_head.extend_from_slice(b"\r\n");
-    for line in header_lines {
-        let colon = line.iter().position(|byte| *byte == b':').ok_or(())?;
-        let name = &line[..colon];
-        if name.eq_ignore_ascii_case(b"connection")
-            || name.eq_ignore_ascii_case(b"proxy-connection")
-            || name.eq_ignore_ascii_case(b"proxy-authorization")
+    let mut headers = Vec::with_capacity(parsed.headers.len() + 1);
+    for header in parsed.headers {
+        if header.name.eq_ignore_ascii_case("connection")
+            || header.name.eq_ignore_ascii_case("proxy-connection")
+            || header.name.eq_ignore_ascii_case("proxy-authorization")
         {
             continue;
         }
-        forwarded_head.extend_from_slice(line);
-        forwarded_head.extend_from_slice(b"\r\n");
+        headers.push(header);
     }
-    forwarded_head.extend_from_slice(b"Connection: close\r\n\r\n");
+    headers.push(HeaderLine {
+        name: "Connection".to_owned(),
+        value: "close".to_owned(),
+    });
+    let request = TunnelRequest {
+        method: method.to_owned(),
+        target: origin,
+        version: version.to_owned(),
+        head: ParsedHead {
+            start_line: parsed.start_line,
+            headers,
+        },
+    };
+    let framing = request_body_framing(&request)?;
+    let forwarded_head = forwarded_request_head(&request, None);
     Ok(ProxyRequest {
         host,
         port,
         leftover,
-        kind: RequestKind::Http { forwarded_head },
+        kind: RequestKind::Http {
+            forwarded_head,
+            framing,
+            request,
+        },
     })
+}
+
+fn plain_request_host_matches(headers: &[HeaderLine], host: &str, port: u16) -> bool {
+    let hosts: Vec<&HeaderLine> = headers
+        .iter()
+        .filter(|header| header.name.eq_ignore_ascii_case("host"))
+        .collect();
+    if hosts.len() != 1 {
+        return false;
+    }
+    let Some((header_host, header_port)) = parse_host_header(&hosts[0].value) else {
+        return false;
+    };
+    normalize_host(&header_host) == normalize_host(host) && header_port.unwrap_or(80) == port
 }
 
 fn split_crlf(bytes: &[u8]) -> Vec<&[u8]> {
@@ -2885,6 +3135,153 @@ mod tests {
             task.await.expect("egress task");
             drop(guest);
             server.abort();
+        })
+        .await
+        .expect("test timed out");
+    }
+
+    #[test]
+    fn plain_http_rejects_malformed_headers_host_and_framing() {
+        let cases: &[&[u8]] = &[
+            b"GET http://web.test/ HTTP/1.1\r\nHost: web.test\r\nX-Test: ok\nInjected: yes\r\n\r\n",
+            b"GET http://web.test/ HTTP/1.1\r\nHost: web.test\r\nX-Test: ok\rInjected: yes\r\n\r\n",
+            b"GET http://web.test/ HTTP/1.1\r\nHost: web.test\r\nX-Test: ok\0bad\r\n\r\n",
+            b"GET http://web.test/ HTTP/1.1\r\nHost: other.test\r\n\r\n",
+            b"GET http://web.test/ HTTP/1.1\r\nHost: web.test\r\nHost: web.test\r\n\r\n",
+            b"GET http://web.test/ HTTP/1.1\r\n\r\n",
+            b"GET http://web.test:8080/ HTTP/1.1\r\nHost: web.test\r\n\r\n",
+            b"POST http://web.test/ HTTP/1.1\r\nHost: web.test\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\na",
+            b"POST http://web.test/ HTTP/1.1\r\nHost: web.test\r\nTransfer-Encoding: chunked\r\nContent-Length: 4\r\n\r\n0\r\n\r\n",
+            b"POST http://web.test/ HTTP/1.1\r\nHost: web.test\r\nTransfer-Encoding: gzip\r\n\r\n",
+            b"POST http://web.test/ HTTP/1.1\r\nHost: web.test\r\nContent-Length: +5\r\n\r\nhello",
+            b"POST http://web.test/ HTTP/1.0\r\nHost: web.test\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+        ];
+        for case in cases {
+            assert!(
+                parse_request(case, Vec::new()).is_err(),
+                "accepted malformed plain http request: {:?}",
+                String::from_utf8_lossy(case)
+            );
+        }
+        assert!(
+            parse_request(
+                b"GET http://web.test:80/path HTTP/1.1\r\nHost: web.test\r\n\r\n",
+                Vec::new()
+            )
+            .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn plain_http_relays_one_request_and_drops_pipelined_bytes() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind http");
+            let port = listener.local_addr().expect("http addr").port();
+            let (request_tx, request_rx) = tokio::sync::oneshot::channel();
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.expect("accept");
+                let mut request = Vec::new();
+                let mut chunk = [0_u8; 1024];
+                loop {
+                    let read = socket.read(&mut chunk).await.expect("read request");
+                    assert!(read > 0, "request closed before head and body");
+                    request.extend_from_slice(&chunk[..read]);
+                    let Some(head_end) = request
+                        .windows(4)
+                        .position(|window| window == b"\r\n\r\n")
+                        .map(|position| position + 4)
+                    else {
+                        continue;
+                    };
+                    if request.len() >= head_end + 5 {
+                        let mut extra = request.split_off(head_end + 5);
+                        let idle = tokio::time::sleep(Duration::from_millis(300));
+                        tokio::pin!(idle);
+                        loop {
+                            tokio::select! {
+                                _ = &mut idle => break,
+                                read = socket.read(&mut chunk) => {
+                                    let read = read.expect("read extra");
+                                    if read == 0 {
+                                        break;
+                                    }
+                                    extra.extend_from_slice(&chunk[..read]);
+                                }
+                            }
+                        }
+                        let _ = request_tx.send((
+                            String::from_utf8_lossy(&request).into_owned(),
+                            extra,
+                        ));
+                        socket
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                            )
+                            .await
+                            .expect("write response");
+                        let _ = socket.shutdown().await;
+                        break;
+                    }
+                }
+            });
+            let backend = backend();
+            let computer = ComputerId::new();
+            let policies = Arc::new(EgressPolicies::new());
+            policies.insert(
+                computer,
+                EgressPolicy {
+                    default: EgressDefault::Deny,
+                    allow_hosts: vec!["web.test".to_owned()],
+                    deny_hosts: Vec::new(),
+                },
+            );
+            let resolver = Arc::new(TestResolver {
+                addresses: HashMap::from([(
+                    "web.test".to_owned(),
+                    vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)],
+                )]),
+            });
+            let mut guest = backend.inject_dial(computer, EGRESS_VSOCK_PORT);
+            let shutdown = CancellationToken::new();
+            let task = tokio::spawn(run_egress_with(
+                backend.guest_dials(),
+                EgressTarget::Tcp {
+                    host: "127.0.0.1".to_owned(),
+                    port: 1,
+                },
+                test_proxy(policies, resolver),
+                shutdown.clone(),
+            ));
+
+            guest
+                .write_all(
+                    b"POST http://web.test:8080/submit HTTP/1.1\r\nHost: web.test:8080\r\nContent-Length: 5\r\n\r\nhelloGET http://web.test:8080/evil HTTP/1.1\r\nHost: web.test:8080\r\n\r\n",
+                )
+                .await
+                .expect("write request");
+            let response = read_response(&mut guest).await;
+            assert_eq!(
+                response,
+                "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+            );
+            let (forwarded, extra) = tokio::time::timeout(Duration::from_secs(5), request_rx)
+                .await
+                .expect("request timeout")
+                .expect("request channel");
+            assert_eq!(
+                forwarded,
+                "POST /submit HTTP/1.1\r\nHost: web.test:8080\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello"
+            );
+            assert!(
+                extra.is_empty(),
+                "upstream received pipelined bytes: {:?}",
+                String::from_utf8_lossy(&extra)
+            );
+
+            shutdown.cancel();
+            task.await.expect("egress task");
+            drop(guest);
+            server.await.expect("server task");
         })
         .await
         .expect("test timed out");
