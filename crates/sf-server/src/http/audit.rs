@@ -1127,6 +1127,7 @@ mod tests {
                         model: "test/model".to_owned(),
                         gateway_url: "http://gateway.test".to_owned(),
                         gateway_token: "token".to_owned(),
+                        goal_file_token: None,
                         gateway_api: GatewayApi::default(),
                         cwd: "/workspace".to_owned(),
                         instructions: String::new(),

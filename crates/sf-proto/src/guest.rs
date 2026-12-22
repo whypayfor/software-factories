@@ -109,6 +109,9 @@ pub enum GuestRequest {
         gateway_url: String,
         /// Short-lived token scoped to this session.
         gateway_token: String,
+        /// Per-session credential for attributing goal file writes.
+        #[serde(default)]
+        goal_file_token: Option<String>,
         /// API the agent must use to reach the gateway.
         #[serde(default)]
         gateway_api: crate::GatewayApi,
@@ -316,6 +319,7 @@ mod tests {
             model: "test/model".to_owned(),
             gateway_url: "http://gateway.test".to_owned(),
             gateway_token: "token".to_owned(),
+            goal_file_token: Some("goal-token".to_owned()),
             gateway_api: crate::GatewayApi::default(),
             cwd: "/workspace".to_owned(),
             instructions: "always run the checks".to_owned(),
@@ -333,11 +337,33 @@ mod tests {
             .as_object_mut()
             .expect("request object")
             .remove("instructions");
-        let back: GuestRequest = serde_json::from_value(legacy).expect("deserializes legacy");
-        let GuestRequest::SessionStart { instructions, .. } = back else {
+        let back: GuestRequest =
+            serde_json::from_value(legacy.clone()).expect("deserializes legacy");
+        let GuestRequest::SessionStart {
+            instructions,
+            goal_file_token,
+            ..
+        } = back
+        else {
             panic!("expected session start");
         };
         assert_eq!(instructions, "");
+        assert_eq!(goal_file_token, Some("goal-token".to_owned()));
+
+        let mut legacy_token = legacy;
+        legacy_token
+            .as_object_mut()
+            .expect("request object")
+            .remove("goal_file_token");
+        let back: GuestRequest =
+            serde_json::from_value(legacy_token).expect("deserializes legacy token");
+        let GuestRequest::SessionStart {
+            goal_file_token, ..
+        } = back
+        else {
+            panic!("expected session start");
+        };
+        assert_eq!(goal_file_token, None);
 
         let mut legacy_goal_tools = json.clone();
         legacy_goal_tools

@@ -1580,6 +1580,7 @@ async fn assert_agent_starts_session(
         model: "test/model".into(),
         gateway_url: "http://127.0.0.1:1".into(),
         gateway_token: "test-token".into(),
+        goal_file_token: None,
         gateway_api: sf_proto::GatewayApi::default(),
         cwd: cwd.into(),
         instructions: "always verify changes before finishing.".into(),

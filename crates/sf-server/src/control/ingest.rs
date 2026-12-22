@@ -20,6 +20,7 @@ use sf_core::{
 use sf_db::{
     AuditAction, AuditActor, AuditContext, ComputerRow, Computers, GithubStore, GoalStore, Sessions,
 };
+use sf_gateway::token::TokenSigner;
 use sf_proto::{
     files::{FileSessionRequest, FileSessionResponse, decode_file_frame, encode_file_frame},
     node::{Command, CommandOutcome, ComputerReport, ErrorCode, SecretUse, TunnelTarget},
@@ -59,6 +60,7 @@ pub struct ControlEvents {
     /// Per-session facts needed on the hot path, so a message delta does not
     /// cost a database query. Entries are dropped when a session ends.
     session_cache: Arc<Mutex<HashMap<SessionId, CachedSession>>>,
+    signer: Option<Arc<TokenSigner>>,
 }
 
 #[derive(Clone, Copy)]
@@ -207,6 +209,25 @@ impl ControlEvents {
             hub: Arc::new(Mutex::new(None)),
             secret_delivery: Arc::new(Mutex::new(None)),
             session_cache: Arc::new(Mutex::new(HashMap::new())),
+            signer: None,
+        }
+    }
+
+    /// Uses `signer` to derive goal file attribution tokens for reattached sessions.
+    #[must_use]
+    pub fn with_signer(mut self, signer: Arc<TokenSigner>) -> Self {
+        self.signer = Some(signer);
+        self
+    }
+
+    fn attach_command(&self, computer_id: ComputerId, session_id: SessionId) -> Command {
+        Command::AttachSession {
+            computer_id,
+            session_id,
+            goal_file_token: self
+                .signer
+                .as_ref()
+                .map(|signer| signer.mint_goal_file_token(computer_id, session_id)),
         }
     }
 
@@ -666,10 +687,7 @@ impl ControlEvents {
             let outcome = hub
                 .send_command(
                     node,
-                    Command::AttachSession {
-                        computer_id,
-                        session_id: session.id,
-                    },
+                    self.attach_command(computer_id, session.id),
                     ATTACH_TIMEOUT,
                 )
                 .await;

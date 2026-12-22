@@ -413,6 +413,9 @@ impl SessionOrchestrator {
                     Command::AttachSession {
                         computer_id,
                         session_id: session.id,
+                        goal_file_token: Some(
+                            self.signer.mint_goal_file_token(computer_id, session.id),
+                        ),
                     },
                     COMMAND_TIMEOUT,
                 )
@@ -1027,6 +1030,7 @@ impl SessionOrchestrator {
         let token = self
             .signer
             .mint(session.id, OffsetDateTime::now_utc() + SESSION_TOKEN_TTL);
+        let goal_file_token = Some(self.signer.mint_goal_file_token(computer_id, session.id));
         let cwd = cwd
             .filter(|cwd| !cwd.is_empty())
             .unwrap_or_else(|| self.config.workspace_dir.clone());
@@ -1037,6 +1041,7 @@ impl SessionOrchestrator {
             model: session.model.clone(),
             gateway_url: self.config.gateway_url.clone(),
             gateway_token: token,
+            goal_file_token,
             gateway_api,
             cwd,
             instructions,
@@ -3132,6 +3137,7 @@ mod tests {
             model,
             gateway_url,
             gateway_token: token,
+            goal_file_token,
             gateway_api,
             cwd,
             instructions,
@@ -3142,6 +3148,12 @@ mod tests {
             panic!("expected a session start request");
         };
         assert_eq!(session_id, session.id);
+        let goal_file_token = goal_file_token.expect("goal file token is sent");
+        assert!(env.signer.verify_goal_file_token(
+            &goal_file_token,
+            session.computer_id.expect("computer"),
+            session.id
+        ));
         assert_eq!(agent, "opencode");
         assert_eq!(model, "test/model");
         assert_eq!(instructions, crate::memories::MEMORY_TOOLS_INSTRUCTIONS);

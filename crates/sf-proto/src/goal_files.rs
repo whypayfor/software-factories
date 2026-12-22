@@ -138,6 +138,9 @@ pub enum GoalFileRequest {
         /// Calling agent session, when one was found.
         #[serde(default)]
         session_id: Option<SessionId>,
+        /// Credential proving the session's attribution.
+        #[serde(default)]
+        goal_file_token: Option<String>,
     },
     /// Upload a staged file and commit it to its path. Its bytes follow the frame.
     Write {
@@ -160,6 +163,9 @@ pub enum GoalFileRequest {
         /// Calling agent session, when one was found.
         #[serde(default)]
         session_id: Option<SessionId>,
+        /// Credential proving the session's attribution.
+        #[serde(default)]
+        goal_file_token: Option<String>,
     },
     /// Create an empty directory.
     Mkdir {
@@ -173,6 +179,9 @@ pub enum GoalFileRequest {
         /// Calling agent session, when one was found.
         #[serde(default)]
         session_id: Option<SessionId>,
+        /// Credential proving the session's attribution.
+        #[serde(default)]
+        goal_file_token: Option<String>,
     },
     /// Delete a file or an empty directory.
     Remove {
@@ -183,6 +192,9 @@ pub enum GoalFileRequest {
         /// Calling agent session, when one was found.
         #[serde(default)]
         session_id: Option<SessionId>,
+        /// Credential proving the session's attribution.
+        #[serde(default)]
+        goal_file_token: Option<String>,
     },
     /// Move a file or directory tree.
     Rename {
@@ -197,6 +209,9 @@ pub enum GoalFileRequest {
         /// Calling agent session, when one was found.
         #[serde(default)]
         session_id: Option<SessionId>,
+        /// Credential proving the session's attribution.
+        #[serde(default)]
+        goal_file_token: Option<String>,
     },
 }
 
@@ -371,6 +386,7 @@ mod tests {
             mode: Some(0o644),
             upload_id: GoalUploadId::new(),
             session_id: Some(SessionId::new()),
+            goal_file_token: Some("token".to_owned()),
         };
         let json = serde_json::to_value(&request).expect("serializes");
         assert_eq!(json["op"], "write");
@@ -417,5 +433,26 @@ mod tests {
                 session_id: None,
             }
         );
+    }
+
+    #[test]
+    fn legacy_requests_without_goal_file_token_default_it_to_none() {
+        let request: GoalFileRequest = serde_json::from_value(serde_json::json!({
+            "op": "remove",
+            "id": 3,
+            "path": "/a",
+            "session_id": SessionId::new().to_string(),
+        }))
+        .expect("deserializes legacy remove");
+        let GoalFileRequest::Remove {
+            session_id,
+            goal_file_token,
+            ..
+        } = request
+        else {
+            panic!("expected remove");
+        };
+        assert!(session_id.is_some());
+        assert_eq!(goal_file_token, None);
     }
 }
