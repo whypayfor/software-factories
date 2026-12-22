@@ -1273,6 +1273,129 @@ async fn digest_publish_rejects_secret_and_invalid_payloads_without_replacing_ol
     assert_eq!(status, "running");
 }
 
+#[tokio::test]
+async fn digest_session_can_only_call_digest_publish() {
+    let Some(env) = test_env().await else {
+        return;
+    };
+    create_org_memory(&env, &env.owner_key, "Digest contract org memory").await;
+    let service_account = ServiceAccountId::new();
+    sqlx::query("INSERT INTO service_accounts (id, org_id, name) VALUES ($1, $2, $3)")
+        .bind(service_account.as_uuid())
+        .bind(env.org.as_uuid())
+        .bind("digest-bot")
+        .execute(env.db.pool())
+        .await
+        .expect("inserts service account");
+    let digest_session = create_session(
+        &env,
+        env.org,
+        env.project,
+        Principal::ServiceAccount(service_account),
+    )
+    .await;
+    let ordinary_session =
+        create_session(&env, env.org, env.project, Principal::User(env.owner_user)).await;
+    let run_id = start_digest_run(&env, digest_session).await;
+    let state = mcp_state(&env);
+    let digest_token = valid_token(digest_session);
+    let ordinary_token = valid_token(ordinary_session);
+
+    assert_eq!(
+        tool_names(&state, &digest_token).await,
+        vec!["digest_publish"]
+    );
+    assert_eq!(
+        tool_names(&state, &ordinary_token).await,
+        vec!["memory_search", "memory_save"]
+    );
+    for (name, arguments) in [
+        ("memory_search", json!({"query": "contract"})),
+        ("memory_save", json!({"text": "Digest session must not save"})),
+    ] {
+        let response = rpc(
+            &state,
+            &digest_token,
+            "tools/call",
+            json!({"name": name, "arguments": arguments}),
+        )
+        .await;
+        assert!(
+            response["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("unknown tool")),
+            "{name} response was {response}"
+        );
+        assert!(response["result"].is_null(), "{name} response was {response}");
+    }
+    let saved: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM memories
+         WHERE org_id = $1 AND text = 'Digest session must not save'",
+    )
+    .bind(env.org.as_uuid())
+    .fetch_one(env.db.pool())
+    .await
+    .expect("counts saved memories");
+    assert_eq!(saved, 0);
+
+    sqlx::query("UPDATE orgs SET memories_enabled = false WHERE id = $1")
+        .bind(env.org.as_uuid())
+        .execute(env.db.pool())
+        .await
+        .expect("disables org memories");
+    assert!(tool_names(&state, &digest_token).await.is_empty());
+    let (is_error, text, _) = tool_call(
+        &state,
+        &digest_token,
+        "digest_publish",
+        json!({"entries": [{"text": "Should not publish while disabled"}]}),
+    )
+    .await;
+    assert!(is_error);
+    assert_eq!(text, "Memories are turned off.");
+
+    sqlx::query("UPDATE orgs SET memories_enabled = true WHERE id = $1")
+        .bind(env.org.as_uuid())
+        .execute(env.db.pool())
+        .await
+        .expect("enables org memories");
+    sqlx::query(
+        "UPDATE memory_digest_runs
+         SET status = 'completed', finished_at = now()
+         WHERE id = $1",
+    )
+    .bind(run_id.as_uuid())
+    .execute(env.db.pool())
+    .await
+    .expect("completes digest run");
+    assert_eq!(
+        tool_names(&state, &digest_token).await,
+        vec!["digest_publish"]
+    );
+    let response = rpc(
+        &state,
+        &digest_token,
+        "tools/call",
+        json!({"name": "memory_search", "arguments": {"query": "contract"}}),
+    )
+    .await;
+    assert!(
+        response["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("unknown tool")),
+        "response was {response}"
+    );
+    let (is_error, text, _) = tool_call(
+        &state,
+        &digest_token,
+        "digest_publish",
+        json!({"entries": [{"text": "Already finished"}]}),
+    )
+    .await;
+    assert!(is_error);
+    assert_eq!(text, "The digest was already published.");
+}
+
 async fn enable_digest(env: &RouteEnv, enabled: bool, model: Option<&str>) {
     sqlx::query(
         "UPDATE orgs

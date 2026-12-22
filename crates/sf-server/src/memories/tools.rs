@@ -122,13 +122,11 @@ fn digest_publish_tool() -> Value {
 
 /// Returns the tool definitions visible to a session.
 pub(crate) fn definitions(caller: &MemoryCaller) -> Vec<Value> {
-    if let Some(run) = &caller.digest_run
-        && run.status == DigestRunStatus::Running
-    {
-        return vec![digest_publish_tool()];
-    }
     if !caller.enabled {
         return Vec::new();
+    }
+    if caller.digest_run.is_some() {
+        return vec![digest_publish_tool()];
     }
     if caller.owner.is_some() {
         vec![memory_search_tool(), memory_save_tool()]
@@ -381,6 +379,9 @@ async fn digest_publish(
     caller: &MemoryCaller,
     args: &Map<String, Value>,
 ) -> Result<ToolOutput, ToolError> {
+    if !caller.enabled {
+        return Err(ToolError::Failed("Memories are turned off.".to_owned()));
+    }
     let Some(run) = &caller.digest_run else {
         return Err(ToolError::Unknown("digest_publish".to_owned()));
     };
@@ -456,6 +457,14 @@ pub(crate) async fn call(
     name: &str,
     arguments: Value,
 ) -> Result<ToolOutput, ToolError> {
+    let allowed = if caller.digest_run.is_some() {
+        name == "digest_publish"
+    } else {
+        matches!(name, "memory_search" | "memory_save")
+    };
+    if !allowed {
+        return Err(ToolError::Unknown(name.to_owned()));
+    }
     let args = args_object(arguments)?;
     match name {
         "memory_search" => memory_search(state, caller, &args).await,
