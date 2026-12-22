@@ -15,7 +15,7 @@ use sf_db::{
     Secrets, Sessions, Tenancy, find_pool,
 };
 use sf_gateway::{
-    proxy::{GatewayState, router as gateway_router},
+    proxy::{GatewayState, router as gateway_router, upstream_http_client},
     token::{TokenError, TokenSigner},
     upstream::GatewayBackend,
 };
@@ -75,7 +75,7 @@ pub struct ServerConfig {
     pub workspace_dir: String,
     /// Directory containing the built web UI, if it is served by this server.
     pub web_dir: Option<PathBuf>,
-    /// Whether provider test requests may reach non-public addresses.
+    /// Whether provider requests may reach non-public addresses.
     pub allow_private_providers: bool,
     /// Directory holding voice model files.
     pub voice_dir: PathBuf,
@@ -113,6 +113,9 @@ pub enum AppError {
     /// The gateway token secret was rejected.
     #[error(transparent)]
     Token(#[from] TokenError),
+    /// The HTTP client for upstream providers could not be built.
+    #[error("failed to build provider http client: {0}")]
+    HttpClient(reqwest::Error),
     /// The server could not bind or serve.
     #[error(transparent)]
     Io(#[from] std::io::Error),
@@ -453,7 +456,8 @@ pub async fn build(config: ServerConfig) -> Result<Server, AppError> {
     let gateway_state = GatewayState {
         backend: gateway_backend,
         signer: Arc::clone(&signer),
-        http: reqwest::Client::new(),
+        http: upstream_http_client(config.allow_private_providers).map_err(AppError::HttpClient)?,
+        allow_private_providers: config.allow_private_providers,
     };
     let wakeup_deliverer = WakeupDeliverer::new(db.clone());
     let authenticator: Arc<dyn Authenticator> = Arc::new(PgAuthenticator::new(db.clone()));
@@ -765,7 +769,7 @@ mod tests {
                 default_egress,
                 workspace_dir: std::env::temp_dir().to_string_lossy().into_owned(),
                 web_dir,
-                allow_private_providers: false,
+                allow_private_providers: true,
                 voice_dir: temp_path("voice"),
                 voice_dir_override: false,
             };

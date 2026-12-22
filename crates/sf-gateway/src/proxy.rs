@@ -2,6 +2,7 @@
 
 use std::{
     future::Future,
+    net::{IpAddr, SocketAddr},
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
@@ -17,7 +18,7 @@ use axum::{
 };
 use futures::Stream;
 use serde_json::{Value, json};
-use sf_core::{ids::SessionId, session::TokenUsage};
+use sf_core::{ids::SessionId, net::is_public_address, session::TokenUsage};
 use time::OffsetDateTime;
 
 use crate::{
@@ -36,6 +37,62 @@ pub struct GatewayState {
     pub signer: Arc<TokenSigner>,
     /// HTTP client used to call upstream providers.
     pub http: reqwest::Client,
+    /// Whether upstream requests may reach non-public addresses.
+    pub allow_private_providers: bool,
+}
+
+struct PublicOnlyResolver;
+
+impl reqwest::dns::Resolve for PublicOnlyResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_owned();
+        Box::pin(async move {
+            let resolved = tokio::net::lookup_host((host.as_str(), 0))
+                .await
+                .map_err(|error| Box::new(error) as Box<dyn std::error::Error + Send + Sync>)?;
+            let addresses: Vec<SocketAddr> = resolved
+                .filter(|address| is_public_address(address.ip()))
+                .collect();
+            if addresses.is_empty() {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "destination is not a public address",
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>);
+            }
+            Ok(Box::new(addresses.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+
+/// Builds the HTTP client used for upstream provider requests.
+pub fn upstream_http_client(
+    allow_private_providers: bool,
+) -> Result<reqwest::Client, reqwest::Error> {
+    let builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
+    let builder = if allow_private_providers {
+        builder
+    } else {
+        builder.dns_resolver(PublicOnlyResolver)
+    };
+    builder.build()
+}
+
+fn upstream_destination_is_public(base_url: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(base_url) else {
+        return false;
+    };
+    if !matches!(url.scheme(), "http" | "https") {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    match bare.parse::<IpAddr>() {
+        Ok(address) => is_public_address(address),
+        Err(_) => true,
+    }
 }
 
 /// Largest accepted request body. Prompts with long context or inline images
@@ -210,6 +267,19 @@ async fn handle(
             StatusCode::FORBIDDEN,
             "permission_error",
             "model provider does not match endpoint",
+        );
+    }
+
+    if !state.allow_private_providers && !upstream_destination_is_public(&upstream.base_url) {
+        tracing::warn!(
+            session_id = %session_id,
+            "upstream destination is not a public address"
+        );
+        return error_response(
+            endpoint,
+            StatusCode::BAD_GATEWAY,
+            "api_error",
+            "upstream unreachable",
         );
     }
 
@@ -883,8 +953,10 @@ data: [DONE]\n\
             signer: Arc::new(TokenSigner::new(SECRET).expect("valid test secret")),
             http: reqwest::Client::builder()
                 .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .expect("test client builds"),
+            allow_private_providers: true,
         }
     }
 
@@ -1962,6 +2034,185 @@ data: [DONE]\n\
                 model: "anthropic/claude".to_owned(),
                 usage: ANTHROPIC_USAGE,
             }]
+        );
+    }
+
+    #[test]
+    fn upstream_public_literal_check_normalizes_numeric_and_ipv6_hosts() {
+        for destination in [
+            "http://127.0.0.1/",
+            "http://2130706433/",
+            "http://0x7f000001/",
+            "http://017700000001/",
+            "http://[::1]/",
+            "http://[::ffff:127.0.0.1]/",
+            "ftp://127.0.0.1/",
+            "file:///etc/passwd",
+        ] {
+            assert!(
+                !super::upstream_destination_is_public(destination),
+                "accepted {destination}"
+            );
+        }
+        for destination in [
+            "https://api.anthropic.com",
+            "https://api.openai.com/v1",
+            "http://[2606:4700:4700::1111]/",
+            "http://8.8.8.8/",
+        ] {
+            assert!(
+                super::upstream_destination_is_public(destination),
+                "rejected {destination}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn upstream_redirect_is_not_followed_and_does_not_leak_credentials() {
+        use std::{
+            sync::{
+                Arc,
+                atomic::{AtomicBool, Ordering},
+            },
+            time::Duration as StdDuration,
+        };
+
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let target = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("redirect target binds");
+        let target_addr = target.local_addr().expect("redirect target address");
+        let target_hit = Arc::new(AtomicBool::new(false));
+        let hit = Arc::clone(&target_hit);
+        let target_task = tokio::spawn(async move {
+            if let Ok(Ok((mut socket, _))) =
+                tokio::time::timeout(StdDuration::from_secs(2), target.accept()).await
+            {
+                hit.store(true, Ordering::SeqCst);
+                let _ = socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nno",
+                    )
+                    .await;
+            }
+        });
+        let source = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("redirect source binds");
+        let source_addr = source.local_addr().expect("redirect source address");
+        let (request_tx, request_rx) = tokio::sync::oneshot::channel();
+        let source_task = tokio::spawn(async move {
+            let (mut socket, _) = source.accept().await.expect("redirect source accepts");
+            let mut head = Vec::new();
+            let mut chunk = [0_u8; 1024];
+            while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+                let read = socket.read(&mut chunk).await.expect("reads request");
+                if read == 0 {
+                    break;
+                }
+                head.extend_from_slice(&chunk[..read]);
+            }
+            let _ = request_tx.send(head);
+            let response = format!(
+                "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{target_addr}/leaked\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            socket
+                .write_all(response.as_bytes())
+                .await
+                .expect("writes redirect");
+            let _ = socket.shutdown().await;
+        });
+        let session = SessionId::new();
+        let backend = Arc::new(TestBackend::new(
+            Some(grant(session, Policy::default())),
+            Some(upstream(
+                ProviderKind::Anthropic,
+                format!("http://{source_addr}"),
+                "claude-sonnet-4",
+            )),
+        ));
+        let token = token_for(session);
+        let state = GatewayState {
+            backend,
+            signer: Arc::new(TokenSigner::new(SECRET).expect("valid test secret")),
+            http: super::upstream_http_client(true).expect("client builds"),
+            allow_private_providers: true,
+        };
+        let body = r#"{"model":"anthropic/claude","max_tokens":64,"messages":[{"role":"user","content":"hello"}]}"#;
+        let response = send_request(
+            state,
+            post_request("/anthropic/v1/messages", &[("x-api-key", &token)], body),
+        )
+        .await;
+        let (status, _, _) = collect_response(response).await;
+        assert_eq!(status, StatusCode::TEMPORARY_REDIRECT);
+        let head = tokio::time::timeout(StdDuration::from_secs(2), request_rx)
+            .await
+            .expect("request captured")
+            .expect("request channel");
+        let head = String::from_utf8_lossy(&head);
+        assert!(
+            head.starts_with("POST /v1/messages HTTP/1.1\r\n"),
+            "head was {head:?}"
+        );
+        assert!(
+            head.to_ascii_lowercase()
+                .contains("x-api-key: upstream-secret-key\r\n"),
+            "head was {head:?}"
+        );
+        tokio::time::sleep(StdDuration::from_millis(100)).await;
+        assert!(
+            !target_hit.load(Ordering::SeqCst),
+            "redirect target was contacted"
+        );
+        target_task.abort();
+        source_task.await.expect("redirect source finishes");
+    }
+
+    #[tokio::test]
+    async fn non_public_upstream_destinations_are_blocked_by_default() {
+        let (base_url, requests) = spawn_upstream(MockResponse {
+            status: StatusCode::OK,
+            content_type: Some("application/json"),
+            body: ANTHROPIC_JSON.as_bytes().to_vec(),
+        })
+        .await;
+        let localhost_url = base_url.replace("127.0.0.1", "localhost");
+        for destination in [base_url, localhost_url] {
+            let session = SessionId::new();
+            let backend = Arc::new(TestBackend::new(
+                Some(grant(session, Policy::default())),
+                Some(upstream(
+                    ProviderKind::Anthropic,
+                    destination,
+                    "claude-sonnet-4",
+                )),
+            ));
+            let token = token_for(session);
+            let state = GatewayState {
+                backend,
+                signer: Arc::new(TokenSigner::new(SECRET).expect("valid test secret")),
+                http: super::upstream_http_client(false).expect("client builds"),
+                allow_private_providers: false,
+            };
+            let body = r#"{"model":"anthropic/claude","max_tokens":64,"messages":[{"role":"user","content":"hello"}]}"#;
+            let response = send_request(
+                state,
+                post_request("/anthropic/v1/messages", &[("x-api-key", &token)], body),
+            )
+            .await;
+            expect_error(
+                Endpoint::Anthropic,
+                response,
+                StatusCode::BAD_GATEWAY,
+                "api_error",
+            )
+            .await;
+        }
+        assert!(
+            requests.lock().expect("requests lock").is_empty(),
+            "blocked upstream received a request"
         );
     }
 

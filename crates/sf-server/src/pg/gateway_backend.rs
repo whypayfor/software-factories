@@ -752,6 +752,7 @@ data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usa
             backend: Arc::new(backend),
             signer: Arc::new(signer),
             http: Default::default(),
+            allow_private_providers: true,
         };
         for (session_id, model, expected_cost) in [
             (acme_session.id, "acme/gpt-4o-mini", 5670),
@@ -1291,6 +1292,7 @@ data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usa
             backend: Arc::new(backend(&env).await),
             signer: Arc::new(TokenSigner::new(TOKEN_SECRET).expect("valid token secret")),
             http: Default::default(),
+            allow_private_providers: true,
         };
         let live = create_session(&env, Policy::default()).await;
         env.sessions
@@ -1400,6 +1402,7 @@ data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usa
             backend: Arc::new(backend),
             signer: Arc::new(signer),
             http: Default::default(),
+            allow_private_providers: true,
         };
 
         let body = r#"{"model":"acme/gpt-4o-mini","stream":true,"messages":[{"role":"user","content":"hello"}]}"#;
@@ -1542,6 +1545,7 @@ data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usa
             backend: Arc::new(backend),
             signer: Arc::new(signer),
             http: Default::default(),
+            allow_private_providers: true,
         };
         let app = Router::new().nest("/gateway", gateway_router(state));
 

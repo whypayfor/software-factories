@@ -72,7 +72,7 @@ pub struct AppState {
     pub secrets: Arc<Secrets>,
     /// Secret delivery and use recording.
     pub secret_delivery: Arc<SecretDeliverer>,
-    /// Whether provider test requests may reach non-public addresses.
+    /// Whether provider requests may reach non-public addresses.
     pub allow_private_providers: bool,
     /// Computer repository.
     pub computers: Arc<Computers>,

@@ -87,7 +87,7 @@ pub struct RunArgs {
     /// Directory containing the built web UI to serve
     #[arg(long, env = "SF_WEB_DIR")]
     web_dir: Option<PathBuf>,
-    /// Allow provider test requests to reach non-public addresses
+    /// Allow provider requests to reach non-public addresses
     #[arg(long, env = "SF_ALLOW_PRIVATE_PROVIDERS", default_value_t = false)]
     allow_private_providers: bool,
     /// Directory holding voice model files instead of <data-dir>/voice
