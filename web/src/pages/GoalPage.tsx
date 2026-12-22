@@ -199,7 +199,8 @@ export function GoalPage() {
         : 'tasks',
   )
   const [panelOpen, setPanelOpen] = useState(
-    () => isMobilePanel && Boolean(search.file),
+    () =>
+      isMobilePanel && (Boolean(search.file) || selectedRunNumber !== null),
   )
   const [startDialog, setStartDialog] = useState<{
     task: GoalTask | null
@@ -705,6 +706,7 @@ export function GoalPage() {
               apiKey={apiKey}
               slug={slug}
               goal={goal}
+              onOpenRun={() => setPanelOpen(true)}
               thread={thread}
               pending={threadQuery.isPending}
               error={threadQuery.error}

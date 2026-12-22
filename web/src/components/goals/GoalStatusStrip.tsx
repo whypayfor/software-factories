@@ -194,7 +194,7 @@ export function GoalStatusStrip({
               : ''}
           </span>
 
-          {goal.next_run_at ? (
+          {goal.next_run_at && goal.status === 'active' ? (
             <span
               title={formatDateTime(goal.next_run_at)}
               className="font-mono text-[10.5px] text-mut"

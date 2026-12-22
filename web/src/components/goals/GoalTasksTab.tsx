@@ -508,7 +508,11 @@ export function GoalTasksTab({
                     apiKey={apiKey}
                     goal={goal}
                     task={task}
-                    allTasks={boardTasks}
+                    allTasks={tasks.filter(
+                      (entry) =>
+                        boardTasks.includes(entry) ||
+                        task.depends_on.includes(entry.number),
+                    )}
                     onClose={() => setSelectedNumber(null)}
                   />
                 ) : null}

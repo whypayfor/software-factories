@@ -2125,6 +2125,7 @@ test.describe('goals web UI', () => {
       await expect(row3).toContainText('Latest run done')
       await expect(row3).toContainText('$')
       await expect(row3).toContainText(/\d+s|\d+m/)
+      await page.setViewportSize({ width: 1600, height: 900 })
 
       await row3.getByRole('link').click()
       await expect(page).toHaveURL(/[?&]run=3/)
@@ -2136,6 +2137,7 @@ test.describe('goals web UI', () => {
       const runTask = page.locator('main li[data-run-task-number="3"]')
       await expect(runTask).toContainText('Latest run task')
       await expect(runTask).toContainText('todo')
+      await page.setViewportSize({ width: 1280, height: 720 })
       await page.reload()
       await expect(
         page.getByRole('region', { name: 'Run report' }),
@@ -2167,7 +2169,20 @@ test.describe('goals web UI', () => {
       await expect(unattachedRow).not.toContainText('Run 4')
       await expect(strip).toContainText('0 / 1 tasks')
 
-      const statusSelect = page.getByLabel('Goal status')
+      await page.setViewportSize({ width: 390, height: 800 })
+      await page
+        .getByRole('region', { name: 'Goal chat' })
+        .getByRole('link', { name: '#2', exact: true })
+        .click()
+      const panel = page.getByRole('dialog', { name: 'Goal panel' })
+      await expect(
+        panel.getByRole('region', { name: 'Run report' }),
+      ).toBeVisible()
+      await expectNoHorizontalScroll(page)
+      await panel.getByRole('button', { name: 'Close', exact: true }).click()
+      await page.setViewportSize({ width: 1280, height: 720 })
+
+      const statusSelect = page.getByRole('combobox', { name: 'Goal status' })
       await statusSelect.selectOption('done')
       const confirm = page.getByRole('dialog', { name: 'Mark goal done?' })
       await expect(confirm).toBeVisible()

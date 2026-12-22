@@ -38,6 +38,7 @@ interface GoalThreadChatProps {
   apiKey: string | null
   slug: string
   goal: Goal
+  onOpenRun: () => void
   thread: GoalThread | undefined
   pending: boolean
   error: unknown
@@ -134,6 +135,7 @@ export function GoalThreadChat({
   apiKey,
   slug,
   goal,
+  onOpenRun,
   thread,
   pending,
   error,
@@ -281,6 +283,7 @@ export function GoalThreadChat({
         to="/p/$slug/goals/$goalId"
         params={{ slug, goalId: goal.id }}
         search={(prev) => ({ ...prev, run: runNumber })}
+        onClick={onOpenRun}
         className="text-acc underline-offset-2 outline-none hover:underline focus-visible:ring-1 focus-visible:ring-acc"
       >
         {`#${runNumber}`}
