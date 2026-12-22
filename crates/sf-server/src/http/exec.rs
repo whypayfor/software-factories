@@ -1144,12 +1144,20 @@ mod tests {
         let id = env.create_running_computer().await;
         let mut client = env.connect(id, Some(&env.env.owner_key)).await;
         start_exec(&mut client, &["sh", "-c", "head -c 67108864 /dev/zero"]).await;
-        tokio::time::sleep(Duration::from_millis(250)).await;
+        wait_until(
+            || async { env.env.state.hub.buffered_tunnel_bytes() > 0 },
+            WAIT_TIMEOUT,
+        )
+        .await;
         assert!(
             env.env.state.hub.buffered_tunnel_bytes() < 4 * 1024 * 1024,
             "control plane buffered too much for a stalled client"
         );
-        tokio::time::sleep(Duration::from_millis(400)).await;
+        wait_until(
+            || async { env.env.state.hub.open_tunnel_count(id) == 0 },
+            WAIT_TIMEOUT,
+        )
+        .await;
         let (error, code, reason) = recv_error_and_close(&mut client).await;
         assert_eq!(code, INTERNAL_CLOSE);
         assert_eq!(reason, "client is not reading");
