@@ -428,6 +428,9 @@ pub enum Command {
         gateway_url: String,
         /// Short-lived token scoped to this session.
         gateway_token: String,
+        /// Per-session credential for attributing goal file writes.
+        #[serde(default)]
+        goal_file_token: Option<String>,
         /// API the agent must use to reach the gateway.
         #[serde(default)]
         gateway_api: crate::GatewayApi,
@@ -455,6 +458,9 @@ pub enum Command {
         computer_id: ComputerId,
         /// The session.
         session_id: SessionId,
+        /// Per-session credential for attributing goal file writes.
+        #[serde(default)]
+        goal_file_token: Option<String>,
     },
     /// Send a prompt to a session.
     Prompt {
@@ -557,12 +563,30 @@ mod tests {
             command: Command::AttachSession {
                 computer_id,
                 session_id,
+                goal_file_token: Some("goal-token".to_owned()),
             },
         };
         let json = serde_json::to_value(&msg).expect("serializes");
         assert_eq!(json["command"]["op"], "attach_session");
-        let back: ControlMessage = serde_json::from_value(json).expect("deserializes");
+        assert_eq!(json["command"]["goal_file_token"], "goal-token");
+        let back: ControlMessage = serde_json::from_value(json.clone()).expect("deserializes");
         assert_eq!(back, msg);
+        let mut legacy = json;
+        legacy["command"]
+            .as_object_mut()
+            .expect("command object")
+            .remove("goal_file_token");
+        let back: ControlMessage = serde_json::from_value(legacy).expect("deserializes old attach");
+        let ControlMessage::Command {
+            command: Command::AttachSession {
+                goal_file_token, ..
+            },
+            ..
+        } = back
+        else {
+            panic!("expected attach session");
+        };
+        assert_eq!(goal_file_token, None);
     }
 
     #[test]
@@ -589,6 +613,7 @@ mod tests {
             model: "test/model".to_owned(),
             gateway_url: "http://gateway.test".to_owned(),
             gateway_token: "token".to_owned(),
+            goal_file_token: Some("goal-token".to_owned()),
             gateway_api: crate::GatewayApi::default(),
             cwd: "/workspace".to_owned(),
             instructions: "always run the checks".to_owned(),
@@ -619,6 +644,24 @@ mod tests {
             panic!("expected start session");
         };
         assert_eq!(instructions, "");
+
+        let mut legacy_token = json.clone();
+        legacy_token["command"]
+            .as_object_mut()
+            .expect("command object")
+            .remove("goal_file_token");
+        let back: ControlMessage =
+            serde_json::from_value(legacy_token).expect("deserializes legacy token");
+        let ControlMessage::Command {
+            command: Command::StartSession {
+                goal_file_token, ..
+            },
+            ..
+        } = back
+        else {
+            panic!("expected start session");
+        };
+        assert_eq!(goal_file_token, None);
 
         let mut legacy_goal_tools = json.clone();
         legacy_goal_tools["command"]

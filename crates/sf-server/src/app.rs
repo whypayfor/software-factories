@@ -383,13 +383,16 @@ pub async fn build(config: ServerConfig) -> Result<Server, AppError> {
     let computers = Arc::new(Computers::new(db.clone()));
     let sessions = Arc::new(Sessions::new(db.clone()));
     let registry = Arc::new(PgNodeRegistry::new(db.clone()));
-    let control_events = Arc::new(ControlEvents::new(
-        Computers::new(db.clone()),
-        Sessions::new(db.clone()),
-        Arc::clone(&event_store),
-        Arc::clone(&event_bus),
-        config.node_loss_grace,
-    ));
+    let control_events = Arc::new(
+        ControlEvents::new(
+            Computers::new(db.clone()),
+            Sessions::new(db.clone()),
+            Arc::clone(&event_store),
+            Arc::clone(&event_bus),
+            config.node_loss_grace,
+        )
+        .with_signer(Arc::clone(&signer)),
+    );
     let hub = NodeHub::new(
         registry.clone(),
         control_events.clone(),

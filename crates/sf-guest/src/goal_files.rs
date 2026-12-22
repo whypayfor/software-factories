@@ -43,6 +43,9 @@ const MAX_PID_DEPTH: usize = 64;
 static AGENT_SESSIONS: LazyLock<Mutex<HashMap<u32, SessionId>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+static SESSION_TOKENS: LazyLock<Mutex<HashMap<SessionId, String>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -55,6 +58,28 @@ pub(crate) fn register_agent(pid: u32, session_id: SessionId) {
 /// Removes an agent process registration.
 pub(crate) fn unregister_agent(pid: u32) {
     lock(&AGENT_SESSIONS).remove(&pid);
+}
+
+/// Records or clears the goal file credential for `session_id`.
+pub(crate) fn set_session_token(session_id: SessionId, token: Option<&str>) {
+    let mut tokens = lock(&SESSION_TOKENS);
+    match token.filter(|token| !token.is_empty()) {
+        Some(token) => {
+            tokens.insert(session_id, token.to_owned());
+        }
+        None => {
+            tokens.remove(&session_id);
+        }
+    }
+}
+
+/// Removes the goal file credential for `session_id`.
+pub(crate) fn clear_session_token(session_id: SessionId) {
+    lock(&SESSION_TOKENS).remove(&session_id);
+}
+
+fn session_token_for(session_id: SessionId) -> Option<String> {
+    lock(&SESSION_TOKENS).get(&session_id).cloned()
 }
 
 /// Finds the session of the agent ancestor of `pid`, when there is one.
@@ -635,6 +660,7 @@ impl NodeClient {
         session_id: Option<SessionId>,
     ) -> Result<GoalFileEntry, GoalFileError> {
         let id = self.next_id();
+        let goal_file_token = session_id.and_then(session_token_for);
         let (response, _) = self
             .send(
                 GoalFileRequest::Create {
@@ -643,6 +669,7 @@ impl NodeClient {
                     mode,
                     exclusive,
                     session_id,
+                    goal_file_token,
                 },
                 None,
             )
@@ -663,6 +690,7 @@ impl NodeClient {
         body_path: &Path,
     ) -> Result<GoalFileEntry, GoalFileError> {
         let id = self.next_id();
+        let goal_file_token = session_id.and_then(session_token_for);
         let (response, _) = self
             .send(
                 GoalFileRequest::Write {
@@ -674,6 +702,7 @@ impl NodeClient {
                     mode,
                     upload_id,
                     session_id,
+                    goal_file_token,
                 },
                 Some((body_path, size)),
             )
@@ -688,6 +717,7 @@ impl NodeClient {
         session_id: Option<SessionId>,
     ) -> Result<GoalFileEntry, GoalFileError> {
         let id = self.next_id();
+        let goal_file_token = session_id.and_then(session_token_for);
         let (response, _) = self
             .send(
                 GoalFileRequest::Mkdir {
@@ -695,6 +725,7 @@ impl NodeClient {
                     path: path.to_owned(),
                     mode,
                     session_id,
+                    goal_file_token,
                 },
                 None,
             )
@@ -704,12 +735,14 @@ impl NodeClient {
 
     async fn remove(&self, path: &str, session_id: Option<SessionId>) -> Result<(), GoalFileError> {
         let id = self.next_id();
+        let goal_file_token = session_id.and_then(session_token_for);
         let (response, _) = self
             .send(
                 GoalFileRequest::Remove {
                     id,
                     path: path.to_owned(),
                     session_id,
+                    goal_file_token,
                 },
                 None,
             )
@@ -729,6 +762,7 @@ impl NodeClient {
         session_id: Option<SessionId>,
     ) -> Result<(), GoalFileError> {
         let id = self.next_id();
+        let goal_file_token = session_id.and_then(session_token_for);
         let (response, _) = self
             .send(
                 GoalFileRequest::Rename {
@@ -737,6 +771,7 @@ impl NodeClient {
                     to: to.to_owned(),
                     replace,
                     session_id,
+                    goal_file_token,
                 },
                 None,
             )
@@ -2448,5 +2483,22 @@ mod tests {
         let _ = child.wait();
         unregister_agent(agent_pid);
         assert_eq!(session_for_pid(agent_pid), None);
+    }
+
+    #[test]
+    fn session_tokens_are_available_only_for_registered_sessions() {
+        let session_id = SessionId::new();
+        let other = SessionId::new();
+        set_session_token(session_id, Some("secret-token"));
+        assert_eq!(
+            session_token_for(session_id).as_deref(),
+            Some("secret-token")
+        );
+        assert_eq!(session_token_for(other), None);
+        set_session_token(session_id, Some(""));
+        assert_eq!(session_token_for(session_id), None);
+        set_session_token(session_id, Some("next-token"));
+        clear_session_token(session_id);
+        assert_eq!(session_token_for(session_id), None);
     }
 }

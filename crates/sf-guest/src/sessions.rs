@@ -49,6 +49,7 @@ pub(crate) struct SessionStart {
     pub(crate) model: String,
     pub(crate) gateway_url: String,
     pub(crate) gateway_token: String,
+    pub(crate) goal_file_token: Option<String>,
     pub(crate) gateway_api: sf_proto::GatewayApi,
     pub(crate) cwd: String,
     pub(crate) instructions: String,
@@ -417,10 +418,20 @@ impl SessionHost {
             }
         };
         match existing {
-            Some(Ok(handle)) => return attach(&handle, outbox).await,
+            Some(Ok(handle)) => {
+                crate::goal_files::set_session_token(
+                    request.session_id,
+                    request.goal_file_token.as_deref(),
+                );
+                return attach(&handle, outbox).await;
+            }
             Some(Err(message)) => return Err(message),
             None => {}
         }
+        crate::goal_files::set_session_token(
+            request.session_id,
+            request.goal_file_token.as_deref(),
+        );
 
         let prepared = match self.launch_and_setup(&request).await {
             Ok(prepared) => prepared,
@@ -432,6 +443,7 @@ impl SessionHost {
                 ) {
                     inner.sessions.remove(&request.session_id);
                 }
+                crate::goal_files::clear_session_token(request.session_id);
                 return Err(message);
             }
         };
@@ -1032,6 +1044,7 @@ impl SessionActor {
             let mut inner = lock(&self.inner);
             inner.sessions.remove(&self.session_id);
         }
+        crate::goal_files::clear_session_token(self.session_id);
         self.instructions = None;
         self.approvals.clear();
         let run_id = self.current_run_id();
@@ -1699,6 +1712,7 @@ mod tests {
                 model: "test-model".into(),
                 gateway_url: "http://127.0.0.1:8080".into(),
                 gateway_token: "secret-gateway-token".into(),
+                goal_file_token: None,
                 gateway_api: sf_proto::GatewayApi::default(),
                 cwd: "/tmp".into(),
                 instructions: String::new(),

@@ -22,6 +22,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     egress::{EgressPolicies, default_egress_policies},
+    goal_files::{forget_computer_tokens, forget_session_token, remember_session_token},
     guest::{GuestConnections, GuestError},
     secrets::default_secret_store,
 };
@@ -466,6 +467,7 @@ impl Dispatcher {
 
     fn remove_computer_state(&self, computer_id: ComputerId) {
         self.egress_policies.remove(computer_id);
+        forget_computer_tokens(computer_id);
         self.drop_computer_secrets(computer_id);
         self.clear_cpu_samples(computer_id);
     }
@@ -872,6 +874,7 @@ impl Dispatcher {
                         StopMode::Pause => {}
                         StopMode::Shutdown | StopMode::Kill => {
                             self.capacity.set_memory_file(computer_id, false);
+                            forget_computer_tokens(computer_id);
                             self.persist_inventory();
                         }
                     }
@@ -919,6 +922,7 @@ impl Dispatcher {
                 model,
                 gateway_url,
                 gateway_token,
+                goal_file_token,
                 gateway_api,
                 cwd,
                 instructions,
@@ -933,6 +937,7 @@ impl Dispatcher {
                     model,
                     gateway_url,
                     gateway_token,
+                    goal_file_token: goal_file_token.clone(),
                     gateway_api,
                     cwd,
                     instructions,
@@ -942,10 +947,16 @@ impl Dispatcher {
                     next_local_seq,
                 };
                 self.remember_session(session_id, computer_id);
+                if let Some(token) = goal_file_token.filter(|token| !token.is_empty()) {
+                    remember_session_token(computer_id, session_id, token);
+                } else {
+                    forget_session_token(computer_id, session_id);
+                }
                 match self.guests.send_request(computer_id, request).await {
                     Ok(()) => CommandOutcome::Ok,
                     Err(error) => {
                         self.forget_session(session_id);
+                        forget_session_token(computer_id, session_id);
                         guest_error_outcome(error)
                     }
                 }
@@ -953,8 +964,12 @@ impl Dispatcher {
             Command::AttachSession {
                 computer_id,
                 session_id,
+                goal_file_token,
             } => {
                 self.remember_session(session_id, computer_id);
+                if let Some(token) = goal_file_token.filter(|token| !token.is_empty()) {
+                    remember_session_token(computer_id, session_id, token);
+                }
                 match self.guests.attach_session(computer_id, session_id).await {
                     Ok(Ok(())) => CommandOutcome::Ok,
                     Ok(Err(message)) => {
@@ -1830,6 +1845,7 @@ mod tests {
                             model: "openai/gpt".to_owned(),
                             gateway_url: "http://gateway".to_owned(),
                             gateway_token: "token".to_owned(),
+                            goal_file_token: None,
                             gateway_api: sf_proto::GatewayApi::default(),
                             cwd: "/workspace".to_owned(),
                             instructions: "node-forwards-instructions-188".to_owned(),
@@ -1894,6 +1910,7 @@ mod tests {
                         model: "openai/gpt".to_owned(),
                         gateway_url: "http://gateway".to_owned(),
                         gateway_token: "token".to_owned(),
+                        goal_file_token: None,
                         gateway_api: sf_proto::GatewayApi::default(),
                         cwd: "/workspace".to_owned(),
                         instructions: "node-forwards-instructions-188".to_owned(),
@@ -1987,6 +2004,7 @@ mod tests {
                         Command::AttachSession {
                             computer_id,
                             session_id,
+                            goal_file_token: None,
                         },
                     )
                     .await;

@@ -5,7 +5,7 @@ use std::{
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, MutexGuard, PoisonError,
+        Arc, LazyLock, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, UNIX_EPOCH},
@@ -35,8 +35,51 @@ const BODY_CHUNK_BYTES: usize = 64 * 1024;
 const MAX_REDIRECTS: usize = 4;
 const MAX_PENDING_UPLOADS: usize = 1024;
 
+static SESSION_TOKENS: LazyLock<Mutex<HashMap<(ComputerId, SessionId), String>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+pub(crate) fn remember_session_token(computer: ComputerId, session_id: SessionId, token: String) {
+    if token.is_empty() {
+        forget_session_token(computer, session_id);
+        return;
+    }
+    lock(&SESSION_TOKENS).insert((computer, session_id), token);
+}
+
+pub(crate) fn forget_session_token(computer: ComputerId, session_id: SessionId) {
+    lock(&SESSION_TOKENS).remove(&(computer, session_id));
+}
+
+pub(crate) fn forget_computer_tokens(computer: ComputerId) {
+    lock(&SESSION_TOKENS).retain(|(token_computer, _), _| *token_computer != computer);
+}
+
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut diff = 0_u8;
+    for (a, b) in left.iter().zip(right.iter()) {
+        diff |= a ^ b;
+    }
+    diff == 0
+}
+
+fn authorized_session(
+    computer: ComputerId,
+    session_id: Option<SessionId>,
+    goal_file_token: Option<&str>,
+) -> Option<SessionId> {
+    let session_id = session_id?;
+    let token = goal_file_token.filter(|token| !token.is_empty())?;
+    let expected = lock(&SESSION_TOKENS)
+        .get(&(computer, session_id))
+        .cloned()?;
+    constant_time_eq(expected.as_bytes(), token.as_bytes()).then_some(session_id)
 }
 
 /// Configuration for the node's goal file relay.
@@ -565,8 +608,11 @@ impl GoalFileRelay {
                 mode,
                 exclusive,
                 session_id,
+                goal_file_token,
                 ..
             } => {
+                let session_id =
+                    authorized_session(computer, session_id, goal_file_token.as_deref());
                 let request = OpsRequest::Create {
                     path,
                     mode: Some(mode),
@@ -583,8 +629,11 @@ impl GoalFileRelay {
                 path,
                 mode,
                 session_id,
+                goal_file_token,
                 ..
             } => {
+                let session_id =
+                    authorized_session(computer, session_id, goal_file_token.as_deref());
                 let request = OpsRequest::Mkdir {
                     path,
                     mode,
@@ -597,8 +646,13 @@ impl GoalFileRelay {
                 }
             }
             GoalFileRequest::Remove {
-                path, session_id, ..
+                path,
+                session_id,
+                goal_file_token,
+                ..
             } => {
+                let session_id =
+                    authorized_session(computer, session_id, goal_file_token.as_deref());
                 let request = OpsRequest::Remove { path, session_id };
                 match self.ops(computer, request).await {
                     Ok(Some(entry)) => (GoalFileResponse::Entry { id, entry }, Body::Empty),
@@ -611,8 +665,11 @@ impl GoalFileRelay {
                 to,
                 replace,
                 session_id,
+                goal_file_token,
                 ..
             } => {
+                let session_id =
+                    authorized_session(computer, session_id, goal_file_token.as_deref());
                 let request = OpsRequest::Rename {
                     from,
                     to,
@@ -633,8 +690,11 @@ impl GoalFileRelay {
                 mode,
                 upload_id,
                 session_id,
+                goal_file_token,
                 ..
             } => {
+                let session_id =
+                    authorized_session(computer, session_id, goal_file_token.as_deref());
                 let result = self
                     .write(
                         computer,
@@ -1513,6 +1573,168 @@ mod tests {
             Bytes::from_static(b"second")
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_claims_require_the_matching_computer_and_token() {
+        let computer = ComputerId::new();
+        let other_computer = ComputerId::new();
+        let session = SessionId::new();
+        let other_session = SessionId::new();
+        remember_session_token(computer, session, "secret-token".to_owned());
+        assert_eq!(
+            authorized_session(computer, Some(session), Some("secret-token")),
+            Some(session)
+        );
+        assert_eq!(
+            authorized_session(computer, Some(session), Some("wrong-token")),
+            None
+        );
+        assert_eq!(authorized_session(computer, Some(session), None), None);
+        assert_eq!(
+            authorized_session(computer, Some(other_session), Some("secret-token")),
+            None
+        );
+        assert_eq!(
+            authorized_session(other_computer, Some(session), Some("secret-token")),
+            None
+        );
+        assert_eq!(
+            authorized_session(computer, None, Some("secret-token")),
+            None
+        );
+        forget_session_token(computer, session);
+        assert_eq!(
+            authorized_session(computer, Some(session), Some("secret-token")),
+            None
+        );
+    }
+
+    async fn fake_ops(
+        axum::extract::State(seen): axum::extract::State<Arc<Mutex<Vec<serde_json::Value>>>>,
+        axum::Json(body): axum::Json<serde_json::Value>,
+    ) -> axum::Json<serde_json::Value> {
+        lock(&seen).push(body.clone());
+        axum::Json(serde_json::json!({
+            "path": body["path"],
+            "kind": "file",
+            "object_id": null,
+            "size": 0,
+            "mode": 420,
+            "version": 1,
+            "modified_at": "2026-01-01T00:00:00Z",
+        }))
+    }
+
+    async fn send_create_request(
+        relay: &GoalFileRelay,
+        computer: ComputerId,
+        session_id: SessionId,
+        token: Option<&str>,
+    ) {
+        let (mut client, server) = tokio::io::duplex(4096);
+        let request = GoalFileRequest::Create {
+            id: 1,
+            path: "/spoof.txt".to_owned(),
+            mode: 0o644,
+            exclusive: false,
+            session_id: Some(session_id),
+            goal_file_token: token.map(ToOwned::to_owned),
+        };
+        let body = serde_json::to_vec(&request).expect("serialize request");
+        client
+            .write_all(
+                &u32::try_from(body.len())
+                    .expect("frame length")
+                    .to_be_bytes(),
+            )
+            .await
+            .expect("write frame length");
+        client.write_all(&body).await.expect("write frame body");
+        relay
+            .handle(computer, Box::new(server))
+            .await
+            .expect("relay handles create");
+    }
+
+    #[tokio::test]
+    async fn relay_forwards_only_token_authorized_session_claims() {
+        let dir = temp_dir("claims");
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind fake control plane");
+        let address = listener.local_addr().expect("fake control address");
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let app = axum::Router::new()
+            .route(
+                "/v1/node/computers/{computer_id}/goal-files/ops",
+                axum::routing::post(fake_ops),
+            )
+            .with_state(Arc::clone(&seen));
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let identity_path = dir.join("identity.json");
+        Identity {
+            node_id: sf_core::ids::NodeId::new(),
+            secret: "node-secret".to_owned(),
+        }
+        .save(&identity_path)
+        .expect("save identity");
+        let relay = GoalFileRelay::new(GoalFileRelayConfig {
+            base_url: format!("http://{address}"),
+            identity_path,
+            cache_dir: dir.join("cache"),
+            cache_bytes: 1024,
+        })
+        .expect("relay");
+        let computer = ComputerId::new();
+        let other_computer = ComputerId::new();
+        let session = SessionId::new();
+        let other_session = SessionId::new();
+
+        send_create_request(&relay, computer, session, None).await;
+        assert_eq!(lock(&seen)[0]["session_id"], serde_json::Value::Null);
+
+        remember_session_token(computer, session, "valid-token".to_owned());
+        send_create_request(&relay, computer, session, Some("wrong-token")).await;
+        assert_eq!(lock(&seen)[1]["session_id"], serde_json::Value::Null);
+
+        send_create_request(&relay, computer, session, Some("valid-token")).await;
+        assert_eq!(lock(&seen)[2]["session_id"], session.to_string());
+
+        send_create_request(&relay, other_computer, session, Some("valid-token")).await;
+        assert_eq!(lock(&seen)[3]["session_id"], serde_json::Value::Null);
+
+        remember_session_token(computer, other_session, "other-token".to_owned());
+        send_create_request(&relay, computer, other_session, Some("valid-token")).await;
+        assert_eq!(lock(&seen)[4]["session_id"], serde_json::Value::Null);
+
+        forget_session_token(computer, session);
+        forget_session_token(computer, other_session);
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn forgetting_a_computer_drops_all_its_session_tokens() {
+        let computer = ComputerId::new();
+        let other_computer = ComputerId::new();
+        let first = SessionId::new();
+        let second = SessionId::new();
+        remember_session_token(computer, first, "first-token".to_owned());
+        remember_session_token(other_computer, second, "second-token".to_owned());
+        forget_computer_tokens(computer);
+        assert_eq!(
+            authorized_session(computer, Some(first), Some("first-token")),
+            None
+        );
+        assert_eq!(
+            authorized_session(other_computer, Some(second), Some("second-token")),
+            Some(second)
+        );
+        forget_computer_tokens(other_computer);
     }
 
     #[tokio::test]

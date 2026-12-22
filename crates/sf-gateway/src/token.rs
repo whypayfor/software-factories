@@ -4,7 +4,7 @@ use std::fmt;
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use hmac::{Hmac, KeyInit, Mac};
-use sf_core::ids::SessionId;
+use sf_core::ids::{ComputerId, SessionId};
 use sha2::Sha256;
 use time::OffsetDateTime;
 
@@ -96,12 +96,46 @@ impl TokenSigner {
         Ok(session)
     }
 
+    /// Mints the stable goal file attribution token for `computer` and `session`.
+    #[must_use]
+    pub fn mint_goal_file_token(&self, computer: ComputerId, session: SessionId) -> String {
+        let payload = goal_file_payload(computer, session);
+        let signature = self.sign(payload.as_bytes());
+        format!("sfgf_{}", URL_SAFE_NO_PAD.encode(signature))
+    }
+
+    /// Verifies a goal file attribution token for `computer` and `session`.
+    #[must_use]
+    pub fn verify_goal_file_token(
+        &self,
+        token: &str,
+        computer: ComputerId,
+        session: SessionId,
+    ) -> bool {
+        let Some(encoded) = token.strip_prefix("sfgf_") else {
+            return false;
+        };
+        let Ok(signature) = URL_SAFE_NO_PAD.decode(encoded) else {
+            return false;
+        };
+        let Ok(mut mac) = HmacSha256::new_from_slice(&self.secret) else {
+            return false;
+        };
+        let payload = goal_file_payload(computer, session);
+        mac.update(payload.as_bytes());
+        mac.verify_slice(&signature).is_ok()
+    }
+
     fn sign(&self, payload: &[u8]) -> Vec<u8> {
         let mut mac =
             HmacSha256::new_from_slice(&self.secret).expect("hmac accepts keys of any length");
         mac.update(payload);
         mac.finalize().into_bytes().to_vec()
     }
+}
+
+fn goal_file_payload(computer: ComputerId, session: SessionId) -> String {
+    format!("goal-file.{computer}.{session}")
 }
 
 #[cfg(test)]
@@ -223,6 +257,31 @@ mod tests {
             TokenError::SecretTooShort
         );
         assert!(TokenSigner::new(&[0u8; 32]).is_ok());
+    }
+
+    #[test]
+    fn goal_file_tokens_are_stable_and_bound_to_computer_and_session() {
+        let signer = signer();
+        let computer = ComputerId::new();
+        let other_computer = ComputerId::new();
+        let session = SessionId::new();
+        let other_session = SessionId::new();
+        let token = signer.mint_goal_file_token(computer, session);
+        assert_eq!(token, signer.mint_goal_file_token(computer, session));
+        assert!(token.starts_with("sfgf_"));
+        assert!(signer.verify_goal_file_token(&token, computer, session));
+        assert!(!signer.verify_goal_file_token(&token, other_computer, session));
+        assert!(!signer.verify_goal_file_token(&token, computer, other_session));
+        assert!(!signer.verify_goal_file_token("", computer, session));
+        assert!(!signer.verify_goal_file_token("sfgf_!!!", computer, session));
+        assert!(!signer.verify_goal_file_token(&token, other_computer, other_session));
+        let now = OffsetDateTime::UNIX_EPOCH + Duration::seconds(1_700_000_000);
+        let session_token = signer.mint(session, now + Duration::minutes(5));
+        assert!(!signer.verify_goal_file_token(&session_token, computer, session));
+        assert!(signer.verify(&token, now).is_err());
+        let other =
+            TokenSigner::new(b"abcdef0123456789abcdef0123456789").expect("secret is long enough");
+        assert!(!other.verify_goal_file_token(&token, computer, session));
     }
 
     #[test]
