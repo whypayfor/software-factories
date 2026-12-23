@@ -1,0 +1,74 @@
+#!/usr/bin/env python3
+"""Prints the cargo package arguments for the crates a change can affect.
+
+Usage: scripts/affected-crates BASE
+
+Compares the working tree with the merge base of BASE and HEAD. Prints
+`--workspace` when every crate must be checked, `-p` arguments for the changed
+crates and everything that depends on them, or nothing when no Rust test can be
+affected. A path this script does not know counts as affecting every crate.
+"""
+
+import json
+import subprocess
+import sys
+
+NOT_RUST = (".github/", "apps/", "bench/", "docs/", "nix/", "scripts/", "web/")
+NOT_RUST_FILES = {".gitignore", "LICENSE", "README.md", "AGENTS.md", "CONTRIBUTING.md", "THIRD_PARTY_LICENSES.md", "sf-lint.toml"}
+EVERYTHING = {".github/workflows/ci.yml", "scripts/affected-crates"}
+TEST_INPUTS = {"web/e2e/fake-provider.mjs": "sf-server"}
+
+
+def run(*command):
+    return subprocess.run(command, check=True, stdout=subprocess.PIPE, text=True).stdout
+
+
+def changed_files(base):
+    merge_base = run("git", "merge-base", base, "HEAD").strip()
+    tracked = run("git", "diff", "--name-only", "--no-renames", "-z", merge_base)
+    untracked = run("git", "ls-files", "--others", "--exclude-standard", "-z")
+    return [path for path in (tracked + untracked).split("\0") if path]
+
+
+def dependents():
+    metadata = json.loads(run("cargo", "metadata", "--no-deps", "--format-version", "1"))
+    names = {package["name"] for package in metadata["packages"]}
+    result = {name: set() for name in names}
+    for package in metadata["packages"]:
+        for dependency in package["dependencies"]:
+            if dependency["name"] in names:
+                result[dependency["name"]].add(package["name"])
+    return result
+
+
+def affected(files, dependents):
+    """Returns the affected crate names, or `None` for all of them."""
+    pending = set()
+    for path in files:
+        crate = path.split("/")[1] if path.startswith("crates/") else TEST_INPUTS.get(path)
+        if crate in dependents:
+            pending.add(crate)
+        elif path in EVERYTHING or crate is not None:
+            return None
+        elif not path.startswith(NOT_RUST) and path not in NOT_RUST_FILES:
+            return None
+    found = set()
+    while pending:
+        crate = pending.pop()
+        found.add(crate)
+        pending |= dependents[crate] - found
+    return found
+
+
+def main():
+    if len(sys.argv) != 2 or sys.argv[1].startswith("-"):
+        sys.exit("usage: scripts/affected-crates BASE")
+    crates = affected(changed_files(sys.argv[1]), dependents())
+    if crates is None:
+        print("--workspace")
+    else:
+        print(" ".join(f"-p {crate}" for crate in sorted(crates)))
+
+
+if __name__ == "__main__":
+    main()

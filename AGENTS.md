@@ -11,6 +11,11 @@ You are working on one GitHub issue. The issue lists the files you may create or
 - Do not add a dependency that is not already in the root `Cargo.toml` `[workspace.dependencies]` unless the issue names it. When it does, add it there and reference it with `dep.workspace = true`.
 - Finish the whole issue. Do not leave `todo!()`, `unimplemented!()`, placeholder functions or commented-out code.
 
+## While you work
+
+- In a new worktree, run `scripts/seed-target` first. It copies compiled dependencies from the main checkout, so your first build is much shorter.
+- `scripts/check --affected` checks and tests only the crates your change can affect.
+
 ## Before you finish
 
 All of these must pass, from the repository root:
