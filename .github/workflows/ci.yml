@@ -57,6 +57,9 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ hashFiles('Cargo.toml') }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo clippy ${{ needs.scope.outputs.packages }} --all-targets -- -D warnings
       - name: Tune Postgres for the parallel suite
         run: |
