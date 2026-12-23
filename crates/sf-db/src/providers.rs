@@ -2260,28 +2260,7 @@ mod tests {
     }
 
     async fn db_at_migration_0019() -> Option<Db> {
-        let url = std::env::var("SF_TEST_DATABASE_URL")
-            .ok()
-            .filter(|url| !url.is_empty())?;
-        let schema = format!("sf_test_0019_{}", Uuid::now_v7().simple());
-        let admin = sqlx::postgres::PgPoolOptions::new()
-            .max_connections(1)
-            .connect(&url)
-            .await
-            .expect("connects to test database");
-        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA \"{schema}\"")))
-            .execute(&admin)
-            .await
-            .expect("creates schema");
-        admin.close().await;
-        let options: sqlx::postgres::PgConnectOptions = url.parse().expect("parses database url");
-        let options = options.options([("search_path", schema.as_str())]);
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .max_connections(3)
-            .connect_with(options)
-            .await
-            .expect("connects to schema");
-        let db = Db::from_pool(pool);
+        let db = crate::testing::empty_test_db().await?;
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
         let mut files: Vec<_> = std::fs::read_dir(&dir)
             .expect("reads migrations")

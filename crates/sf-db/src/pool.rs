@@ -1,7 +1,10 @@
 //! Postgres connection pool, errors and migrations.
 
 use sf_core::store::StoreError;
-use sqlx::{PgPool, postgres::PgPoolOptions};
+use sqlx::{PgPool, migrate::Migrator, postgres::PgPoolOptions};
+
+/// The schema migrations, embedded at build time.
+pub(crate) static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 
 /// A Postgres connection pool shared by the storage implementations.
 #[derive(Clone)]
@@ -21,7 +24,7 @@ impl Db {
 
     /// Runs all pending schema migrations.
     pub async fn migrate(&self) -> Result<(), DbError> {
-        sqlx::migrate!("./migrations").run(&self.pool).await?;
+        MIGRATOR.run(&self.pool).await?;
         Ok(())
     }
 

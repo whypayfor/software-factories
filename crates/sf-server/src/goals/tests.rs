@@ -3882,7 +3882,7 @@ async fn new_goal_agent_starts_a_suspended_shared_computer() {
     let state = env.state.clone();
     let token = env.owner_key.clone();
     let path = format!("/v1/goals/{goal}/agents");
-    let request = tokio::spawn(async move {
+    let mut request = tokio::spawn(async move {
         send_json(
             &state,
             "POST",
@@ -3924,7 +3924,23 @@ async fn new_goal_agent_starts_a_suspended_shared_computer() {
             _ => panic!("unexpected outgoing message"),
         }
     }
-    let (status, agent) = request.await.expect("request joins");
+    let (status, agent) = loop {
+        tokio::select! {
+            response = &mut request => break response.expect("request joins"),
+            Some(outgoing) = rx.recv() => {
+                if let LinkOutgoing::Message(ControlMessage::Command { command_id, command }) =
+                    outgoing
+                {
+                    if matches!(command, Command::StartComputer { .. }) {
+                        actions.push("start_computer");
+                    }
+                    env.state
+                        .hub
+                        .complete_command(node, connection_id, command_id, CommandOutcome::Ok);
+                }
+            }
+        }
+    };
     assert_eq!(status, StatusCode::CREATED, "response was {agent}");
     assert_eq!(actions, vec!["set_secrets", "start_computer"]);
     let row = env

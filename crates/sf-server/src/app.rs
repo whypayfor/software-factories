@@ -799,13 +799,12 @@ mod tests {
     }
 
     async fn test_database_url(db: &Db) -> String {
-        let schema: String = sqlx::query_scalar("SELECT current_schema()")
+        let name: String = sqlx::query_scalar("SELECT current_database()::text")
             .fetch_one(db.pool())
             .await
-            .expect("reads current schema");
+            .expect("reads current database");
         let base = std::env::var("SF_TEST_DATABASE_URL").expect("test database url is set");
-        let separator = if base.contains('?') { '&' } else { '?' };
-        format!("{base}{separator}options%5Bsearch_path%5D={schema}")
+        sf_db::testing::with_database(&base, &name)
     }
 
     fn find_on_path(program: &str) -> Option<PathBuf> {

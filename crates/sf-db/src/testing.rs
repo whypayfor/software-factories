@@ -1,15 +1,23 @@
-//! Test support: isolated schemas and minimal fixtures.
+//! Test support: isolated databases and minimal fixtures.
 
-use std::fmt::Display;
+use std::{
+    fmt::Display,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use sf_core::{
     ids::{NodeId, OrgId, PoolId, ProjectId, SessionId, UserId},
     policy::Policy,
 };
-use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use sha2::{Digest, Sha256};
+use sqlx::{
+    Connection, PgConnection,
+    postgres::{PgConnectOptions, PgPoolOptions},
+};
+use tokio::sync::OnceCell;
 use uuid::Uuid;
 
-use crate::pool::Db;
+use crate::pool::{Db, MIGRATOR};
 
 fn unwrap_or_panic<T, E: Display>(result: Result<T, E>, context: &str) -> T {
     match result {
@@ -18,43 +26,184 @@ fn unwrap_or_panic<T, E: Display>(result: Result<T, E>, context: &str) -> T {
     }
 }
 
-/// Creates a fresh migrated schema for a test, or returns `None` without `SF_TEST_DATABASE_URL`.
+/// How old an unused test database must be before a later run deletes it.
+const STALE_AFTER: Duration = Duration::from_secs(15 * 60);
+
+/// Prefix of the databases created for single tests.
+const TEST_PREFIX: &str = "sf_test_db_";
+
+/// Name of the migrated template database, prepared once per process.
+static TEMPLATE: OnceCell<String> = OnceCell::const_new();
+
+/// Creates a fresh migrated database for a test, or returns `None` without `SF_TEST_DATABASE_URL`.
 pub async fn test_db() -> Option<Db> {
-    let url = std::env::var("SF_TEST_DATABASE_URL")
+    Some(connect(&test_database_url().await?).await)
+}
+
+/// Creates a fresh migrated database for a test and returns its connection URL.
+///
+/// The database is a copy of a template that is migrated once, so tests do not wait for each
+/// other's migrations. Databases left behind by earlier runs are deleted.
+pub async fn test_database_url() -> Option<String> {
+    let base = base_url()?;
+    let template = TEMPLATE
+        .get_or_init(|| async { prepare_template(&base).await })
+        .await;
+    Some(create_database(&base, Some(template)).await)
+}
+
+/// Creates a fresh database without any migrations, or returns `None` without `SF_TEST_DATABASE_URL`.
+#[cfg(test)]
+pub(crate) async fn empty_test_db() -> Option<Db> {
+    Some(connect(&create_database(&base_url()?, None).await).await)
+}
+
+fn base_url() -> Option<String> {
+    std::env::var("SF_TEST_DATABASE_URL")
         .ok()
-        .filter(|url| !url.is_empty())?;
-    let schema = format!("sf_test_{}", Uuid::now_v7().simple());
+        .filter(|url| !url.is_empty())
+}
 
-    let admin = unwrap_or_panic(
-        PgPoolOptions::new().max_connections(1).connect(&url).await,
-        "failed to connect to test database",
-    );
-    unwrap_or_panic(
-        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA \"{schema}\"")))
-            .execute(&admin)
-            .await,
-        "failed to create test schema",
-    );
-    admin.close().await;
-
-    let options: PgConnectOptions = unwrap_or_panic(
+async fn connect(url: &str) -> Db {
+    let options = unwrap_or_panic(
         url.parse::<PgConnectOptions>(),
         "failed to parse test database url",
     )
-    .options([
-        ("search_path", schema.as_str()),
-        ("idle_session_timeout", "5000"),
-    ]);
+    .options([("idle_session_timeout", "5000")]);
     let pool = unwrap_or_panic(
         PgPoolOptions::new()
             .max_connections(3)
             .connect_with(options)
             .await,
-        "failed to connect to test schema",
+        "failed to connect to test database",
     );
-    let db = Db::from_pool(pool);
-    unwrap_or_panic(db.migrate().await, "failed to migrate test schema");
-    Some(db)
+    Db::from_pool(pool)
+}
+
+async fn create_database(base: &str, template: Option<&str>) -> String {
+    let name = format!("{TEST_PREFIX}{}", Uuid::now_v7().simple());
+    let mut admin = admin_connection(base).await;
+    let template = template.unwrap_or("template0");
+    execute(
+        &mut admin,
+        format!("CREATE DATABASE \"{name}\" TEMPLATE \"{template}\""),
+    )
+    .await;
+    unwrap_or_panic(admin.close().await, "failed to close admin connection");
+    with_database(base, &name)
+}
+
+async fn prepare_template(base: &str) -> String {
+    let mut hasher = Sha256::new();
+    for migration in MIGRATOR.iter() {
+        hasher.update(migration.version.to_be_bytes());
+        hasher.update(&migration.checksum);
+    }
+    let digest = hex::encode(hasher.finalize());
+    let name = format!("sf_test_template_{}", &digest[..16]);
+
+    let mut admin = admin_connection(base).await;
+    execute(
+        &mut admin,
+        "SELECT pg_advisory_lock(hashtext('sf_test_template'))".to_owned(),
+    )
+    .await;
+    delete_stale_databases(&mut admin).await;
+    let exists: bool = unwrap_or_panic(
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_database WHERE datname = $1)")
+            .bind(&name)
+            .fetch_one(&mut admin)
+            .await,
+        "failed to look up test template",
+    );
+    if !exists {
+        let building = format!("{name}_building");
+        execute(
+            &mut admin,
+            format!("DROP DATABASE IF EXISTS \"{building}\" WITH (FORCE)"),
+        )
+        .await;
+        execute(
+            &mut admin,
+            format!("CREATE DATABASE \"{building}\" TEMPLATE template0"),
+        )
+        .await;
+        let db = connect(&with_database(base, &building)).await;
+        unwrap_or_panic(db.migrate().await, "failed to migrate test template");
+        db.pool().close().await;
+        execute(
+            &mut admin,
+            format!("ALTER DATABASE \"{building}\" RENAME TO \"{name}\""),
+        )
+        .await;
+    }
+    unwrap_or_panic(admin.close().await, "failed to close admin connection");
+    name
+}
+
+async fn delete_stale_databases(admin: &mut PgConnection) {
+    let names: Vec<String> = unwrap_or_panic(
+        sqlx::query_scalar("SELECT datname::text FROM pg_database WHERE starts_with(datname, $1)")
+            .bind(TEST_PREFIX)
+            .fetch_all(&mut *admin)
+            .await,
+        "failed to list test databases",
+    );
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    for name in names.iter().filter(|name| is_stale(name, now)) {
+        let statement = format!("DROP DATABASE IF EXISTS \"{name}\"");
+        if let Err(error) = sqlx::query(sqlx::AssertSqlSafe(statement))
+            .execute(&mut *admin)
+            .await
+        {
+            tracing::debug!(database = %name, %error, "kept a test database that is still in use");
+        }
+    }
+}
+
+fn is_stale(name: &str, now: Duration) -> bool {
+    name.strip_prefix(TEST_PREFIX)
+        .and_then(|id| Uuid::try_parse(id).ok())
+        .and_then(|id| id.get_timestamp())
+        .is_some_and(|created| {
+            let (secs, nanos) = created.to_unix();
+            now.saturating_sub(Duration::new(secs, nanos)) > STALE_AFTER
+        })
+}
+
+async fn admin_connection(base: &str) -> PgConnection {
+    unwrap_or_panic(
+        PgConnection::connect(base).await,
+        "failed to connect to test database",
+    )
+}
+
+async fn execute(connection: &mut PgConnection, statement: String) {
+    unwrap_or_panic(
+        sqlx::query(sqlx::AssertSqlSafe(statement))
+            .execute(connection)
+            .await,
+        "failed to prepare test database",
+    );
+}
+
+/// Returns `base` with its database name replaced by `name`.
+#[must_use]
+pub fn with_database(base: &str, name: &str) -> String {
+    let (location, query) = match base.split_once('?') {
+        Some((location, query)) => (location, Some(query)),
+        None => (base, None),
+    };
+    let authority = location.find("://").map_or(0, |at| at + 3);
+    let server = location[authority..]
+        .find('/')
+        .map_or(location, |at| &location[..authority + at]);
+    match query {
+        Some(query) => format!("{server}/{name}?{query}"),
+        None => format!("{server}/{name}"),
+    }
 }
 
 /// Inserts the minimum org, user, project and session rows and returns the session id.
@@ -176,4 +325,56 @@ pub async fn insert_test_node(db: &Db, pool_id: PoolId) -> NodeId {
         "failed to insert test node",
     );
     node_id
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn database_name_is_replaced_in_socket_and_tcp_urls() {
+        assert_eq!(
+            with_database("postgres:///sf_test?host=/tmp/sf-pg", "copy"),
+            "postgres:///copy?host=/tmp/sf-pg"
+        );
+        assert_eq!(
+            with_database("postgres://user:pw@localhost:5432/sf_test", "copy"),
+            "postgres://user:pw@localhost:5432/copy"
+        );
+        assert_eq!(
+            with_database("postgres://localhost", "copy"),
+            "postgres://localhost/copy"
+        );
+    }
+
+    #[test]
+    fn only_old_test_databases_are_stale() {
+        let name = "sf_test_db_0190163d86947000800000000000abcd";
+        let created = Duration::from_millis(0x0190_163d_8694);
+        assert!(!is_stale(name, created + Duration::from_secs(14 * 60)));
+        assert!(is_stale(name, created + Duration::from_secs(16 * 60)));
+        assert!(!is_stale("sf_test_db_demo", created + STALE_AFTER * 2));
+        assert!(!is_stale("sf_demo", created + STALE_AFTER * 2));
+    }
+
+    #[tokio::test]
+    async fn test_databases_are_migrated_and_isolated() {
+        let Some(first) = test_db().await else {
+            return;
+        };
+        let Some(second) = test_db().await else {
+            return;
+        };
+        insert_test_session(&first).await;
+        let count = "SELECT count(*) FROM sessions";
+        let in_first: i64 = sqlx::query_scalar(count)
+            .fetch_one(first.pool())
+            .await
+            .expect("counts sessions");
+        let in_second: i64 = sqlx::query_scalar(count)
+            .fetch_one(second.pool())
+            .await
+            .expect("counts sessions");
+        assert_eq!((in_first, in_second), (1, 0));
+    }
 }
