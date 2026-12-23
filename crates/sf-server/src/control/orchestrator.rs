@@ -4761,8 +4761,29 @@ mod tests {
                 _ => panic!("unexpected outgoing message"),
             }
         }
-        for task in [first, second, third] {
-            task.await
+        let mut tasks = futures::future::join_all([first, second, third]);
+        let results = loop {
+            tokio::select! {
+                results = &mut tasks => break results,
+                Some(outgoing) = rx.recv() => {
+                    if let LinkOutgoing::Message(ControlMessage::Command { command_id, command }) =
+                        outgoing
+                    {
+                        if matches!(command, Command::StartComputer { .. }) {
+                            starts += 1;
+                        }
+                        env.hub.complete_command(
+                            node_id,
+                            connection_id,
+                            command_id,
+                            CommandOutcome::Ok,
+                        );
+                    }
+                }
+            }
+        };
+        for result in results {
+            result
                 .expect("ensure task joins")
                 .expect("computer is running");
         }

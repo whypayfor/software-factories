@@ -54,7 +54,7 @@ pub mod secrets;
 pub mod sessions;
 /// Postgres tenancy repository.
 pub mod tenancy;
-/// Test support for creating isolated schemas and fixtures.
+/// Test support for creating isolated databases and fixtures.
 pub mod testing;
 /// Postgres implementation of the usage ledger.
 pub mod usage_ledger;
@@ -147,5 +147,7 @@ pub use secrets::{
 };
 pub use sessions::{NewSession, SessionExtras, SessionManifest, Sessions};
 pub use tenancy::{Bootstrap, Org, Project, SetPasswordError, Tenancy, User};
-pub use testing::{insert_test_node, insert_test_pool, insert_test_session, test_db};
+pub use testing::{
+    insert_test_node, insert_test_pool, insert_test_session, test_database_url, test_db,
+};
 pub use usage_ledger::PgUsageLedger;

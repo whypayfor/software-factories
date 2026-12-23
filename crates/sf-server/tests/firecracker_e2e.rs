@@ -988,21 +988,8 @@ impl Drop for ControlEnv {
 }
 
 async fn start_control() -> Option<ControlEnv> {
-    let base_url = std::env::var("SF_TEST_DATABASE_URL")
-        .ok()
-        .filter(|value| !value.is_empty())?;
+    let database_url = sf_db::test_database_url().await?;
     let temp = TempState::new();
-    let schema = format!("sf_fc_goal_{}", uuid::Uuid::now_v7().simple());
-    let admin = sqlx::PgPool::connect(&base_url)
-        .await
-        .expect("connect admin test db");
-    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA \"{schema}\"")))
-        .execute(&admin)
-        .await
-        .expect("create test schema");
-    admin.close().await;
-    let separator = if base_url.contains('?') { '&' } else { '?' };
-    let database_url = format!("{base_url}{separator}options=-csearch_path%3D{schema}");
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind control listener");
