@@ -4,7 +4,22 @@ set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$root"
 
+packages=(--workspace)
+case "${1:-}" in
+  "") ;;
+  --affected)
+    selected="$(scripts/affected-crates "${2:-origin/main}")"
+    read -r -a packages <<<"$selected"
+    ;;
+  *) echo "usage: $0 [--affected [BASE]]" >&2; exit 2 ;;
+esac
+
 cargo fmt --all --check
-cargo clippy --workspace --all-targets -- -D warnings
 cargo run -q -p sf-lint
-cargo test --workspace
+if [ "${#packages[@]}" -eq 0 ]; then
+  echo "no crate is affected; skipping clippy and tests"
+  exit 0
+fi
+echo "checking ${packages[*]}"
+cargo clippy "${packages[@]}" --all-targets -- -D warnings
+cargo test "${packages[@]}"

@@ -5,6 +5,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use futures::future::join_all;
 use sf_core::{
     ids::{NodeId, OrgId, PoolId, ProjectId, SessionId, UserId},
     policy::Policy,
@@ -27,7 +28,10 @@ fn unwrap_or_panic<T, E: Display>(result: Result<T, E>, context: &str) -> T {
 }
 
 /// How old an unused test database must be before a later run deletes it.
-const STALE_AFTER: Duration = Duration::from_secs(15 * 60);
+const STALE_AFTER: Duration = Duration::from_secs(5 * 60);
+
+/// How many databases are deleted at once; concurrent deletions share one Postgres checkpoint.
+const CLEANUP_CONNECTIONS: usize = 16;
 
 /// Prefix of the databases created for single tests.
 const TEST_PREFIX: &str = "sf_test_db_";
@@ -64,12 +68,16 @@ fn base_url() -> Option<String> {
         .filter(|url| !url.is_empty())
 }
 
+/// Opens a small pool whose idle connections Postgres closes after a second.
+///
+/// Server state built by tests can outlive them, and would keep these connections until the
+/// process exits. The pool checks a connection before reusing it, so a closed one is replaced.
 async fn connect(url: &str) -> Db {
     let options = unwrap_or_panic(
         url.parse::<PgConnectOptions>(),
         "failed to parse test database url",
     )
-    .options([("idle_session_timeout", "5000")]);
+    .options([("idle_session_timeout", "1000")]);
     let pool = unwrap_or_panic(
         PgPoolOptions::new()
             .max_connections(3)
@@ -108,7 +116,6 @@ async fn prepare_template(base: &str) -> String {
         "SELECT pg_advisory_lock(hashtext('sf_test_template'))".to_owned(),
     )
     .await;
-    delete_stale_databases(&mut admin).await;
     let exists: bool = unwrap_or_panic(
         sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_database WHERE datname = $1)")
             .bind(&name)
@@ -138,10 +145,37 @@ async fn prepare_template(base: &str) -> String {
         .await;
     }
     unwrap_or_panic(admin.close().await, "failed to close admin connection");
+    delete_stale_databases_in_background(base.to_owned());
     name
 }
 
-async fn delete_stale_databases(admin: &mut PgConnection) {
+/// Deletes old test databases on a thread of its own, so no test waits for it.
+///
+/// The process may exit before it is done; the next run continues where it stopped.
+fn delete_stale_databases_in_background(base: String) {
+    std::thread::spawn(move || {
+        let runtime = unwrap_or_panic(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build(),
+            "failed to build cleanup runtime",
+        );
+        runtime.block_on(async {
+            let mut admin = admin_connection(&base).await;
+            let only_cleaner: bool = unwrap_or_panic(
+                sqlx::query_scalar("SELECT pg_try_advisory_lock(hashtext('sf_test_cleanup'))")
+                    .fetch_one(&mut admin)
+                    .await,
+                "failed to lock test database cleanup",
+            );
+            if only_cleaner {
+                delete_stale_databases(&base, &mut admin).await;
+            }
+        });
+    });
+}
+
+async fn delete_stale_databases(base: &str, admin: &mut PgConnection) {
     let names: Vec<String> = unwrap_or_panic(
         sqlx::query_scalar("SELECT datname::text FROM pg_database WHERE starts_with(datname, $1)")
             .bind(TEST_PREFIX)
@@ -152,15 +186,24 @@ async fn delete_stale_databases(admin: &mut PgConnection) {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
-    for name in names.iter().filter(|name| is_stale(name, now)) {
-        let statement = format!("DROP DATABASE IF EXISTS \"{name}\"");
-        if let Err(error) = sqlx::query(sqlx::AssertSqlSafe(statement))
-            .execute(&mut *admin)
-            .await
-        {
-            tracing::debug!(database = %name, %error, "kept a test database that is still in use");
+    let stale: Vec<String> = names
+        .into_iter()
+        .filter(|name| is_stale(name, now))
+        .collect();
+    let share = stale.len().div_ceil(CLEANUP_CONNECTIONS).max(1);
+    join_all(stale.chunks(share).map(|names| async move {
+        let mut connection = admin_connection(base).await;
+        for name in names {
+            let statement = format!("DROP DATABASE IF EXISTS \"{name}\"");
+            if let Err(error) = sqlx::query(sqlx::AssertSqlSafe(statement))
+                .execute(&mut connection)
+                .await
+            {
+                tracing::debug!(database = %name, %error, "kept a test database still in use");
+            }
         }
-    }
+    }))
+    .await;
 }
 
 fn is_stale(name: &str, now: Duration) -> bool {
@@ -351,8 +394,8 @@ mod tests {
     fn only_old_test_databases_are_stale() {
         let name = "sf_test_db_0190163d86947000800000000000abcd";
         let created = Duration::from_millis(0x0190_163d_8694);
-        assert!(!is_stale(name, created + Duration::from_secs(14 * 60)));
-        assert!(is_stale(name, created + Duration::from_secs(16 * 60)));
+        assert!(!is_stale(name, created + Duration::from_secs(4 * 60)));
+        assert!(is_stale(name, created + Duration::from_secs(6 * 60)));
         assert!(!is_stale("sf_test_db_demo", created + STALE_AFTER * 2));
         assert!(!is_stale("sf_demo", created + STALE_AFTER * 2));
     }

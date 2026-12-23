@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+root="$(cd "$(dirname "$0")/.." && pwd)"
+main="$(dirname "$(git -C "$root" rev-parse --path-format=absolute --git-common-dir)")"
+
+if [ "$root" = "$main" ]; then
+  echo "run this in a worktree, not in the main checkout" >&2
+  exit 1
+fi
+if [ -e "$root/target" ]; then
+  echo "$root/target already exists; leaving it alone"
+  exit 0
+fi
+if [ ! -d "$main/target/debug" ]; then
+  echo "$main has no debug build to copy; building from scratch will work too"
+  exit 0
+fi
+
+partial="$root/target.partial"
+trap 'rm -rf "$partial"' EXIT
+rm -rf "$partial"
+mkdir -p "$partial/debug"
+for part in .fingerprint build deps; do
+  if [ -d "$main/target/debug/$part" ]; then
+    cp -a --reflink=auto "$main/target/debug/$part" "$partial/debug/$part"
+  fi
+done
+mv "$partial" "$root/target"
+echo "copied compiled dependencies from $main/target"

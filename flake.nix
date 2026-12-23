@@ -12,6 +12,7 @@
         default = pkgs.mkShell {
           packages = with pkgs; [
             cargo rustc clippy rustfmt rust-analyzer
+            mold
             postgresql_17
             firecracker
             e2fsprogs
@@ -23,6 +24,8 @@
             uv
           ];
           SF_TEST_DATABASE_URL = "postgres:///sf_test?host=/tmp/sf-pg";
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS = "-C link-arg=-fuse-ld=mold";
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS = "-C link-arg=-fuse-ld=mold";
           SF_STATIC_GLIBC = "${pkgs.glibc.static}";
           PLAYWRIGHT_BROWSERS_PATH = "${pkgs.playwright-driver.browsers}";
           PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD = "1";

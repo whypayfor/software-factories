@@ -26,7 +26,7 @@ start() {
   fi
   if ! pg_isready -q -h "$sock"; then
     pg_ctl -D "$data" -w -l "$data.log" \
-      -o "-c listen_addresses='' -c unix_socket_directories=$sock" start >/dev/null
+      -o "-c listen_addresses='' -c unix_socket_directories=$sock -c max_connections=400" start >/dev/null
   fi
   for db in sf sf_test; do
     createdb -h "$sock" "$db" 2>/dev/null || true

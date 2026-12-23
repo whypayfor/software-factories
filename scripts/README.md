@@ -47,3 +47,23 @@ It needs `pnpm`, `node` and `cargo`.
 Runs the full check suite in order, stopping at the first failure:
 `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`,
 `cargo run -q -p sf-lint`, and `cargo test --workspace`.
+
+## `scripts/check`
+
+Runs the formatter check, `sf-lint`, clippy and the tests.
+
+`scripts/check [--affected [BASE]]`
+
+With `--affected`, clippy and the tests cover only the crates that changed since
+`BASE` (default `origin/main`) and the crates that depend on them. CI does the
+same on pull requests and checks every crate on `main`.
+
+## `scripts/affected-crates`
+
+Prints the cargo package arguments for that selection. When a Rust test starts
+reading a file outside `crates/`, add the file to `TEST_INPUTS` in this script.
+
+## `scripts/seed-target`
+
+Copies the compiled dependencies from the main checkout into a new worktree. Run
+it before the first build there.

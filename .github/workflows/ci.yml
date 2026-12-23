@@ -14,7 +14,31 @@ env:
   CARGO_INCREMENTAL: 0
 
 jobs:
+  scope:
+    runs-on: ubuntu-latest
+    outputs:
+      packages: ${{ steps.affected.outputs.packages }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - uses: dtolnay/rust-toolchain@1.99.1
+        with:
+          components: rustfmt
+      - id: affected
+        name: Find the crates this change can affect
+        run: |
+          packages=--workspace
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            packages="$(scripts/affected-crates HEAD^1)"
+          fi
+          echo "packages=$packages" | tee -a "$GITHUB_OUTPUT"
+      - run: cargo fmt --all --check
+      - run: cargo run -q -p sf-lint
+
   rust:
+    needs: scope
+    if: needs.scope.outputs.packages != ''
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -31,17 +55,15 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.99.1
         with:
-          components: rustfmt, clippy
+          components: clippy
       - uses: Swatinem/rust-cache@v2
-      - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo run -q -p sf-lint
+      - run: cargo clippy ${{ needs.scope.outputs.packages }} --all-targets -- -D warnings
       - name: Tune Postgres for the parallel suite
         run: |
           docker exec "${{ job.services.postgres.id }}" psql -U postgres -c "ALTER SYSTEM SET max_connections = 500" -c "ALTER SYSTEM SET fsync = off"
           docker restart "${{ job.services.postgres.id }}"
           until docker exec "${{ job.services.postgres.id }}" pg_isready -U postgres; do sleep 1; done
-      - run: cargo test --workspace
+      - run: cargo test ${{ needs.scope.outputs.packages }}
 
   web:
     runs-on: ubuntu-latest
@@ -75,3 +97,13 @@ jobs:
       - run: uv run ruff check
       - run: uv run ruff format --check
       - run: uv run pytest -q
+
+  passed:
+    needs: [scope, rust, web, bench]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require every job that ran to have passed
+        env:
+          FAILED: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}
+        run: test "$FAILED" = false
