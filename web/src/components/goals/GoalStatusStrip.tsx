@@ -6,7 +6,7 @@ import {
   goalVisibilityDescription,
   goalWaitingCount,
 } from '../../lib/goals'
-import { formatDateTime } from '../../lib/format'
+import { formatDateTime, formatDuration } from '../../lib/format'
 import {
   orchestratorStatusLabel,
   type OrchestratorState,
@@ -192,6 +192,13 @@ export function GoalStatusStrip({
             {goal.max_cost_micros !== null
               ? ` / ${formatCost(goal.max_cost_micros)}`
               : ''}
+          </span>
+
+          <span className="font-mono text-[10.5px] whitespace-nowrap text-mut">
+            Computer time{' '}
+            <span className="text-fg">
+              {formatDuration(goal.counts.active_compute_ms)}
+            </span>
           </span>
 
           {goal.next_run_at && goal.status === 'active' ? (

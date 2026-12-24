@@ -18,7 +18,7 @@ import { Button } from '../components/ui/button'
 import { useChatSession } from '../hooks/useChatSession'
 import type { ActivityTarget } from '../lib/activity'
 import { buildChangeList } from '../lib/changes'
-import { sessionDisplayStatusLabel } from '../lib/format'
+import { formatDuration, sessionDisplayStatusLabel } from '../lib/format'
 import { formatCost } from '../lib/money'
 
 const PANEL_STORAGE_KEY = 'sf.chat.panelOpen'
@@ -229,6 +229,11 @@ function SessionView({ slug, sessionId }: { slug: string; sessionId: string }) {
               <span className="break-words">as {sessionMinion.name}</span>
             ) : null}
             <span>{formatCost(chat.totalCostMicros)}</span>
+            {session ? (
+              <span>
+                Computer time {formatDuration(session.active_compute_ms)}
+              </span>
+            ) : null}
             {chat.stream.error ? (
               <span className="text-warn">Reconnecting: {chat.stream.error}</span>
             ) : chat.stream.connected ? (

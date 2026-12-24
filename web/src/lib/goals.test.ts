@@ -4,7 +4,6 @@ import {
   applyTaskMove,
   buildCreateGoalRequest,
   canContinueGoalSetup,
-  formatRunDuration,
   goalBoardTasks,
   goalLatestRunNumber,
   goalPollInterval,
@@ -216,6 +215,7 @@ describe('goal display logic', () => {
         tasks: counts,
         agents_running: 1,
         cost_micros: 0,
+        active_compute_ms: null,
       }),
     ).toBe(3)
   })
@@ -299,6 +299,7 @@ describe('goal runs and task filtering', () => {
           title: 'Daily',
           started_at: '2026-12-22T09:00:00Z',
           cost_micros: 0,
+          active_compute_ms: null,
         },
         run_count: 5,
       }),
@@ -347,21 +348,14 @@ describe('goal runs and task filtering', () => {
     })
   })
 
-  it('formats run durations and running elapsed time', () => {
-    expect(formatRunDuration(0)).toBe('0s')
-    expect(formatRunDuration(45)).toBe('45s')
-    expect(formatRunDuration(60)).toBe('1m')
-    expect(formatRunDuration(125)).toBe('2m 5s')
-    expect(formatRunDuration(3600)).toBe('1h')
-    expect(formatRunDuration(3660)).toBe('1h 1m')
-    expect(formatRunDuration(90_000)).toBe('1d 1h')
+  it('formats running elapsed time', () => {
     expect(
       goalRunDurationLabel({
         status: 'done',
         started_at: '2026-12-22T09:00:00Z',
         ended_at: '2026-12-22T09:02:05Z',
       }),
-    ).toBe('2m 5s')
+    ).toBe('2 min')
     expect(
       goalRunDurationLabel(
         {
@@ -371,7 +365,7 @@ describe('goal runs and task filtering', () => {
         },
         new Date('2026-12-22T09:00:42Z').getTime(),
       ),
-    ).toBe('42s')
+    ).toBe('42 s')
   })
 
   it('labels and summarises each run status', () => {

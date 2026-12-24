@@ -1,6 +1,6 @@
 //! Postgres-backed session repository.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use serde_json::{Value, json};
 use sf_core::{
@@ -101,6 +101,35 @@ pub(crate) struct ManifestGoalInfo {
     /// Number of the task.
     pub goal_task_number: Option<i32>,
 }
+
+/// Usage figures for a session.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SessionUsage {
+    /// Accumulated model cost in micro-dollars.
+    pub cost_micros: i64,
+    /// Running time on the session's computer within the session window in
+    /// milliseconds, or `None` when no computer or no recorded periods exist.
+    pub active_compute_ms: Option<i64>,
+}
+
+const SESSION_USAGE_SELECT: &str = "
+    SELECT s.id, s.cost_micros,
+           CASE
+               WHEN s.computer_id IS NULL THEN NULL
+               WHEN c.started_at IS NOT NULL AND NOT EXISTS (
+                   SELECT 1 FROM computer_state_periods p WHERE p.computer_id = c.id
+               ) THEN NULL
+               ELSE COALESCE((
+                   SELECT sum(GREATEST(0, EXTRACT(EPOCH FROM (
+                       LEAST(COALESCE(p.ended_at, now()), COALESCE(s.ended_at, now()))
+                       - GREATEST(p.started_at, s.created_at)
+                   )) * 1000))
+                   FROM computer_state_periods p
+                   WHERE p.computer_id = s.computer_id AND p.state = 'running'
+               ), 0)::bigint
+           END AS active_compute_ms
+    FROM sessions s
+    LEFT JOIN computers c ON c.id = s.computer_id";
 
 /// One session's immutable manifest.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -364,6 +393,43 @@ impl Sessions {
         .await
         .store()?;
         row.as_ref().map(session_from_row).transpose()
+    }
+
+    /// Returns the usage figures for session `id`, if it exists.
+    pub async fn usage(&self, id: SessionId) -> StoreResult<Option<SessionUsage>> {
+        let sql = format!("{SESSION_USAGE_SELECT} WHERE s.id = $1");
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(id.as_uuid())
+            .fetch_optional(self.db.pool())
+            .await
+            .store()?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        Ok(Some(usage_from_row(&row)?))
+    }
+
+    /// Returns usage figures for the given sessions, keyed by session id.
+    pub async fn usage_for_sessions(
+        &self,
+        ids: &[SessionId],
+    ) -> StoreResult<HashMap<SessionId, SessionUsage>> {
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let raw_ids: Vec<Uuid> = ids.iter().map(|id| id.as_uuid()).collect();
+        let sql = format!("{SESSION_USAGE_SELECT} WHERE s.id = ANY($1)");
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(&raw_ids)
+            .fetch_all(self.db.pool())
+            .await
+            .store()?;
+        let mut usages = HashMap::with_capacity(rows.len());
+        for row in &rows {
+            let id = SessionId::from_uuid(row.try_get::<Uuid, _>("id").store()?);
+            usages.insert(id, usage_from_row(row)?);
+        }
+        Ok(usages)
     }
 
     /// Returns the manifest stored for session `id`.
@@ -1347,6 +1413,13 @@ pub(crate) async fn insert_requested_manifest_tx(
     Ok(sha)
 }
 
+fn usage_from_row(row: &PgRow) -> StoreResult<SessionUsage> {
+    Ok(SessionUsage {
+        cost_micros: row.try_get("cost_micros").store()?,
+        active_compute_ms: row.try_get("active_compute_ms").store()?,
+    })
+}
+
 fn session_from_row(row: &PgRow) -> StoreResult<Session> {
     let status_name: String = row.try_get("status").store()?;
     let status = session_status_from_str(&status_name)?;
@@ -1390,7 +1463,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     use sf_core::{
-        compute::{EgressDefault, EgressPolicy, IsolationLevel, Resources},
+        compute::{ComputerState, EgressDefault, EgressPolicy, IsolationLevel, Resources},
         policy::{BoundaryRules, Decision},
     };
 
@@ -2128,5 +2201,241 @@ mod tests {
             artifact_kind_from_str("unknown"),
             Err(StoreError::Backend(_))
         ));
+    }
+
+    fn base_time() -> OffsetDateTime {
+        OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(1_700_000_000)
+    }
+
+    fn at(base: OffsetDateTime, seconds: i64) -> OffsetDateTime {
+        base + time::Duration::seconds(seconds)
+    }
+
+    async fn set_session_window(
+        db: &Db,
+        id: SessionId,
+        created_at: OffsetDateTime,
+        ended_at: Option<OffsetDateTime>,
+    ) {
+        sqlx::query("UPDATE sessions SET created_at = $2, ended_at = $3 WHERE id = $1")
+            .bind(id.as_uuid())
+            .bind(created_at)
+            .bind(ended_at)
+            .execute(db.pool())
+            .await
+            .expect("sets session window");
+    }
+
+    async fn set_session_cost(db: &Db, id: SessionId, cost_micros: i64) {
+        sqlx::query("UPDATE sessions SET cost_micros = $2 WHERE id = $1")
+            .bind(id.as_uuid())
+            .bind(cost_micros)
+            .execute(db.pool())
+            .await
+            .expect("sets session cost");
+    }
+
+    async fn set_period_window(
+        db: &Db,
+        id: i64,
+        started_at: OffsetDateTime,
+        ended_at: Option<OffsetDateTime>,
+    ) {
+        sqlx::query(
+            "UPDATE computer_state_periods
+             SET started_at = $2, ended_at = $3
+             WHERE id = $1",
+        )
+        .bind(id)
+        .bind(started_at)
+        .bind(ended_at)
+        .execute(db.pool())
+        .await
+        .expect("updates period window");
+    }
+
+    #[tokio::test]
+    async fn usage_clips_computer_periods_to_the_session_window() {
+        let Some(db) = test_db().await else { return };
+        let (org, project, user) = fixtures(&db).await;
+        let sessions = Sessions::new(db.clone());
+        let computers = Computers::new(db.clone());
+        let base = base_time();
+        let computer = create_computer(&db, org, project, user).await;
+        sqlx::query("UPDATE computers SET created_at = $2 WHERE id = $1")
+            .bind(computer.as_uuid())
+            .bind(base)
+            .execute(db.pool())
+            .await
+            .expect("sets computer created_at");
+        for state in [
+            ComputerState::Running,
+            ComputerState::Suspended,
+            ComputerState::Running,
+        ] {
+            computers
+                .set_state(computer, &state)
+                .await
+                .expect("sets computer state");
+        }
+        let period_ids: Vec<i64> = sqlx::query_scalar(
+            "SELECT id FROM computer_state_periods
+             WHERE computer_id = $1
+             ORDER BY id",
+        )
+        .bind(computer.as_uuid())
+        .fetch_all(db.pool())
+        .await
+        .expect("lists periods");
+        assert_eq!(period_ids.len(), 3);
+        set_period_window(&db, period_ids[0], at(base, 10), Some(at(base, 20))).await;
+        set_period_window(&db, period_ids[1], at(base, 20), Some(at(base, 30))).await;
+        set_period_window(&db, period_ids[2], at(base, 30), Some(at(base, 50))).await;
+
+        let first = sessions
+            .create(new_session(org, project, user))
+            .await
+            .expect("creates first session");
+        let second = sessions
+            .create(new_session(org, project, user))
+            .await
+            .expect("creates second session");
+        let shared = sessions
+            .create(new_session(org, project, user))
+            .await
+            .expect("creates shared session");
+        let unattached = sessions
+            .create(new_session(org, project, user))
+            .await
+            .expect("creates unattached session");
+        for session in [first.id, second.id, shared.id] {
+            assert!(
+                sessions
+                    .attach_computer(session, computer)
+                    .await
+                    .expect("attaches computer")
+            );
+        }
+        set_session_window(&db, first.id, base, Some(at(base, 40))).await;
+        set_session_window(&db, second.id, at(base, 25), Some(at(base, 45))).await;
+        set_session_window(&db, shared.id, base, Some(at(base, 40))).await;
+        set_session_window(&db, unattached.id, base, Some(at(base, 40))).await;
+        set_session_cost(&db, first.id, 1234).await;
+        set_session_cost(&db, second.id, 50).await;
+        set_session_cost(&db, unattached.id, 7).await;
+
+        assert_eq!(
+            sessions.usage(first.id).await.expect("reads first usage"),
+            Some(SessionUsage {
+                cost_micros: 1234,
+                active_compute_ms: Some(20_000),
+            })
+        );
+        assert_eq!(
+            sessions.usage(second.id).await.expect("reads second usage"),
+            Some(SessionUsage {
+                cost_micros: 50,
+                active_compute_ms: Some(15_000),
+            })
+        );
+        assert_eq!(
+            sessions.usage(shared.id).await.expect("reads shared usage"),
+            Some(SessionUsage {
+                cost_micros: 0,
+                active_compute_ms: Some(20_000),
+            })
+        );
+        assert_eq!(
+            sessions
+                .usage(unattached.id)
+                .await
+                .expect("reads unattached usage"),
+            Some(SessionUsage {
+                cost_micros: 7,
+                active_compute_ms: None,
+            })
+        );
+        assert_eq!(
+            sessions
+                .usage(SessionId::new())
+                .await
+                .expect("reads missing usage"),
+            None
+        );
+
+        let batched = sessions
+            .usage_for_sessions(&[first.id, second.id, shared.id, unattached.id])
+            .await
+            .expect("reads batched usage");
+        assert_eq!(batched.len(), 4);
+        assert_eq!(
+            batched.get(&first.id),
+            Some(&SessionUsage {
+                cost_micros: 1234,
+                active_compute_ms: Some(20_000),
+            })
+        );
+        assert_eq!(
+            batched.get(&second.id),
+            Some(&SessionUsage {
+                cost_micros: 50,
+                active_compute_ms: Some(15_000),
+            })
+        );
+        assert_eq!(
+            batched.get(&shared.id),
+            Some(&SessionUsage {
+                cost_micros: 0,
+                active_compute_ms: Some(20_000),
+            })
+        );
+        assert_eq!(
+            batched.get(&unattached.id),
+            Some(&SessionUsage {
+                cost_micros: 7,
+                active_compute_ms: None,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn usage_is_null_for_a_session_on_a_pre_recording_computer() {
+        let Some(db) = test_db().await else { return };
+        let (org, project, user) = fixtures(&db).await;
+        let sessions = Sessions::new(db.clone());
+        let computers = Computers::new(db.clone());
+        let base = base_time();
+        let legacy = create_computer(&db, org, project, user).await;
+        sqlx::query("UPDATE computers SET created_at = $2, started_at = $2 WHERE id = $1")
+            .bind(legacy.as_uuid())
+            .bind(base)
+            .execute(db.pool())
+            .await
+            .expect("sets legacy timestamps");
+        assert!(
+            computers
+                .set_state(legacy, &ComputerState::Destroyed)
+                .await
+                .expect("destroys legacy")
+        );
+        let session = sessions
+            .create(new_session(org, project, user))
+            .await
+            .expect("creates session");
+        assert!(
+            sessions
+                .attach_computer(session.id, legacy)
+                .await
+                .expect("attaches legacy computer")
+        );
+        set_session_window(&db, session.id, base, Some(at(base, 40))).await;
+
+        assert_eq!(
+            sessions.usage(session.id).await.expect("reads usage"),
+            Some(SessionUsage {
+                cost_micros: 0,
+                active_compute_ms: None,
+            })
+        );
     }
 }

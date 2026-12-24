@@ -18,6 +18,8 @@ function chat(
     status,
     title,
     created_at: '2026-01-01T00:00:00Z',
+    cost_micros: 0,
+    active_compute_ms: null,
   }
 }
 

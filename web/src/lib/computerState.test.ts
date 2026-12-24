@@ -22,6 +22,9 @@ function computer(state: ComputerState, reason?: string): ComputerResponse {
     node_id: null,
     created_at: '2026-01-01T00:00:00Z',
     started_at: null,
+    suspended_at: null,
+    active_compute_ms: 0,
+    suspended_ms: 0,
   }
 }
 

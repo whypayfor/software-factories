@@ -14,6 +14,22 @@ export function formatDateTime(iso: string): string {
   return date.toLocaleString()
 }
 
+export function formatDuration(ms: number | null): string {
+  if (ms === null) return 'Not recorded'
+  const totalSeconds = Math.max(0, Math.floor(ms / 1000))
+  if (totalSeconds < 60) return `${totalSeconds} s`
+  const totalMinutes = Math.floor(totalSeconds / 60)
+  if (totalMinutes < 60) return `${totalMinutes} min`
+  const totalHours = Math.floor(totalMinutes / 60)
+  if (totalHours < 24) {
+    const minutes = totalMinutes % 60
+    return minutes > 0 ? `${totalHours} h ${minutes} min` : `${totalHours} h`
+  }
+  const days = Math.floor(totalHours / 24)
+  const hours = totalHours % 24
+  return hours > 0 ? `${days} d ${hours} h` : `${days} d`
+}
+
 export function formatRelativeTime(iso: string, now = Date.now()): string {
   const time = new Date(iso).getTime()
   if (Number.isNaN(time)) return iso

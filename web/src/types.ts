@@ -153,6 +153,8 @@ export interface SessionResponse {
   goal_role?: GoalRole | null
   goal_task_number?: number | null
   created_at: string
+  cost_micros: number
+  active_compute_ms: number | null
   resuming_computer?: boolean
 }
 
@@ -226,6 +228,9 @@ export interface ComputerResponse {
   node_id: string | null
   created_at: string
   started_at: string | null
+  suspended_at: string | null
+  active_compute_ms: number | null
+  suspended_ms: number | null
 }
 
 export interface CreateComputerRequest {
@@ -920,6 +925,7 @@ export interface GoalCounts {
   tasks: GoalTaskCounts
   agents_running: number
   cost_micros: number
+  active_compute_ms: number | null
 }
 
 export interface GoalMember {
@@ -935,6 +941,7 @@ export interface GoalCurrentRun {
   title: string
   started_at: string
   cost_micros: number
+  active_compute_ms: number | null
 }
 
 export interface Goal {
@@ -1216,6 +1223,7 @@ export interface GoalRun {
   started_at: string
   ended_at: string | null
   cost_micros: number
+  active_compute_ms: number | null
   task_counts: GoalTaskCounts
 }
 

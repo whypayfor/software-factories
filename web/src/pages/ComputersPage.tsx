@@ -52,7 +52,7 @@ import {
 } from '../lib/computers'
 import { useProjects } from '../hooks/useProjects'
 import { useWhoami } from '../hooks/useWhoami'
-import { computerStateLabel, formatDateTime } from '../lib/format'
+import { computerStateLabel, formatDateTime, formatDuration } from '../lib/format'
 import { currentProjectName, hasProjectChoice } from '../lib/projects'
 import { cn } from '../lib/utils'
 import type {
@@ -181,7 +181,7 @@ interface ComputerDetailProps {
   whoami: Whoami | null | undefined
 }
 
-function ComputerDetail({
+export function ComputerDetail({
   computer,
   owner,
   slug,
@@ -190,6 +190,11 @@ function ComputerDetail({
 }: ComputerDetailProps) {
   return (
     <div className="space-y-3 rounded-[4px] border border-line bg-bg p-3">
+      {computer.state === 'suspended' ? (
+        <p className="text-[11px] text-mut">
+          Suspended. Uses no CPU or memory.
+        </p>
+      ) : null}
       {computer.state === 'failed' && computer.reason ? (
         <p className="text-[12px] text-bad" role="alert">
           Failure: {computer.reason}
@@ -221,6 +226,30 @@ function ComputerDetail({
               : `${computer.ttl_secs ?? 0}s (${formatComputerLifetime(computer, nowMs)})`}
           </dd>
         </div>
+        <div>
+          <dt className="label-mono">Running time</dt>
+          <dd className="mt-0.5 font-mono">
+            {formatDuration(computer.active_compute_ms)}
+          </dd>
+        </div>
+        {computer.state === 'suspended' ? (
+          <>
+            <div>
+              <dt className="label-mono">Suspended since</dt>
+              <dd className="mt-0.5 font-mono">
+                {computer.suspended_at
+                  ? formatDateTime(computer.suspended_at)
+                  : 'unknown'}
+              </dd>
+            </div>
+            <div>
+              <dt className="label-mono">Suspended time</dt>
+              <dd className="mt-0.5 font-mono">
+                {formatDuration(computer.suspended_ms)}
+              </dd>
+            </div>
+          </>
+        ) : null}
         <div>
           <dt className="label-mono">Network</dt>
           <dd className="mt-0.5 break-all font-mono">
@@ -872,6 +901,9 @@ export function ComputersPage() {
                   <th scope="col" className="w-[88px] px-2 py-2">
                     <span className="label-mono">Lifetime</span>
                   </th>
+                  <th scope="col" className="w-[96px] px-2 py-2">
+                    <span className="label-mono">Running time</span>
+                  </th>
                   {wideTable ? (
                     <th scope="col" className="w-[120px] px-2 py-2">
                       <span className="label-mono">Created</span>
@@ -908,6 +940,11 @@ export function ComputersPage() {
                             </span>
                           ) : null}
                           <CopyableId id={computer.id} />
+                          {computer.state === 'suspended' ? (
+                            <span className="mt-0.5 block text-[10px] text-mut">
+                              Suspended. Uses no CPU or memory.
+                            </span>
+                          ) : null}
                         </td>
                         <td className="px-2 py-2.5 whitespace-nowrap">
                           {renderState(computer)}
@@ -920,6 +957,9 @@ export function ComputersPage() {
                         </td>
                         <td className="px-2 py-2.5 font-mono text-[11px] whitespace-nowrap">
                           {formatComputerLifetime(computer, nowMs)}
+                        </td>
+                        <td className="px-2 py-2.5 font-mono text-[11px] whitespace-nowrap">
+                          {formatDuration(computer.active_compute_ms)}
                         </td>
                         {wideTable ? (
                           <td className="px-2 py-2.5 font-mono text-[10.5px] break-words text-mut">
@@ -934,7 +974,7 @@ export function ComputersPage() {
                       </tr>
                       {expanded ? (
                         <tr className="border-b border-line last:border-0">
-                          <td colSpan={wideTable ? 8 : 7} className="px-3 pb-3">
+                          <td colSpan={wideTable ? 9 : 8} className="px-3 pb-3">
                             <ComputerDetail
                               computer={computer}
                               owner={ownerByComputer.get(computer.id)}
@@ -966,6 +1006,11 @@ export function ComputersPage() {
                           </div>
                         ) : null}
                         <CopyableId id={computer.id} />
+                        {computer.state === 'suspended' ? (
+                          <span className="mt-0.5 block text-[10px] text-mut">
+                            Suspended. Uses no CPU or memory.
+                          </span>
+                        ) : null}
                       </div>
                       {renderState(computer)}
                     </div>
@@ -980,6 +1025,12 @@ export function ComputersPage() {
                         <div className="label-mono">Lifetime</div>
                         <div className="mt-0.5 font-mono">
                           {formatComputerLifetime(computer, nowMs)}
+                        </div>
+                      </div>
+                      <div>
+                        <div className="label-mono">Running time</div>
+                        <div className="mt-0.5 font-mono">
+                          {formatDuration(computer.active_compute_ms)}
                         </div>
                       </div>
                       <div className="col-span-2">

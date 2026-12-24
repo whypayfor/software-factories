@@ -1600,6 +1600,10 @@ test.describe('web UI end to end', () => {
       .getByRole('row')
       .filter({ hasText: 'e2e-persistent-computer' })
     await expect(row).toBeVisible()
+    await expect(
+      page.getByRole('columnheader', { name: 'Running time' }),
+    ).toBeVisible()
+    await expect(row).toContainText(/\b\d+ (s|min)\b/)
     await expect(row.getByText('running', { exact: true })).toBeVisible()
     await expect(row.getByText('Persistent', { exact: true })).toBeVisible()
 

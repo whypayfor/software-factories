@@ -1,9 +1,24 @@
 import { describe, expect, it } from 'vitest'
 import {
   computerStateLabel,
+  formatDuration,
   sessionDisplayStatusLabel,
   sessionStatusLabel,
 } from './format'
+
+describe('duration formatting', () => {
+  it('formats seconds, minutes, hours and days compactly', () => {
+    expect(formatDuration(0)).toBe('0 s')
+    expect(formatDuration(45_000)).toBe('45 s')
+    expect(formatDuration(12 * 60_000)).toBe('12 min')
+    expect(formatDuration((2 * 60 + 14) * 60_000)).toBe('2 h 14 min')
+    expect(formatDuration((3 * 24 + 4) * 60 * 60_000)).toBe('3 d 4 h')
+  })
+
+  it('renders a missing duration as Not recorded', () => {
+    expect(formatDuration(null)).toBe('Not recorded')
+  })
+})
 
 describe('computer state label', () => {
   it('labels crashed as Restarting, suspended as Suspended and keeps other states', () => {

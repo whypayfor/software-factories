@@ -2,7 +2,7 @@ import { useInfiniteQuery, useQuery } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import { getGoalRun, listGoalRuns } from '../../api'
 import { useDocumentVisible } from '../../hooks/useDocumentVisible'
-import { formatDateTime } from '../../lib/format'
+import { formatDateTime, formatDuration } from '../../lib/format'
 import {
   goalPullRequestStateLabel,
   goalRunDurationLabel,
@@ -14,7 +14,8 @@ import {
   updateGoalErrorMessage,
 } from '../../lib/goals'
 import { formatCost } from '../../lib/money'
-import type { Goal } from '../../types'
+import { cn } from '../../lib/utils'
+import type { Goal, GoalRun } from '../../types'
 import { MarkdownContent } from '../MarkdownContent'
 import { Badge } from '../ui/badge'
 import { Button } from '../ui/button'
@@ -25,6 +26,30 @@ interface GoalRunsTabProps {
   goal: Goal
   selectedRunNumber: number | null
   onSelectRun: (number: number | null) => void
+}
+
+export function GoalRunMeta({
+  run,
+  className,
+}: {
+  run: GoalRun
+  className?: string
+}) {
+  return (
+    <div
+      className={cn(
+        'flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[10px] text-mut',
+        className,
+      )}
+    >
+      <span title={formatDateTime(run.started_at)}>
+        {formatDateTime(run.started_at)}
+      </span>
+      <span>{goalRunDurationLabel(run)}</span>
+      <span>Computer time {formatDuration(run.active_compute_ms)}</span>
+      <span>{formatCost(run.cost_micros)}</span>
+    </div>
+  )
 }
 
 export function GoalRunsTab({
@@ -102,13 +127,7 @@ export function GoalRunsTab({
                     {goalRunSummary(run)}
                   </span>
                 </div>
-                <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[10px] text-mut">
-                  <span title={formatDateTime(run.started_at)}>
-                    {formatDateTime(run.started_at)}
-                  </span>
-                  <span>{goalRunDurationLabel(run)}</span>
-                  <span>{formatCost(run.cost_micros)}</span>
-                </div>
+                <GoalRunMeta run={run} />
               </div>
 
               <section aria-label="Run report" className="space-y-1.5">
@@ -231,13 +250,7 @@ export function GoalRunsTab({
                       {goalRunStatusLabel(entry.status)}
                     </Badge>
                   </div>
-                  <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[10px] text-mut">
-                    <span title={formatDateTime(entry.started_at)}>
-                      {formatDateTime(entry.started_at)}
-                    </span>
-                    <span>{goalRunDurationLabel(entry)}</span>
-                    <span>{formatCost(entry.cost_micros)}</span>
-                  </div>
+                  <GoalRunMeta run={entry} className="mt-1" />
                 </Link>
               </li>
             ))}
