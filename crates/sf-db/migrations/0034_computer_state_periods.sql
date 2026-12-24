@@ -39,3 +39,7 @@ INSERT INTO computer_state_periods (computer_id, state, started_at)
 SELECT id, state, clock_timestamp()
 FROM computers
 WHERE state IN ('running', 'suspended');
+
+ALTER TABLE goal_runs
+    ADD COLUMN compute_recorded boolean NOT NULL DEFAULT true;
+UPDATE goal_runs SET compute_recorded = false;

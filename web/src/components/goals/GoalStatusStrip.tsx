@@ -195,7 +195,7 @@ export function GoalStatusStrip({
           </span>
 
           <span className="font-mono text-[10.5px] whitespace-nowrap text-mut">
-            Running time{' '}
+            Computer time{' '}
             <span className="text-fg">
               {formatDuration(goal.counts.active_compute_ms)}
             </span>

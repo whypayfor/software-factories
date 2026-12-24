@@ -46,7 +46,7 @@ export function GoalRunMeta({
         {formatDateTime(run.started_at)}
       </span>
       <span>{goalRunDurationLabel(run)}</span>
-      <span>Running time {formatDuration(run.active_compute_ms)}</span>
+      <span>Computer time {formatDuration(run.active_compute_ms)}</span>
       <span>{formatCost(run.cost_micros)}</span>
     </div>
   )

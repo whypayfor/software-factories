@@ -30,17 +30,17 @@ function run(overrides: Partial<GoalRun> = {}): GoalRun {
 }
 
 describe('goal run meta', () => {
-  it('shows running time beside cost on a run row', () => {
+  it('shows computer time beside cost on a run row', () => {
     const html = renderToStaticMarkup(createElement(GoalRunMeta, { run: run() }))
     expect(html).toContain('2 min')
-    expect(html).toContain('Running time 2 h 14 min')
+    expect(html).toContain('Computer time 2 h 14 min')
     expect(html).toContain('$1.25')
   })
 
-  it('shows Not recorded when running time is missing', () => {
+  it('shows Not recorded when computer time is missing', () => {
     const html = renderToStaticMarkup(
       createElement(GoalRunMeta, { run: run({ active_compute_ms: null }) }),
     )
-    expect(html).toContain('Running time Not recorded')
+    expect(html).toContain('Computer time Not recorded')
   })
 })

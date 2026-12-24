@@ -184,7 +184,7 @@ pub struct GoalRunRecord {
     /// Cost of this run alone in micro-dollars.
     pub cost_micros: i64,
     /// Running time of the goal's computers within the run in milliseconds,
-    /// or `None` when a computer predates state period recording.
+    /// or `None` when the run opened before recording began.
     pub active_compute_ms: Option<i64>,
     /// Task counts for tasks created in this run.
     pub task_counts: TaskCounts,
@@ -3574,7 +3574,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn goal_and_run_active_compute_are_null_for_pre_recording_computer() {
+    async fn only_goals_and_runs_from_before_recording_report_null() {
         let Some(db) = test_db().await else { return };
         let (org, project, user, goal) = goal_fixtures(&db).await;
         let base = base_time();
@@ -3593,6 +3593,11 @@ mod tests {
         );
         assert!(period_ids(&db, legacy).await.is_empty());
         insert_goal_run(&db, goal, 1, "done", base, Some(at(base, 40))).await;
+        insert_goal_run(&db, goal, 2, "done", at(base, 50), Some(at(base, 60))).await;
+        sqlx::query("UPDATE goal_runs SET compute_recorded = false WHERE number = 1")
+            .execute(db.pool())
+            .await
+            .expect("marks first run unrecorded");
 
         let record = GoalStore::new(db.clone())
             .get(org, goal)
@@ -3610,6 +3615,7 @@ mod tests {
             .list_goal_runs(org, goal, None, 10)
             .await
             .expect("lists runs");
-        assert_eq!(page.runs[0].active_compute_ms, None);
+        assert_eq!(page.runs[0].active_compute_ms, Some(0));
+        assert_eq!(page.runs[1].active_compute_ms, None);
     }
 }

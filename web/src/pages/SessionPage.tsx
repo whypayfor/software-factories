@@ -228,10 +228,10 @@ function SessionView({ slug, sessionId }: { slug: string; sessionId: string }) {
             {sessionMinion ? (
               <span className="break-words">as {sessionMinion.name}</span>
             ) : null}
-            <span>{formatCost(session?.cost_micros ?? chat.totalCostMicros)}</span>
+            <span>{formatCost(chat.totalCostMicros)}</span>
             {session ? (
               <span>
-                Running time {formatDuration(session.active_compute_ms)}
+                Computer time {formatDuration(session.active_compute_ms)}
               </span>
             ) : null}
             {chat.stream.error ? (

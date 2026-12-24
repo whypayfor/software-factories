@@ -32,16 +32,12 @@ pub(crate) const COMPUTER_DURATION_COLUMNS: &str = "
     END AS suspended_ms";
 
 /// Computed `active_compute_ms` for a goal run aliased `r`.
+///
+/// Null only for runs that opened before recording began: a computer without
+/// periods never ran after that, so it adds nothing to later runs.
 pub(crate) const GOAL_RUN_ACTIVE_COMPUTE_MS: &str = "
     CASE
-        WHEN EXISTS (
-            SELECT 1 FROM computers c
-            WHERE c.goal_id = r.goal_id
-              AND c.started_at IS NOT NULL
-              AND NOT EXISTS (
-                  SELECT 1 FROM computer_state_periods p WHERE p.computer_id = c.id
-              )
-        ) THEN NULL
+        WHEN NOT r.compute_recorded THEN NULL
         ELSE COALESCE((
             SELECT sum(GREATEST(0, EXTRACT(EPOCH FROM (
                 LEAST(COALESCE(p.ended_at, now()), COALESCE(r.ended_at, now()))

@@ -390,7 +390,7 @@ pub struct CurrentGoalRun {
     /// Cost of the run so far in micro-dollars.
     pub cost_micros: i64,
     /// Running time of the goal's computers within the run in milliseconds,
-    /// or `None` when a computer predates state period recording.
+    /// or `None` when the run opened before recording began.
     pub active_compute_ms: Option<i64>,
 }
 
