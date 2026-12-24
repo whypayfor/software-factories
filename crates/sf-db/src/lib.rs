@@ -52,6 +52,7 @@ pub mod pull_requests;
 pub mod secrets;
 /// Postgres session repository.
 pub mod sessions;
+mod state_periods;
 /// Postgres tenancy repository.
 pub mod tenancy;
 /// Test support for creating isolated databases and fixtures.
@@ -145,7 +146,7 @@ pub use secrets::{
     resolve_secret_materials, validate_secret, validate_secret_hosts, validate_secret_injection,
     validate_secret_name, validate_secret_value,
 };
-pub use sessions::{NewSession, SessionExtras, SessionManifest, Sessions};
+pub use sessions::{NewSession, SessionExtras, SessionManifest, SessionUsage, Sessions};
 pub use tenancy::{Bootstrap, Org, Project, SetPasswordError, Tenancy, User};
 pub use testing::{
     insert_test_node, insert_test_pool, insert_test_session, test_database_url, test_db,

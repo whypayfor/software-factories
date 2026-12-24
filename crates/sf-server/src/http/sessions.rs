@@ -19,7 +19,7 @@ use sf_core::{
 };
 use time::OffsetDateTime;
 
-use sf_db::{AuditAction, AuditActor, MinionComputer, MinionRecord, SessionExtras};
+use sf_db::{AuditAction, AuditActor, MinionComputer, MinionRecord, SessionExtras, SessionUsage};
 
 use super::{AppState, auth::Auth, error::ApiError, minions, sse};
 use crate::{
@@ -50,10 +50,17 @@ pub(super) struct SessionResponse {
     #[serde(with = "time::serde::rfc3339")]
     created_at: OffsetDateTime,
     resuming_computer: bool,
+    cost_micros: i64,
+    active_compute_ms: Option<i64>,
 }
 
 impl SessionResponse {
-    fn from_parts(session: Session, extras: SessionExtras, resuming_computer: bool) -> Self {
+    fn from_parts(
+        session: Session,
+        extras: SessionExtras,
+        usage: SessionUsage,
+        resuming_computer: bool,
+    ) -> Self {
         Self {
             id: session.id,
             org_id: session.org_id,
@@ -71,6 +78,8 @@ impl SessionResponse {
             goal_task_number: extras.goal_task_number,
             created_at: session.created_at,
             resuming_computer,
+            cost_micros: usage.cost_micros,
+            active_compute_ms: usage.active_compute_ms,
         }
     }
 }
@@ -259,7 +268,7 @@ pub(super) async fn list(
         .sessions
         .list_for_project(project.id, LIST_LIMIT)
         .await?;
-    let mut responses = Vec::new();
+    let mut visible = Vec::new();
     for session in sessions {
         let extras = state.sessions.extras(session.id).await?.unwrap_or_default();
         if let Some(goal_id) = extras.goal_id {
@@ -277,12 +286,17 @@ pub(super) async fn list(
             continue;
         }
         let resuming_computer = state.sessions.resuming_computer(session.id).await?;
-        responses.push(SessionResponse::from_parts(
-            session,
-            extras,
-            resuming_computer,
-        ));
+        visible.push((session, extras, resuming_computer));
     }
+    let ids: Vec<SessionId> = visible.iter().map(|(session, _, _)| session.id).collect();
+    let usages = state.sessions.usage_for_sessions(&ids).await?;
+    let responses = visible
+        .into_iter()
+        .map(|(session, extras, resuming_computer)| {
+            let usage = usages.get(&session.id).copied().unwrap_or_default();
+            SessionResponse::from_parts(session, extras, usage, resuming_computer)
+        })
+        .collect();
     Ok(Json(responses))
 }
 
@@ -294,9 +308,11 @@ pub(super) async fn get(
 ) -> Result<Json<SessionResponse>, ApiError> {
     let (session, extras) = load_session(&state, &auth, &raw_id).await?;
     let resuming_computer = state.sessions.resuming_computer(session.id).await?;
+    let usage = state.sessions.usage(session.id).await?.unwrap_or_default();
     Ok(Json(SessionResponse::from_parts(
         session,
         extras,
+        usage,
         resuming_computer,
     )))
 }
@@ -806,11 +822,13 @@ pub(super) async fn create(
         .map_err(map_orchestrator_error)?;
     let extras = state.sessions.extras(session.id).await?.unwrap_or_default();
     let resuming_computer = state.sessions.resuming_computer(session.id).await?;
+    let usage = state.sessions.usage(session.id).await?.unwrap_or_default();
     Ok((
         StatusCode::CREATED,
         Json(SessionResponse::from_parts(
             session,
             extras,
+            usage,
             resuming_computer,
         )),
     ))
@@ -1016,6 +1034,41 @@ mod tests {
         let base = OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(1_700_000_000);
         set_created_at(&env, first.id, base).await;
         set_created_at(&env, second.id, base + time::Duration::seconds(10)).await;
+        let computer = computer_in_project(&env, env.project).await;
+        sqlx::query("UPDATE computers SET created_at = $2 WHERE id = $1")
+            .bind(computer.as_uuid())
+            .bind(base)
+            .execute(env.db.pool())
+            .await
+            .expect("sets computer created_at");
+        env.state
+            .computers
+            .set_state(computer, &ComputerState::Running)
+            .await
+            .expect("sets computer running");
+        sqlx::query(
+            "UPDATE computer_state_periods
+             SET started_at = $1, ended_at = $2
+             WHERE computer_id = $3",
+        )
+        .bind(base)
+        .bind(base + time::Duration::seconds(10))
+        .bind(computer.as_uuid())
+        .execute(env.db.pool())
+        .await
+        .expect("sets period window");
+        assert!(
+            env.state
+                .sessions
+                .attach_computer(first.id, computer)
+                .await
+                .expect("attaches computer")
+        );
+        sqlx::query("UPDATE sessions SET cost_micros = 4321 WHERE id = $1")
+            .bind(first.id.as_uuid())
+            .execute(env.db.pool())
+            .await
+            .expect("sets cost");
 
         let (status, listed) = send_json(
             &env.state,
@@ -1037,12 +1090,16 @@ mod tests {
         assert_eq!(listed[0]["status"], "starting");
         assert_eq!(listed[0]["org_id"], env.org.to_string());
         assert_eq!(listed[0]["project_id"], env.project.to_string());
+        assert_eq!(listed[0]["cost_micros"], 0);
+        assert!(listed[0]["active_compute_ms"].is_null());
         assert_eq!(
             listed[0]["created_by"],
             json!({"kind": "user", "id": env.owner_user.to_string()})
         );
         assert!(listed[0]["computer_id"].is_null());
         assert!(listed[0]["created_at"].is_string());
+        assert_eq!(listed[1]["cost_micros"], 4321);
+        assert_eq!(listed[1]["active_compute_ms"], 10_000);
 
         let (status, fetched) = send_json(
             &env.state,
@@ -1055,6 +1112,8 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(fetched["id"], first.id.to_string());
         assert_eq!(fetched["title"], "First");
+        assert_eq!(fetched["cost_micros"], 4321);
+        assert_eq!(fetched["active_compute_ms"], 10_000);
         assert!(fetched.get("policy").is_none());
     }
 
@@ -1305,6 +1364,8 @@ mod tests {
         assert_eq!(created["agent"], "opencode");
         assert_eq!(created["model"], "test/model");
         assert_eq!(created["status"], "starting");
+        assert_eq!(created["cost_micros"], 0);
+        assert_eq!(created["active_compute_ms"], 0);
         assert_eq!(created["project_id"], json!(env.project.to_string()));
         assert_eq!(
             created["created_by"],

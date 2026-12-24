@@ -21,6 +21,7 @@ use crate::{
     audit::{AuditAction, AuditActor, AuditContext, AuditLog},
     minions::MinionId,
     pool::{Db, store_error},
+    state_periods::{GOAL_ACTIVE_COMPUTE_MS, GOAL_RUN_ACTIVE_COMPUTE_MS},
 };
 
 const MAX_NAME_CHARS: usize = 200;
@@ -357,6 +358,9 @@ pub struct GoalCounts {
     pub agents_running: i64,
     /// Sum of session costs in micro-dollars.
     pub cost_micros: i64,
+    /// Running time of the goal's computers in milliseconds, or `None` when
+    /// a computer predates state period recording.
+    pub active_compute_ms: Option<i64>,
 }
 
 /// One member of a goal with their display fields.
@@ -385,6 +389,9 @@ pub struct CurrentGoalRun {
     pub started_at: OffsetDateTime,
     /// Cost of the run so far in micro-dollars.
     pub cost_micros: i64,
+    /// Running time of the goal's computers within the run in milliseconds,
+    /// or `None` when a computer predates state period recording.
+    pub active_compute_ms: Option<i64>,
 }
 
 /// A goal row with its members and counts.
@@ -792,7 +799,7 @@ impl GoalStore {
                 .fetch_one(self.db.pool())
                 .await
                 .store()?;
-        let run = sqlx::query(
+        let current_run_sql = format!(
             "SELECT r.number, r.title, r.started_at,
                     CASE
                         WHEN r.cost_end_micros IS NOT NULL THEN
@@ -800,22 +807,25 @@ impl GoalStore {
                         ELSE (SELECT COALESCE(sum(s.cost_micros), 0)::bigint
                               FROM sessions s WHERE s.goal_id = r.goal_id)
                              - r.cost_start_micros
-                    END AS cost_micros
+                    END AS cost_micros,
+                    {GOAL_RUN_ACTIVE_COMPUTE_MS} AS active_compute_ms
              FROM goal_runs r
              WHERE r.goal_id = $1 AND r.status = 'running'
              ORDER BY r.number DESC
-             LIMIT 1",
-        )
-        .bind(goal.id.as_uuid())
-        .fetch_optional(self.db.pool())
-        .await
-        .store()?;
+             LIMIT 1"
+        );
+        let run = sqlx::query(sqlx::AssertSqlSafe(current_run_sql))
+            .bind(goal.id.as_uuid())
+            .fetch_optional(self.db.pool())
+            .await
+            .store()?;
         goal.current_run = match run {
             Some(row) => Some(CurrentGoalRun {
                 number: row.try_get("number").store()?,
                 title: row.try_get("title").store()?,
                 started_at: row.try_get("started_at").store()?,
                 cost_micros: row.try_get("cost_micros").store()?,
+                active_compute_ms: row.try_get("active_compute_ms").store()?,
             }),
             None => None,
         };
@@ -877,23 +887,26 @@ impl GoalStore {
             let count: i64 = row.try_get("count").store()?;
             tasks.add(status, count);
         }
-        let totals = sqlx::query(
+        let totals_sql = format!(
             "SELECT count(*) FILTER (
                         WHERE status NOT IN ('completed', 'cancelled', 'failed')
                           AND goal_role = 'agent'
                     )::bigint AS agents_running,
-                    COALESCE(sum(cost_micros), 0)::bigint AS cost_micros
+                    COALESCE(sum(cost_micros), 0)::bigint AS cost_micros,
+                    {GOAL_ACTIVE_COMPUTE_MS} AS active_compute_ms
              FROM sessions
-             WHERE goal_id = $1",
-        )
-        .bind(goal_id.as_uuid())
-        .fetch_one(self.db.pool())
-        .await
-        .store()?;
+             WHERE goal_id = $1"
+        );
+        let totals = sqlx::query(sqlx::AssertSqlSafe(totals_sql))
+            .bind(goal_id.as_uuid())
+            .fetch_one(self.db.pool())
+            .await
+            .store()?;
         Ok(GoalCounts {
             tasks,
             agents_running: totals.try_get("agents_running").store()?,
             cost_micros: totals.try_get("cost_micros").store()?,
+            active_compute_ms: totals.try_get("active_compute_ms").store()?,
         })
     }
 

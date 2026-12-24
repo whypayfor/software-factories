@@ -19,7 +19,7 @@ import type {
   Team,
   Whoami,
 } from '../types'
-import type { BadgeVariant } from './format'
+import { formatDuration, type BadgeVariant } from './format'
 import { mayUseMinion } from './minions'
 import { SETTINGS_PERMISSIONS, hasPermission } from './settings'
 
@@ -440,30 +440,6 @@ export function goalTaskCountsForRun(
   )
 }
 
-export function formatRunDuration(totalSeconds: number): string {
-  const seconds = Math.max(0, Math.floor(totalSeconds))
-  if (seconds < 60) return `${seconds}s`
-  const minutes = Math.floor(seconds / 60)
-  const remainingSeconds = seconds % 60
-  if (minutes < 60) {
-    return remainingSeconds === 0
-      ? `${minutes}m`
-      : `${minutes}m ${remainingSeconds}s`
-  }
-  const hours = Math.floor(minutes / 60)
-  const remainingMinutes = minutes % 60
-  if (hours < 24) {
-    return remainingMinutes === 0
-      ? `${hours}h`
-      : `${hours}h ${remainingMinutes}m`
-  }
-  const days = Math.floor(hours / 24)
-  const remainingHours = hours % 24
-  return remainingHours === 0
-    ? `${days}d`
-    : `${days}d ${remainingHours}h`
-}
-
 export function goalRunDurationLabel(
   run: Pick<GoalRun, 'started_at' | 'ended_at' | 'status'>,
   now = Date.now(),
@@ -476,7 +452,7 @@ export function goalRunDurationLabel(
       ? now
       : Number.NaN
   if (Number.isNaN(ended)) return ''
-  return formatRunDuration((ended - started) / 1000)
+  return formatDuration(ended - started)
 }
 
 export function goalRunStatusLabel(status: GoalRunStatus): string {

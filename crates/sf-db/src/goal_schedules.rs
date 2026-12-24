@@ -25,6 +25,7 @@ use crate::{
         TaskStatus,
     },
     pool::{Db, store_error},
+    state_periods::GOAL_RUN_ACTIVE_COMPUTE_MS,
 };
 
 /// Maximum number of schedules a goal may have.
@@ -182,6 +183,9 @@ pub struct GoalRunRecord {
     pub ended_at: Option<OffsetDateTime>,
     /// Cost of this run alone in micro-dollars.
     pub cost_micros: i64,
+    /// Running time of the goal's computers within the run in milliseconds,
+    /// or `None` when a computer predates state period recording.
+    pub active_compute_ms: Option<i64>,
     /// Task counts for tasks created in this run.
     pub task_counts: TaskCounts,
 }
@@ -2370,7 +2374,7 @@ impl GoalScheduleStore {
         limit: i64,
     ) -> Result<GoalRunPage, GoalError> {
         let limit = limit.clamp(1, MAX_GOAL_RUN_PAGE);
-        let rows = sqlx::query(
+        let sql = format!(
             "SELECT r.id, r.goal_id, r.number, r.schedule_id, r.title, r.trigger,
                     r.status, r.summary, r.report, r.cost_start_micros, r.cost_end_micros,
                     r.started_at, r.ended_at,
@@ -2380,21 +2384,23 @@ impl GoalScheduleStore {
                         ELSE (SELECT COALESCE(sum(s.cost_micros), 0)::bigint
                               FROM sessions s WHERE s.goal_id = r.goal_id)
                              - r.cost_start_micros
-                    END AS cost_micros
+                    END AS cost_micros,
+                    {GOAL_RUN_ACTIVE_COMPUTE_MS} AS active_compute_ms
              FROM goal_runs r
              JOIN goals g ON g.id = r.goal_id
              WHERE r.goal_id = $1 AND g.org_id = $2
                AND ($3::integer IS NULL OR r.number < $3)
              ORDER BY r.number DESC
-             LIMIT $4",
-        )
-        .bind(goal_id.as_uuid())
-        .bind(org.as_uuid())
-        .bind(before)
-        .bind(limit + 1)
-        .fetch_all(self.db.pool())
-        .await
-        .store()?;
+             LIMIT $4"
+        );
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(goal_id.as_uuid())
+            .bind(org.as_uuid())
+            .bind(before)
+            .bind(limit + 1)
+            .fetch_all(self.db.pool())
+            .await
+            .store()?;
         let mut runs = rows
             .iter()
             .map(goal_run_from_row)
@@ -2419,7 +2425,7 @@ impl GoalScheduleStore {
         goal_id: GoalId,
         number: i32,
     ) -> Result<Option<GoalRunRecord>, GoalError> {
-        let row = sqlx::query(
+        let sql = format!(
             "SELECT r.id, r.goal_id, r.number, r.schedule_id, r.title, r.trigger,
                     r.status, r.summary, r.report, r.cost_start_micros, r.cost_end_micros,
                     r.started_at, r.ended_at,
@@ -2429,17 +2435,19 @@ impl GoalScheduleStore {
                         ELSE (SELECT COALESCE(sum(s.cost_micros), 0)::bigint
                               FROM sessions s WHERE s.goal_id = r.goal_id)
                              - r.cost_start_micros
-                    END AS cost_micros
+                    END AS cost_micros,
+                    {GOAL_RUN_ACTIVE_COMPUTE_MS} AS active_compute_ms
              FROM goal_runs r
              JOIN goals g ON g.id = r.goal_id
-             WHERE r.goal_id = $1 AND r.number = $2 AND g.org_id = $3",
-        )
-        .bind(goal_id.as_uuid())
-        .bind(number)
-        .bind(org.as_uuid())
-        .fetch_optional(self.db.pool())
-        .await
-        .store()?;
+             WHERE r.goal_id = $1 AND r.number = $2 AND g.org_id = $3"
+        );
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(goal_id.as_uuid())
+            .bind(number)
+            .bind(org.as_uuid())
+            .fetch_optional(self.db.pool())
+            .await
+            .store()?;
         let Some(row) = row else {
             return Ok(None);
         };
@@ -2456,7 +2464,7 @@ impl GoalScheduleStore {
         limit: i64,
     ) -> Result<Vec<GoalRunRecord>, GoalError> {
         let limit = limit.clamp(1, MAX_GOAL_RUN_PAGE);
-        let rows = sqlx::query(
+        let sql = format!(
             "SELECT r.id, r.goal_id, r.number, r.schedule_id, r.title, r.trigger,
                     r.status, r.summary, r.report, r.cost_start_micros, r.cost_end_micros,
                     r.started_at, r.ended_at,
@@ -2466,19 +2474,21 @@ impl GoalScheduleStore {
                         ELSE (SELECT COALESCE(sum(s.cost_micros), 0)::bigint
                               FROM sessions s WHERE s.goal_id = r.goal_id)
                              - r.cost_start_micros
-                    END AS cost_micros
+                    END AS cost_micros,
+                    {GOAL_RUN_ACTIVE_COMPUTE_MS} AS active_compute_ms
              FROM goal_runs r
              JOIN goals g ON g.id = r.goal_id
              WHERE r.goal_id = $1 AND g.org_id = $2 AND r.status <> 'running'
              ORDER BY r.number DESC
-             LIMIT $3",
-        )
-        .bind(goal_id.as_uuid())
-        .bind(org.as_uuid())
-        .bind(limit)
-        .fetch_all(self.db.pool())
-        .await
-        .store()?;
+             LIMIT $3"
+        );
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(goal_id.as_uuid())
+            .bind(org.as_uuid())
+            .bind(limit)
+            .fetch_all(self.db.pool())
+            .await
+            .store()?;
         let mut runs = rows
             .iter()
             .map(goal_run_from_row)
@@ -3053,6 +3063,7 @@ fn goal_run_from_row(row: &PgRow) -> Result<GoalRunRecord, GoalError> {
         started_at: row.try_get("started_at").store()?,
         ended_at: row.try_get("ended_at").store()?,
         cost_micros: row.try_get("cost_micros").store()?,
+        active_compute_ms: row.try_get("active_compute_ms").store()?,
         task_counts: TaskCounts::default(),
     })
 }
@@ -3073,7 +3084,22 @@ fn run_from_row(row: &PgRow) -> Result<GoalScheduleRunRecord, GoalError> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
+    use sf_core::{
+        authz::Principal,
+        compute::{BootSource, ComputerState, EgressPolicy, IsolationLevel, Resources, Retention},
+        ids::{ComputerId, ProjectId},
+    };
+
     use super::*;
+    use crate::{
+        audit::{AuditActor, AuditContext},
+        computers::{Computers, NewComputer},
+        goals::{GoalVisibility, NewGoal, Placement},
+        tenancy::Tenancy,
+        testing::{insert_test_pool, test_db},
+    };
 
     #[test]
     fn cron_validation_enforces_five_fields_and_five_minute_gap() {
@@ -3276,5 +3302,314 @@ mod tests {
                 "😀".repeat(MAX_WEBHOOK_PAYLOAD_CHARS)
             )
         );
+    }
+
+    fn base_time() -> OffsetDateTime {
+        OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(1_700_000_000)
+    }
+
+    fn at(base: OffsetDateTime, seconds: i64) -> OffsetDateTime {
+        base + time::Duration::seconds(seconds)
+    }
+
+    fn test_computer_spec() -> sf_core::compute::ComputerSpec {
+        sf_core::compute::ComputerSpec {
+            boot: BootSource::Oci {
+                reference: "ghcr.io/acme/dev".into(),
+                digest: "sha256:abc".into(),
+            },
+            resources: Resources {
+                vcpus: 1,
+                memory_mib: 512,
+                disk_gib: 5,
+            },
+            retention: Retention::Ephemeral { ttl_secs: 60 },
+            egress: EgressPolicy::default(),
+            env: BTreeMap::new(),
+            min_isolation: IsolationLevel::MicroVm,
+            arch: None,
+            node_selector: BTreeMap::new(),
+        }
+    }
+
+    async fn goal_fixtures(db: &Db) -> (OrgId, ProjectId, UserId, GoalId) {
+        let tenancy = Tenancy::new(db.clone());
+        let org = tenancy
+            .create_org("acme", "Acme")
+            .await
+            .expect("creates org");
+        let user = tenancy
+            .create_user("alice@example.com", "Alice", false)
+            .await
+            .expect("creates user");
+        let project = tenancy
+            .create_project(org.id, "web", "Web")
+            .await
+            .expect("creates project");
+        let goal = GoalStore::new(db.clone())
+            .create_audited(
+                org.id,
+                AuditActor::User(user.id),
+                user.id,
+                NewGoal {
+                    project_id: project.id,
+                    name: "Measure".into(),
+                    visibility: GoalVisibility::Private,
+                    minion_id: None,
+                    image: None,
+                    orchestrator_model: None,
+                    default_placement: Placement::Fresh,
+                    max_agents: 5,
+                    max_cost_micros: None,
+                    max_run_cost_micros: None,
+                },
+                &AuditContext::default(),
+            )
+            .await
+            .expect("creates goal");
+        (org.id, project.id, user.id, goal.id)
+    }
+
+    async fn create_goal_computer(
+        db: &Db,
+        org: OrgId,
+        project: ProjectId,
+        user: UserId,
+        goal: GoalId,
+        created_at: OffsetDateTime,
+    ) -> ComputerId {
+        let pool = insert_test_pool(db, Some(org)).await;
+        let computer = Computers::new(db.clone())
+            .create(NewComputer {
+                org_id: org,
+                project_id: project,
+                pool_id: pool,
+                name: None,
+                spec: test_computer_spec(),
+                created_by: Principal::User(user),
+                requested_by: None,
+            })
+            .await
+            .expect("creates computer");
+        sqlx::query("UPDATE computers SET goal_id = $2, created_at = $3 WHERE id = $1")
+            .bind(computer.id.as_uuid())
+            .bind(goal.as_uuid())
+            .bind(created_at)
+            .execute(db.pool())
+            .await
+            .expect("links goal computer");
+        computer.id
+    }
+
+    async fn period_ids(db: &Db, computer: ComputerId) -> Vec<i64> {
+        sqlx::query_scalar(
+            "SELECT id FROM computer_state_periods
+             WHERE computer_id = $1
+             ORDER BY id",
+        )
+        .bind(computer.as_uuid())
+        .fetch_all(db.pool())
+        .await
+        .expect("lists period ids")
+    }
+
+    async fn set_period_window(
+        db: &Db,
+        id: i64,
+        started_at: OffsetDateTime,
+        ended_at: Option<OffsetDateTime>,
+    ) {
+        sqlx::query(
+            "UPDATE computer_state_periods
+             SET started_at = $2, ended_at = $3
+             WHERE id = $1",
+        )
+        .bind(id)
+        .bind(started_at)
+        .bind(ended_at)
+        .execute(db.pool())
+        .await
+        .expect("updates period window");
+    }
+
+    async fn insert_goal_run(
+        db: &Db,
+        goal: GoalId,
+        number: i32,
+        status: &str,
+        started_at: OffsetDateTime,
+        ended_at: Option<OffsetDateTime>,
+    ) {
+        let cost_end = ended_at.map(|_| 0_i64);
+        sqlx::query(
+            "INSERT INTO goal_runs
+             (id, goal_id, number, title, trigger, status,
+              cost_start_micros, cost_end_micros, started_at, ended_at)
+             VALUES ($1, $2, $3, $4, 'manual', $5, 0, $6, $7, $8)",
+        )
+        .bind(GoalRunId::new().as_uuid())
+        .bind(goal.as_uuid())
+        .bind(number)
+        .bind(format!("Run {number}"))
+        .bind(status)
+        .bind(cost_end)
+        .bind(started_at)
+        .bind(ended_at)
+        .execute(db.pool())
+        .await
+        .expect("inserts goal run");
+    }
+
+    #[tokio::test]
+    async fn goal_and_run_active_compute_clip_periods() {
+        let Some(db) = test_db().await else { return };
+        let (org, project, user, goal) = goal_fixtures(&db).await;
+        let base = base_time();
+        let computers = Computers::new(db.clone());
+        let first = create_goal_computer(&db, org, project, user, goal, base).await;
+        let second = create_goal_computer(&db, org, project, user, goal, base).await;
+        computers
+            .set_state(first, &ComputerState::Running)
+            .await
+            .expect("sets first running");
+        computers
+            .set_state(second, &ComputerState::Running)
+            .await
+            .expect("sets second running");
+        computers
+            .set_state(second, &ComputerState::Suspended)
+            .await
+            .expect("suspends second");
+
+        let first_periods = period_ids(&db, first).await;
+        let second_periods = period_ids(&db, second).await;
+        assert_eq!(first_periods.len(), 1);
+        assert_eq!(second_periods.len(), 2);
+        set_period_window(&db, first_periods[0], at(base, 10), Some(at(base, 20))).await;
+        set_period_window(&db, second_periods[0], at(base, 30), Some(at(base, 45))).await;
+        set_period_window(&db, second_periods[1], at(base, 45), Some(at(base, 50))).await;
+
+        insert_goal_run(&db, goal, 1, "done", at(base, 15), Some(at(base, 40))).await;
+        insert_goal_run(&db, goal, 2, "running", at(base, 35), None).await;
+        insert_goal_run(&db, goal, 3, "done", base, Some(at(base, 5))).await;
+
+        let goals = GoalStore::new(db.clone());
+        let record = goals
+            .get(org, goal)
+            .await
+            .expect("gets goal")
+            .expect("goal exists");
+        assert_eq!(record.counts.active_compute_ms, Some(25_000));
+        let current = record.current_run.expect("has current run");
+        assert_eq!(current.number, 2);
+        assert_eq!(current.active_compute_ms, Some(10_000));
+
+        let schedules = GoalScheduleStore::new(db.clone());
+        let page = schedules
+            .list_goal_runs(org, goal, None, 10)
+            .await
+            .expect("lists goal runs");
+        let active_by_number: Vec<(i32, Option<i64>)> = page
+            .runs
+            .iter()
+            .map(|run| (run.number, run.active_compute_ms))
+            .collect();
+        assert_eq!(
+            active_by_number,
+            vec![(3, Some(0)), (2, Some(10_000)), (1, Some(15_000))]
+        );
+        let first_run = schedules
+            .get_goal_run(org, goal, 1)
+            .await
+            .expect("gets first run")
+            .expect("first run exists");
+        assert_eq!(first_run.active_compute_ms, Some(15_000));
+        let finished = schedules
+            .list_finished_goal_runs(org, goal, 10)
+            .await
+            .expect("lists finished runs");
+        assert_eq!(
+            finished
+                .iter()
+                .map(|run| (run.number, run.active_compute_ms))
+                .collect::<Vec<_>>(),
+            vec![(3, Some(0)), (1, Some(15_000))]
+        );
+
+        let empty_goal = goals
+            .create_audited(
+                org,
+                AuditActor::User(user),
+                user,
+                NewGoal {
+                    project_id: project,
+                    name: "Empty".into(),
+                    visibility: GoalVisibility::Private,
+                    minion_id: None,
+                    image: None,
+                    orchestrator_model: None,
+                    default_placement: Placement::Fresh,
+                    max_agents: 5,
+                    max_cost_micros: None,
+                    max_run_cost_micros: None,
+                },
+                &AuditContext::default(),
+            )
+            .await
+            .expect("creates empty goal")
+            .id;
+        insert_goal_run(&db, empty_goal, 1, "done", base, Some(at(base, 10))).await;
+        let empty = goals
+            .get(org, empty_goal)
+            .await
+            .expect("gets empty goal")
+            .expect("empty goal exists");
+        assert_eq!(empty.counts.active_compute_ms, Some(0));
+        let empty_run = schedules
+            .get_goal_run(org, empty_goal, 1)
+            .await
+            .expect("gets empty run")
+            .expect("empty run exists");
+        assert_eq!(empty_run.active_compute_ms, Some(0));
+    }
+
+    #[tokio::test]
+    async fn goal_and_run_active_compute_are_null_for_pre_recording_computer() {
+        let Some(db) = test_db().await else { return };
+        let (org, project, user, goal) = goal_fixtures(&db).await;
+        let base = base_time();
+        let legacy = create_goal_computer(&db, org, project, user, goal, base).await;
+        sqlx::query("UPDATE computers SET started_at = $2 WHERE id = $1")
+            .bind(legacy.as_uuid())
+            .bind(base)
+            .execute(db.pool())
+            .await
+            .expect("sets legacy started_at");
+        assert!(
+            Computers::new(db.clone())
+                .set_state(legacy, &ComputerState::Destroyed)
+                .await
+                .expect("destroys legacy")
+        );
+        assert!(period_ids(&db, legacy).await.is_empty());
+        insert_goal_run(&db, goal, 1, "done", base, Some(at(base, 40))).await;
+
+        let record = GoalStore::new(db.clone())
+            .get(org, goal)
+            .await
+            .expect("gets goal")
+            .expect("goal exists");
+        assert_eq!(record.counts.active_compute_ms, None);
+        let run = GoalScheduleStore::new(db.clone())
+            .get_goal_run(org, goal, 1)
+            .await
+            .expect("gets run")
+            .expect("run exists");
+        assert_eq!(run.active_compute_ms, None);
+        let page = GoalScheduleStore::new(db.clone())
+            .list_goal_runs(org, goal, None, 10)
+            .await
+            .expect("lists runs");
+        assert_eq!(page.runs[0].active_compute_ms, None);
     }
 }

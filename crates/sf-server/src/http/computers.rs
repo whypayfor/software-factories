@@ -85,6 +85,10 @@ pub(super) struct ComputerResponse {
     created_at: OffsetDateTime,
     #[serde(with = "time::serde::rfc3339::option")]
     started_at: Option<OffsetDateTime>,
+    #[serde(with = "time::serde::rfc3339::option")]
+    suspended_at: Option<OffsetDateTime>,
+    active_compute_ms: Option<i64>,
+    suspended_ms: Option<i64>,
 }
 
 impl ComputerResponse {
@@ -111,6 +115,11 @@ impl ComputerResponse {
             Retention::Ephemeral { ttl_secs } => Some(ttl_secs),
             Retention::Persistent { .. } => None,
         };
+        let suspended_at = if matches!(&row.state, ComputerState::Suspended) {
+            row.suspended_at
+        } else {
+            None
+        };
         Self {
             id: row.id,
             project_id: row.project_id,
@@ -127,12 +136,22 @@ impl ComputerResponse {
             requested_by_user_id: row.requested_by,
             created_at: row.created_at,
             started_at: row.started_at,
+            suspended_at,
+            active_compute_ms: row.active_compute_ms,
+            suspended_ms: row.suspended_ms,
         }
     }
 
     fn with_state(mut self, state: &'static str) -> Self {
         self.state = state;
         self.reason = None;
+        if state == "suspended" {
+            if self.suspended_at.is_none() {
+                self.suspended_at = Some(OffsetDateTime::now_utc());
+            }
+        } else {
+            self.suspended_at = None;
+        }
         self
     }
 }
@@ -1064,6 +1083,9 @@ mod tests {
         assert!(created["node_id"].is_null());
         assert!(created["created_at"].is_string());
         assert!(created["started_at"].is_null());
+        assert!(created["suspended_at"].is_null());
+        assert_eq!(created["active_compute_ms"], json!(0));
+        assert_eq!(created["suspended_ms"], json!(0));
         assert!(created.get("spec").is_none());
         let stored = env
             .state
@@ -1215,6 +1237,111 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(failed["state"], "failed");
         assert_eq!(failed["reason"], "out of memory");
+    }
+
+    #[tokio::test]
+    async fn computer_responses_expose_durations_and_suspended_since() {
+        let Some(env) = test_env().await else { return };
+        let _pool = create_pool(&env).await;
+        let id = create_computer(&env, &create_body(Some("dev"), None)).await;
+        let base = time::OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(1_700_000_000);
+        set_created_at(&env, id, base).await;
+        env.state
+            .computers
+            .set_state(id, &ComputerState::Running)
+            .await
+            .expect("sets running");
+        env.state
+            .computers
+            .set_state(id, &ComputerState::Suspended)
+            .await
+            .expect("sets suspended");
+        let period_ids: Vec<i64> = sqlx::query_scalar(
+            "SELECT id FROM computer_state_periods
+             WHERE computer_id = $1
+             ORDER BY id",
+        )
+        .bind(id.as_uuid())
+        .fetch_all(env.db.pool())
+        .await
+        .expect("lists periods");
+        assert_eq!(period_ids.len(), 2);
+        sqlx::query(
+            "UPDATE computer_state_periods
+             SET started_at = $2, ended_at = $3
+             WHERE id = $1",
+        )
+        .bind(period_ids[0])
+        .bind(base)
+        .bind(base + time::Duration::seconds(10))
+        .execute(env.db.pool())
+        .await
+        .expect("sets running window");
+        sqlx::query(
+            "UPDATE computer_state_periods
+             SET started_at = $2, ended_at = NULL
+             WHERE id = $1",
+        )
+        .bind(period_ids[1])
+        .bind(base + time::Duration::seconds(10))
+        .execute(env.db.pool())
+        .await
+        .expect("sets suspended window");
+
+        let (status, detail) = send_json(
+            &env.state,
+            "GET",
+            &format!("/v1/computers/{id}"),
+            Some(&env.owner_key),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(detail["active_compute_ms"], json!(10_000));
+        assert!(detail["suspended_ms"].as_i64().expect("suspended_ms") >= 10_000);
+        assert!(detail["suspended_at"].is_string());
+
+        let (status, listed) = send_json(
+            &env.state,
+            "GET",
+            "/v1/projects/web/computers",
+            Some(&env.owner_key),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let item = listed
+            .as_array()
+            .expect("list is array")
+            .iter()
+            .find(|item| item["id"] == id.to_string())
+            .expect("computer is listed");
+        assert_eq!(item["active_compute_ms"], json!(10_000));
+        assert!(item["suspended_ms"].as_i64().expect("suspended_ms") >= 10_000);
+        assert!(item["suspended_at"].is_string());
+
+        env.state
+            .computers
+            .set_state(id, &ComputerState::Running)
+            .await
+            .expect("resumes running");
+        let (status, resumed) = send_json(
+            &env.state,
+            "GET",
+            &format!("/v1/computers/{id}"),
+            Some(&env.owner_key),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            resumed["active_compute_ms"]
+                .as_i64()
+                .expect("active_compute_ms")
+                >= 10_000
+        );
+        assert!(resumed["suspended_ms"].as_i64().expect("suspended_ms") >= 10_000);
+        assert!(resumed["suspended_at"].is_null());
     }
 
     #[tokio::test]
@@ -1888,6 +2015,13 @@ mod tests {
                 stopped["state"], expected_name,
                 "mode {mode} response was {stopped}"
             );
+            assert!(stopped["active_compute_ms"].is_i64());
+            assert!(stopped["suspended_ms"].is_i64());
+            if mode == "suspend" {
+                assert!(stopped["suspended_at"].is_string());
+            } else {
+                assert!(stopped["suspended_at"].is_null());
+            }
             let state_for_wait = expected_state.clone();
             wait_until(
                 move || {
@@ -1915,6 +2049,9 @@ mod tests {
             .await;
             assert_eq!(status, StatusCode::OK, "start gave {started}");
             assert_eq!(started["state"], "running");
+            assert!(started["active_compute_ms"].is_i64());
+            assert!(started["suspended_ms"].is_i64());
+            assert!(started["suspended_at"].is_null());
             wait_until(
                 || async {
                     env.state

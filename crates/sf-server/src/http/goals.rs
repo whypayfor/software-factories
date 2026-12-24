@@ -55,6 +55,7 @@ pub(super) struct GoalCountsResponse {
     tasks: TaskCountsResponse,
     agents_running: i64,
     cost_micros: i64,
+    active_compute_ms: Option<i64>,
 }
 
 #[derive(Serialize)]
@@ -74,6 +75,7 @@ pub(super) struct CurrentRunResponse {
     #[serde(with = "time::serde::rfc3339")]
     started_at: OffsetDateTime,
     cost_micros: i64,
+    active_compute_ms: Option<i64>,
 }
 
 #[derive(Serialize)]
@@ -152,12 +154,14 @@ impl GoalResponse {
                 },
                 agents_running: record.counts.agents_running,
                 cost_micros: record.counts.cost_micros,
+                active_compute_ms: record.counts.active_compute_ms,
             },
             current_run: record.current_run.map(|run| CurrentRunResponse {
                 number: run.number,
                 title: run.title,
                 started_at: run.started_at,
                 cost_micros: run.cost_micros,
+                active_compute_ms: run.active_compute_ms,
             }),
             run_count: record.run_count,
             next_run_at: record.next_run_at,
@@ -620,6 +624,7 @@ pub(super) struct GoalRunResponse {
     #[serde(with = "time::serde::rfc3339::option")]
     ended_at: Option<OffsetDateTime>,
     cost_micros: i64,
+    active_compute_ms: Option<i64>,
     task_counts: TaskCountsResponse,
 }
 
@@ -636,6 +641,7 @@ impl GoalRunResponse {
             started_at: record.started_at,
             ended_at: record.ended_at,
             cost_micros: record.cost_micros,
+            active_compute_ms: record.active_compute_ms,
             task_counts: TaskCountsResponse {
                 todo: record.task_counts.todo,
                 in_progress: record.task_counts.in_progress,
@@ -2029,9 +2035,15 @@ mod tests {
         ids::{ComputerId, GoalId, SessionId},
         session::SessionStatus,
     };
-    use sf_db::{Computers, MinionId, ModelPriceRow, ProviderKind, Sessions};
+    use sf_db::{
+        Computers, GoalRunId, MinionId, ModelPriceRow, ProviderKind, Sessions, insert_test_pool,
+    };
+    use time::OffsetDateTime;
 
-    use crate::http::test_support::{RouteEnv, request, send_json, test_env};
+    use crate::{
+        control::test_support::{create_computer as insert_computer, test_spec},
+        http::test_support::{RouteEnv, request, send_json, test_env},
+    };
 
     async fn create_pool(env: &RouteEnv) {
         env.state
@@ -2221,6 +2233,7 @@ mod tests {
         assert_eq!(fetched["members"][0]["user"], env.owner_user.to_string());
         assert_eq!(fetched["counts"]["agents_running"], 0);
         assert_eq!(fetched["counts"]["cost_micros"], 0);
+        assert_eq!(fetched["counts"]["active_compute_ms"], 0);
     }
 
     #[tokio::test]
@@ -3071,5 +3084,147 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::NO_CONTENT);
+    }
+
+    #[tokio::test]
+    async fn goal_and_run_responses_include_active_compute_time() {
+        let Some(env) = test_env().await else { return };
+        let goal = create_goal(
+            &env,
+            &env.owner_key,
+            json!({"name": "Compute", "visibility": "private"}),
+        )
+        .await;
+        let base = OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(1_700_000_000);
+        let pool = insert_test_pool(&env.db, Some(env.org)).await;
+        let computer = insert_computer(
+            &env.db,
+            pool,
+            env.org,
+            env.project,
+            env.owner_user,
+            test_spec(),
+        )
+        .await
+        .id;
+        sqlx::query("UPDATE computers SET goal_id = $2, created_at = $3 WHERE id = $1")
+            .bind(computer.as_uuid())
+            .bind(goal.as_uuid())
+            .bind(base)
+            .execute(env.db.pool())
+            .await
+            .expect("links computer to goal");
+        env.state
+            .computers
+            .set_state(computer, &ComputerState::Running)
+            .await
+            .expect("sets computer running");
+        sqlx::query(
+            "UPDATE computer_state_periods
+             SET started_at = $1, ended_at = $2
+             WHERE computer_id = $3",
+        )
+        .bind(base + time::Duration::seconds(10))
+        .bind(base + time::Duration::seconds(20))
+        .bind(computer.as_uuid())
+        .execute(env.db.pool())
+        .await
+        .expect("sets period window");
+        for (number, status, started, ended) in [
+            (
+                1,
+                "done",
+                base + time::Duration::seconds(15),
+                Some(base + time::Duration::seconds(40)),
+            ),
+            (2, "running", base + time::Duration::seconds(5), None),
+        ] {
+            let cost_end = ended.map(|_| 0_i64);
+            sqlx::query(
+                "INSERT INTO goal_runs
+                 (id, goal_id, number, title, trigger, status,
+                  cost_start_micros, cost_end_micros, started_at, ended_at)
+                 VALUES ($1, $2, $3, $4, 'manual', $5, 0, $6, $7, $8)",
+            )
+            .bind(GoalRunId::new().as_uuid())
+            .bind(goal.as_uuid())
+            .bind(number)
+            .bind(format!("Run {number}"))
+            .bind(status)
+            .bind(cost_end)
+            .bind(started)
+            .bind(ended)
+            .execute(env.db.pool())
+            .await
+            .expect("inserts goal run");
+        }
+
+        let (status, fetched) = send_json(
+            &env.state,
+            "GET",
+            &format!("/v1/goals/{goal}"),
+            Some(&env.owner_key),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(fetched["counts"]["active_compute_ms"], 10_000);
+        assert_eq!(fetched["current_run"]["number"], 2);
+        assert_eq!(fetched["current_run"]["active_compute_ms"], 10_000);
+
+        let (status, listed) = send_json(
+            &env.state,
+            "GET",
+            "/v1/projects/web/goals",
+            Some(&env.owner_key),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let item = listed["goals"]
+            .as_array()
+            .expect("goals array")
+            .iter()
+            .find(|item| item["id"] == goal.to_string())
+            .expect("goal is listed");
+        assert_eq!(item["counts"]["active_compute_ms"], 10_000);
+        assert_eq!(item["current_run"]["active_compute_ms"], 10_000);
+
+        let (status, runs) = send_json(
+            &env.state,
+            "GET",
+            &format!("/v1/goals/{goal}/runs"),
+            Some(&env.owner_key),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let runs = runs["runs"].as_array().expect("runs array");
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[0]["number"], 2);
+        assert_eq!(runs[0]["active_compute_ms"], 10_000);
+        assert_eq!(runs[1]["number"], 1);
+        assert_eq!(runs[1]["active_compute_ms"], 5_000);
+        let (status, detail) = send_json(
+            &env.state,
+            "GET",
+            &format!("/v1/goals/{goal}/runs/1"),
+            Some(&env.owner_key),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(detail["number"], 1);
+        assert_eq!(detail["active_compute_ms"], 5_000);
+
+        for uri in [
+            format!("/v1/goals/{goal}"),
+            format!("/v1/goals/{goal}/runs"),
+            format!("/v1/goals/{goal}/runs/1"),
+        ] {
+            let (status, _) =
+                send_json(&env.state, "GET", &uri, Some(&env.other_org_key), None).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "uri {uri}");
+        }
     }
 }

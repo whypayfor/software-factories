@@ -14,6 +14,7 @@ use crate::{
     audit::{AuditAction, AuditActor, AuditContext, AuditLog},
     goals::GoalId,
     pool::{Db, store_error},
+    state_periods::COMPUTER_DURATION_COLUMNS,
 };
 
 trait StoreExt<T> {
@@ -35,7 +36,7 @@ struct UnknownComputerState(String);
 struct InvalidPrincipal;
 
 /// A computer row.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct ComputerRow {
     /// Identity.
     pub id: ComputerId,
@@ -71,7 +72,37 @@ pub struct ComputerRow {
     pub destroyed_at: Option<OffsetDateTime>,
     /// When a tunnel or Files API call last touched the computer.
     pub last_activity_at: Option<OffsetDateTime>,
+    /// Running time over the computer's life in milliseconds, or `None` when
+    /// it predates state period recording.
+    pub active_compute_ms: Option<i64>,
+    /// Suspended time over the computer's life in milliseconds, or `None` when
+    /// it predates state period recording.
+    pub suspended_ms: Option<i64>,
 }
+
+impl PartialEq for ComputerRow {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.org_id == other.org_id
+            && self.project_id == other.project_id
+            && self.pool_id == other.pool_id
+            && self.node_id == other.node_id
+            && self.name == other.name
+            && self.spec == other.spec
+            && self.persistent == other.persistent
+            && self.state == other.state
+            && self.created_by == other.created_by
+            && self.requested_by == other.requested_by
+            && self.goal_id == other.goal_id
+            && self.created_at == other.created_at
+            && self.started_at == other.started_at
+            && self.suspended_at == other.suspended_at
+            && self.destroyed_at == other.destroyed_at
+            && self.last_activity_at == other.last_activity_at
+    }
+}
+
+impl Eq for ComputerRow {}
 
 /// Fields needed to create a computer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -175,7 +206,8 @@ impl Computers {
              VALUES ($1, $2, $3, $4, $5, $6, $7, 'pending', $8, $9, $10)
              RETURNING id, org_id, project_id, pool_id, node_id, name, spec, persistent,
                        state, state_reason, created_by_user_id, created_by_service_account_id,
-                       requested_by_user_id, goal_id, created_at, started_at, suspended_at, destroyed_at, last_activity_at",
+                       requested_by_user_id, goal_id, created_at, started_at, suspended_at, destroyed_at, last_activity_at,
+                       0::bigint AS active_compute_ms, 0::bigint AS suspended_ms",
         )
         .bind(id.as_uuid())
         .bind(new.org_id.as_uuid())
@@ -209,17 +241,19 @@ impl Computers {
 
     /// Returns the computer with `id`, if it exists.
     pub async fn get(&self, id: ComputerId) -> StoreResult<Option<ComputerRow>> {
-        let row = sqlx::query(
+        let sql = format!(
             "SELECT id, org_id, project_id, pool_id, node_id, name, spec, persistent,
                     state, state_reason, created_by_user_id, created_by_service_account_id,
-                    requested_by_user_id, goal_id, created_at, started_at, suspended_at, destroyed_at, last_activity_at
+                    requested_by_user_id, goal_id, created_at, started_at, suspended_at, destroyed_at, last_activity_at,
+                    {COMPUTER_DURATION_COLUMNS}
              FROM computers
-             WHERE id = $1",
-        )
-        .bind(id.as_uuid())
-        .fetch_optional(self.db.pool())
-        .await
-        .store()?;
+             WHERE id = $1"
+        );
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(id.as_uuid())
+            .fetch_optional(self.db.pool())
+            .await
+            .store()?;
         row.as_ref().map(computer_from_row).transpose()
     }
 
@@ -241,38 +275,42 @@ impl Computers {
         project: ProjectId,
         limit: u32,
     ) -> StoreResult<Vec<ComputerRow>> {
-        let rows = sqlx::query(
+        let sql = format!(
             "SELECT id, org_id, project_id, pool_id, node_id, name, spec, persistent,
                     state, state_reason, created_by_user_id, created_by_service_account_id,
-                    requested_by_user_id, goal_id, created_at, started_at, suspended_at, destroyed_at, last_activity_at
+                    requested_by_user_id, goal_id, created_at, started_at, suspended_at, destroyed_at, last_activity_at,
+                    {COMPUTER_DURATION_COLUMNS}
              FROM computers
              WHERE project_id = $1 AND state <> 'destroyed'
              ORDER BY created_at DESC, id DESC
-             LIMIT $2",
-        )
-        .bind(project.as_uuid())
-        .bind(i64::from(limit))
-        .fetch_all(self.db.pool())
-        .await
-        .store()?;
+             LIMIT $2"
+        );
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(project.as_uuid())
+            .bind(i64::from(limit))
+            .fetch_all(self.db.pool())
+            .await
+            .store()?;
         rows.iter().map(computer_from_row).collect()
     }
 
     /// Lists up to `limit` pending computers, oldest first.
     pub async fn list_pending(&self, limit: u32) -> StoreResult<Vec<ComputerRow>> {
-        let rows = sqlx::query(
+        let sql = format!(
             "SELECT id, org_id, project_id, pool_id, node_id, name, spec, persistent,
                     state, state_reason, created_by_user_id, created_by_service_account_id,
-                    requested_by_user_id, goal_id, created_at, started_at, suspended_at, destroyed_at, last_activity_at
+                    requested_by_user_id, goal_id, created_at, started_at, suspended_at, destroyed_at, last_activity_at,
+                    {COMPUTER_DURATION_COLUMNS}
              FROM computers
              WHERE state = 'pending'
              ORDER BY created_at ASC, id ASC
-             LIMIT $1",
-        )
-        .bind(i64::from(limit))
-        .fetch_all(self.db.pool())
-        .await
-        .store()?;
+             LIMIT $1"
+        );
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(i64::from(limit))
+            .fetch_all(self.db.pool())
+            .await
+            .store()?;
         rows.iter().map(computer_from_row).collect()
     }
 
@@ -491,68 +529,76 @@ impl Computers {
     /// Lists ephemeral computers that are neither destroyed nor failed, oldest
     /// first.
     pub async fn list_live_ephemeral(&self) -> StoreResult<Vec<ComputerRow>> {
-        let rows = sqlx::query(
+        let sql = format!(
             "SELECT id, org_id, project_id, pool_id, node_id, name, spec, persistent,
                     state, state_reason, created_by_user_id, created_by_service_account_id,
-                    requested_by_user_id, goal_id, created_at, started_at, suspended_at, destroyed_at, last_activity_at
+                    requested_by_user_id, goal_id, created_at, started_at, suspended_at, destroyed_at, last_activity_at,
+                    {COMPUTER_DURATION_COLUMNS}
              FROM computers
              WHERE persistent = false AND state NOT IN ('destroyed', 'failed')
-             ORDER BY created_at ASC, id ASC",
-        )
-        .fetch_all(self.db.pool())
-        .await
-        .store()?;
+             ORDER BY created_at ASC, id ASC"
+        );
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .fetch_all(self.db.pool())
+            .await
+            .store()?;
         rows.iter().map(computer_from_row).collect()
     }
 
     /// Lists running computers on `node`, oldest first.
     pub async fn list_running_on_node(&self, node: NodeId) -> StoreResult<Vec<ComputerRow>> {
-        let rows = sqlx::query(
+        let sql = format!(
             "SELECT id, org_id, project_id, pool_id, node_id, name, spec, persistent,
                     state, state_reason, created_by_user_id, created_by_service_account_id,
-                    requested_by_user_id, goal_id, created_at, started_at, suspended_at, destroyed_at, last_activity_at
+                    requested_by_user_id, goal_id, created_at, started_at, suspended_at, destroyed_at, last_activity_at,
+                    {COMPUTER_DURATION_COLUMNS}
              FROM computers
              WHERE node_id = $1 AND state = 'running'
-             ORDER BY created_at ASC, id ASC",
-        )
-        .bind(node.as_uuid())
-        .fetch_all(self.db.pool())
-        .await
-        .store()?;
+             ORDER BY created_at ASC, id ASC"
+        );
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(node.as_uuid())
+            .fetch_all(self.db.pool())
+            .await
+            .store()?;
         rows.iter().map(computer_from_row).collect()
     }
 
     /// Lists running computers in `org`, oldest first.
     pub async fn list_running_for_org(&self, org: OrgId) -> StoreResult<Vec<ComputerRow>> {
-        let rows = sqlx::query(
+        let sql = format!(
             "SELECT id, org_id, project_id, pool_id, node_id, name, spec, persistent,
                     state, state_reason, created_by_user_id, created_by_service_account_id,
-                    requested_by_user_id, goal_id, created_at, started_at, suspended_at, destroyed_at, last_activity_at
+                    requested_by_user_id, goal_id, created_at, started_at, suspended_at, destroyed_at, last_activity_at,
+                    {COMPUTER_DURATION_COLUMNS}
              FROM computers
              WHERE org_id = $1 AND state = 'running'
-             ORDER BY created_at ASC, id ASC",
-        )
-        .bind(org.as_uuid())
-        .fetch_all(self.db.pool())
-        .await
-        .store()?;
+             ORDER BY created_at ASC, id ASC"
+        );
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(org.as_uuid())
+            .fetch_all(self.db.pool())
+            .await
+            .store()?;
         rows.iter().map(computer_from_row).collect()
     }
 
     /// Lists running persistent computers, oldest first.
     pub async fn list_running_persistent(&self) -> StoreResult<Vec<ComputerRow>> {
-        let rows = sqlx::query(
+        let sql = format!(
             "SELECT id, org_id, project_id, pool_id, node_id, name, spec, persistent,
                     state, state_reason, created_by_user_id, created_by_service_account_id,
                     requested_by_user_id, goal_id, created_at, started_at, suspended_at,
-                    destroyed_at, last_activity_at
+                    destroyed_at, last_activity_at,
+                    {COMPUTER_DURATION_COLUMNS}
              FROM computers
              WHERE persistent = true AND state = 'running'
-             ORDER BY created_at ASC, id ASC",
-        )
-        .fetch_all(self.db.pool())
-        .await
-        .store()?;
+             ORDER BY created_at ASC, id ASC"
+        );
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .fetch_all(self.db.pool())
+            .await
+            .store()?;
         rows.iter().map(computer_from_row).collect()
     }
 
@@ -627,18 +673,20 @@ impl Computers {
 
     /// Lists computers on `node` that are neither destroyed nor failed.
     pub async fn list_live_on_node(&self, node: NodeId) -> StoreResult<Vec<ComputerRow>> {
-        let rows = sqlx::query(
+        let sql = format!(
             "SELECT id, org_id, project_id, pool_id, node_id, name, spec, persistent,
                     state, state_reason, created_by_user_id, created_by_service_account_id,
-                    requested_by_user_id, goal_id, created_at, started_at, suspended_at, destroyed_at, last_activity_at
+                    requested_by_user_id, goal_id, created_at, started_at, suspended_at, destroyed_at, last_activity_at,
+                    {COMPUTER_DURATION_COLUMNS}
              FROM computers
              WHERE node_id = $1 AND state NOT IN ('destroyed', 'failed')
-             ORDER BY created_at ASC, id ASC",
-        )
-        .bind(node.as_uuid())
-        .fetch_all(self.db.pool())
-        .await
-        .store()?;
+             ORDER BY created_at ASC, id ASC"
+        );
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(node.as_uuid())
+            .fetch_all(self.db.pool())
+            .await
+            .store()?;
         rows.iter().map(computer_from_row).collect()
     }
 
@@ -889,6 +937,8 @@ fn computer_from_row(row: &PgRow) -> StoreResult<ComputerRow> {
         suspended_at: row.try_get("suspended_at").store()?,
         destroyed_at: row.try_get("destroyed_at").store()?,
         last_activity_at: row.try_get("last_activity_at").store()?,
+        active_compute_ms: row.try_get("active_compute_ms").store()?,
+        suspended_ms: row.try_get("suspended_ms").store()?,
     })
 }
 
@@ -1685,5 +1735,339 @@ mod tests {
             state_from_parts("unknown", None),
             Err(StoreError::Backend(_))
         ));
+    }
+
+    fn base_time() -> OffsetDateTime {
+        OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(1_700_000_000)
+    }
+
+    fn at(base: OffsetDateTime, seconds: i64) -> OffsetDateTime {
+        base + time::Duration::seconds(seconds)
+    }
+
+    async fn period_ids(db: &Db, computer: ComputerId) -> Vec<i64> {
+        sqlx::query_scalar(
+            "SELECT id FROM computer_state_periods
+             WHERE computer_id = $1
+             ORDER BY id",
+        )
+        .bind(computer.as_uuid())
+        .fetch_all(db.pool())
+        .await
+        .expect("lists period ids")
+    }
+
+    async fn set_period_window(
+        db: &Db,
+        id: i64,
+        started_at: OffsetDateTime,
+        ended_at: Option<OffsetDateTime>,
+    ) {
+        sqlx::query(
+            "UPDATE computer_state_periods
+             SET started_at = $2, ended_at = $3
+             WHERE id = $1",
+        )
+        .bind(id)
+        .bind(started_at)
+        .bind(ended_at)
+        .execute(db.pool())
+        .await
+        .expect("updates period window");
+    }
+
+    async fn period_states(db: &Db, computer: ComputerId) -> Vec<(String, Option<OffsetDateTime>)> {
+        sqlx::query_as(
+            "SELECT state, ended_at
+             FROM computer_state_periods
+             WHERE computer_id = $1
+             ORDER BY id",
+        )
+        .bind(computer.as_uuid())
+        .fetch_all(db.pool())
+        .await
+        .expect("lists period states")
+    }
+
+    async fn assert_single_closed_running_period(db: &Db, computer: ComputerId) {
+        let periods = period_states(db, computer).await;
+        assert_eq!(periods.len(), 1);
+        assert_eq!(periods[0].0, "running");
+        assert!(periods[0].1.is_some());
+        let open: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM computer_state_periods
+             WHERE computer_id = $1 AND ended_at IS NULL",
+        )
+        .bind(computer.as_uuid())
+        .fetch_one(db.pool())
+        .await
+        .expect("counts open periods");
+        assert_eq!(open, 0);
+    }
+
+    #[tokio::test]
+    async fn state_periods_sum_exact_active_and_suspended_time() {
+        let Some(db) = test_db().await else { return };
+        let (org, project, user) = fixtures(&db).await;
+        let pool = insert_test_pool(&db, Some(org)).await;
+        let computers = Computers::new(db.clone());
+        let base = base_time();
+        let computer = create_computer(&computers, org, project, pool, user).await;
+        set_created_at(&db, computer.id, base).await;
+
+        for state in [
+            ComputerState::Running,
+            ComputerState::Running,
+            ComputerState::Suspended,
+            ComputerState::Running,
+            ComputerState::Destroyed,
+        ] {
+            assert!(
+                computers
+                    .set_state(computer.id, &state)
+                    .await
+                    .expect("sets state")
+            );
+        }
+
+        let states = period_states(&db, computer.id).await;
+        assert_eq!(
+            states
+                .iter()
+                .map(|(state, _)| state.as_str())
+                .collect::<Vec<_>>(),
+            vec!["running", "suspended", "running"]
+        );
+        let ids = period_ids(&db, computer.id).await;
+        assert_eq!(ids.len(), 3, "repeating a state adds no period");
+        set_period_window(&db, ids[0], base, Some(at(base, 10))).await;
+        set_period_window(&db, ids[1], at(base, 10), Some(at(base, 25))).await;
+        set_period_window(&db, ids[2], at(base, 25), Some(at(base, 45))).await;
+
+        let row = computers
+            .get(computer.id)
+            .await
+            .expect("gets computer")
+            .expect("computer exists");
+        assert_eq!(row.active_compute_ms, Some(30_000));
+        assert_eq!(row.suspended_ms, Some(15_000));
+        assert!(states.iter().all(|(_, ended_at)| ended_at.is_some()));
+    }
+
+    #[tokio::test]
+    async fn suspended_computer_keeps_active_time_frozen() {
+        let Some(db) = test_db().await else { return };
+        let (org, project, user) = fixtures(&db).await;
+        let pool = insert_test_pool(&db, Some(org)).await;
+        let computers = Computers::new(db.clone());
+        let base = base_time();
+        let computer = create_computer(&computers, org, project, pool, user).await;
+        set_created_at(&db, computer.id, base).await;
+
+        for state in [
+            ComputerState::Running,
+            ComputerState::Suspended,
+            ComputerState::Suspended,
+        ] {
+            assert!(
+                computers
+                    .set_state(computer.id, &state)
+                    .await
+                    .expect("sets state")
+            );
+        }
+        let ids = period_ids(&db, computer.id).await;
+        assert_eq!(ids.len(), 2, "repeating suspended adds no period");
+        set_period_window(&db, ids[0], base, Some(at(base, 10))).await;
+        set_period_window(&db, ids[1], at(base, 10), None).await;
+
+        let row = computers
+            .get(computer.id)
+            .await
+            .expect("gets computer")
+            .expect("computer exists");
+        assert_eq!(row.active_compute_ms, Some(10_000));
+        assert!(row.suspended_ms.expect("suspended time") >= 10_000);
+
+        let listed = computers
+            .list_for_project(project, 10)
+            .await
+            .expect("lists computers");
+        let found = listed
+            .iter()
+            .find(|candidate| candidate.id == computer.id)
+            .expect("computer is listed");
+        assert_eq!(found.active_compute_ms, Some(10_000));
+        assert!(found.suspended_ms.expect("suspended time") >= 10_000);
+    }
+
+    #[tokio::test]
+    async fn begin_resume_and_abort_resume_count_suspended_apart_from_gap() {
+        let Some(db) = test_db().await else { return };
+        let (org, project, user) = fixtures(&db).await;
+        let pool = insert_test_pool(&db, Some(org)).await;
+        let computers = Computers::new(db.clone());
+        let base = base_time();
+        let computer = create_computer(&computers, org, project, pool, user).await;
+        set_created_at(&db, computer.id, base).await;
+
+        computers
+            .set_state(computer.id, &ComputerState::Running)
+            .await
+            .expect("sets running");
+        computers
+            .set_state(computer.id, &ComputerState::Suspended)
+            .await
+            .expect("sets suspended");
+        assert!(
+            computers
+                .begin_resume(computer.id)
+                .await
+                .expect("begins resume")
+        );
+        assert!(
+            computers
+                .abort_resume(computer.id)
+                .await
+                .expect("aborts resume")
+        );
+
+        let states = period_states(&db, computer.id).await;
+        assert_eq!(
+            states
+                .iter()
+                .map(|(state, _)| state.as_str())
+                .collect::<Vec<_>>(),
+            vec!["running", "suspended", "suspended"]
+        );
+        let ids = period_ids(&db, computer.id).await;
+        set_period_window(&db, ids[0], base, Some(at(base, 10))).await;
+        set_period_window(&db, ids[1], at(base, 10), Some(at(base, 20))).await;
+        set_period_window(&db, ids[2], at(base, 25), Some(at(base, 40))).await;
+
+        let row = computers
+            .get(computer.id)
+            .await
+            .expect("gets computer")
+            .expect("computer exists");
+        assert_eq!(row.active_compute_ms, Some(10_000));
+        assert_eq!(row.suspended_ms, Some(25_000));
+    }
+
+    #[tokio::test]
+    async fn crash_node_lost_and_delete_close_the_open_period() {
+        let Some(db) = test_db().await else { return };
+        let (org, project, user) = fixtures(&db).await;
+        let pool = insert_test_pool(&db, Some(org)).await;
+        let computers = Computers::new(db.clone());
+
+        let crashed = create_computer(&computers, org, project, pool, user).await;
+        computers
+            .set_state(crashed.id, &ComputerState::Running)
+            .await
+            .expect("sets crashed running");
+        computers
+            .set_state(
+                crashed.id,
+                &ComputerState::Crashed {
+                    reason: "boom".into(),
+                },
+            )
+            .await
+            .expect("crashes");
+        assert_single_closed_running_period(&db, crashed.id).await;
+
+        let node = insert_test_node(&db, pool).await;
+        let lost = create_computer(&computers, org, project, pool, user).await;
+        assert!(
+            computers
+                .assign_node(lost.id, node)
+                .await
+                .expect("assigns node")
+        );
+        computers
+            .set_state(lost.id, &ComputerState::Running)
+            .await
+            .expect("sets lost running");
+        let lost_ids = computers.mark_node_lost(node).await.expect("marks lost");
+        assert_eq!(lost_ids, vec![lost.id]);
+        assert_single_closed_running_period(&db, lost.id).await;
+
+        let deleted = create_computer(&computers, org, project, pool, user).await;
+        computers
+            .set_state(deleted.id, &ComputerState::Running)
+            .await
+            .expect("sets deleted running");
+        assert!(
+            computers
+                .delete_audited(
+                    deleted.id,
+                    serde_json::json!({"reason": "test"}),
+                    AuditActor::System,
+                    &AuditContext::default(),
+                )
+                .await
+                .expect("deletes")
+        );
+        assert_single_closed_running_period(&db, deleted.id).await;
+    }
+
+    #[tokio::test]
+    async fn pre_recording_computer_reports_null_durations() {
+        let Some(db) = test_db().await else { return };
+        let (org, project, user) = fixtures(&db).await;
+        let pool = insert_test_pool(&db, Some(org)).await;
+        let computers = Computers::new(db.clone());
+        let base = base_time();
+
+        let fresh = create_computer(&computers, org, project, pool, user).await;
+        assert_eq!(fresh.active_compute_ms, Some(0));
+        assert_eq!(fresh.suspended_ms, Some(0));
+
+        let legacy = create_computer(&computers, org, project, pool, user).await;
+        set_created_at(&db, legacy.id, base).await;
+        sqlx::query("UPDATE computers SET started_at = $2 WHERE id = $1")
+            .bind(legacy.id.as_uuid())
+            .bind(base)
+            .execute(db.pool())
+            .await
+            .expect("sets legacy started_at");
+        assert!(
+            computers
+                .set_state(legacy.id, &ComputerState::Destroyed)
+                .await
+                .expect("destroys legacy")
+        );
+        let row = computers
+            .get(legacy.id)
+            .await
+            .expect("gets legacy")
+            .expect("legacy exists");
+        assert_eq!(row.active_compute_ms, None);
+        assert_eq!(row.suspended_ms, None);
+        assert!(period_ids(&db, legacy.id).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn unique_open_period_is_enforced() {
+        let Some(db) = test_db().await else { return };
+        let (org, project, user) = fixtures(&db).await;
+        let pool = insert_test_pool(&db, Some(org)).await;
+        let computers = Computers::new(db.clone());
+        let computer = create_computer(&computers, org, project, pool, user).await;
+        computers
+            .set_state(computer.id, &ComputerState::Running)
+            .await
+            .expect("sets running");
+
+        let duplicate = sqlx::query(
+            "INSERT INTO computer_state_periods (computer_id, state, started_at)
+             VALUES ($1, 'running', now())",
+        )
+        .bind(computer.id.as_uuid())
+        .execute(db.pool())
+        .await;
+        assert!(duplicate.is_err(), "second open period is rejected");
+        assert_eq!(period_ids(&db, computer.id).await.len(), 1);
     }
 }
