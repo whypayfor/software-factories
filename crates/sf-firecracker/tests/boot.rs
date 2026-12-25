@@ -2035,6 +2035,122 @@ async fn suspend_and_resume_keep_processes_and_memory() {
 }
 
 #[tokio::test]
+async fn suspended_memory_file_is_sparse_and_resumes_with_process_and_tmp_file() {
+    let Some(harness) = harness() else { return };
+    let config = harness.config.clone();
+    let state_dir = harness.state.path.clone();
+    let _state = harness.state;
+    tokio::time::timeout(SUSPEND_TIMEOUT, async move {
+        let backend = FirecrackerBackend::new(config).expect("create backend");
+        let id = ComputerId::new();
+        backend
+            .create(id, spec_with_memory(2048))
+            .await
+            .expect("create");
+        backend.start(id).await.expect("start");
+        let sleep_pid = guest_sleep_pid(&backend, id).await;
+        let contents = b"kept in a sparse suspend\n";
+        write_file(&backend, id, "/tmp/sf-sparse-suspend.txt", contents).await;
+
+        backend
+            .stop(id, StopMode::Suspend)
+            .await
+            .expect("first suspend");
+        assert_eq!(
+            backend.state(id).await.expect("state"),
+            ComputerState::Suspended
+        );
+        let computer_dir = state_dir.join(id.to_string());
+        let (_, first_mem) = snapshot_files(&computer_dir);
+        let (first_apparent, first_allocated) = file_sizes(&first_mem);
+        assert_eq!(first_apparent, 2048 * MIB);
+        assert!(
+            first_allocated < first_apparent / 2,
+            "first memory file allocated {first_allocated} of {first_apparent} bytes"
+        );
+
+        backend.start(id).await.expect("first resume");
+        assert_eq!(
+            backend.state(id).await.expect("state"),
+            ComputerState::Running
+        );
+        let mut link = connect(&backend, id).await;
+        let check = format!("kill -0 {sleep_pid}");
+        let (_, stderr, code) = exec(&mut link, 2, &["sh", "-c", &check]).await;
+        assert_eq!(
+            code,
+            0,
+            "sleep process {sleep_pid} is not alive after first resume: {}",
+            String::from_utf8_lossy(&stderr)
+        );
+        assert_eq!(
+            read_file(&backend, id, "/tmp/sf-sparse-suspend.txt")
+                .await
+                .expect("read temp file after first resume"),
+            contents
+        );
+        drop(link);
+
+        backend
+            .stop(id, StopMode::Suspend)
+            .await
+            .expect("second suspend");
+        assert!(
+            !first_mem.exists(),
+            "first memory file should be removed after the second suspend"
+        );
+        let (second_vmstate, second_mem) = snapshot_files(&computer_dir);
+        assert!(
+            second_vmstate.exists(),
+            "second vmstate file missing at {}",
+            second_vmstate.display()
+        );
+        assert!(
+            second_mem.exists(),
+            "second memory file missing at {}",
+            second_mem.display()
+        );
+        let (second_apparent, second_allocated) = file_sizes(&second_mem);
+        assert_eq!(second_apparent, 2048 * MIB);
+        assert!(
+            second_allocated < second_apparent / 2,
+            "second memory file allocated {second_allocated} of {second_apparent} bytes"
+        );
+
+        backend.start(id).await.expect("second resume");
+        assert_eq!(
+            backend.state(id).await.expect("state"),
+            ComputerState::Running
+        );
+        let mut link = connect(&backend, id).await;
+        let (_, stderr, code) = exec(&mut link, 2, &["sh", "-c", &check]).await;
+        assert_eq!(
+            code,
+            0,
+            "sleep process {sleep_pid} is not alive after second resume: {}",
+            String::from_utf8_lossy(&stderr)
+        );
+        let (stdout, stderr, code) = exec(&mut link, 2, &["sh", "-c", "echo twice"]).await;
+        assert_eq!(
+            code,
+            0,
+            "exec after second resume failed: {}",
+            String::from_utf8_lossy(&stderr)
+        );
+        assert_eq!(stdout, b"twice\n");
+        assert_eq!(
+            read_file(&backend, id, "/tmp/sf-sparse-suspend.txt")
+                .await
+                .expect("read temp file after second resume"),
+            contents
+        );
+        backend.shutdown().await;
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test]
 async fn clock_after_suspend_is_within_one_second_of_host() {
     let Some(harness) = harness() else { return };
     let config = harness.config.clone();

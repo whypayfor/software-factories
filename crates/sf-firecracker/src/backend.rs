@@ -1006,6 +1006,36 @@ impl FirecrackerBackend {
         {
             remove_snapshot_file(&dir.join(previous), id).await;
         }
+        let punch_path = mem_path.clone();
+        match tokio::task::spawn_blocking(move || crate::sparse::punch_zero_pages(&punch_path))
+            .await
+        {
+            Ok(Ok(report)) => {
+                tracing::info!(
+                    computer_id = %id,
+                    mem = %mem_file,
+                    allocated_before = report.allocated_before,
+                    allocated_after = report.allocated_after,
+                    "punched holes in suspended memory file"
+                );
+            }
+            Ok(Err(error)) => {
+                tracing::warn!(
+                    computer_id = %id,
+                    mem = %mem_file,
+                    error = %error,
+                    "failed to punch holes in suspended memory file"
+                );
+            }
+            Err(error) => {
+                tracing::warn!(
+                    computer_id = %id,
+                    mem = %mem_file,
+                    error = %error,
+                    "memory file hole punching task failed"
+                );
+            }
+        }
         tracing::info!(
             computer_id = %id,
             vmstate = %vmstate_file,
