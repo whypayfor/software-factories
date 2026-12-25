@@ -35,6 +35,7 @@ export function GoalRunMeta({
   run: GoalRun
   className?: string
 }) {
+  const duration = goalRunDurationLabel(run)
   return (
     <div
       className={cn(
@@ -45,7 +46,11 @@ export function GoalRunMeta({
       <span title={formatDateTime(run.started_at)}>
         {formatDateTime(run.started_at)}
       </span>
-      <span>{goalRunDurationLabel(run)}</span>
+      {duration ? (
+        <span>
+          {run.ended_at ? 'Took' : 'Running for'} {duration}
+        </span>
+      ) : null}
       <span>Computer time {formatDuration(run.active_compute_ms)}</span>
       <span>{formatCost(run.cost_micros)}</span>
     </div>
