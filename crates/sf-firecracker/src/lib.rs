@@ -7,6 +7,7 @@ mod backend;
 mod disk;
 mod image;
 mod record;
+mod sparse;
 mod vm;
 
 pub use backend::{FirecrackerBackend, FirecrackerConfig};
