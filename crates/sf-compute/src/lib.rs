@@ -113,6 +113,14 @@ pub trait ComputeBackend: Send + Sync + 'static {
     /// Current state of a computer.
     async fn state(&self, id: ComputerId) -> BackendResult<ComputerState>;
 
+    /// Allocated disk bytes of the computer's current memory file, when one exists.
+    ///
+    /// This covers both a suspended computer's memory file and a file still mapped
+    /// after a resume. `None` means the caller should charge the full memory size.
+    async fn suspended_bytes(&self, _id: ComputerId) -> BackendResult<Option<u64>> {
+        Ok(None)
+    }
+
     /// Snapshots a computer under the given id. With `include_memory` the
     /// snapshot can be resumed; otherwise it cold-boots from disk.
     async fn snapshot(

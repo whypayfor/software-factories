@@ -4,7 +4,7 @@ use std::{
     collections::HashMap,
     fmt::Write as _,
     io::Read as _,
-    os::unix::fs::PermissionsExt,
+    os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     process::Stdio,
     sync::{Arc, Mutex, MutexGuard},
@@ -1721,6 +1721,31 @@ impl ComputeBackend for FirecrackerBackend {
             .ok_or(BackendError::NotFound)
     }
 
+    async fn suspended_bytes(&self, id: ComputerId) -> BackendResult<Option<u64>> {
+        let mem_file = {
+            let state = self.lock();
+            let Some(entry) = state.computers.get(&id) else {
+                return Ok(None);
+            };
+            entry
+                .snapshot
+                .as_ref()
+                .map(|snapshot| snapshot.mem_file.clone())
+                .or_else(|| entry.mapped_mem_file.clone())
+        };
+        let Some(mem_file) = mem_file else {
+            return Ok(None);
+        };
+        let path = self.dir(id).join(mem_file);
+        match tokio::fs::metadata(&path).await {
+            Ok(metadata) => Ok(Some(metadata.blocks().saturating_mul(512))),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(other(format!(
+                "failed to read memory file size for {id}: {error}"
+            ))),
+        }
+    }
+
     async fn snapshot(
         &self,
         _id: ComputerId,
@@ -2583,6 +2608,37 @@ mod tests {
         );
         let capabilities: &BackendCapabilities = backend.capabilities();
         assert!(capabilities.memory_snapshot);
+    }
+
+    #[tokio::test]
+    async fn suspended_bytes_reports_allocated_current_memory_file() {
+        let root = TempDir::new("suspended-bytes");
+        let (config, id, dir) = write_suspended_setup(&root.path, "1.18.0", abc_digest());
+        let backend = FirecrackerBackend::new(config).expect("create backend");
+        let expected = std::fs::metadata(dir.join("snap-1.mem"))
+            .expect("memory file metadata")
+            .blocks()
+            * 512;
+        assert_eq!(
+            backend.suspended_bytes(id).await.expect("suspended bytes"),
+            Some(expected)
+        );
+        {
+            let mut state = backend.lock();
+            let entry = state.computers.get_mut(&id).expect("computer entry");
+            entry.state = ComputerState::Running;
+            entry.snapshot = None;
+            entry.mapped_mem_file = Some("snap-1.mem".to_owned());
+        }
+        assert_eq!(
+            backend.suspended_bytes(id).await.expect("mapped bytes"),
+            Some(expected)
+        );
+        std::fs::remove_file(dir.join("snap-1.mem")).expect("remove memory file");
+        assert_eq!(
+            backend.suspended_bytes(id).await.expect("missing file"),
+            None
+        );
     }
 
     #[test]
