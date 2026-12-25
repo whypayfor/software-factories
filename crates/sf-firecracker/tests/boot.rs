@@ -392,6 +392,42 @@ async fn boots_and_runs_a_command_in_the_guest() {
 }
 
 #[tokio::test]
+async fn kernel_does_not_wait_for_a_keyboard() {
+    let Some(harness) = harness() else { return };
+    let config = harness.config.clone();
+    let _state = harness.state;
+    tokio::time::timeout(TEST_TIMEOUT, async move {
+        let backend = FirecrackerBackend::new(config).expect("create backend");
+        let id = ComputerId::new();
+        backend.create(id, spec()).await.expect("create");
+        backend.start(id).await.expect("start");
+        let mut link = connect(&backend, id).await;
+        let (stdout, stderr, code) = exec(&mut link, 2, &["dmesg"]).await;
+        assert_eq!(code, 0, "{}", String::from_utf8_lossy(&stderr));
+        let log = String::from_utf8_lossy(&stdout);
+        let line = log
+            .lines()
+            .find(|line| line.contains("Run /init"))
+            .expect("kernel logs when it runs init");
+        let seconds: f64 = line
+            .trim_start_matches('[')
+            .split(']')
+            .next()
+            .expect("timestamp")
+            .trim()
+            .parse()
+            .expect("timestamp in seconds");
+        assert!(
+            seconds < 0.4,
+            "init ran {seconds}s after the kernel started"
+        );
+        backend.destroy(id).await.expect("destroy");
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test]
 async fn guest_has_a_usable_toolchain() {
     if std::env::var("SF_TEST_FC_TOOLS").as_deref() != Ok("1") {
         return;
@@ -874,10 +910,16 @@ async fn shutdown_stops_process_and_keeps_disk() {
             "firecracker process should be running"
         );
 
+        let stopping = Instant::now();
         backend
             .stop(id, StopMode::Shutdown)
             .await
             .expect("shutdown");
+        let stopped_in = stopping.elapsed();
+        assert!(
+            stopped_in < Duration::from_secs(3),
+            "guest ignored ctrl-alt-del: shutdown took {stopped_in:?}"
+        );
         assert_eq!(
             backend.state(id).await.expect("state"),
             ComputerState::Stopped

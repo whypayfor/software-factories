@@ -60,12 +60,12 @@ use crate::{
     vm::{VmProcess, connect_guest_stream},
 };
 
-const BOOT_ARGS: &str = "console=ttyS0 reboot=k panic=1 pci=off init=/init root=/dev/vda rw quiet clocksource=kvm-clock";
-const OCI_BOOT_ARGS: &str = "console=ttyS0 reboot=k panic=1 pci=off root=/dev/vda rw quiet init=/.sf/sf-guest clocksource=kvm-clock";
+const BOOT_ARGS: &str = "console=ttyS0 reboot=k panic=1 pci=off i8042.dumbkbd init=/init root=/dev/vda rw quiet clocksource=kvm-clock";
+const OCI_BOOT_ARGS: &str = "console=ttyS0 reboot=k panic=1 pci=off i8042.dumbkbd root=/dev/vda rw quiet init=/.sf/sf-guest clocksource=kvm-clock";
 const API_WAIT: Duration = Duration::from_secs(5);
-const API_POLL: Duration = Duration::from_millis(20);
+const API_POLL: Duration = Duration::from_millis(5);
 const GUEST_WAIT: Duration = Duration::from_secs(10);
-const GUEST_POLL: Duration = Duration::from_millis(50);
+const GUEST_POLL: Duration = Duration::from_millis(5);
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(5);
 const RECOVERY_WAIT: Duration = Duration::from_secs(5);
 const RECOVERY_POLL: Duration = Duration::from_millis(20);
@@ -2553,5 +2553,14 @@ mod tests {
         );
         let capabilities: &BackendCapabilities = backend.capabilities();
         assert!(capabilities.memory_snapshot);
+    }
+
+    #[test]
+    fn boot_arguments_skip_the_keyboard_wait_but_keep_ctrl_alt_del() {
+        for args in [BOOT_ARGS, OCI_BOOT_ARGS] {
+            let args: Vec<&str> = args.split(' ').collect();
+            assert!(args.contains(&"i8042.dumbkbd"), "{args:?}");
+            assert!(!args.contains(&"i8042.nopnp"), "{args:?}");
+        }
     }
 }
