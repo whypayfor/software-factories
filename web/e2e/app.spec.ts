@@ -1603,7 +1603,9 @@ test.describe('web UI end to end', () => {
     await expect(
       page.getByRole('columnheader', { name: 'Running time' }),
     ).toBeVisible()
-    await expect(row).toContainText(/\b\d+ (s|min)\b/)
+    await expect(
+      row.getByRole('cell', { name: /^\d+ (s|min)$/ }),
+    ).toBeVisible()
     await expect(row.getByText('running', { exact: true })).toBeVisible()
     await expect(row.getByText('Persistent', { exact: true })).toBeVisible()
 

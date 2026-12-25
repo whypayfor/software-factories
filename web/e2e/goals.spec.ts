@@ -2124,7 +2124,7 @@ test.describe('goals web UI', () => {
       await expect(row3).toContainText('Done')
       await expect(row3).toContainText('Latest run done')
       await expect(row3).toContainText('$')
-      await expect(row3).toContainText(/\d+s|\d+m/)
+      await expect(row3).toContainText(/Took \d+ (s|min)/)
       await page.setViewportSize({ width: 1600, height: 900 })
 
       await row3.getByRole('link').click()
