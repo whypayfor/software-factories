@@ -29,6 +29,7 @@ use crate::{
 
 const MAX_CACHED_COMMANDS: usize = 1024;
 const MIB_PER_GIB: u64 = 1024;
+const MIB_BYTES: u64 = 1024 * 1024;
 const DEFAULT_CPU_SAMPLE_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Reads the host CPU time consumed by a computer's process.
@@ -120,6 +121,8 @@ struct HeldComputer {
     boot_digest: Option<String>,
     reserved: bool,
     memory_file: bool,
+    memory_file_mib: Option<u64>,
+    suspend_reserved: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -136,6 +139,8 @@ struct InventoryEntry {
     reserved: bool,
     #[serde(default)]
     memory_file: bool,
+    #[serde(default)]
+    memory_file_mib: Option<u64>,
 }
 
 fn default_reserved() -> bool {
@@ -186,6 +191,8 @@ impl CapacityTracker {
                 boot_digest,
                 reserved: true,
                 memory_file: false,
+                memory_file_mib: None,
+                suspend_reserved: false,
             },
         );
         true
@@ -198,19 +205,36 @@ impl CapacityTracker {
             .remove(&id);
     }
 
-    fn mark_suspended(&self, id: ComputerId) {
+    fn mark_suspended(&self, id: ComputerId, bytes: Option<u64>) {
         let mut held = self.held.lock().expect("capacity mutex poisoned");
         if let Some(computer) = held.get_mut(&id) {
             computer.reserved = false;
             computer.memory_file = true;
+            computer.memory_file_mib = bytes.map(bytes_to_mib);
+            computer.suspend_reserved = false;
         }
     }
 
-    fn set_memory_file(&self, id: ComputerId, counted: bool) {
+    fn cancel_suspend(&self, id: ComputerId) {
         let mut held = self.held.lock().expect("capacity mutex poisoned");
         if let Some(computer) = held.get_mut(&id) {
-            computer.memory_file = counted;
+            computer.suspend_reserved = false;
         }
+    }
+
+    fn set_memory_file(&self, id: ComputerId, counted: bool) -> bool {
+        let mut held = self.held.lock().expect("capacity mutex poisoned");
+        let Some(computer) = held.get_mut(&id) else {
+            return false;
+        };
+        let changed = computer.memory_file != counted
+            || (!counted && (computer.memory_file_mib.is_some() || computer.suspend_reserved));
+        computer.memory_file = counted;
+        if !counted {
+            computer.memory_file_mib = None;
+            computer.suspend_reserved = false;
+        }
+        changed
     }
 
     fn set_reserved(&self, id: ComputerId, reserved: bool) {
@@ -252,16 +276,31 @@ impl CapacityTracker {
         StartReservation::Reserved
     }
 
-    fn fits_memory_file(&self, id: ComputerId) -> bool {
-        let held = self.held.lock().expect("capacity mutex poisoned");
+    fn reserve_suspend(&self, id: ComputerId) -> Option<SuspendReservation<'_>> {
+        let mut held = self.held.lock().expect("capacity mutex poisoned");
         let Some(computer) = held.get(&id) else {
-            return true;
+            return Some(SuspendReservation {
+                capacity: self,
+                id,
+                active: false,
+            });
         };
         let used_mib = held.values().fold(0_u64, |total, computer| {
             total.saturating_add(disk_mib_for(computer))
         });
         let total_mib = self.disk_gib_total.saturating_mul(MIB_PER_GIB);
-        total_mib.saturating_sub(used_mib) >= u64::from(computer.resources.memory_mib)
+        if total_mib.saturating_sub(used_mib) < u64::from(computer.resources.memory_mib) {
+            return None;
+        }
+        if let Some(computer) = held.get_mut(&id) {
+            computer.suspend_reserved = true;
+        }
+        drop(held);
+        Some(SuspendReservation {
+            capacity: self,
+            id,
+            active: true,
+        })
     }
 
     fn snapshot(&self) -> Capacity {
@@ -300,13 +339,50 @@ enum StartReservation {
     Full,
 }
 
-fn disk_mib_for(computer: &HeldComputer) -> u64 {
-    let disk_mib = u64::from(computer.resources.disk_gib).saturating_mul(MIB_PER_GIB);
-    if computer.memory_file {
-        disk_mib.saturating_add(u64::from(computer.resources.memory_mib))
-    } else {
-        disk_mib
+struct SuspendReservation<'a> {
+    capacity: &'a CapacityTracker,
+    id: ComputerId,
+    active: bool,
+}
+
+impl SuspendReservation<'_> {
+    fn commit(mut self, bytes: Option<u64>) {
+        self.capacity.mark_suspended(self.id, bytes);
+        self.active = false;
     }
+}
+
+impl Drop for SuspendReservation<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            self.capacity.cancel_suspend(self.id);
+        }
+    }
+}
+
+fn bytes_to_mib(bytes: u64) -> u64 {
+    bytes.div_ceil(MIB_BYTES)
+}
+
+fn state_keeps_memory_file(state: &ComputerState) -> bool {
+    matches!(
+        state,
+        ComputerState::Running | ComputerState::Paused | ComputerState::Suspended
+    )
+}
+
+fn disk_mib_for(computer: &HeldComputer) -> u64 {
+    let mut disk_mib = u64::from(computer.resources.disk_gib).saturating_mul(MIB_PER_GIB);
+    if computer.memory_file {
+        let memory_mib = computer
+            .memory_file_mib
+            .unwrap_or(u64::from(computer.resources.memory_mib));
+        disk_mib = disk_mib.saturating_add(memory_mib);
+    }
+    if computer.suspend_reserved {
+        disk_mib = disk_mib.saturating_add(u64::from(computer.resources.memory_mib));
+    }
+    disk_mib
 }
 
 fn cpu_sample_interval(busy_window: Duration) -> Duration {
@@ -354,6 +430,12 @@ fn load_inventory(capacity: &CapacityTracker, path: &Path) -> Vec<InventoryEntry
                 boot_digest: entry.boot_digest.clone(),
                 reserved: entry.reserved,
                 memory_file: entry.memory_file,
+                memory_file_mib: if entry.memory_file {
+                    entry.memory_file_mib
+                } else {
+                    None
+                },
+                suspend_reserved: false,
             },
         );
     }
@@ -488,14 +570,24 @@ impl Dispatcher {
             let held = self.capacity.held.lock().expect("capacity mutex poisoned");
             held.keys().copied().collect()
         };
+        let mut memory_cleared = false;
         for computer_id in ids {
-            let running = matches!(
-                self.backend.state(computer_id).await,
-                Ok(ComputerState::Running)
-            );
-            if !running {
-                self.clear_cpu_samples(computer_id);
-                continue;
+            let state = self.backend.state(computer_id).await;
+            match &state {
+                Ok(ComputerState::Running) => {}
+                Ok(observed) => {
+                    self.clear_cpu_samples(computer_id);
+                    if !state_keeps_memory_file(observed)
+                        && self.capacity.set_memory_file(computer_id, false)
+                    {
+                        memory_cleared = true;
+                    }
+                    continue;
+                }
+                Err(_) => {
+                    self.clear_cpu_samples(computer_id);
+                    continue;
+                }
             }
             let reading = self.cpu_time.cpu_millis(computer_id);
             let now = Instant::now();
@@ -521,6 +613,9 @@ impl Dispatcher {
             {
                 history.samples.pop_front();
             }
+        }
+        if memory_cleared {
+            self.persist_inventory();
         }
     }
 
@@ -565,9 +660,17 @@ impl Dispatcher {
         ids.sort();
         let mut reports = Vec::with_capacity(ids.len());
         let mut stale = Vec::new();
+        let mut memory_cleared = false;
         for computer_id in ids {
             match self.backend.state(computer_id).await {
-                Ok(state) => reports.push(ComputerReport { computer_id, state }),
+                Ok(state) => {
+                    if !state_keeps_memory_file(&state)
+                        && self.capacity.set_memory_file(computer_id, false)
+                    {
+                        memory_cleared = true;
+                    }
+                    reports.push(ComputerReport { computer_id, state });
+                }
                 Err(BackendError::NotFound) => stale.push(computer_id),
                 Err(error) => tracing::warn!(
                     computer_id = %computer_id,
@@ -582,6 +685,9 @@ impl Dispatcher {
                 self.guests.remove_environment(computer_id);
                 self.remove_computer_state(computer_id);
             }
+            memory_cleared = true;
+        }
+        if memory_cleared {
             self.persist_inventory();
         }
         reports
@@ -609,6 +715,11 @@ impl Dispatcher {
                 boot_digest: computer.boot_digest.clone(),
                 reserved: computer.reserved,
                 memory_file: computer.memory_file,
+                memory_file_mib: if computer.memory_file {
+                    computer.memory_file_mib
+                } else {
+                    None
+                },
             })
             .collect();
         entries.sort_by_key(|entry| entry.computer_id);
@@ -824,6 +935,12 @@ impl Dispatcher {
             }
             Command::StartComputer { computer_id } => {
                 let previous_state = self.backend.state(computer_id).await.ok();
+                if let Some(state) = &previous_state
+                    && !state_keeps_memory_file(state)
+                    && self.capacity.set_memory_file(computer_id, false)
+                {
+                    self.persist_inventory();
+                }
                 let reservation = self.capacity.reserve_for_start(computer_id);
                 if matches!(reservation, StartReservation::Full) {
                     return CommandOutcome::Error {
@@ -834,14 +951,8 @@ impl Dispatcher {
                 let outcome = unit_outcome(self.backend.start(computer_id).await);
                 if matches!(outcome, CommandOutcome::Ok) {
                     self.clear_cpu_samples(computer_id);
-                    match previous_state {
-                        Some(ComputerState::Suspended) => {
-                            self.capacity.set_memory_file(computer_id, true);
-                        }
-                        Some(ComputerState::Stopped | ComputerState::Crashed { .. }) => {
-                            self.capacity.set_memory_file(computer_id, false);
-                        }
-                        _ => {}
+                    if matches!(previous_state, Some(ComputerState::Suspended)) {
+                        self.capacity.set_memory_file(computer_id, true);
                     }
                     self.persist_inventory();
                     if let Err(error) = self.guests.ensure_ca(computer_id).await {
@@ -857,23 +968,41 @@ impl Dispatcher {
                 outcome
             }
             Command::StopComputer { computer_id, mode } => {
-                if mode == StopMode::Suspend
-                    && let Err(outcome) = self.check_can_suspend(computer_id).await
-                {
-                    return outcome;
-                }
+                let reservation = if mode == StopMode::Suspend {
+                    match self.check_can_suspend(computer_id).await {
+                        Ok(reservation) => reservation,
+                        Err(outcome) => return outcome,
+                    }
+                } else {
+                    None
+                };
                 let outcome = unit_outcome(self.backend.stop(computer_id, mode).await);
                 if matches!(outcome, CommandOutcome::Ok) {
                     self.clear_cpu_samples(computer_id);
                     match mode {
                         StopMode::Suspend => {
-                            self.capacity.mark_suspended(computer_id);
+                            let bytes = match self.backend.suspended_bytes(computer_id).await {
+                                Ok(bytes) => bytes,
+                                Err(error) => {
+                                    tracing::warn!(
+                                        computer_id = %computer_id,
+                                        error = %error,
+                                        "failed to read suspended memory file size; charging full memory"
+                                    );
+                                    None
+                                }
+                            };
+                            if let Some(reservation) = reservation {
+                                reservation.commit(bytes);
+                            } else {
+                                self.capacity.mark_suspended(computer_id, bytes);
+                            }
                             self.drop_computer_secrets(computer_id);
                             self.persist_inventory();
                         }
                         StopMode::Pause => {}
                         StopMode::Shutdown | StopMode::Kill => {
-                            self.capacity.set_memory_file(computer_id, false);
+                            let _ = self.capacity.set_memory_file(computer_id, false);
                             forget_computer_tokens(computer_id);
                             self.persist_inventory();
                         }
@@ -1020,21 +1149,33 @@ impl Dispatcher {
         }
     }
 
-    async fn check_can_suspend(&self, computer_id: ComputerId) -> Result<(), CommandOutcome> {
+    async fn check_can_suspend(
+        &self,
+        computer_id: ComputerId,
+    ) -> Result<Option<SuspendReservation<'_>>, CommandOutcome> {
         match self.backend.state(computer_id).await {
             Ok(ComputerState::Running) => {}
-            Ok(_) | Err(_) => return Ok(()),
+            Ok(state) => {
+                if !state_keeps_memory_file(&state)
+                    && self.capacity.set_memory_file(computer_id, false)
+                {
+                    self.persist_inventory();
+                }
+                return Ok(None);
+            }
+            Err(_) => return Ok(None),
         }
-        if !self.capacity.fits_memory_file(computer_id) {
+        let Some(reservation) = self.capacity.reserve_suspend(computer_id) else {
             return Err(CommandOutcome::Error {
                 code: ErrorCode::InvalidState,
                 message: "not enough disk to suspend computer".to_owned(),
             });
-        }
+        };
         if self.suspend.busy_window.is_zero() || !self.cpu_time.has_host_process() {
-            return Ok(());
+            return Ok(Some(reservation));
         }
-        self.check_cpu_quiet(computer_id)
+        self.check_cpu_quiet(computer_id)?;
+        Ok(Some(reservation))
     }
 
     fn check_cpu_quiet(&self, computer_id: ComputerId) -> Result<(), CommandOutcome> {
@@ -2149,12 +2290,14 @@ mod tests {
             boot_digest: Some("sha256:roundtrip".to_owned()),
             reserved: false,
             memory_file: true,
+            memory_file_mib: Some(500),
         };
         let encoded = serde_json::to_vec(&entry).expect("encode inventory");
         let decoded: InventoryEntry = serde_json::from_slice(&encoded).expect("decode inventory");
         assert_eq!(decoded, entry);
         assert_eq!(decoded.egress, policy);
         assert_eq!(decoded.boot_digest.as_deref(), Some("sha256:roundtrip"));
+        assert_eq!(decoded.memory_file_mib, Some(500));
     }
 
     #[tokio::test]
@@ -2431,6 +2574,42 @@ mod tests {
         })
     }
 
+    fn charged_disk_mib(dispatcher: &Dispatcher, id: ComputerId) -> u64 {
+        let held = dispatcher
+            .capacity
+            .held
+            .lock()
+            .expect("capacity mutex poisoned");
+        disk_mib_for(held.get(&id).expect("held computer"))
+    }
+
+    fn held_memory_file_mib(dispatcher: &Dispatcher, id: ComputerId) -> Option<u64> {
+        let held = dispatcher
+            .capacity
+            .held
+            .lock()
+            .expect("capacity mutex poisoned");
+        let computer = held.get(&id).expect("held computer");
+        assert!(computer.memory_file);
+        computer.memory_file_mib
+    }
+
+    fn temp_inventory_path(label: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        std::env::temp_dir().join(format!(
+            "sf-node-{label}-{}-{nanos}.json",
+            std::process::id()
+        ))
+    }
+
+    fn new_guests(backend: Arc<FakeBackend>) -> Arc<GuestConnections> {
+        let (updates_tx, mut updates_rx) = mpsc::channel(16);
+        tokio::spawn(async move { while updates_rx.recv().await.is_some() {} });
+        Arc::new(GuestConnections::new(backend, updates_tx))
+    }
+
     async fn create_computer(dispatcher: &Dispatcher, command_id: u64, id: ComputerId) {
         let outcome = dispatcher
             .handle(
@@ -2477,6 +2656,581 @@ mod tests {
             Duration::from_millis(250)
         );
         assert_eq!(cpu_sample_interval(Duration::ZERO), Duration::from_secs(10));
+    }
+
+    #[tokio::test]
+    async fn suspend_charges_real_memory_file_size_rounded_up_to_mib() {
+        let backend = backend();
+        let dispatcher = new_dispatcher_with_suspend(
+            Arc::clone(&backend),
+            capacity_with_disk(10),
+            SuspendConfig {
+                busy_window: Duration::ZERO,
+                busy_cpu_millis: 3000,
+            },
+            Arc::new(NoCpuTimeReader),
+        );
+        let id = ComputerId::new();
+        create_computer(&dispatcher, 1, id).await;
+        assert_eq!(charged_disk_mib(&dispatcher, id), 1024);
+
+        backend.set_suspended_bytes(id, Some(500 * MIB_BYTES));
+        assert_eq!(
+            dispatcher
+                .handle(
+                    2,
+                    Command::StopComputer {
+                        computer_id: id,
+                        mode: StopMode::Suspend,
+                    },
+                )
+                .await,
+            CommandOutcome::Ok
+        );
+        assert_eq!(charged_disk_mib(&dispatcher, id), 1024 + 500);
+        assert_eq!(held_memory_file_mib(&dispatcher, id), Some(500));
+        assert_eq!(dispatcher.capacity().disk_gib_free, 8);
+
+        assert_eq!(
+            dispatcher
+                .handle(3, Command::StartComputer { computer_id: id })
+                .await,
+            CommandOutcome::Ok
+        );
+        assert_eq!(charged_disk_mib(&dispatcher, id), 1024 + 500);
+
+        backend.set_suspended_bytes(id, Some(500 * MIB_BYTES + 1));
+        assert_eq!(
+            dispatcher
+                .handle(
+                    4,
+                    Command::StopComputer {
+                        computer_id: id,
+                        mode: StopMode::Suspend,
+                    },
+                )
+                .await,
+            CommandOutcome::Ok
+        );
+        assert_eq!(charged_disk_mib(&dispatcher, id), 1024 + 501);
+        assert_eq!(held_memory_file_mib(&dispatcher, id), Some(501));
+
+        assert_eq!(
+            dispatcher
+                .handle(5, Command::StartComputer { computer_id: id })
+                .await,
+            CommandOutcome::Ok
+        );
+        assert_eq!(
+            dispatcher
+                .handle(
+                    6,
+                    Command::StopComputer {
+                        computer_id: id,
+                        mode: StopMode::Shutdown,
+                    },
+                )
+                .await,
+            CommandOutcome::Ok
+        );
+        assert_eq!(charged_disk_mib(&dispatcher, id), 1024);
+        assert_eq!(dispatcher.capacity().disk_gib_free, 9);
+    }
+
+    #[tokio::test]
+    async fn concurrent_suspends_with_room_for_one_full_file_allow_only_one() {
+        let backend = backend();
+        let dispatcher = Arc::new(new_dispatcher_with_suspend(
+            Arc::clone(&backend),
+            capacity_with_disk(5),
+            SuspendConfig {
+                busy_window: Duration::ZERO,
+                busy_cpu_millis: 3000,
+            },
+            Arc::new(NoCpuTimeReader),
+        ));
+        let first = ComputerId::new();
+        let second = ComputerId::new();
+        create_computer(&dispatcher, 1, first).await;
+        create_computer(&dispatcher, 2, second).await;
+        backend.set_suspended_bytes(first, Some(500 * MIB_BYTES));
+        let gate = backend.hold_suspend(first);
+        let task = tokio::spawn({
+            let dispatcher = Arc::clone(&dispatcher);
+            async move {
+                dispatcher
+                    .handle(
+                        3,
+                        Command::StopComputer {
+                            computer_id: first,
+                            mode: StopMode::Suspend,
+                        },
+                    )
+                    .await
+            }
+        });
+        gate.reached().await;
+        assert_eq!(charged_disk_mib(&dispatcher, first), 1024 + 2048);
+        assert_eq!(dispatcher.capacity().disk_gib_free, 1);
+
+        let second_outcome = dispatcher
+            .handle(
+                4,
+                Command::StopComputer {
+                    computer_id: second,
+                    mode: StopMode::Suspend,
+                },
+            )
+            .await;
+        assert_eq!(
+            assert_error_code(second_outcome, ErrorCode::InvalidState),
+            "not enough disk to suspend computer"
+        );
+        assert_eq!(
+            backend.state(second).await.expect("state"),
+            ComputerState::Running
+        );
+        assert_eq!(charged_disk_mib(&dispatcher, second), 1024);
+
+        gate.release();
+        assert_eq!(task.await.expect("suspend task"), CommandOutcome::Ok);
+        assert_eq!(
+            backend.state(first).await.expect("state"),
+            ComputerState::Suspended
+        );
+        assert_eq!(charged_disk_mib(&dispatcher, first), 1024 + 500);
+        assert_eq!(charged_disk_mib(&dispatcher, second), 1024);
+    }
+
+    #[tokio::test]
+    async fn failed_suspend_releases_reservation_and_preserves_earlier_charge() {
+        let backend = backend();
+        let dispatcher = Arc::new(new_dispatcher_with_suspend(
+            Arc::clone(&backend),
+            capacity_with_disk(10),
+            SuspendConfig {
+                busy_window: Duration::ZERO,
+                busy_cpu_millis: 3000,
+            },
+            Arc::new(NoCpuTimeReader),
+        ));
+        let id = ComputerId::new();
+        create_computer(&dispatcher, 1, id).await;
+
+        backend.fail_next_suspend(id, "first snapshot failed");
+        let outcome = dispatcher
+            .handle(
+                2,
+                Command::StopComputer {
+                    computer_id: id,
+                    mode: StopMode::Suspend,
+                },
+            )
+            .await;
+        assert_eq!(
+            assert_error_code(outcome, ErrorCode::Transient),
+            "transient backend failure: first snapshot failed"
+        );
+        assert_eq!(
+            backend.state(id).await.expect("state"),
+            ComputerState::Running
+        );
+        assert_eq!(charged_disk_mib(&dispatcher, id), 1024);
+
+        backend.set_suspended_bytes(id, Some(500 * MIB_BYTES));
+        assert_eq!(
+            dispatcher
+                .handle(
+                    3,
+                    Command::StopComputer {
+                        computer_id: id,
+                        mode: StopMode::Suspend,
+                    },
+                )
+                .await,
+            CommandOutcome::Ok
+        );
+        assert_eq!(charged_disk_mib(&dispatcher, id), 1024 + 500);
+        assert_eq!(
+            dispatcher
+                .handle(4, Command::StartComputer { computer_id: id })
+                .await,
+            CommandOutcome::Ok
+        );
+        assert_eq!(charged_disk_mib(&dispatcher, id), 1024 + 500);
+
+        backend.fail_next_suspend(id, "second snapshot failed");
+        let gate = backend.hold_suspend(id);
+        let task = tokio::spawn({
+            let dispatcher = Arc::clone(&dispatcher);
+            async move {
+                dispatcher
+                    .handle(
+                        5,
+                        Command::StopComputer {
+                            computer_id: id,
+                            mode: StopMode::Suspend,
+                        },
+                    )
+                    .await
+            }
+        });
+        gate.reached().await;
+        assert_eq!(charged_disk_mib(&dispatcher, id), 1024 + 500 + 2048);
+        gate.release();
+        let outcome = task.await.expect("suspend task");
+        assert_eq!(
+            assert_error_code(outcome, ErrorCode::Transient),
+            "transient backend failure: second snapshot failed"
+        );
+        assert_eq!(
+            backend.state(id).await.expect("state"),
+            ComputerState::Running
+        );
+        assert_eq!(charged_disk_mib(&dispatcher, id), 1024 + 500);
+        assert_eq!(held_memory_file_mib(&dispatcher, id), Some(500));
+    }
+
+    #[tokio::test]
+    async fn cancelled_suspend_releases_reservation() {
+        let backend = backend();
+        let dispatcher = Arc::new(new_dispatcher_with_suspend(
+            Arc::clone(&backend),
+            capacity_with_disk(10),
+            SuspendConfig {
+                busy_window: Duration::ZERO,
+                busy_cpu_millis: 3000,
+            },
+            Arc::new(NoCpuTimeReader),
+        ));
+        let id = ComputerId::new();
+        create_computer(&dispatcher, 1, id).await;
+        let gate = backend.hold_suspend(id);
+        let task = tokio::spawn({
+            let dispatcher = Arc::clone(&dispatcher);
+            async move {
+                dispatcher
+                    .handle(
+                        2,
+                        Command::StopComputer {
+                            computer_id: id,
+                            mode: StopMode::Suspend,
+                        },
+                    )
+                    .await
+            }
+        });
+        gate.reached().await;
+        assert_eq!(charged_disk_mib(&dispatcher, id), 1024 + 2048);
+        task.abort();
+        assert!(task.await.expect_err("task was aborted").is_cancelled());
+        assert_eq!(charged_disk_mib(&dispatcher, id), 1024);
+        assert_eq!(
+            backend.state(id).await.expect("state"),
+            ComputerState::Running
+        );
+
+        backend.set_suspended_bytes(id, Some(500 * MIB_BYTES));
+        assert_eq!(
+            dispatcher
+                .handle(
+                    3,
+                    Command::StopComputer {
+                        computer_id: id,
+                        mode: StopMode::Suspend,
+                    },
+                )
+                .await,
+            CommandOutcome::Ok
+        );
+        assert_eq!(charged_disk_mib(&dispatcher, id), 1024 + 500);
+    }
+
+    #[tokio::test]
+    async fn second_suspend_needs_room_for_full_file_beside_mapped_charge() {
+        let backend = backend();
+        let dispatcher = new_dispatcher_with_suspend(
+            Arc::clone(&backend),
+            capacity_with_disk(3),
+            SuspendConfig {
+                busy_window: Duration::ZERO,
+                busy_cpu_millis: 3000,
+            },
+            Arc::new(NoCpuTimeReader),
+        );
+        let id = ComputerId::new();
+        create_computer(&dispatcher, 1, id).await;
+        backend.set_suspended_bytes(id, Some(500 * MIB_BYTES));
+        assert_eq!(
+            dispatcher
+                .handle(
+                    2,
+                    Command::StopComputer {
+                        computer_id: id,
+                        mode: StopMode::Suspend,
+                    },
+                )
+                .await,
+            CommandOutcome::Ok
+        );
+        assert_eq!(
+            dispatcher
+                .handle(3, Command::StartComputer { computer_id: id })
+                .await,
+            CommandOutcome::Ok
+        );
+        assert_eq!(charged_disk_mib(&dispatcher, id), 1024 + 500);
+        assert_eq!(held_memory_file_mib(&dispatcher, id), Some(500));
+        let before = dispatcher.capacity();
+
+        let outcome = dispatcher
+            .handle(
+                4,
+                Command::StopComputer {
+                    computer_id: id,
+                    mode: StopMode::Suspend,
+                },
+            )
+            .await;
+        assert_eq!(
+            assert_error_code(outcome, ErrorCode::InvalidState),
+            "not enough disk to suspend computer"
+        );
+        assert_eq!(
+            backend.state(id).await.expect("state"),
+            ComputerState::Running
+        );
+        assert_eq!(dispatcher.capacity(), before);
+        assert_eq!(charged_disk_mib(&dispatcher, id), 1024 + 500);
+    }
+
+    #[tokio::test]
+    async fn suspended_bytes_error_charges_full_memory_size() {
+        let backend = backend();
+        let dispatcher = new_dispatcher_with_suspend(
+            Arc::clone(&backend),
+            capacity_with_disk(10),
+            SuspendConfig {
+                busy_window: Duration::ZERO,
+                busy_cpu_millis: 3000,
+            },
+            Arc::new(NoCpuTimeReader),
+        );
+        let id = ComputerId::new();
+        create_computer(&dispatcher, 1, id).await;
+        backend.fail_suspended_bytes(id, "disk probe failed");
+        assert_eq!(
+            dispatcher
+                .handle(
+                    2,
+                    Command::StopComputer {
+                        computer_id: id,
+                        mode: StopMode::Suspend,
+                    },
+                )
+                .await,
+            CommandOutcome::Ok
+        );
+        assert_eq!(charged_disk_mib(&dispatcher, id), 1024 + 2048);
+        assert_eq!(held_memory_file_mib(&dispatcher, id), None);
+        assert_eq!(dispatcher.capacity().disk_gib_free, 7);
+    }
+
+    #[tokio::test]
+    async fn huge_reported_suspended_bytes_saturates_free_disk_to_zero() {
+        let backend = backend();
+        let dispatcher = new_dispatcher_with_suspend(
+            Arc::clone(&backend),
+            capacity_with_disk(10),
+            SuspendConfig {
+                busy_window: Duration::ZERO,
+                busy_cpu_millis: 3000,
+            },
+            Arc::new(NoCpuTimeReader),
+        );
+        let id = ComputerId::new();
+        create_computer(&dispatcher, 1, id).await;
+        backend.set_suspended_bytes(id, Some(u64::MAX));
+        assert_eq!(
+            dispatcher
+                .handle(
+                    2,
+                    Command::StopComputer {
+                        computer_id: id,
+                        mode: StopMode::Suspend,
+                    },
+                )
+                .await,
+            CommandOutcome::Ok
+        );
+        assert_eq!(dispatcher.capacity().disk_gib_free, 0);
+        assert_eq!(dispatcher.capacity().disk_gib_total, 10);
+    }
+
+    #[tokio::test]
+    async fn old_inventory_without_memory_file_mib_charges_full_memory_size() {
+        let inventory = temp_inventory_path("old-memory-file-inventory");
+        let id = ComputerId::new();
+        let legacy = InventoryEntry {
+            computer_id: id,
+            resources: Resources {
+                vcpus: 1,
+                memory_mib: 2048,
+                disk_gib: 1,
+            },
+            env: BTreeMap::new(),
+            egress: EgressPolicy::default(),
+            boot_digest: None,
+            reserved: false,
+            memory_file: true,
+            memory_file_mib: None,
+        };
+        let mut entry = serde_json::to_value(legacy).expect("encode legacy entry");
+        assert!(
+            entry
+                .as_object_mut()
+                .expect("entry object")
+                .remove("memory_file_mib")
+                .is_some()
+        );
+        std::fs::write(
+            &inventory,
+            serde_json::to_vec(&[entry]).expect("encode legacy inventory"),
+        )
+        .expect("write legacy inventory");
+        let fake = backend();
+        let guests = new_guests(Arc::clone(&fake));
+        let dispatcher = Dispatcher::with_capacity_inventory_and_suspend(
+            fake,
+            guests,
+            capacity_with_disk(10),
+            Some(inventory.clone()),
+            SuspendConfig::default(),
+            Arc::new(NoCpuTimeReader),
+        );
+
+        assert_eq!(charged_disk_mib(&dispatcher, id), 1024 + 2048);
+        assert_eq!(held_memory_file_mib(&dispatcher, id), None);
+        assert_eq!(dispatcher.capacity().disk_gib_free, 7);
+        let _ = std::fs::remove_file(inventory);
+    }
+
+    #[tokio::test]
+    async fn restart_preserves_real_memory_file_charge() {
+        let inventory = temp_inventory_path("real-memory-file-inventory");
+        let fake = backend();
+        let id = ComputerId::new();
+        {
+            let guests = new_guests(Arc::clone(&fake));
+            let dispatcher = Dispatcher::with_capacity_inventory_and_suspend(
+                fake.clone(),
+                guests,
+                capacity_with_disk(10),
+                Some(inventory.clone()),
+                SuspendConfig {
+                    busy_window: Duration::ZERO,
+                    busy_cpu_millis: 3000,
+                },
+                Arc::new(NoCpuTimeReader),
+            );
+            create_computer(&dispatcher, 1, id).await;
+            fake.set_suspended_bytes(id, Some(500 * MIB_BYTES));
+            assert_eq!(
+                dispatcher
+                    .handle(
+                        2,
+                        Command::StopComputer {
+                            computer_id: id,
+                            mode: StopMode::Suspend,
+                        },
+                    )
+                    .await,
+                CommandOutcome::Ok
+            );
+            assert_eq!(charged_disk_mib(&dispatcher, id), 1024 + 500);
+        }
+        {
+            let guests = new_guests(Arc::clone(&fake));
+            let dispatcher = Dispatcher::with_capacity_inventory_and_suspend(
+                fake.clone(),
+                guests,
+                capacity_with_disk(10),
+                Some(inventory.clone()),
+                SuspendConfig {
+                    busy_window: Duration::ZERO,
+                    busy_cpu_millis: 3000,
+                },
+                Arc::new(NoCpuTimeReader),
+            );
+            assert_eq!(charged_disk_mib(&dispatcher, id), 1024 + 500);
+            assert_eq!(held_memory_file_mib(&dispatcher, id), Some(500));
+            assert_eq!(dispatcher.capacity().disk_gib_free, 8);
+            assert_eq!(
+                dispatcher
+                    .handle(3, Command::DestroyComputer { computer_id: id })
+                    .await,
+                CommandOutcome::Ok
+            );
+            assert_eq!(dispatcher.capacity().disk_gib_free, 10);
+        }
+        let _ = std::fs::remove_file(inventory);
+    }
+
+    #[tokio::test]
+    async fn crash_clears_memory_file_charge() {
+        let backend = backend();
+        let dispatcher = new_dispatcher_with_suspend(
+            Arc::clone(&backend),
+            capacity_with_disk(10),
+            SuspendConfig {
+                busy_window: Duration::ZERO,
+                busy_cpu_millis: 3000,
+            },
+            Arc::new(NoCpuTimeReader),
+        );
+        let id = ComputerId::new();
+        create_computer(&dispatcher, 1, id).await;
+        backend.set_suspended_bytes(id, Some(500 * MIB_BYTES));
+        assert_eq!(
+            dispatcher
+                .handle(
+                    2,
+                    Command::StopComputer {
+                        computer_id: id,
+                        mode: StopMode::Suspend,
+                    },
+                )
+                .await,
+            CommandOutcome::Ok
+        );
+        assert_eq!(
+            dispatcher
+                .handle(3, Command::StartComputer { computer_id: id })
+                .await,
+            CommandOutcome::Ok
+        );
+        assert_eq!(charged_disk_mib(&dispatcher, id), 1024 + 500);
+
+        backend.crash(id, "firecracker exited unexpectedly");
+        let reports = dispatcher.computer_reports().await;
+        assert_eq!(
+            reports,
+            vec![ComputerReport {
+                computer_id: id,
+                state: ComputerState::Crashed {
+                    reason: "firecracker exited unexpectedly".to_owned(),
+                },
+            }]
+        );
+        assert_eq!(charged_disk_mib(&dispatcher, id), 1024);
+        assert_eq!(dispatcher.capacity().disk_gib_free, 9);
+        assert_eq!(
+            dispatcher
+                .handle(4, Command::StartComputer { computer_id: id })
+                .await,
+            CommandOutcome::Ok
+        );
+        assert_eq!(charged_disk_mib(&dispatcher, id), 1024);
     }
 
     #[tokio::test]

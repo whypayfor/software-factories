@@ -17,12 +17,33 @@ use sf_core::{
     },
     ids::{ComputerId, SnapshotId},
 };
-use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
+use tokio::sync::{
+    Notify,
+    mpsc::{self, UnboundedReceiver, UnboundedSender},
+};
 
 use crate::{BackendError, BackendEvent, BackendResult, ComputeBackend, GuestDial, GuestStream};
 
 /// Callback invoked with a computer id and the guest end of a new stream.
 pub type GuestHandler = Arc<dyn Fn(ComputerId, tokio::io::DuplexStream) + Send + Sync>;
+
+/// Control for a suspend held inside the fake backend.
+pub struct SuspendGate {
+    reached: Notify,
+    release: Notify,
+}
+
+impl SuspendGate {
+    /// Waits until the held suspend reaches the backend.
+    pub async fn reached(&self) {
+        self.reached.notified().await;
+    }
+
+    /// Lets the held suspend continue.
+    pub fn release(&self) {
+        self.release.notify_one();
+    }
+}
 
 /// In-memory backend that tracks computer state and connects guests over
 /// in-process duplex streams.
@@ -37,8 +58,16 @@ pub struct FakeBackend {
 struct State {
     computers: HashMap<ComputerId, ComputerState>,
     snapshots: HashMap<SnapshotId, SnapshotInfo>,
+    suspended_bytes: HashMap<ComputerId, ReportedSuspendedBytes>,
+    suspend_gates: HashMap<ComputerId, Arc<SuspendGate>>,
+    next_suspend_failures: HashMap<ComputerId, String>,
     events_rx: Option<UnboundedReceiver<BackendEvent>>,
     dials_rx: Option<UnboundedReceiver<GuestDial>>,
+}
+
+enum ReportedSuspendedBytes {
+    Bytes(Option<u64>),
+    Error(String),
 }
 
 impl FakeBackend {
@@ -54,6 +83,9 @@ impl FakeBackend {
             state: Mutex::new(State {
                 computers: HashMap::new(),
                 snapshots: HashMap::new(),
+                suspended_bytes: HashMap::new(),
+                suspend_gates: HashMap::new(),
+                next_suspend_failures: HashMap::new(),
                 events_rx: Some(events_rx),
                 dials_rx: Some(dials_rx),
             }),
@@ -104,6 +136,35 @@ impl FakeBackend {
         guest
     }
 
+    /// Sets what [`ComputeBackend::suspended_bytes`] reports for `id`.
+    pub fn set_suspended_bytes(&self, id: ComputerId, bytes: Option<u64>) {
+        self.lock()
+            .suspended_bytes
+            .insert(id, ReportedSuspendedBytes::Bytes(bytes));
+    }
+
+    /// Makes [`ComputeBackend::suspended_bytes`] fail for `id`.
+    pub fn fail_suspended_bytes(&self, id: ComputerId, message: impl Into<String>) {
+        self.lock()
+            .suspended_bytes
+            .insert(id, ReportedSuspendedBytes::Error(message.into()));
+    }
+
+    /// Makes the next suspend of `id` wait until the returned gate is released.
+    pub fn hold_suspend(&self, id: ComputerId) -> Arc<SuspendGate> {
+        let gate = Arc::new(SuspendGate {
+            reached: Notify::new(),
+            release: Notify::new(),
+        });
+        self.lock().suspend_gates.insert(id, Arc::clone(&gate));
+        gate
+    }
+
+    /// Makes the next suspend of `id` fail with a transient error.
+    pub fn fail_next_suspend(&self, id: ComputerId, message: impl Into<String>) {
+        self.lock().next_suspend_failures.insert(id, message.into());
+    }
+
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().expect("state mutex poisoned")
     }
@@ -145,6 +206,32 @@ impl ComputeBackend for FakeBackend {
     }
 
     async fn stop(&self, id: ComputerId, mode: StopMode) -> BackendResult<()> {
+        if mode == StopMode::Suspend {
+            let (gate, failure) = {
+                let mut state = self.lock();
+                let current = state
+                    .computers
+                    .get(&id)
+                    .cloned()
+                    .ok_or(BackendError::NotFound)?;
+                if current != ComputerState::Running {
+                    return Err(BackendError::InvalidState(format!(
+                        "cannot stop computer {id} with {mode:?} from state {current:?}"
+                    )));
+                }
+                (
+                    state.suspend_gates.remove(&id),
+                    state.next_suspend_failures.remove(&id),
+                )
+            };
+            if let Some(gate) = gate {
+                gate.reached.notify_one();
+                gate.release.notified().await;
+            }
+            if let Some(message) = failure {
+                return Err(BackendError::Transient(message));
+            }
+        }
         let mut state = self.lock();
         let computer = state.computers.get_mut(&id).ok_or(BackendError::NotFound)?;
         let current = computer.clone();
@@ -176,6 +263,16 @@ impl ComputeBackend for FakeBackend {
             .get(&id)
             .cloned()
             .ok_or(BackendError::NotFound)
+    }
+
+    async fn suspended_bytes(&self, id: ComputerId) -> BackendResult<Option<u64>> {
+        match self.lock().suspended_bytes.get(&id) {
+            Some(ReportedSuspendedBytes::Bytes(bytes)) => Ok(*bytes),
+            Some(ReportedSuspendedBytes::Error(message)) => {
+                Err(BackendError::Transient(message.clone()))
+            }
+            None => Ok(None),
+        }
     }
 
     async fn snapshot(
@@ -514,6 +611,66 @@ mod tests {
             backend.state(ComputerId::new()).await,
             Err(BackendError::NotFound)
         ));
+    }
+
+    #[tokio::test]
+    async fn suspended_bytes_reports_configured_value_or_error() {
+        let backend = backend();
+        let id = ComputerId::new();
+        assert_eq!(backend.suspended_bytes(id).await.expect("default"), None);
+
+        backend.set_suspended_bytes(id, Some(4096));
+        assert_eq!(
+            backend.suspended_bytes(id).await.expect("configured"),
+            Some(4096)
+        );
+
+        backend.fail_suspended_bytes(id, "disk probe failed");
+        match backend.suspended_bytes(id).await {
+            Err(BackendError::Transient(message)) => assert_eq!(message, "disk probe failed"),
+            other => panic!("expected transient error, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn held_suspend_waits_for_release_and_failure_is_one_shot() {
+        let backend = Arc::new(backend());
+        let id = ComputerId::new();
+        backend.create(id, spec()).await.expect("create");
+        backend.start(id).await.expect("start");
+
+        let gate = backend.hold_suspend(id);
+        let task = tokio::spawn({
+            let backend = Arc::clone(&backend);
+            async move { backend.stop(id, StopMode::Suspend).await }
+        });
+        gate.reached().await;
+        assert!(!task.is_finished());
+        assert_eq!(
+            backend.state(id).await.expect("state"),
+            ComputerState::Running
+        );
+        gate.release();
+        task.await.expect("suspend task").expect("suspend");
+
+        backend.start(id).await.expect("resume");
+        backend.fail_next_suspend(id, "snapshot failed");
+        match backend.stop(id, StopMode::Suspend).await {
+            Err(BackendError::Transient(message)) => assert_eq!(message, "snapshot failed"),
+            other => panic!("expected transient error, got {other:?}"),
+        }
+        assert_eq!(
+            backend.state(id).await.expect("state"),
+            ComputerState::Running
+        );
+        backend
+            .stop(id, StopMode::Suspend)
+            .await
+            .expect("next suspend succeeds");
+        assert_eq!(
+            backend.state(id).await.expect("state"),
+            ComputerState::Suspended
+        );
     }
 
     #[tokio::test]
