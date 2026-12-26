@@ -27,7 +27,7 @@ cargo run -q -p sf-lint
 cargo test --workspace
 ```
 
-For tests that need Postgres, start one with `nix develop -c scripts/dev-db start` and set `SF_TEST_DATABASE_URL="postgres:///sf_test?host=/tmp/sf-pg"`. Tests must skip, not fail, when that variable is unset.
+For tests that need Postgres, run `scripts/test-db start` inside `nix develop`, which already sets `SF_TEST_DATABASE_URL`; `scripts/check` starts it for you. It is a disposable server that only holds test databases. Never run tests against `/tmp/sf-pg`, the development server: it can hold databases people use. Tests must skip, not fail, when that variable is unset.
 
 Commit your work on your branch with a message of the form `area: what changed (#issue)`. Do not push and do not open a pull request; the orchestrator does that.
 

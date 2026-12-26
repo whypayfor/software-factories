@@ -203,7 +203,7 @@ test.describe('memories settings', () => {
     const escaped = text.replace(/'/g, "''")
     execFileSync('psql', [
       '-h',
-      '/tmp/sf-pg',
+      '/tmp/sf-test-pg',
       '-d',
       db,
       '-v',

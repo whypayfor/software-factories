@@ -24,7 +24,7 @@
             uv
           ];
           shellHook = ''
-            export SF_TEST_DATABASE_URL="''${SF_TEST_DATABASE_URL:-postgres:///sf_test?host=/tmp/sf-pg}"
+            export SF_TEST_DATABASE_URL="''${SF_TEST_DATABASE_URL:-postgres:///sf_test?host=/tmp/sf-test-pg}"
           '';
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS = "-C link-arg=-fuse-ld=mold";
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS = "-C link-arg=-fuse-ld=mold";

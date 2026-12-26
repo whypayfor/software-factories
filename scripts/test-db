@@ -1,0 +1,182 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+
+sock="/tmp/sf-test-pg"
+unit="sf-test-pg"
+memory_data="/dev/shm/sf-test-pg-$(id -u)"
+disk_data="${XDG_STATE_HOME:-$HOME/.local/state}/sf-test-pg"
+memory_limit_mib=900
+needed_memory_mib=4096
+unset PGPORT PGHOSTADDR PGUSER PGOPTIONS PGSERVICE PGDATABASE
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+
+prepare_socket_directory() {
+  if [ -L "$sock" ] || { [ -e "$sock" ] && [ ! -d "$sock" ]; }; then
+    echo "$sock is not a directory" >&2
+    exit 1
+  fi
+  mkdir -p "$sock"
+  if [ ! -O "$sock" ]; then
+    echo "$sock is not owned by the current user" >&2
+    exit 1
+  fi
+  chmod 0700 "$sock"
+}
+
+for tool in initdb pg_ctl pg_isready postgres psql flock; do
+  if ! command -v "$tool" >/dev/null; then
+    echo "$tool is missing; run this inside nix develop" >&2
+    exit 1
+  fi
+done
+
+live_data() {
+  local data
+  for data in "$memory_data" "$disk_data"; do
+    if [ -d "$data" ] && pg_ctl -D "$data" status >/dev/null 2>&1; then
+      echo "$data"
+      return
+    fi
+  done
+}
+
+running() {
+  [ -n "$(live_data)" ] && pg_isready -q -h "$sock"
+}
+
+ensure_database() {
+  if [ -z "$(query "select 1 from pg_database where datname = 'sf_test'")" ]; then
+    query 'create database sf_test' >/dev/null
+  fi
+}
+
+query() {
+  psql -h "$sock" -d postgres -XAtc "$1"
+}
+
+available_memory_mib() {
+  awk '$1 == "MemAvailable:" { print int($2 / 1024) }' /proc/meminfo
+}
+
+size_mib() {
+  du -sm "$1" 2>/dev/null | cut -f1 || true
+}
+
+memory_is_suitable() {
+  [ -d /dev/shm ] && [ -w /dev/shm ] || return 1
+  [ "$(available_memory_mib)" -ge "$needed_memory_mib" ] || return 1
+  [ "$(df --output=avail -m /dev/shm | tail -1)" -ge "$((memory_limit_mib * 2))" ]
+}
+
+launch() {
+  local data="$1"
+  local options=(
+    -D "$data"
+    -c listen_addresses=
+    -c "unix_socket_directories=$sock"
+    -c max_connections=400
+    -c fsync=off
+    -c synchronous_commit=off
+    -c full_page_writes=off
+    -c wal_level=minimal
+    -c max_wal_senders=0
+    -c min_wal_size=32MB
+    -c max_wal_size=128MB
+    -c log_checkpoints=off
+  )
+  delete_data
+  mkdir -p "$(dirname "$data")"
+  initdb -D "$data" --auth=trust --no-locale --encoding=UTF8 --no-sync >/dev/null
+  if systemctl --user show-environment >/dev/null 2>&1; then
+    systemd-run --user --quiet --collect --unit "$unit" -p IOAccounting=yes \
+      "$(command -v postgres)" "${options[@]}"
+  else
+    nohup postgres "${options[@]}" >"$sock/server.log" 2>&1 </dev/null 8>&- 9>&- &
+  fi
+  for _ in $(seq 1 100); do
+    if running; then
+      ensure_database
+      return
+    fi
+    sleep 0.1
+  done
+  echo "the test Postgres did not start" >&2
+  exit 1
+}
+
+stop() {
+  local data
+  data="$(live_data)"
+  [ -n "$data" ] || return 0
+  pg_ctl -D "$data" -m immediate -w stop >/dev/null
+  systemctl --user stop "$unit" 2>/dev/null || true
+}
+
+delete_data() {
+  if [ -n "$(live_data)" ]; then
+    echo "the test Postgres is still running; not deleting its data" >&2
+    exit 1
+  fi
+  rm -rf -- "$memory_data" "$disk_data"
+}
+
+start() {
+  if [ -n "$(live_data)" ] && ! running; then
+    echo "the test Postgres is running but does not answer; try again, or run $0 reset" >&2
+    exit 1
+  fi
+  if running; then
+    ensure_database
+    [ "$(live_data)" = "$memory_data" ] || return 0
+    local size available
+    size="$(size_mib "$memory_data")"
+    available="$(available_memory_mib)"
+    if [ "$size" -lt "$memory_limit_mib" ] && [ "$available" -ge "$((needed_memory_mib / 2))" ]; then
+      return 0
+    fi
+    if ! flock -xn 8 || [ "$(query "select count(*) from pg_stat_activity where backend_type = 'client backend' and pid <> pg_backend_pid()")" -gt 0 ]; then
+      echo "the test databases use $size MiB of memory with $available MiB free; run this again when no test is running" >&2
+      return 0
+    fi
+    stop
+    launch "$disk_data"
+    return
+  fi
+  if memory_is_suitable; then
+    launch "$memory_data"
+  else
+    launch "$disk_data"
+  fi
+}
+
+status() {
+  if ! running; then
+    echo "stopped"
+    return
+  fi
+  local data
+  data="$(live_data)"
+  echo "running in $data, $(size_mib "$data") MiB, $(query 'select count(*) from pg_database where not datistemplate') databases"
+}
+
+prepare_socket_directory
+exec 8>"$sock/in-use" 9>"$sock/lock"
+flock 9
+case "${1:-start}" in
+  start)
+    start
+    echo "postgres:///sf_test?host=$sock"
+    ;;
+  stop)
+    stop
+    delete_data
+    ;;
+  reset)
+    stop
+    start
+    echo "postgres:///sf_test?host=$sock"
+    ;;
+  status) status ;;
+  *) echo "usage: $0 [start|stop|reset|status]" >&2; exit 2 ;;
+esac

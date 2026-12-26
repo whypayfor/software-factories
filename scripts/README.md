@@ -4,14 +4,29 @@ Run these from the repository root inside `nix develop` unless noted otherwise.
 
 ## `scripts/dev-db`
 
-Starts a throwaway Postgres for local development and tests.
+Starts a durable Postgres for local development.
 
 `scripts/dev-db [start|stop|reset]` (default `start`).
 
 The socket is in `/tmp/sf-pg` and no TCP port is opened. Data lives outside the
 repository in `$SF_DEV_PG_DATA` (default `~/.local/state/sf-dev-pg`), so every
 checkout and worktree shares one server and removing a worktree cannot take the
-database with it.
+database with it. `reset` recreates only the `sf` database; nothing here deletes
+the server's data or its other databases. `stop` refuses while the server holds
+another database. Tests do not use this server.
+
+## `scripts/test-db`
+
+Starts the disposable Postgres that tests use.
+
+`scripts/test-db [start|stop|reset|status]` (default `start`).
+
+The socket is in `/tmp/sf-test-pg`. The server gives up all durability, so a new
+start always begins empty. Data is in `/dev/shm` when at least 4 GiB of memory
+is free, otherwise in `~/.local/state/sf-test-pg`. `start` moves an idle server
+to disk when its data reaches 900 MiB or memory runs short. `stop` and `reset`
+delete the data, also under running tests. `scripts/check` runs `start` itself,
+and refuses to test against the development server.
 
 ## `scripts/build-guest-image`
 
