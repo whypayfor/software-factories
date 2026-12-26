@@ -204,9 +204,7 @@ async fn main() -> anyhow::Result<()> {
                 digest_backend.resolved_boot_digest(computer_id)
             });
             let warm_source = environment_source.clone();
-            tokio::spawn(async move {
-                let _ = tokio::task::spawn_blocking(move || warm_source.warm()).await;
-            });
+            std::thread::spawn(move || warm_source.warm());
             for computer_id in backend.take_recovered() {
                 tracing::warn!(
                     computer_id = %computer_id,
