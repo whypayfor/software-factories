@@ -25,6 +25,9 @@
           ];
           shellHook = ''
             export SF_TEST_DATABASE_URL="''${SF_TEST_DATABASE_URL:-postgres:///sf_test?host=/tmp/sf-test-pg}"
+            if [ "$(git rev-parse --path-format=absolute --git-dir 2>/dev/null)" != "$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" ]; then
+              export CARGO_INCREMENTAL="''${CARGO_INCREMENTAL:-0}"
+            fi
           '';
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS = "-C link-arg=-fuse-ld=mold";
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS = "-C link-arg=-fuse-ld=mold";
