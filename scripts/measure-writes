@@ -1,0 +1,105 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+  echo "usage: $0 [--label TEXT] [--unit USER_UNIT]... -- COMMAND [ARG]..." >&2
+  exit 2
+}
+
+cgroups=/sys/fs/cgroup
+
+label=""
+units=()
+inside=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --label) [ "$#" -ge 2 ] || usage; label="$2"; shift 2 ;;
+    --unit) [ "$#" -ge 2 ] || usage; units+=("$2"); shift 2 ;;
+    --inside) inside=1; shift ;;
+    --) shift; break ;;
+    *) usage ;;
+  esac
+done
+[ "$#" -gt 0 ] || usage
+
+if [ -z "$inside" ]; then
+  export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+  options=(--inside --label "${label:-$*}")
+  for unit in "${units[@]}"; do options+=(--unit "$unit"); done
+  exec systemd-run --user --scope --quiet --collect \
+    -p IOAccounting=yes -p MemoryAccounting=yes \
+    "$(realpath "$0")" "${options[@]}" -- "$@"
+fi
+
+own="$cgroups$(sed -n 's/^0:://p' /proc/self/cgroup)"
+groups=("$own")
+for unit in "${units[@]}"; do
+  path="$(systemctl --user show -p ControlGroup --value "$unit")"
+  if [ -z "$path" ] || [ ! -r "$cgroups$path/io.stat" ]; then
+    echo "user unit $unit is not running or has no write accounting" >&2
+    exit 1
+  fi
+  groups+=("$cgroups$path")
+done
+
+written() {
+  local kind="$1" total=0 device fields name rotational bytes group
+  for group in "${groups[@]}"; do
+    while read -r device fields; do
+      name="$(basename "$(readlink -f "/sys/dev/block/$device")")"
+      case "$name" in dm-* | loop* | zram* | md*) continue ;; esac
+      rotational="$(cat "/sys/dev/block/$device/queue/rotational" 2>/dev/null || echo 0)"
+      [ "$rotational" = "$kind" ] || continue
+      bytes="$(sed -n 's/.*wbytes=\([0-9]*\).*/\1/p' <<<"$fields")"
+      total=$((total + ${bytes:-0}))
+    done <"$group/io.stat"
+  done
+  echo "$total"
+}
+
+program_memory() {
+  local total=0 group value
+  for group in "${groups[@]}"; do
+    value="$(awk '$1 == "anon" || $1 == "shmem" { sum += $2 } END { printf "%d", sum }' "$group/memory.stat")"
+    total=$((total + value))
+  done
+  echo "$total"
+}
+
+peak_file="$(mktemp)"
+trap 'rm -f "$peak_file"' EXIT
+echo 0 >"$peak_file"
+sample() {
+  local peak=0 now
+  while sleep 0.5; do
+    now="$(program_memory)"
+    if [ "$now" -gt "$peak" ]; then
+      peak="$now"
+      echo "$peak" >"$peak_file"
+    fi
+  done
+}
+
+sync
+ssd_before="$(written 0)"
+hdd_before="$(written 1)"
+started="$(date +%s.%N)"
+sample &
+sampler="$!"
+status=0
+"$@" || status="$?"
+finished="$(date +%s.%N)"
+kill "$sampler" 2>/dev/null || true
+wait "$sampler" 2>/dev/null || true
+sync
+ssd_after="$(written 0)"
+hdd_after="$(written 1)"
+
+awk -v label="$label" -v status="$status" -v memory="$(cat "$peak_file")" \
+  -v ssd="$((ssd_after - ssd_before))" -v hdd="$((hdd_after - hdd_before))" \
+  -v seconds="$(awk -v a="$started" -v b="$finished" 'BEGIN { print b - a }')" '
+  BEGIN {
+    printf "writes: ssd %.1f MiB, hdd %.1f MiB, peak memory %.0f MiB, %.1f s, exit %d: %s\n", \
+      ssd / 1048576, hdd / 1048576, memory / 1048576, seconds, status, label
+  }' >&2
+exit "$status"
