@@ -36,4 +36,4 @@ if [ "${#packages[@]}" -eq 0 ]; then
 fi
 echo "checking ${packages[*]}"
 cargo clippy "${packages[@]}" --all-targets -- -D warnings
-cargo test "${packages[@]}"
+exec scripts/with-tmpdir cargo test "${packages[@]}"

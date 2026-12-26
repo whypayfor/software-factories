@@ -712,11 +712,14 @@ mod tests {
 
     fn unique_path(name: &str) -> String {
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        format!(
-            "/tmp/sf-audit-{}-{name}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        )
+        std::env::temp_dir()
+            .join(format!(
+                "sf-audit-{}-{name}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ))
+            .to_string_lossy()
+            .into_owned()
     }
 
     fn recording_guest() -> sf_compute::fake::GuestHandler {

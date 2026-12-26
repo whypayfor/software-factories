@@ -44,7 +44,8 @@ done
 
 written() {
   local kind="$1" total=0 device fields name rotational bytes group
-  for group in "${groups[@]}"; do
+  shift
+  for group in "$@"; do
     while read -r device fields; do
       name="$(basename "$(readlink -f "/sys/dev/block/$device")")"
       case "$name" in dm-* | loop* | zram* | md*) continue ;; esac
@@ -68,21 +69,25 @@ program_memory() {
 
 peak_file="$(mktemp)"
 trap 'rm -f "$peak_file"' EXIT
-echo 0 >"$peak_file"
+echo "0 0" >"$peak_file"
 sample() {
-  local peak=0 now
+  local peak=0 now files=0 size
   while sleep 0.5; do
     now="$(program_memory)"
-    if [ "$now" -gt "$peak" ]; then
-      peak="$now"
-      echo "$peak" >"$peak_file"
+    size=0
+    if [ -n "${TMPDIR:-}" ]; then
+      size="$({ du -s --block-size=1 "$TMPDIR" 2>/dev/null || true; } | cut -f1)"
     fi
+    peak=$((now > peak ? now : peak))
+    files=$((${size:-0} > files ? size : files))
+    echo "$peak $files" >"$peak_file"
   done
 }
 
 sync
-ssd_before="$(written 0)"
-hdd_before="$(written 1)"
+ssd_before="$(written 0 "$own")"
+hdd_before="$(written 1 "$own")"
+units_before="$(($(written 0 "${groups[@]:1}") + $(written 1 "${groups[@]:1}")))"
 started="$(date +%s.%N)"
 sample &
 sampler="$!"
@@ -92,14 +97,16 @@ finished="$(date +%s.%N)"
 kill "$sampler" 2>/dev/null || true
 wait "$sampler" 2>/dev/null || true
 sync
-ssd_after="$(written 0)"
-hdd_after="$(written 1)"
+ssd_after="$(written 0 "$own")"
+hdd_after="$(written 1 "$own")"
+units_after="$(($(written 0 "${groups[@]:1}") + $(written 1 "${groups[@]:1}")))"
+read -r memory files <"$peak_file"
 
-awk -v label="$label" -v status="$status" -v memory="$(cat "$peak_file")" \
-  -v ssd="$((ssd_after - ssd_before))" -v hdd="$((hdd_after - hdd_before))" \
+awk -v label="$label" -v status="$status" -v memory="$memory" -v files="$files" \
+  -v units="$((units_after - units_before))" -v ssd="$((ssd_after - ssd_before))" -v hdd="$((hdd_after - hdd_before))" \
   -v seconds="$(awk -v a="$started" -v b="$finished" 'BEGIN { print b - a }')" '
   BEGIN {
-    printf "writes: ssd %.1f MiB, hdd %.1f MiB, peak memory %.0f MiB, %.1f s, exit %d: %s\n", \
-      ssd / 1048576, hdd / 1048576, memory / 1048576, seconds, status, label
+    printf "writes: ssd %.1f MiB, hdd %.1f MiB, units %.1f MiB, peak memory %.0f MiB, peak TMPDIR %.1f MiB, %.1f s, exit %d: %s\n", \
+      ssd / 1048576, hdd / 1048576, units / 1048576, memory / 1048576, files / 1048576, seconds, status, label
   }' >&2
 exit "$status"

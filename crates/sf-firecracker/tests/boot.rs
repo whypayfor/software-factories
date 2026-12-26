@@ -44,7 +44,7 @@ impl TempState {
     fn new() -> Self {
         static NEXT_STATE_DIR: AtomicU64 = AtomicU64::new(0);
         let counter = NEXT_STATE_DIR.fetch_add(1, Ordering::Relaxed);
-        let path = PathBuf::from(format!("/tmp/sf-t-{:x}-{counter:x}", std::process::id()));
+        let path = std::env::temp_dir().join(format!("sf-t-{:x}-{counter:x}", std::process::id()));
         let _ = std::fs::remove_dir_all(&path);
         Self { path }
     }
