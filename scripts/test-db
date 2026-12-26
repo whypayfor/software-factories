@@ -83,6 +83,7 @@ launch() {
     -c max_wal_senders=0
     -c min_wal_size=32MB
     -c max_wal_size=128MB
+    -c log_checkpoints=off
   )
   delete_data
   mkdir -p "$(dirname "$data")"
