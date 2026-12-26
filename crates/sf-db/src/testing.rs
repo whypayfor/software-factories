@@ -1,8 +1,13 @@
 //! Test support: isolated databases and minimal fixtures.
 
 use std::{
+    cell::RefCell,
+    collections::BTreeSet,
     fmt::Display,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        mpsc::{Receiver, SyncSender, sync_channel},
+    },
 };
 
 use futures::future::join_all;
@@ -11,11 +16,8 @@ use sf_core::{
     policy::Policy,
 };
 use sha2::{Digest, Sha256};
-use sqlx::{
-    Connection, PgConnection,
-    postgres::{PgConnectOptions, PgPoolOptions},
-};
-use tokio::sync::OnceCell;
+use sqlx::{Connection, PgConnection, postgres::PgPoolOptions};
+use tokio::sync::{OnceCell, oneshot};
 use uuid::Uuid;
 
 use crate::pool::{Db, MIGRATOR};
@@ -27,17 +29,56 @@ fn unwrap_or_panic<T, E: Display>(result: Result<T, E>, context: &str) -> T {
     }
 }
 
-/// How old an unused test database must be before a later run deletes it.
-const STALE_AFTER: Duration = Duration::from_secs(5 * 60);
-
-/// How many databases are deleted at once; concurrent deletions share one Postgres checkpoint.
-const CLEANUP_CONNECTIONS: usize = 16;
-
-/// Prefix of the databases created for single tests.
+/// Prefix of the databases created for single tests, followed by the run and a number.
 const TEST_PREFIX: &str = "sf_test_db_";
 
-/// Name of the migrated template database, prepared once per process.
-static TEMPLATE: OnceCell<String> = OnceCell::const_new();
+/// Prefix of the migrated template databases, followed by a digest of the migrations.
+const TEMPLATE_PREFIX: &str = "sf_test_template_";
+
+/// Suffix of a template that is still being migrated.
+const BUILDING_SUFFIX: &str = "_building";
+
+/// How long a template nobody uses is kept, in seconds.
+const TEMPLATE_KEPT_SECS: i64 = 60 * 60;
+
+/// How many databases are dropped at once.
+const DROP_CONNECTIONS: usize = 4;
+
+/// How many finished databases may wait to be dropped before tests wait for the janitor.
+///
+/// Every database holds about 10 MB, often in memory, so they must not pile up.
+const DROP_QUEUE: usize = 4;
+
+/// The databases of this process, prepared once by its janitor thread.
+static RUN: OnceCell<Run> = OnceCell::const_new();
+
+thread_local! {
+    static CREATED: RefCell<CreatedDatabases> = const { RefCell::new(CreatedDatabases(Vec::new())) };
+}
+
+/// One test process and the databases it owns.
+struct Run {
+    id: String,
+    template: String,
+    next: AtomicU64,
+    finished: SyncSender<String>,
+}
+
+/// Databases created on one thread, handed to the janitor when the thread ends.
+///
+/// Every test runs on a thread of its own and drops its runtime before that thread ends, so
+/// nothing uses the databases any more.
+struct CreatedDatabases(Vec<String>);
+
+impl Drop for CreatedDatabases {
+    fn drop(&mut self) {
+        if let Some(run) = RUN.get() {
+            for name in self.0.drain(..) {
+                let _ = run.finished.send(name);
+            }
+        }
+    }
+}
 
 /// Creates a fresh migrated database for a test, or returns `None` without `SF_TEST_DATABASE_URL`.
 pub async fn test_db() -> Option<Db> {
@@ -47,51 +88,52 @@ pub async fn test_db() -> Option<Db> {
 /// Creates a fresh migrated database for a test and returns its connection URL.
 ///
 /// The database is a copy of a template that is migrated once, so tests do not wait for each
-/// other's migrations. Databases left behind by earlier runs are deleted.
+/// other's migrations. It is dropped when the thread that called this ends, so do not call this
+/// from a blocking task.
 pub async fn test_database_url() -> Option<String> {
     let base = base_url()?;
-    let template = TEMPLATE
-        .get_or_init(|| async { prepare_template(&base).await })
-        .await;
-    Some(create_database(&base, Some(template)).await)
+    let run = current_run(&base).await;
+    Some(create_database(&base, run, &run.template).await)
 }
 
 /// Creates a fresh database without any migrations, or returns `None` without `SF_TEST_DATABASE_URL`.
 #[cfg(test)]
 pub(crate) async fn empty_test_db() -> Option<Db> {
-    Some(connect(&create_database(&base_url()?, None).await).await)
+    let base = base_url()?;
+    let run = current_run(&base).await;
+    Some(connect(&create_database(&base, run, "template0").await).await)
 }
 
+/// Reads `SF_TEST_DATABASE_URL`, refusing the development server of `scripts/dev-db`.
 fn base_url() -> Option<String> {
-    std::env::var("SF_TEST_DATABASE_URL")
+    let url = std::env::var("SF_TEST_DATABASE_URL")
         .ok()
-        .filter(|url| !url.is_empty())
+        .filter(|url| !url.is_empty())?;
+    assert!(
+        !is_development_server(&url),
+        "SF_TEST_DATABASE_URL points at the development server; run scripts/test-db start"
+    );
+    Some(url)
 }
 
-/// Opens a small pool whose idle connections Postgres closes after a second.
-///
-/// Server state built by tests can outlive them, and would keep these connections until the
-/// process exits. The pool checks a connection before reusing it, so a closed one is replaced.
+fn is_development_server(url: &str) -> bool {
+    url.split(['?', '&'])
+        .any(|part| part.trim_end_matches('/') == "host=/tmp/sf-pg")
+}
+
 async fn connect(url: &str) -> Db {
-    let options = unwrap_or_panic(
-        url.parse::<PgConnectOptions>(),
-        "failed to parse test database url",
-    )
-    .options([("idle_session_timeout", "1000")]);
     let pool = unwrap_or_panic(
-        PgPoolOptions::new()
-            .max_connections(3)
-            .connect_with(options)
-            .await,
+        PgPoolOptions::new().max_connections(3).connect(url).await,
         "failed to connect to test database",
     );
     Db::from_pool(pool)
 }
 
-async fn create_database(base: &str, template: Option<&str>) -> String {
-    let name = format!("{TEST_PREFIX}{}", Uuid::now_v7().simple());
+async fn create_database(base: &str, run: &Run, template: &str) -> String {
+    let number = run.next.fetch_add(1, Ordering::Relaxed);
+    let name = format!("{TEST_PREFIX}{}_{number}", run.id);
+    CREATED.with_borrow_mut(|created| created.0.push(name.clone()));
     let mut admin = admin_connection(base).await;
-    let template = template.unwrap_or("template0");
     execute(
         &mut admin,
         format!("CREATE DATABASE \"{name}\" TEMPLATE \"{template}\""),
@@ -101,124 +143,199 @@ async fn create_database(base: &str, template: Option<&str>) -> String {
     with_database(base, &name)
 }
 
-async fn prepare_template(base: &str) -> String {
+async fn current_run(base: &str) -> &'static Run {
+    RUN.get_or_init(|| start_run(base.to_owned())).await
+}
+
+/// Starts the janitor thread and waits until its template is ready.
+async fn start_run(base: String) -> Run {
+    let id = Uuid::now_v7().simple().to_string();
+    let (finished, to_drop) = sync_channel(DROP_QUEUE);
+    let (ready, template) = oneshot::channel();
+    let run = id.clone();
+    std::thread::spawn(move || keep_databases(&base, &run, ready, &to_drop));
+    Run {
+        id,
+        template: unwrap_or_panic(template.await, "failed to prepare test databases"),
+        next: AtomicU64::new(0),
+        finished,
+    }
+}
+
+/// Prepares the template, deletes what dead runs left and then drops finished databases.
+///
+/// Its connection holds advisory locks on the run and the template until the process exits,
+/// which tells other processes that both are in use.
+fn keep_databases(
+    base: &str,
+    run: &str,
+    ready: oneshot::Sender<String>,
+    to_drop: &Receiver<String>,
+) {
+    let runtime = unwrap_or_panic(
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build(),
+        "failed to build test database runtime",
+    );
+    let template = template_name();
+    let mut admin = runtime.block_on(async {
+        let mut admin = admin_connection(base).await;
+        lock(&mut admin, "SELECT pg_advisory_lock(hashtext($1))", run).await;
+        lock(
+            &mut admin,
+            "SELECT pg_advisory_lock_shared(hashtext($1))",
+            &template,
+        )
+        .await;
+        prepare_template(base, &mut admin, &template).await;
+        admin
+    });
+    let _ = ready.send(template.clone());
+    runtime.block_on(delete_abandoned_databases(&mut admin, run, &template));
+    let mut connections = runtime.block_on(async {
+        let mut connections = Vec::with_capacity(DROP_CONNECTIONS);
+        for _ in 0..DROP_CONNECTIONS {
+            connections.push(admin_connection(base).await);
+        }
+        connections
+    });
+    while let Ok(first) = to_drop.recv() {
+        let names = std::iter::once(first).chain(to_drop.try_iter());
+        let drops = connections
+            .iter_mut()
+            .zip(names)
+            .map(|(connection, name)| async move { drop_database(connection, &name).await });
+        runtime.block_on(join_all(drops));
+    }
+}
+
+fn template_name() -> String {
     let mut hasher = Sha256::new();
     for migration in MIGRATOR.iter() {
         hasher.update(migration.version.to_be_bytes());
         hasher.update(&migration.checksum);
     }
     let digest = hex::encode(hasher.finalize());
-    let name = format!("sf_test_template_{}", &digest[..16]);
+    format!("{TEMPLATE_PREFIX}{}", &digest[..16])
+}
 
-    let mut admin = admin_connection(base).await;
-    execute(
-        &mut admin,
-        "SELECT pg_advisory_lock(hashtext('sf_test_template'))".to_owned(),
-    )
-    .await;
+async fn prepare_template(base: &str, admin: &mut PgConnection, name: &str) {
+    let guard = "sf_test_template";
+    lock(admin, "SELECT pg_advisory_lock(hashtext($1))", guard).await;
     let exists: bool = unwrap_or_panic(
         sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_database WHERE datname = $1)")
-            .bind(&name)
-            .fetch_one(&mut admin)
+            .bind(name)
+            .fetch_one(&mut *admin)
             .await,
         "failed to look up test template",
     );
-    if !exists {
-        let building = format!("{name}_building");
+    if exists {
+        mark_used(admin, name).await;
+    } else {
+        let building = format!("{name}{BUILDING_SUFFIX}");
         execute(
-            &mut admin,
+            admin,
             format!("DROP DATABASE IF EXISTS \"{building}\" WITH (FORCE)"),
         )
         .await;
         execute(
-            &mut admin,
+            admin,
             format!("CREATE DATABASE \"{building}\" TEMPLATE template0"),
         )
         .await;
+        mark_used(admin, &building).await;
         let db = connect(&with_database(base, &building)).await;
         unwrap_or_panic(db.migrate().await, "failed to migrate test template");
         db.pool().close().await;
         execute(
-            &mut admin,
+            admin,
             format!("ALTER DATABASE \"{building}\" RENAME TO \"{name}\""),
         )
         .await;
     }
-    unwrap_or_panic(admin.close().await, "failed to close admin connection");
-    delete_stale_databases_in_background(base.to_owned());
-    name
+    lock(admin, "SELECT pg_advisory_unlock(hashtext($1))", guard).await;
 }
 
-/// Deletes old test databases on a thread of its own, so no test waits for it.
-///
-/// The process may exit before it is done; the next run continues where it stopped.
-fn delete_stale_databases_in_background(base: String) {
-    std::thread::spawn(move || {
-        let runtime = unwrap_or_panic(
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build(),
-            "failed to build cleanup runtime",
-        );
-        runtime.block_on(async {
-            let mut admin = admin_connection(&base).await;
-            let only_cleaner: bool = unwrap_or_panic(
-                sqlx::query_scalar("SELECT pg_try_advisory_lock(hashtext('sf_test_cleanup'))")
-                    .fetch_one(&mut admin)
-                    .await,
-                "failed to lock test database cleanup",
-            );
-            if only_cleaner {
-                delete_stale_databases(&base, &mut admin).await;
-            }
-        });
-    });
-}
-
-async fn delete_stale_databases(base: &str, admin: &mut PgConnection) {
-    let names: Vec<String> = unwrap_or_panic(
-        sqlx::query_scalar("SELECT datname::text FROM pg_database WHERE starts_with(datname, $1)")
-            .bind(TEST_PREFIX)
-            .fetch_all(&mut *admin)
+/// Records the current time on a template, as a comment in seconds since 1970.
+async fn mark_used(admin: &mut PgConnection, name: &str) {
+    let now: i64 = unwrap_or_panic(
+        sqlx::query_scalar("SELECT extract(epoch FROM now())::bigint")
+            .fetch_one(&mut *admin)
             .await,
+        "failed to read the database time",
+    );
+    execute(admin, format!("COMMENT ON DATABASE \"{name}\" IS '{now}'")).await;
+}
+
+/// Deletes databases whose process is gone and templates that are no longer used.
+async fn delete_abandoned_databases(admin: &mut PgConnection, run: &str, template: &str) {
+    let databases: Vec<(String, Option<i64>)> = unwrap_or_panic(
+        sqlx::query_as(
+            "SELECT datname::text,
+                    extract(epoch FROM now())::bigint
+                        - substring(shobj_description(oid, 'pg_database') FROM '^[0-9]+$')::bigint
+             FROM pg_database",
+        )
+        .fetch_all(&mut *admin)
+        .await,
         "failed to list test databases",
     );
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
-    let stale: Vec<String> = names
-        .into_iter()
-        .filter(|name| is_stale(name, now))
+    let owners: BTreeSet<&str> = databases
+        .iter()
+        .filter_map(|(name, unused_secs)| owner_of(name, *unused_secs))
+        .filter(|owner| *owner != run && *owner != template)
         .collect();
-    let share = stale.len().div_ceil(CLEANUP_CONNECTIONS).max(1);
-    join_all(stale.chunks(share).map(|names| async move {
-        let mut connection = admin_connection(base).await;
-        for name in names {
-            let statement = format!("DROP DATABASE IF EXISTS \"{name}\"");
-            if let Err(error) = sqlx::query(sqlx::AssertSqlSafe(statement))
-                .execute(&mut connection)
-                .await
-            {
-                tracing::debug!(database = %name, %error, "kept a test database still in use");
+    for owner in owners {
+        let abandoned: bool = unwrap_or_panic(
+            sqlx::query_scalar("SELECT pg_try_advisory_lock(hashtext($1))")
+                .bind(owner)
+                .fetch_one(&mut *admin)
+                .await,
+            "failed to check the owner of a test database",
+        );
+        if abandoned {
+            for (name, unused_secs) in &databases {
+                if owner_of(name, *unused_secs) == Some(owner) {
+                    drop_database(admin, name).await;
+                }
             }
+            lock(admin, "SELECT pg_advisory_unlock(hashtext($1))", owner).await;
         }
-    }))
-    .await;
+    }
 }
 
-fn is_stale(name: &str, now: Duration) -> bool {
-    name.strip_prefix(TEST_PREFIX)
-        .and_then(|id| Uuid::try_parse(id).ok())
-        .and_then(|id| id.get_timestamp())
-        .is_some_and(|created| {
-            let (secs, nanos) = created.to_unix();
-            now.saturating_sub(Duration::new(secs, nanos)) > STALE_AFTER
-        })
+/// Returns the name whose lock protects a deletable database, or `None` for one to leave alone.
+fn owner_of(name: &str, unused_secs: Option<i64>) -> Option<&str> {
+    if let Some(rest) = name.strip_prefix(TEST_PREFIX) {
+        let (run, number) = rest.split_once('_')?;
+        return (Uuid::try_parse(run).is_ok() && number.parse::<u64>().is_ok()).then_some(run);
+    }
+    name.strip_prefix(TEMPLATE_PREFIX)?;
+    (unused_secs? > TEMPLATE_KEPT_SECS).then(|| name.strip_suffix(BUILDING_SUFFIX).unwrap_or(name))
 }
 
+async fn drop_database(admin: &mut PgConnection, name: &str) {
+    let statement = format!("DROP DATABASE IF EXISTS \"{name}\" WITH (FORCE)");
+    if let Err(error) = sqlx::query(sqlx::AssertSqlSafe(statement))
+        .execute(admin)
+        .await
+    {
+        tracing::debug!(database = %name, %error, "failed to drop a test database");
+    }
+}
+
+async fn lock(admin: &mut PgConnection, statement: &'static str, name: &str) {
+    unwrap_or_panic(
+        sqlx::query(statement).bind(name).execute(admin).await,
+        "failed to change a test database lock",
+    );
+}
+
+/// Connects to the `postgres` database, because advisory locks only work within one database.
 async fn admin_connection(base: &str) -> PgConnection {
     unwrap_or_panic(
-        PgConnection::connect(base).await,
+        PgConnection::connect(&with_database(base, "postgres")).await,
         "failed to connect to test database",
     )
 }
@@ -372,6 +489,8 @@ pub async fn insert_test_node(db: &Db, pool_id: PoolId) -> NodeId {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
 
     #[test]
@@ -391,13 +510,141 @@ mod tests {
     }
 
     #[test]
-    fn only_old_test_databases_are_stale() {
-        let name = "sf_test_db_0190163d86947000800000000000abcd";
-        let created = Duration::from_millis(0x0190_163d_8694);
-        assert!(!is_stale(name, created + Duration::from_secs(4 * 60)));
-        assert!(is_stale(name, created + Duration::from_secs(6 * 60)));
-        assert!(!is_stale("sf_test_db_demo", created + STALE_AFTER * 2));
-        assert!(!is_stale("sf_demo", created + STALE_AFTER * 2));
+    fn only_the_development_server_is_refused() {
+        assert!(is_development_server("postgres:///sf_test?host=/tmp/sf-pg"));
+        assert!(is_development_server(
+            "postgres:///a?user=b&host=/tmp/sf-pg/"
+        ));
+        assert!(!is_development_server(
+            "postgres:///sf_test?host=/tmp/sf-test-pg"
+        ));
+        assert!(!is_development_server(
+            "postgres://postgres@localhost:5432/sf_test"
+        ));
+    }
+
+    const DEAD_RUN: &str = "0190163d86947000800000000000abcd";
+
+    #[test]
+    fn only_test_databases_and_unused_templates_have_a_deletable_owner() {
+        let database = format!("{TEST_PREFIX}{DEAD_RUN}_7");
+        assert_eq!(owner_of(&database, None), Some(DEAD_RUN));
+        assert_eq!(owner_of("sf_test_template_ab", Some(3599)), None);
+        assert_eq!(owner_of("sf_test_template_ab", None), None);
+        assert_eq!(
+            owner_of("sf_test_template_ab", Some(3601)),
+            Some("sf_test_template_ab")
+        );
+        assert_eq!(
+            owner_of("sf_test_template_ab_building", Some(3601)),
+            Some("sf_test_template_ab")
+        );
+        for kept in [
+            "sf_demo",
+            "sf",
+            "sf_test",
+            "sf_test_db_demo",
+            "sf_test_db_x_1",
+        ] {
+            assert_eq!(owner_of(kept, Some(1_000_000)), None, "{kept}");
+        }
+    }
+
+    async fn exists(admin: &mut PgConnection, name: &str) -> bool {
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_database WHERE datname = $1)")
+            .bind(name)
+            .fetch_one(admin)
+            .await
+            .expect("looks up database")
+    }
+
+    #[tokio::test]
+    async fn database_is_dropped_when_the_thread_of_its_test_ends() {
+        let Some(base) = base_url() else {
+            return;
+        };
+        let name = std::thread::spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("builds runtime")
+                .block_on(async {
+                    let db = test_db().await.expect("creates database");
+                    sqlx::query_scalar::<_, String>("SELECT current_database()::text")
+                        .fetch_one(db.pool())
+                        .await
+                        .expect("reads name")
+                })
+        })
+        .join()
+        .expect("test thread ends");
+        let mut admin = admin_connection(&base).await;
+        for _ in 0..600 {
+            if !exists(&mut admin, &name).await {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("{name} was not dropped");
+    }
+
+    #[tokio::test]
+    async fn only_databases_without_a_living_owner_are_deleted() {
+        let Some(base) = base_url() else {
+            return;
+        };
+        let live_run = Uuid::now_v7().simple().to_string();
+        let dead_run = Uuid::now_v7().simple().to_string();
+        let id = Uuid::now_v7().simple().to_string();
+        let live = format!("{TEST_PREFIX}{live_run}_0");
+        let dead = format!("{TEST_PREFIX}{dead_run}_0");
+        let held_template = format!("{TEMPLATE_PREFIX}held{id}");
+        let old_template = format!("{TEMPLATE_PREFIX}old{id}");
+        let recent_template = format!("{TEMPLATE_PREFIX}new{id}");
+
+        let mut owner = admin_connection(&base).await;
+        for name in [&live_run, &held_template] {
+            lock(
+                &mut owner,
+                "SELECT pg_advisory_lock_shared(hashtext($1))",
+                name,
+            )
+            .await;
+        }
+        let mut admin = admin_connection(&base).await;
+        for name in [
+            &live,
+            &dead,
+            &held_template,
+            &old_template,
+            &recent_template,
+        ] {
+            execute(&mut admin, format!("CREATE DATABASE \"{name}\"")).await;
+        }
+        for name in [&held_template, &old_template] {
+            execute(&mut admin, format!("COMMENT ON DATABASE \"{name}\" IS '1'")).await;
+        }
+        mark_used(&mut admin, &recent_template).await;
+
+        let this_run = current_run(&base).await;
+        delete_abandoned_databases(&mut admin, &this_run.id, &this_run.template).await;
+
+        for name in [&dead, &old_template] {
+            for _ in 0..600 {
+                if !exists(&mut admin, name).await {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert!(!exists(&mut admin, name).await, "{name} was not deleted");
+        }
+        assert!(exists(&mut admin, &live).await);
+        assert!(exists(&mut admin, &held_template).await);
+        assert!(exists(&mut admin, &recent_template).await);
+        assert!(exists(&mut admin, &this_run.template).await);
+        for name in [&live, &held_template, &recent_template] {
+            drop_database(&mut admin, name).await;
+        }
     }
 
     #[tokio::test]
