@@ -9,6 +9,8 @@ if [ "$root" = "$main" ]; then
   exit 1
 fi
 
+"$root/scripts/check-target-disk"
+
 share_dependencies() {
   local from="$1/debug" to="$2/debug" part
   mkdir -p "$to/deps"
