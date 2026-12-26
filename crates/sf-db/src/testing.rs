@@ -10,15 +10,13 @@ use std::{
     },
 };
 
+use futures::future::join_all;
 use sf_core::{
     ids::{NodeId, OrgId, PoolId, ProjectId, SessionId, UserId},
     policy::Policy,
 };
 use sha2::{Digest, Sha256};
-use sqlx::{
-    Connection, PgConnection,
-    postgres::{PgConnectOptions, PgPoolOptions},
-};
+use sqlx::{Connection, PgConnection, postgres::PgPoolOptions};
 use tokio::sync::{OnceCell, oneshot};
 use uuid::Uuid;
 
@@ -43,8 +41,13 @@ const BUILDING_SUFFIX: &str = "_building";
 /// How long a template nobody uses is kept, in seconds.
 const TEMPLATE_KEPT_SECS: i64 = 60 * 60;
 
+/// How many databases are dropped at once.
+const DROP_CONNECTIONS: usize = 4;
+
 /// How many finished databases may wait to be dropped before tests wait for the janitor.
-const DROP_QUEUE: usize = 1024;
+///
+/// Every database holds about 10 MB, often in memory, so they must not pile up.
+const DROP_QUEUE: usize = 4;
 
 /// The databases of this process, prepared once by its janitor thread.
 static RUN: OnceCell<Run> = OnceCell::const_new();
@@ -118,21 +121,9 @@ fn is_development_server(url: &str) -> bool {
         .any(|part| part.trim_end_matches('/') == "host=/tmp/sf-pg")
 }
 
-/// Opens a small pool whose idle connections Postgres closes after a second.
-///
-/// Server state built by tests can outlive them, and would keep these connections until the
-/// process exits. The pool checks a connection before reusing it, so a closed one is replaced.
 async fn connect(url: &str) -> Db {
-    let options = unwrap_or_panic(
-        url.parse::<PgConnectOptions>(),
-        "failed to parse test database url",
-    )
-    .options([("idle_session_timeout", "1000")]);
     let pool = unwrap_or_panic(
-        PgPoolOptions::new()
-            .max_connections(3)
-            .connect_with(options)
-            .await,
+        PgPoolOptions::new().max_connections(3).connect(url).await,
         "failed to connect to test database",
     );
     Db::from_pool(pool)
@@ -202,8 +193,20 @@ fn keep_databases(
     });
     let _ = ready.send(template.clone());
     runtime.block_on(delete_abandoned_databases(&mut admin, run, &template));
-    while let Ok(name) = to_drop.recv() {
-        runtime.block_on(drop_database(&mut admin, &name));
+    let mut connections = runtime.block_on(async {
+        let mut connections = Vec::with_capacity(DROP_CONNECTIONS);
+        for _ in 0..DROP_CONNECTIONS {
+            connections.push(admin_connection(base).await);
+        }
+        connections
+    });
+    while let Ok(first) = to_drop.recv() {
+        let names = std::iter::once(first).chain(to_drop.try_iter());
+        let drops = connections
+            .iter_mut()
+            .zip(names)
+            .map(|(connection, name)| async move { drop_database(connection, &name).await });
+        runtime.block_on(join_all(drops));
     }
 }
 
