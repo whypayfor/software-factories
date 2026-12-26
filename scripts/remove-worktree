@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [ "$#" -ne 1 ]; then
+  echo "usage: $0 PATH" >&2
+  exit 2
+fi
+
+refuse() {
+  echo "keeping $worktree: $1" >&2
+  exit 1
+}
+
+worktree="$(git -C "$1" rev-parse --path-format=absolute --show-toplevel)"
+main="$(dirname "$(git -C "$worktree" rev-parse --path-format=absolute --git-common-dir)")"
+[ "$worktree" != "$main" ] || refuse "it is the main checkout"
+[ -z "$(git -C "$worktree" status --porcelain)" ] || refuse "it has uncommitted or untracked files"
+
+git -C "$worktree" fetch --quiet origin
+head="$(git -C "$worktree" rev-parse HEAD)"
+branch="$(git -C "$worktree" symbolic-ref --quiet --short HEAD || true)"
+elsewhere="$(git -C "$worktree" for-each-ref --contains "$head" --format='%(refname)' refs/heads refs/remotes |
+  grep -vxF "refs/heads/$branch" || true)"
+if [ -z "$elsewhere" ]; then
+  merged="$(git -C "$worktree" merge-tree --write-tree origin/main "$head" 2>/dev/null | head -1 || true)"
+  [ "$merged" = "$(git -C "$worktree" rev-parse 'origin/main^{tree}')" ] ||
+    refuse "its commits are neither merged nor pushed"
+fi
+
+if [ -d "$worktree/target" ]; then
+  rm -rf -- "$worktree/target"
+fi
+git -C "$main" worktree remove "$worktree"
+echo "removed $worktree"

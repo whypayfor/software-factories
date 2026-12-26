@@ -76,3 +76,26 @@ reading a file outside `crates/`, add the file to `TEST_INPUTS` in this script.
 
 Copies the compiled dependencies from the main checkout into a new worktree. Run
 it before the first build there.
+
+## `scripts/measure-writes`
+
+Shows how many bytes a command writes to disk.
+
+`scripts/measure-writes [--label TEXT] [--unit USER_UNIT]... -- COMMAND`
+
+It runs the command in its own cgroup, waits until everything is on disk and
+prints one line: bytes written to solid-state and to hard disks, the peak memory
+of its programs including files on tmpfs, the time and the exit code. Add
+`--unit` for each systemd user unit whose writes belong to the command, such as
+a database server. Its counters cover what the unit writes during the command.
+It needs cgroup v2 and a systemd user session.
+
+## `scripts/remove-worktree`
+
+Deletes a finished worktree together with its build output.
+
+`scripts/remove-worktree PATH`
+
+It refuses the main checkout, a worktree with uncommitted or untracked files, and
+one whose commits are neither pushed nor already part of `origin/main` (squash
+merges count). The branch itself is kept.
