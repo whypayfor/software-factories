@@ -1,0 +1,140 @@
+#!/usr/bin/env python3
+"""Runs a command with a temporary directory of its own.
+
+Usage: scripts/with-tmpdir COMMAND [ARG]...
+
+Creates `/tmp/sft-*`, passes it as `TMPDIR` and deletes it when the command ends,
+fails or is interrupted, together with any process still using it. A run that was
+killed outright leaves its directory behind; the next run deletes it. Directories
+of live runs and everything else in `/tmp` are left alone. The name is short
+because tests put Unix sockets inside.
+
+OpenCode unpacks the same 22 MB of libraries at every start unless they are there
+already, so `BUN_TMPDIR` keeps them in `/tmp` for all runs.
+"""
+
+import fcntl
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+BASE = Path("/tmp")
+PREFIX = "sft-"
+GRACE_SECS = 10
+
+
+def lock(path, flags=fcntl.LOCK_EX):
+    """Returns a descriptor that holds a lock on `path`, or `None` when it is taken or gone."""
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError:
+        return None
+    try:
+        fcntl.flock(descriptor, flags)
+        return descriptor
+    except BlockingIOError:
+        os.close(descriptor)
+        return None
+
+
+def users(directory):
+    """Returns the processes that were started for `directory`."""
+    path = os.fsencode(directory)
+    found = []
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit() or int(entry.name) == os.getpid():
+            continue
+        try:
+            environment = (entry / "environ").read_bytes().split(b"\0")
+            command = (entry / "cmdline").read_bytes()
+        except OSError:
+            continue
+        if b"TMPDIR=" + path in environment or path + b"/" in command:
+            found.append(int(entry.name))
+    return found
+
+
+def delete(directory):
+    """Stops the processes that use `directory` and deletes it."""
+    deadline = time.monotonic() + GRACE_SECS
+    while (pids := users(directory)) and time.monotonic() < deadline:
+        for pid in pids:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        time.sleep(0.05)
+    for folder, _, _ in os.walk(directory):
+        os.chmod(folder, 0o700)
+    shutil.rmtree(directory, ignore_errors=True)
+
+
+def delete_abandoned():
+    """Deletes the directories whose run no longer exists."""
+    for directory in BASE.glob(PREFIX + "*"):
+        if directory.is_symlink() or not directory.is_dir() or directory.stat().st_uid != os.getuid():
+            continue
+        held = lock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if held is not None:
+            delete(directory)
+            os.close(held)
+
+
+def create():
+    """Creates and locks a new directory without another run mistaking it for an abandoned one."""
+    guard = os.open(BASE / f"sft.{os.getuid()}.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    fcntl.flock(guard, fcntl.LOCK_EX)
+    try:
+        delete_abandoned()
+        directory = tempfile.mkdtemp(prefix=PREFIX, dir=BASE)
+        return directory, lock(directory)
+    finally:
+        os.close(guard)
+
+
+def main():
+    if len(sys.argv) < 2:
+        sys.exit("usage: scripts/with-tmpdir COMMAND [ARG]...")
+    received = []
+    child = None
+
+    def forward(number, _frame):
+        received.append(number)
+        if child is not None:
+            try:
+                os.killpg(child.pid, number)
+            except ProcessLookupError:
+                pass
+
+    for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(number, forward)
+    directory, held = create()
+    status = 1
+    try:
+        if not received:
+            environment = {"BUN_TMPDIR": str(BASE), **os.environ, "TMPDIR": directory}
+            child = subprocess.Popen(sys.argv[1:], env=environment, start_new_session=True)
+        while child is not None:
+            try:
+                status = child.wait(GRACE_SECS if received else 1)
+                break
+            except subprocess.TimeoutExpired:
+                if received:
+                    os.killpg(child.pid, signal.SIGKILL)
+    except FileNotFoundError as error:
+        print(error, file=sys.stderr)
+        status = 127
+    finally:
+        delete(directory)
+        os.close(held)
+    if received:
+        sys.exit(128 + received[0])
+    sys.exit(status if status >= 0 else 128 - status)
+
+
+main()

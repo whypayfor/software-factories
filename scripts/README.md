@@ -109,8 +109,9 @@ Shows how many bytes a command writes to disk.
 `scripts/measure-writes [--label TEXT] [--unit USER_UNIT]... -- COMMAND`
 
 It runs the command in its own cgroup, waits until everything is on disk and
-prints one line: bytes written to solid-state and to hard disks, the peak memory
-of its programs including files on tmpfs, the time and the exit code. Add
+prints one line: bytes written to solid-state and to hard disks, bytes written by
+the units, the peak memory of its programs including files on tmpfs, the peak size
+of `TMPDIR`, the time and the exit code. Add
 `--unit` for each systemd user unit whose writes belong to the command, such as
 a database server. Its counters cover what the unit writes during the command.
 It needs cgroup v2 and a systemd user session.
@@ -124,3 +125,24 @@ Deletes a finished worktree together with its build output.
 It refuses the main checkout, a worktree with uncommitted or untracked files, and
 one whose commits are neither pushed nor already part of `origin/main` (squash
 merges count). The branch itself is kept.
+
+## `scripts/with-tmpdir`
+
+Runs a command with a temporary directory of its own, `/tmp/sft-*`.
+
+`scripts/with-tmpdir COMMAND`
+
+The directory is deleted when the command ends, fails or is interrupted, together
+with any process that still uses it. If the run itself is killed, the next run
+deletes it. Nothing else in `/tmp` is touched. `scripts/check` runs the tests this
+way.
+
+## `scripts/measure-tests`
+
+Shows how much each group of tests writes, and where.
+
+`scripts/measure-tests [--only TEXT]`
+
+It runs every test binary on its own and prints what it wrote to `TMPDIR`, to
+`target/` and through the test Postgres, and the peak size of `TMPDIR`. The VM
+tests count when the `SF_TEST_FC_*` variables are set.

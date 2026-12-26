@@ -1,0 +1,108 @@
+#!/usr/bin/env python3
+"""Shows how much each group of tests writes, and where.
+
+Usage: scripts/measure-tests [--only TEXT]
+
+Builds the tests, then runs every test binary and the documentation tests one by
+one, each with its own `TMPDIR`, and prints a table sorted by bytes written:
+
+- `target`: files under `target/` changed by the group;
+- `TMPDIR`: everything else its processes wrote to disk;
+- `Postgres`: what the test server wrote to disk;
+- the peak size of `TMPDIR`.
+
+Files deleted before the kernel writes them out do not count. The VM tests are
+included when the `SF_TEST_FC_*` variables are set.
+"""
+
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+LINE = re.compile(
+    r"writes: ssd ([\d.]+) MiB, hdd ([\d.]+) MiB, units ([\d.]+) MiB, peak memory (\d+) MiB, "
+    r"peak TMPDIR ([\d.]+) MiB, ([\d.]+) s, exit (\d+)"
+)
+MIB = 1024 * 1024
+
+
+def groups():
+    """Builds the tests and yields a name, folder and command for every test group.
+
+    The binaries are run directly. Running `cargo test` for one package would choose other
+    dependency features than the whole suite and compile everything again.
+    """
+    build = ["cargo", "test", "--workspace", "--no-run", "--message-format=json-render-diagnostics"]
+    output = subprocess.run(build, cwd=ROOT, check=True, stdout=subprocess.PIPE, text=True).stdout
+    for line in output.splitlines():
+        message = json.loads(line)
+        if message.get("executable") and message.get("profile", {}).get("test"):
+            folder = Path(message["manifest_path"]).parent
+            target = message["target"]
+            yield f"{folder.name} {target['kind'][0]} {target['name']}", folder, [message["executable"]]
+    yield "documentation tests", ROOT, ["cargo", "test", "--workspace", "--doc", "--no-fail-fast"]
+
+
+def changed_since(folder, moment):
+    """Returns the size of the files in `folder` modified after `moment`."""
+    total = 0
+    for parent, _, names in os.walk(folder):
+        for name in names:
+            try:
+                status = os.stat(os.path.join(parent, name))
+            except FileNotFoundError:
+                continue
+            if status.st_mtime > moment:
+                total += status.st_blocks * 512
+    return total
+
+
+def main():
+    only = sys.argv[2] if len(sys.argv) == 3 and sys.argv[1] == "--only" else ""
+    if len(sys.argv) > 1 and not only:
+        sys.exit(__doc__)
+    subprocess.run([ROOT / "scripts/test-db", "start"], check=True, stdout=subprocess.DEVNULL)
+    os.environ.setdefault("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+    active = subprocess.run(["systemctl", "--user", "is-active", "-q", "sf-test-pg"]).returncode == 0
+    unit = ["--unit", "sf-test-pg"] if active else []
+    rows, failed = [], []
+    for name, folder, command in groups():
+        if only not in name:
+            continue
+        started = time.time()
+        with tempfile.TemporaryFile("w+") as output:
+            subprocess.run(
+                [ROOT / "scripts/with-tmpdir", ROOT / "scripts/measure-writes", *unit, "--label", name, "--", *command],
+                cwd=folder,
+                env={**os.environ, "CARGO_MANIFEST_DIR": str(folder)},
+                stdout=output,
+                stderr=subprocess.STDOUT,
+            )
+            output.seek(0)
+            text = output.read()
+        found = LINE.search(text)
+        if found is None:
+            sys.exit(f"{name} could not be measured:\n{text}")
+        ssd, hdd, postgres, _, peak, seconds, status = map(float, found.groups())
+        target = changed_since(ROOT / "target", started) / MIB
+        rows.append((max(ssd + hdd - target, 0), target, postgres, peak, seconds, name))
+        if status:
+            failed.append(f"{name}\n{text}")
+    rows.sort(key=lambda row: -sum(row[:3]))
+    totals = [sum(row[column] for row in rows) for column in range(5)]
+    totals[3] = max((row[3] for row in rows), default=0)
+    rows.append((*totals, "all groups, with the largest peak"))
+    print(f"{'TMPDIR':>9} {'target':>9} {'Postgres':>9} {'peak':>9} {'seconds':>8}  MiB written by")
+    for temporary, target, postgres, peak, seconds, name in rows:
+        print(f"{temporary:9.1f} {target:9.1f} {postgres:9.1f} {peak:9.1f} {seconds:8.1f}  {name}")
+    if failed:
+        sys.exit("failed: " + "\n".join(failed))
+
+
+main()

@@ -765,10 +765,8 @@ mod tests {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |duration| duration.as_nanos());
-        let path = PathBuf::from(format!(
-            "/tmp/sf-image-{label}-{}-{nanos}",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("sf-image-{label}-{}-{nanos}", std::process::id()));
         let _ = std::fs::remove_dir_all(&path);
         path
     }

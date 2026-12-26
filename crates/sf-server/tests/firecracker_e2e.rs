@@ -95,7 +95,9 @@ struct TempState {
 
 impl TempState {
     fn new() -> Self {
-        let path = PathBuf::from(format!("/tmp/sf-t-{}", uuid::Uuid::now_v7().simple()));
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let counter = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("sf-t-{:x}-{counter:x}", std::process::id()));
         let _ = std::fs::remove_dir_all(&path);
         std::fs::create_dir_all(&path).expect("create temp state dir");
         Self { path }
