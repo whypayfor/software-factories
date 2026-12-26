@@ -94,7 +94,7 @@ stop_stack() {
   fi
   if [ -f "$env_file" ]; then
     if [ -n "$e2e_db" ]; then
-      dropdb -h /tmp/sf-pg --if-exists --force "$e2e_db" >/dev/null 2>&1 || true
+      dropdb -h /tmp/sf-test-pg --if-exists --force "$e2e_db" >/dev/null 2>&1 || true
     fi
     if [ -n "$run_dir" ]; then
       rm -rf -- "$run_dir"
@@ -178,8 +178,8 @@ start_stack() {
     echo "web/dist is missing; run pnpm build" >&2
     return 1
   fi
-  if [ ! -S /tmp/sf-pg/.s.PGSQL.5432 ]; then
-    echo "Postgres is not running on /tmp/sf-pg" >&2
+  if [ ! -S /tmp/sf-test-pg/.s.PGSQL.5432 ]; then
+    echo "Postgres is not running on /tmp/sf-test-pg; run scripts/test-db start" >&2
     return 1
   fi
 
@@ -191,13 +191,13 @@ start_stack() {
   local db="sf_e2e_${run_id}"
   local run_dir="$e2e_dir/run-${run_id}"
   mkdir -p "$run_dir/data" "$run_dir/node"
-  local database_url="postgres:///$db?host=/tmp/sf-pg"
+  local database_url="postgres:///$db?host=/tmp/sf-test-pg"
   local secret
   secret="$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
   local email="admin@example.com"
   local password="e2e-password-115"
 
-  createdb -h /tmp/sf-pg "$db"
+  createdb -h /tmp/sf-test-pg "$db"
 
   local fake_pid="" server_pid="" node_pid=""
   cleanup_on_error() {
@@ -205,7 +205,7 @@ start_stack() {
     [ -n "$server_pid" ] && kill -TERM "$server_pid" 2>/dev/null || true
     [ -n "$node_pid" ] && kill -TERM "$node_pid" 2>/dev/null || true
     kill_state_firecrackers "$run_dir/node"
-    dropdb -h /tmp/sf-pg --if-exists --force "$db" >/dev/null 2>&1 || true
+    dropdb -h /tmp/sf-test-pg --if-exists --force "$db" >/dev/null 2>&1 || true
     rm -rf "$run_dir"
   }
 

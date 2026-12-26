@@ -173,7 +173,7 @@ Callers use the traits in `sf_core::store`, never Postgres directly:
 | `BlobStore` | local directory or S3-compatible | deployment choice; goal file contents live under `goals/{goal_id}/objects/{object_id}` |
 | `UsageLedger` | append-only `usage_records` table | hot path of every model call |
 
-Queries use `sqlx::query` and `sqlx::query_as` with runtime checking (no `query!` macros), so the workspace builds without a database. Tests that need Postgres read `SF_TEST_DATABASE_URL` and skip when it is unset.
+Queries use `sqlx::query` and `sqlx::query_as` with runtime checking (no `query!` macros), so the workspace builds without a database. Tests that need Postgres read `SF_TEST_DATABASE_URL` and skip when it is unset. `scripts/test-db` runs their server, apart from the development server of `scripts/dev-db`: it gives up all durability and keeps its data in memory when there is room.
 
 ## API
 

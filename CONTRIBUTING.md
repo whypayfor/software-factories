@@ -25,10 +25,11 @@ cargo test --workspace
 ```
 
 Some tests use Postgres. The development shell sets `SF_TEST_DATABASE_URL` to
-`postgres:///sf_test?host=/tmp/sf-pg`; start the throwaway server first:
+`postgres:///sf_test?host=/tmp/sf-test-pg`; start the disposable test
+server first:
 
 ```sh
-scripts/dev-db start
+scripts/test-db start
 ```
 
 Tests that need Postgres skip when `SF_TEST_DATABASE_URL` is unset. To run the

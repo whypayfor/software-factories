@@ -28,19 +28,31 @@ start() {
     pg_ctl -D "$data" -w -l "$data.log" \
       -o "-c listen_addresses='' -c unix_socket_directories=$sock -c max_connections=400" start >/dev/null
   fi
-  for db in sf sf_test; do
-    createdb -h "$sock" "$db" 2>/dev/null || true
-  done
+  createdb -h "$sock" sf 2>/dev/null || true
   echo "postgres:///sf?host=$sock"
 }
 
 stop() {
-  pg_ctl -D "$data" -m fast stop >/dev/null 2>&1 || true
+  pg_isready -q -h "$sock" || return 0
+  local others
+  others="$(psql -h "$sock" -d postgres -XAtc \
+    "select distinct datname from pg_stat_activity where backend_type = 'client backend' and pid <> pg_backend_pid() and datname <> 'sf'")"
+  if [ -n "$others" ]; then
+    echo "not stopping: other databases on this server are in use:" $others >&2
+    exit 1
+  fi
+  pg_ctl -D "$data" -m fast stop >/dev/null
+}
+
+reset() {
+  start >/dev/null
+  dropdb -h "$sock" --if-exists --force sf
+  start
 }
 
 case "${1:-start}" in
   start) start ;;
   stop) stop ;;
-  reset) stop; rm -rf "$data"; start ;;
+  reset) reset ;;
   *) echo "usage: $0 [start|stop|reset]" >&2; exit 2 ;;
 esac

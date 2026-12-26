@@ -48,7 +48,8 @@ cargo build -p sf-desktop-core --example serve
 scripts/build-guest-image
 ```
 
-The tests need a Postgres server on the Unix socket `/tmp/sf-pg`; they create
+The tests need a Postgres server on the Unix socket `/tmp/sf-test-pg`
+(`scripts/test-db start`); they create
 and drop their own database and never start, stop or reset Postgres. The stack
 uses free ports in 19400-19499 and state under `/tmp/sfn-e2e`, and leaves port
 18080 and the `sf_demo` database alone. Everything it starts is stopped by pid
@@ -73,5 +74,5 @@ web/e2e/stack.sh stop
 
 `start` starts the fake provider, server and node and writes `stack.env`; `stop`
 stops only the pids the script started and drops the database. All state lives
-under `/tmp/sfn-e2e`. Postgres must already be running on `/tmp/sf-pg`; the
+under `/tmp/sfn-e2e`. Postgres must already be running on `/tmp/sf-test-pg`; the
 script never starts, stops or resets it.

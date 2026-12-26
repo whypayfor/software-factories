@@ -18,7 +18,7 @@ cargo build --workspace
 scripts/dev-db start
 ```
 
-`scripts/dev-db start` starts a throwaway Postgres on the Unix socket `/tmp/sf-pg` and prints its URL, `postgres:///sf?host=/tmp/sf-pg`. Export it for the `sf server` commands:
+`scripts/dev-db start` starts a development Postgres on the Unix socket `/tmp/sf-pg` and prints its URL, `postgres:///sf?host=/tmp/sf-pg`. Export it for the `sf server` commands:
 
 ```sh
 export SF_DATABASE_URL="postgres:///sf?host=/tmp/sf-pg"
