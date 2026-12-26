@@ -13,19 +13,28 @@ You are working on one GitHub issue. The issue lists the files you may create or
 
 ## While you work
 
-- In a new worktree, run `scripts/seed-target` first. It copies compiled dependencies from the main checkout, so your first build is much shorter.
-- `scripts/check --affected` checks and tests only the crates your change can affect.
+- Work in a worktree. Never build or run tests in the main checkout.
+- In a new worktree, run `scripts/seed-target` first. It takes compiled dependencies from the main checkout, so your first build is shorter and writes less.
+- Check your work with `scripts/check --affected`. It checks and tests only the crates your change can affect.
+
+## Keep disk writes low
+
+- Benchmarks start with two or three repetitions. If you need more, write down why next to the results.
+- Before work that will write more than 100 GB in total, counting every repetition, estimate the figure and ask the user. `scripts/measure-writes` shows what a command writes.
+- Delete the images, snapshots and temporary directories you created when you finish.
+- Remove a finished worktree with `scripts/remove-worktree`, which also deletes its build output.
 
 ## Before you finish
 
-All of these must pass, from the repository root:
+`scripts/check --affected` must pass on your last commit. Do not run the full suite; exactly one role does:
 
-```sh
-cargo fmt --all
-cargo clippy --workspace --all-targets -- -D warnings
-cargo run -q -p sf-lint
-cargo test --workspace
-```
+| Who | Runs |
+|---|---|
+| Agent working on the issue | `scripts/check --affected` |
+| Reviewer | only the tests a finding needs |
+| Orchestrator | the full `scripts/check`, once, on the commit that will be merged |
+
+Nothing is merged without that full run. It is repeated only when the code changes afterwards or a failure needs investigating. Only a change for which `scripts/check --affected` reports that no crate is affected needs no full run. When `Cargo.lock`, `flake.lock` or the build profiles changed, the orchestrator then runs `scripts/seed-target --save`.
 
 For tests that need Postgres, run `scripts/test-db start` inside `nix develop`, which already sets `SF_TEST_DATABASE_URL`; `scripts/check` starts it for you. It is a disposable server that only holds test databases. Never run tests against `/tmp/sf-pg`, the development server: it can hold databases people use. Tests must skip, not fail, when that variable is unset.
 
