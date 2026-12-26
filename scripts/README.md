@@ -85,8 +85,19 @@ the ones of this worktree; run it after a full `scripts/check` when `Cargo.lock`
 `flake.lock` or the build profiles changed. Nothing needs to be built in the main
 checkout.
 
+To move build output to another disk, make the main checkout's `target` a
+symbolic link and run `git config sf.targetDisk rotational` in that clone.
+`scripts/check` and `scripts/seed-target` then stop when `target` is not on a hard
+disk; without the setting they check nothing. Never run `cargo clean` there: it
+deletes the link, keeps the files, and the next build writes to the wrong disk.
+Empty the folder behind the link instead:
+
+```sh
+find "$(readlink -e target)" -mindepth 1 -delete
+```
+
 The libraries are hard links when both places are on the same mount, and copies
-otherwise. The main checkout's `target` may be a symbolic link to another disk.
+otherwise.
 
 Worktrees build without incremental compilation, which only pays off when the
 same tree is rebuilt many times. Set `CARGO_INCREMENTAL=1` to turn it on.

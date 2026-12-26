@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+root="$(cd "$(dirname "$0")/.." && pwd)"
+wanted="$(git -C "$root" config --get sf.targetDisk || true)"
+case "$wanted" in
+  "") exit 0 ;;
+  rotational) ;;
+  *) echo "git config sf.targetDisk is \"$wanted\"; only \"rotational\" is known" >&2; exit 1 ;;
+esac
+
+main="$(dirname "$(git -C "$root" rev-parse --path-format=absolute --git-common-dir)")"
+
+stop() {
+  echo "$1 is not on a hard disk, as this clone requires (git config sf.targetDisk)" >&2
+  if [ -L "$1" ]; then
+    echo "it links to $(readlink "$1")" >&2
+  elif [ "$1" = "$main/target" ]; then
+    echo "restore the link: ln -s FOLDER_ON_THE_HARD_DISK $1" >&2
+  fi
+  exit 1
+}
+
+for target in "$main/target" "$root/target"; do
+  place="$target"
+  if [ ! -e "$place" ]; then
+    [ ! -L "$place" ] || stop "$target"
+    place="$(dirname "$place")"
+  fi
+  device="$(readlink -f "/sys/dev/block/$(stat -L -c '%Hd:%Ld' "$place")")"
+  [ -e "$device/queue/rotational" ] || device="$(dirname "$device")"
+  [ "$(cat "$device/queue/rotational" 2>/dev/null)" = 1 ] || stop "$target"
+done
