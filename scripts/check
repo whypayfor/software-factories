@@ -16,6 +16,11 @@ esac
 
 if [[ "${SF_TEST_DATABASE_URL:-}" == *host=/tmp/sf-test-pg* ]]; then
   scripts/test-db start >/dev/null
+  exec 8>/tmp/sf-test-pg/in-use
+  flock -s 8
+elif [[ "${SF_TEST_DATABASE_URL:-}" =~ /tmp/sf-pg($|[^0-9A-Za-z]) ]]; then
+  echo "SF_TEST_DATABASE_URL points at the development server; unset it and enter nix develop again" >&2
+  exit 1
 fi
 
 cargo fmt --all --check
