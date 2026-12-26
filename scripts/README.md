@@ -74,8 +74,22 @@ reading a file outside `crates/`, add the file to `TEST_INPUTS` in this script.
 
 ## `scripts/seed-target`
 
-Copies the compiled dependencies from the main checkout into a new worktree. Run
-it before the first build there.
+Shares compiled dependencies between worktrees, so that each one compiles and
+writes only this repository's crates.
+
+`scripts/seed-target [--save]`
+
+Without arguments, run it in a new worktree before the first build. It takes the
+dependencies kept in the main checkout's `target`. `--save` replaces those with
+the ones of this worktree; run it after a full `scripts/check` when `Cargo.lock`,
+`flake.lock` or the build profiles changed. Nothing needs to be built in the main
+checkout.
+
+The libraries are hard links when both places are on the same mount, and copies
+otherwise. The main checkout's `target` may be a symbolic link to another disk.
+
+Worktrees build without incremental compilation, which only pays off when the
+same tree is rebuilt many times. Set `CARGO_INCREMENTAL=1` to turn it on.
 
 ## `scripts/measure-writes`
 

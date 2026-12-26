@@ -8,23 +8,54 @@ if [ "$root" = "$main" ]; then
   echo "run this in a worktree, not in the main checkout" >&2
   exit 1
 fi
-if [ -e "$root/target" ]; then
-  echo "$root/target already exists; leaving it alone"
-  exit 0
-fi
-if [ ! -d "$main/target/debug" ]; then
-  echo "$main has no debug build to copy; building from scratch will work too"
-  exit 0
-fi
 
-partial="$root/target.partial"
-trap 'rm -rf "$partial"' EXIT
-rm -rf "$partial"
-mkdir -p "$partial/debug"
-for part in .fingerprint build deps; do
-  if [ -d "$main/target/debug/$part" ]; then
-    cp -a --reflink=auto "$main/target/debug/$part" "$partial/debug/$part"
+share_dependencies() {
+  local from="$1/debug" to="$2/debug" part
+  mkdir -p "$to/deps"
+  for part in .fingerprint build; do
+    mkdir -p "$to/$part"
+    find "$from/$part" -mindepth 1 -maxdepth 1 ! -name 'sf-*' \
+      -exec cp -a --reflink=auto -t "$to/$part" {} +
+  done
+  find "$from/deps" -maxdepth 1 -type f -name '*.d' ! -name 'sf_*' ! -name 'libsf_*' \
+    -exec cp -a --reflink=auto -t "$to/deps" {} +
+  local libraries=("$from/deps" -maxdepth 1 -type f
+    '(' -name '*.rlib' -o -name '*.rmeta' -o -name '*.so' ')' ! -name 'libsf_*')
+  if ! find "${libraries[@]}" -exec cp -al -t "$to/deps" {} + 2>/dev/null; then
+    find "${libraries[@]}" -exec cp -a --reflink=auto --remove-destination -t "$to/deps" {} +
   fi
-done
-mv "$partial" "$root/target"
-echo "copied compiled dependencies from $main/target"
+}
+
+case "${1:-}" in
+  "")
+    if [ -e "$root/target" ]; then
+      echo "$root/target already exists; leaving it alone"
+      exit 0
+    fi
+    if [ ! -d "$main/target/debug/deps" ]; then
+      echo "$main has no compiled dependencies; building from scratch will work too"
+      exit 0
+    fi
+    partial="$root/target.partial"
+    trap 'rm -rf "$partial"' EXIT
+    rm -rf "$partial"
+    share_dependencies "$main/target" "$partial"
+    mv "$partial" "$root/target"
+    echo "took compiled dependencies from $main/target"
+    ;;
+  --save)
+    if [ ! -d "$root/target/debug/deps" ]; then
+      echo "$root has no debug build to save" >&2
+      exit 1
+    fi
+    mkdir -p "$main/target"
+    partial="$main/target/debug.partial"
+    trap 'rm -rf "$partial"' EXIT
+    rm -rf "$partial"
+    share_dependencies "$root/target" "$partial"
+    rm -rf "$main/target/debug"
+    mv "$partial/debug" "$main/target/debug"
+    echo "saved compiled dependencies to $main/target"
+    ;;
+  *) echo "usage: $0 [--save]" >&2; exit 2 ;;
+esac
