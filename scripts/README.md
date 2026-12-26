@@ -74,3 +74,13 @@ of its programs including files on tmpfs, the time and the exit code. Add
 `--unit` for each systemd user unit whose writes belong to the command, such as
 a database server. Its counters cover what the unit writes during the command.
 It needs cgroup v2 and a systemd user session.
+
+## `scripts/remove-worktree`
+
+Deletes a finished worktree together with its build output.
+
+`scripts/remove-worktree PATH`
+
+It refuses the main checkout, a worktree with uncommitted or untracked files, and
+one whose commits are neither pushed nor already part of `origin/main` (squash
+merges count). The branch itself is kept.
