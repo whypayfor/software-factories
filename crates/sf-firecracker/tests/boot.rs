@@ -2044,7 +2044,7 @@ async fn suspended_memory_file_is_sparse_and_resumes_with_process_and_tmp_file()
         let backend = FirecrackerBackend::new(config).expect("create backend");
         let id = ComputerId::new();
         backend
-            .create(id, spec_with_memory(2048))
+            .create(id, spec_with_memory(1024))
             .await
             .expect("create");
         backend.start(id).await.expect("start");
@@ -2063,7 +2063,7 @@ async fn suspended_memory_file_is_sparse_and_resumes_with_process_and_tmp_file()
         let computer_dir = state_dir.join(id.to_string());
         let (_, first_mem) = snapshot_files(&computer_dir);
         let (first_apparent, first_allocated) = file_sizes(&first_mem);
-        assert_eq!(first_apparent, 2048 * MIB);
+        assert_eq!(first_apparent, 1024 * MIB);
         assert!(
             first_allocated < first_apparent / 2,
             "first memory file allocated {first_allocated} of {first_apparent} bytes"
@@ -2111,7 +2111,7 @@ async fn suspended_memory_file_is_sparse_and_resumes_with_process_and_tmp_file()
             second_mem.display()
         );
         let (second_apparent, second_allocated) = file_sizes(&second_mem);
-        assert_eq!(second_apparent, 2048 * MIB);
+        assert_eq!(second_apparent, 1024 * MIB);
         assert!(
             second_allocated < second_apparent / 2,
             "second memory file allocated {second_allocated} of {second_apparent} bytes"

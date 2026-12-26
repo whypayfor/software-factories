@@ -89,6 +89,24 @@ In this run punching itself took 0.25 / 0.48 s and 2.16 / 2.38 s. The spread is 
 
 **Skipping fsync is not worth proposing.** It is safe in our design, because a host restart already discards every snapshot (`record::decide` compares the boot id). But it did not make suspends reliably faster.
 
+### Does skipping the fsync write less? (added 2026-12-26, #405)
+
+Barely, so it stays as it is. The idea was that Firecracker leaves the file in the page cache (`sync_snapshot_files: false`), we punch the zero pages, and only then fsync, so the zeros never reach the disk. The kernel does not wait that long: it starts writing as soon as a few hundred MiB are dirty.
+
+Measured with the real backend, both variants in the same binary and in alternating order, on a hard disk (ext4) that also served other programs. Bytes are the cgroup's `wbytes` after a `sync`. "After work" fills and frees 1,100 MiB (3,000 MiB in the 8 GiB guest) and writes 256 MiB to disk. Two runs each:
+
+| Guest | Kept in the file | Written today | Written without Firecracker's fsync |
+|---|---:|---:|---:|
+| 2 GiB, fresh | 77 MiB | 2,048 / 2,049 MiB | 1,647 / 1,615 MiB |
+| 2 GiB, after work | 344 to 421 MiB | 2,048 / 2,048 MiB | 1,854 / 1,737 MiB |
+| 8 GiB, fresh | 183 MiB | 8,192 / 8,192 MiB | 8,192 / 8,192 MiB |
+| 8 GiB, after work | 1,152 to 1,672 MiB | 8,218 / 8,192 MiB | 8,192 / 8,192 MiB |
+
+- An 8 GiB computer saves nothing, a 2 GiB one 10% to 21%. With the disk saturated by another job, the 2 GiB saving after work was 8%.
+- Resume times show no difference between the variants beyond the noise of the disk.
+- Punching while Firecracker writes does not work either. It writes each memory region with one large `write`, and on ext4 a punch waits until that call returns.
+- What would avoid the writes is a snapshot that never contains the untouched pages: a diff snapshot with dirty page tracking on from boot, which unlike the diff snapshot below does not depend on swap. It costs the running guest some speed, and after a resume each new file must be merged with the previous one. Not tried.
+
 ### Resume cost
 
 First command answered, in milliseconds:
