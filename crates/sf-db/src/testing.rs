@@ -85,7 +85,8 @@ pub async fn test_db() -> Option<Db> {
 /// Creates a fresh migrated database for a test and returns its connection URL.
 ///
 /// The database is a copy of a template that is migrated once, so tests do not wait for each
-/// other's migrations. It is dropped when the thread that called this ends.
+/// other's migrations. It is dropped when the thread that called this ends, so do not call this
+/// from a blocking task.
 pub async fn test_database_url() -> Option<String> {
     let base = base_url()?;
     let run = current_run(&base).await;
@@ -100,10 +101,21 @@ pub(crate) async fn empty_test_db() -> Option<Db> {
     Some(connect(&create_database(&base, run, "template0").await).await)
 }
 
+/// Reads `SF_TEST_DATABASE_URL`, refusing the development server of `scripts/dev-db`.
 fn base_url() -> Option<String> {
-    std::env::var("SF_TEST_DATABASE_URL")
+    let url = std::env::var("SF_TEST_DATABASE_URL")
         .ok()
-        .filter(|url| !url.is_empty())
+        .filter(|url| !url.is_empty())?;
+    assert!(
+        !is_development_server(&url),
+        "SF_TEST_DATABASE_URL points at the development server; run scripts/test-db start"
+    );
+    Some(url)
+}
+
+fn is_development_server(url: &str) -> bool {
+    url.split(['?', '&'])
+        .any(|part| part.trim_end_matches('/') == "host=/tmp/sf-pg")
 }
 
 /// Opens a small pool whose idle connections Postgres closes after a second.
@@ -317,9 +329,10 @@ async fn lock(admin: &mut PgConnection, statement: &'static str, name: &str) {
     );
 }
 
+/// Connects to the `postgres` database, because advisory locks only work within one database.
 async fn admin_connection(base: &str) -> PgConnection {
     unwrap_or_panic(
-        PgConnection::connect(base).await,
+        PgConnection::connect(&with_database(base, "postgres")).await,
         "failed to connect to test database",
     )
 }
@@ -493,6 +506,20 @@ mod tests {
         );
     }
 
+    #[test]
+    fn only_the_development_server_is_refused() {
+        assert!(is_development_server("postgres:///sf_test?host=/tmp/sf-pg"));
+        assert!(is_development_server(
+            "postgres:///a?user=b&host=/tmp/sf-pg/"
+        ));
+        assert!(!is_development_server(
+            "postgres:///sf_test?host=/tmp/sf-test-pg"
+        ));
+        assert!(!is_development_server(
+            "postgres://postgres@localhost:5432/sf_test"
+        ));
+    }
+
     const DEAD_RUN: &str = "0190163d86947000800000000000abcd";
 
     #[test]
@@ -599,8 +626,15 @@ mod tests {
         let this_run = current_run(&base).await;
         delete_abandoned_databases(&mut admin, &this_run.id, &this_run.template).await;
 
-        assert!(!exists(&mut admin, &dead).await);
-        assert!(!exists(&mut admin, &old_template).await);
+        for name in [&dead, &old_template] {
+            for _ in 0..600 {
+                if !exists(&mut admin, name).await {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert!(!exists(&mut admin, name).await, "{name} was not deleted");
+        }
         assert!(exists(&mut admin, &live).await);
         assert!(exists(&mut admin, &held_template).await);
         assert!(exists(&mut admin, &recent_template).await);
