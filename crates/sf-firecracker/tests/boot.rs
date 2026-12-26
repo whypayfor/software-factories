@@ -795,7 +795,10 @@ async fn suspend_and_resume_with_free_page_reporting_keeps_guest_working() {
     tokio::time::timeout(SUSPEND_TIMEOUT, async move {
         let backend = FirecrackerBackend::new(config).expect("create backend");
         let id = ComputerId::new();
-        backend.create(id, spec()).await.expect("create");
+        backend
+            .create(id, spec_with_memory(256))
+            .await
+            .expect("create");
         backend.start(id).await.expect("start");
         backend.stop(id, StopMode::Suspend).await.expect("suspend");
         assert_eq!(
@@ -834,7 +837,10 @@ async fn suspended_computer_resumes_with_other_free_page_reporting_setting() {
             boot_config.free_page_reporting = boot_flag;
             let id = ComputerId::new();
             let backend = FirecrackerBackend::new(boot_config).expect("create boot backend");
-            backend.create(id, spec()).await.expect("create");
+            backend
+                .create(id, spec_with_memory(256))
+                .await
+                .expect("create");
             backend.start(id).await.expect("start");
             backend.stop(id, StopMode::Suspend).await.expect("suspend");
             backend.detach().await;
@@ -1267,9 +1273,15 @@ async fn unsupported_operations_and_duplicate_create_are_rejected() {
     tokio::time::timeout(TEST_TIMEOUT, async move {
         let backend = FirecrackerBackend::new(config).expect("create backend");
         let id = ComputerId::new();
-        backend.create(id, spec()).await.expect("create");
+        backend
+            .create(id, spec_with_memory(256))
+            .await
+            .expect("create");
 
-        let duplicate = backend.create(id, spec()).await.expect_err("duplicate");
+        let duplicate = backend
+            .create(id, spec_with_memory(256))
+            .await
+            .expect_err("duplicate");
         assert!(
             matches!(duplicate, BackendError::InvalidState(_)),
             "expected invalid state, got {duplicate:?}"
@@ -1297,7 +1309,7 @@ async fn unsupported_operations_and_duplicate_create_are_rejected() {
             other => panic!("expected invalid state for suspend, got {other:?}"),
         }
 
-        let mut snapshot_spec = spec();
+        let mut snapshot_spec = spec_with_memory(256);
         snapshot_spec.boot = BootSource::Snapshot {
             id: SnapshotId::new(),
         };
@@ -1326,7 +1338,7 @@ fn find_program(name: &str) -> Option<PathBuf> {
 }
 
 fn oci_spec(reference: &str, digest: &str) -> ComputerSpec {
-    let mut request = spec();
+    let mut request = spec_with_memory(256);
     request.boot = BootSource::Oci {
         reference: reference.to_owned(),
         digest: digest.to_owned(),
@@ -1958,7 +1970,7 @@ async fn suspend_and_resume_keep_processes_and_memory() {
     tokio::time::timeout(SUSPEND_TIMEOUT, async move {
         let backend = FirecrackerBackend::new(config).expect("create backend");
         let id = ComputerId::new();
-        backend.create(id, spec()).await.expect("create");
+        backend.create(id, spec_with_memory(256)).await.expect("create");
         backend.start(id).await.expect("start");
         let sleep_pid = guest_sleep_pid(&backend, id).await;
         let contents = b"kept across suspend\n";
@@ -2158,7 +2170,7 @@ async fn clock_after_suspend_is_within_one_second_of_host() {
     tokio::time::timeout(CLOCK_TIMEOUT, async move {
         let backend = FirecrackerBackend::new(config).expect("create backend");
         let id = ComputerId::new();
-        backend.create(id, spec()).await.expect("create");
+        backend.create(id, spec_with_memory(256)).await.expect("create");
         backend.start(id).await.expect("start");
 
         let suspend_started = Instant::now();
@@ -2215,7 +2227,10 @@ async fn resumed_snapshot_is_not_loaded_again_after_crash() {
     tokio::time::timeout(SUSPEND_TIMEOUT, async move {
         let backend = FirecrackerBackend::new(config).expect("create backend");
         let id = ComputerId::new();
-        backend.create(id, spec()).await.expect("create");
+        backend
+            .create(id, spec_with_memory(256))
+            .await
+            .expect("create");
         backend.start(id).await.expect("start");
         let contents = b"only in the snapshot\n";
         write_file(&backend, id, "/tmp/sf-restore-once.txt", contents).await;
@@ -2288,7 +2303,10 @@ async fn suspend_and_resume_can_repeat_and_removes_previous_memory_file() {
     tokio::time::timeout(SUSPEND_TIMEOUT, async move {
         let backend = FirecrackerBackend::new(config).expect("create backend");
         let id = ComputerId::new();
-        backend.create(id, spec()).await.expect("create");
+        backend
+            .create(id, spec_with_memory(256))
+            .await
+            .expect("create");
         backend.start(id).await.expect("start");
         let contents = b"survives two suspends\n";
         write_file(&backend, id, "/tmp/sf-repeat.txt", contents).await;
@@ -2360,7 +2378,10 @@ async fn suspended_computer_survives_backend_restart_and_resumes() {
     tokio::time::timeout(SUSPEND_TIMEOUT, async move {
         let backend = FirecrackerBackend::new(config.clone()).expect("create first backend");
         let id = ComputerId::new();
-        backend.create(id, spec()).await.expect("create");
+        backend
+            .create(id, spec_with_memory(256))
+            .await
+            .expect("create");
         backend.start(id).await.expect("start");
         let contents = b"resumed after backend restart\n";
         write_file(&backend, id, "/tmp/sf-restart-suspended.txt", contents).await;
@@ -2405,7 +2426,10 @@ async fn destroy_removes_suspended_computer_directory() {
     tokio::time::timeout(SUSPEND_TIMEOUT, async move {
         let backend = FirecrackerBackend::new(config).expect("create backend");
         let id = ComputerId::new();
-        backend.create(id, spec()).await.expect("create");
+        backend
+            .create(id, spec_with_memory(256))
+            .await
+            .expect("create");
         backend.start(id).await.expect("start");
         backend.stop(id, StopMode::Suspend).await.expect("suspend");
         let computer_dir = state_dir.join(id.to_string());
@@ -2435,7 +2459,10 @@ async fn shutdown_suspended_deletes_snapshots_and_leaves_stopped() {
     tokio::time::timeout(SUSPEND_TIMEOUT, async move {
         let backend = FirecrackerBackend::new(config).expect("create backend");
         let id = ComputerId::new();
-        backend.create(id, spec()).await.expect("create");
+        backend
+            .create(id, spec_with_memory(256))
+            .await
+            .expect("create");
         backend.start(id).await.expect("start");
         write_file(
             &backend,
