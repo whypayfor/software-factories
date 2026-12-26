@@ -20,7 +20,7 @@ share_dependencies() {
   find "$from/deps" -maxdepth 1 -type f -name '*.d' ! -name 'sf_*' ! -name 'libsf_*' \
     -exec cp -a --reflink=auto -t "$to/deps" {} +
   local libraries=("$from/deps" -maxdepth 1 -type f
-    '(' -name '*.rlib' -o -name '*.rmeta' -o -name '*.so' ')' ! -name 'libsf_*')
+    '(' -name '*.rlib' -o -name '*.rmeta' -o -name '*.so' -o -name '*.a' ')' ! -name 'libsf_*')
   if ! find "${libraries[@]}" -exec cp -al -t "$to/deps" {} + 2>/dev/null; then
     find "${libraries[@]}" -exec cp -a --reflink=auto --remove-destination -t "$to/deps" {} +
   fi
