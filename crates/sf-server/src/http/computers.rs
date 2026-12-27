@@ -21,6 +21,7 @@ use sf_proto::node::{Command, CommandOutcome};
 use time::OffsetDateTime;
 
 use super::{AppState, auth::Auth, error::ApiError, minions};
+use crate::nodes::NodeHub;
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 const LIST_LIMIT: u32 = 100;
@@ -80,6 +81,7 @@ pub(super) struct ComputerResponse {
     egress: EgressPolicy,
     ttl_secs: Option<u64>,
     node_id: Option<NodeId>,
+    node_online: Option<bool>,
     requested_by_user_id: Option<UserId>,
     #[serde(with = "time::serde::rfc3339")]
     created_at: OffsetDateTime,
@@ -92,7 +94,11 @@ pub(super) struct ComputerResponse {
 }
 
 impl ComputerResponse {
-    fn from_row(row: ComputerRow) -> Self {
+    fn from_row(row: ComputerRow, hub: &NodeHub) -> Self {
+        let node_online = row
+            .node_id
+            .filter(|_| row.state != ComputerState::Destroyed)
+            .map(|node| hub.is_connected(node));
         let (state, reason) = match &row.state {
             ComputerState::Pending => ("pending", None),
             ComputerState::Creating => ("creating", None),
@@ -133,6 +139,7 @@ impl ComputerResponse {
             egress: row.spec.egress,
             ttl_secs,
             node_id: row.node_id,
+            node_online,
             requested_by_user_id: row.requested_by,
             created_at: row.created_at,
             started_at: row.started_at,
@@ -661,7 +668,10 @@ pub(super) async fn create(
             &auth.audit_context(None, None),
         )
         .await?;
-    Ok((StatusCode::CREATED, Json(ComputerResponse::from_row(row))))
+    Ok((
+        StatusCode::CREATED,
+        Json(ComputerResponse::from_row(row, &state.hub)),
+    ))
 }
 
 /// Lists up to 100 computers in the project, newest first.
@@ -677,7 +687,9 @@ pub(super) async fn list(
         .list_for_project(project.id, LIST_LIMIT)
         .await?;
     Ok(Json(
-        rows.into_iter().map(ComputerResponse::from_row).collect(),
+        rows.into_iter()
+            .map(|row| ComputerResponse::from_row(row, &state.hub))
+            .collect(),
     ))
 }
 
@@ -689,7 +701,7 @@ pub(super) async fn get(
 ) -> Result<Json<ComputerResponse>, ApiError> {
     let row = load_computer(&state, &auth, &raw_id).await?;
     auth.require(Permission::ComputersView, Some(row.project_id))?;
-    Ok(Json(ComputerResponse::from_row(row)))
+    Ok(Json(ComputerResponse::from_row(row, &state.hub)))
 }
 
 /// Stops a computer by sending a command to its node.
@@ -738,7 +750,7 @@ pub(super) async fn stop(
         StopMode::Shutdown | StopMode::Kill => "stopped",
     };
     Ok(Json(
-        ComputerResponse::from_row(row).with_state(implied_state),
+        ComputerResponse::from_row(row, &state.hub).with_state(implied_state),
     ))
 }
 
@@ -772,7 +784,9 @@ pub(super) async fn start(
         &auth.audit_context(None, Some(row.id)),
     )
     .await?;
-    Ok(Json(ComputerResponse::from_row(row).with_state("running")))
+    Ok(Json(
+        ComputerResponse::from_row(row, &state.hub).with_state("running"),
+    ))
 }
 
 async fn send_lifecycle_command(
@@ -2172,6 +2186,15 @@ mod tests {
             WAIT_TIMEOUT,
         )
         .await;
+        let (_, running) = send_json(
+            &env.state,
+            "GET",
+            &format!("/v1/computers/{id}"),
+            Some(&env.owner_key),
+            None,
+        )
+        .await;
+        assert_eq!(running["node_online"], true);
 
         let (status, stopped) = send_json(
             &env.state,
@@ -2275,6 +2298,9 @@ mod tests {
         let pool = create_pool(&env).await;
         let id = create_computer(&env, &create_body(Some("dev"), None)).await;
         let node = insert_test_node(&env.db, pool).await;
+        let path = format!("/v1/computers/{id}");
+        let (_, unassigned) = send_json(&env.state, "GET", &path, Some(&env.owner_key), None).await;
+        assert_eq!(unassigned["node_online"], Value::Null);
         assert!(
             env.state
                 .computers
@@ -2282,15 +2308,11 @@ mod tests {
                 .await
                 .expect("assigns node")
         );
+        let (_, assigned) = send_json(&env.state, "GET", &path, Some(&env.owner_key), None).await;
+        assert_eq!(assigned["node_online"], false);
 
-        let (status, body) = send_json(
-            &env.state,
-            "DELETE",
-            &format!("/v1/computers/{id}"),
-            Some(&env.owner_key),
-            None,
-        )
-        .await;
+        let (status, body) =
+            send_json(&env.state, "DELETE", &path, Some(&env.owner_key), None).await;
         assert_eq!(status, StatusCode::CONFLICT);
         assert_eq!(body["error"]["message"], "node_offline");
         let stored = env

@@ -20,6 +20,7 @@ function computer(state: ComputerState, reason?: string): ComputerResponse {
     egress: { default: 'deny', allow_hosts: [], deny_hosts: [] },
     ttl_secs: 3600,
     node_id: null,
+    node_online: null,
     created_at: '2026-01-01T00:00:00Z',
     started_at: null,
     suspended_at: null,

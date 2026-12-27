@@ -181,6 +181,10 @@ interface ComputerDetailProps {
   whoami: Whoami | null | undefined
 }
 
+function isNodeOffline(computer: ComputerResponse): boolean {
+  return computer.node_online === false && computer.state !== 'failed'
+}
+
 export function ComputerDetail({
   computer,
   owner,
@@ -190,6 +194,12 @@ export function ComputerDetail({
 }: ComputerDetailProps) {
   return (
     <div className="space-y-3 rounded-[4px] border border-line bg-bg p-3">
+      {isNodeOffline(computer) ? (
+        <p className="text-[11px] text-warn">
+          Its node is offline. You can use the computer again when the node is
+          back.
+        </p>
+      ) : null}
       {computer.state === 'suspended' ? (
         <p className="text-[11px] text-mut">
           Suspended. Uses no CPU or memory.
@@ -555,6 +565,9 @@ export function ComputersPage() {
         />
         <span className="font-mono text-[11px]">
           {computerStateLabel(computer.state)}
+          {isNodeOffline(computer) ? (
+            <span className="block text-[10px] text-warn">Node offline</span>
+          ) : null}
         </span>
       </span>
     )
