@@ -87,7 +87,7 @@ sample() {
   while sleep 0.5; do
     now="$(program_memory)"
     size=0
-    if [ -n "${TMPDIR:-}" ]; then
+    if [ -n "${TMPDIR:-}" ] && [ "$TMPDIR" != /tmp ]; then
       size="$({ du -s --block-size=1 "$TMPDIR" 2>/dev/null || true; } | cut -f1)"
     fi
     peak=$((now > peak ? now : peak))
