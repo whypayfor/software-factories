@@ -19,6 +19,7 @@ function computer(overrides: Partial<ComputerResponse> = {}): ComputerResponse {
     egress: { default: 'deny', allow_hosts: [], deny_hosts: [] },
     ttl_secs: null,
     node_id: null,
+    node_online: null,
     created_at: '2026-01-01T00:00:00Z',
     started_at: '2026-01-01T00:00:00Z',
     suspended_at: null,
@@ -71,5 +72,21 @@ describe('computer detail', () => {
     const html = renderDetail(computer({ active_compute_ms: null }))
     expect(html).toContain('Running time')
     expect(html).toContain('Not recorded')
+  })
+
+  it('says when the node is offline, except for a failed computer', () => {
+    const notice = 'Its node is offline.'
+    const offline = { node_id: 'nod_1', node_online: false }
+    expect(renderDetail(computer(offline))).toContain(notice)
+    expect(
+      renderDetail(computer({ ...offline, state: 'suspended' })),
+    ).toContain(notice)
+    expect(
+      renderDetail(computer({ ...offline, state: 'failed' })),
+    ).not.toContain(notice)
+    expect(
+      renderDetail(computer({ node_id: 'nod_1', node_online: true })),
+    ).not.toContain(notice)
+    expect(renderDetail(computer())).not.toContain(notice)
   })
 })

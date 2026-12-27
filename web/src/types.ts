@@ -226,6 +226,7 @@ export interface ComputerResponse {
   egress: EgressPolicy
   ttl_secs: number | null
   node_id: string | null
+  node_online: boolean | null
   created_at: string
   started_at: string | null
   suspended_at: string | null
