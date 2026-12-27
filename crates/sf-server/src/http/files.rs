@@ -546,6 +546,11 @@ async fn load_running(
         .await?;
         return Err(ApiError::Forbidden);
     }
+    if let Some(node) = row.node_id
+        && !state.hub.is_connected(node)
+    {
+        return Err(ApiError::Conflict("node_offline".to_owned()));
+    }
     if row.state != ComputerState::Running {
         state
             .orchestrator
@@ -569,7 +574,8 @@ fn map_wake_error(error: crate::control::OrchestratorError) -> ApiError {
             ApiError::Conflict("computer is not running".to_owned())
         }
         crate::control::OrchestratorError::NodeOffline
-        | crate::control::OrchestratorError::Hub(HubError::NotConnected) => {
+        | crate::control::OrchestratorError::Hub(HubError::NotConnected)
+        | crate::control::OrchestratorError::Hub(HubError::Disconnected) => {
             ApiError::Conflict("node_offline".to_owned())
         }
         crate::control::OrchestratorError::Hub(HubError::Timeout)
@@ -1569,10 +1575,35 @@ mod tests {
         );
 
         env.stop_node().await;
-        assert_eq!(
-            env.get(&env.env.owner_key, &uri).await.status(),
-            StatusCode::CONFLICT
+        let (status, body) = env.get_json(&env.env.owner_key, &uri).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["error"]["message"], "node_offline");
+    }
+
+    #[tokio::test]
+    async fn files_on_stopped_computer_with_offline_node_return_node_offline() {
+        let Some(mut env) = TestNodeEnv::start().await else {
+            return;
+        };
+        let id = env.create_running_computer().await;
+        assert!(
+            env.env
+                .state
+                .computers
+                .set_state(id, &ComputerState::Stopped)
+                .await
+                .expect("sets stopped")
         );
+        env.stop_node().await;
+        let dir = TempDir::new("offline");
+        let (status, body) = env
+            .get_json(
+                &env.env.owner_key,
+                &files_uri(id, &dir.display().to_string()),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["error"]["message"], "node_offline");
     }
 
     #[tokio::test]

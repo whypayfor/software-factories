@@ -15,7 +15,7 @@ use sf_core::{
         Channel, EventBody, NewSessionEvent, Role, Session, SessionEvent, SessionStatus,
         UserMessagePart,
     },
-    store::{BusMessage, EventBus, EventStore, StoreError},
+    store::{BusMessage, EventBus, EventStore, StoreError, StoreResult},
 };
 use sf_db::{
     AuditAction, AuditActor, AuditContext, ComputerRow, Computers, GithubStore, GoalStore, Sessions,
@@ -974,6 +974,15 @@ impl ControlEvents {
         for computer_id in attachable {
             self.attach_sessions_on_computer(node, computer_id).await;
         }
+    }
+
+    /// Gives every node that holds live computers the usual grace period to
+    /// reconnect after the control plane has started.
+    pub async fn expect_nodes(&self) -> StoreResult<()> {
+        for node in self.computers.nodes_with_live_computers().await? {
+            crate::control::note_node_offline(node, self.node_loss_grace);
+        }
+        Ok(())
     }
 
     async fn handle_node_offline(&self, node: NodeId) {
@@ -3684,5 +3693,74 @@ mod tests {
         .await
         .expect("counts waiting restart jobs");
         assert_eq!(waiting, 1);
+    }
+
+    #[tokio::test]
+    async fn reconcile_fails_missing_persistent_computer_and_ends_its_session() {
+        let Some(db) = test_db().await else { return };
+        let env = ReconcileEnv::start(db).await;
+        let (org, project, user) = fixtures(&env.db).await;
+        let backend = test_backend();
+        let node = env.spawn_node(backend);
+        let node_id = env.wait_node_online().await;
+
+        let mut spec = test_spec();
+        spec.retention = sf_core::compute::Retention::Persistent {
+            idle_suspend_secs: 60,
+        };
+        let computer = create_computer(&env.db, env.pool, org, project, user, spec).await;
+        assert!(
+            env.computers
+                .assign_node(computer.id, node_id)
+                .await
+                .expect("assigns node")
+        );
+        assert!(
+            env.computers
+                .set_state(computer.id, &ComputerState::Running)
+                .await
+                .expect("sets running")
+        );
+        let session = create_session(&env.db, org, project, user).await;
+        assert!(
+            env.sessions
+                .attach_computer(session.id, computer.id)
+                .await
+                .expect("attaches session")
+        );
+        env.sessions
+            .set_status(session.id, SessionStatus::Running)
+            .await
+            .expect("sets session running");
+
+        env.reconnect(node_id).await;
+
+        let lost_reason = "lost: not present on node after reconnect".to_owned();
+        wait_until(
+            || async {
+                let computer_failed = env
+                    .computers
+                    .get(computer.id)
+                    .await
+                    .expect("gets computer")
+                    .is_some_and(|row| {
+                        row.state
+                            == ComputerState::Failed {
+                                reason: lost_reason.clone(),
+                            }
+                    });
+                let session_failed = env
+                    .sessions
+                    .get(session.id)
+                    .await
+                    .expect("gets session")
+                    .is_some_and(|row| row.status == SessionStatus::Failed);
+                computer_failed && session_failed
+            },
+            WAIT_TIMEOUT,
+        )
+        .await;
+
+        node.stop().await.expect("node stops");
     }
 }

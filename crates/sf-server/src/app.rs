@@ -405,6 +405,7 @@ pub async fn build(config: ServerConfig) -> Result<Server, AppError> {
         },
     );
     control_events.set_hub(hub.clone());
+    control_events.expect_nodes().await?;
     let secret_delivery = Arc::new(SecretDeliverer::new(
         Arc::clone(&secrets),
         Arc::clone(&computers),

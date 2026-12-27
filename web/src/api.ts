@@ -122,6 +122,9 @@ async function parseError(response: Response): Promise<ApiError> {
     const text = await response.text().catch(() => '')
     if (text.trim()) message = text.trim()
   }
+  if (message === 'node_offline') {
+    message = "This computer's node is offline. Try again when it is back."
+  }
   return new ApiError(response.status, code, message)
 }
 

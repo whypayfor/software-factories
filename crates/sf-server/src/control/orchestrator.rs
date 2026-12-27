@@ -143,6 +143,7 @@ enum RestartOutcome {
     AlreadyRunning,
     InProgress,
     Skipped,
+    NodeOffline,
     Retry(String),
 }
 
@@ -233,6 +234,20 @@ impl SessionOrchestrator {
             let Some(computer) = self.computers.get(computer_id).await? else {
                 return Err(OrchestratorError::ComputerNotRunning);
             };
+            let needs_node = matches!(
+                &computer.state,
+                ComputerState::Running
+                    | ComputerState::Creating
+                    | ComputerState::Suspended
+                    | ComputerState::Crashed { .. }
+            );
+            if needs_node
+                && !computer
+                    .node_id
+                    .is_some_and(|node| self.hub.is_connected(node))
+            {
+                return Err(OrchestratorError::NodeOffline);
+            }
             match &computer.state {
                 ComputerState::Running => {
                     if let Some(started) = started_at {
@@ -278,6 +293,7 @@ impl SessionOrchestrator {
                         crate::control::enqueue_computer_restart(&db, computer_id).await;
                         return Err(OrchestratorError::Command(message));
                     }
+                    RestartOutcome::NodeOffline => return Err(OrchestratorError::NodeOffline),
                     RestartOutcome::Restarted
                     | RestartOutcome::AlreadyRunning
                     | RestartOutcome::InProgress
@@ -381,6 +397,7 @@ impl SessionOrchestrator {
                     | RestartOutcome::AlreadyRunning
                     | RestartOutcome::InProgress
                     | RestartOutcome::Skipped => Ok(()),
+                    RestartOutcome::NodeOffline => Err(OrchestratorError::NodeOffline),
                 }
             }
             Ok(CommandOutcome::Error { message, .. }) => {
@@ -971,6 +988,24 @@ impl SessionOrchestrator {
                 .retry_or_fail_start(&job, &session, "computer has no node")
                 .await;
         };
+        if !self.hub.is_connected(node_id) {
+            if crate::control::node_within_loss_grace(node_id) {
+                if let Err(error) = self.decrement_job_attempts(job.id).await {
+                    warn!(
+                        job_id = %job.id,
+                        error = %error,
+                        "failed to reset start attempt count during node disconnect"
+                    );
+                }
+                return self
+                    .jobs
+                    .fail(job.id, crate::control::NODE_OFFLINE_REASON, 2)
+                    .await;
+            }
+            self.end_session_failed(session.id, crate::control::NODE_OFFLINE_REASON)
+                .await?;
+            return self.jobs.complete(job.id).await;
+        }
         let command = self
             .build_start_command(&session, computer_id, payload.cwd, false, 0)
             .await?;
@@ -1093,6 +1128,13 @@ impl SessionOrchestrator {
                 );
                 self.jobs.fail(job.id, &message, 2).await
             }
+            RestartOutcome::NodeOffline => {
+                debug!(
+                    computer_id = %payload.computer_id,
+                    "computer node offline; leaving restart for reconnect"
+                );
+                self.jobs.complete(job.id).await
+            }
             RestartOutcome::Restarted
             | RestartOutcome::AlreadyRunning
             | RestartOutcome::InProgress
@@ -1113,6 +1155,12 @@ impl SessionOrchestrator {
             ComputerState::Crashed { reason } => reason.clone(),
             _ => return Ok(RestartOutcome::InProgress),
         };
+        let Some(node_id) = computer.node_id else {
+            return Ok(RestartOutcome::Retry("computer has no node".to_owned()));
+        };
+        if !self.hub.is_connected(node_id) {
+            return Ok(RestartOutcome::NodeOffline);
+        }
         if !self.computers.begin_restart(computer_id).await? {
             return Ok(RestartOutcome::InProgress);
         }
@@ -1148,12 +1196,6 @@ impl SessionOrchestrator {
             }
             return Ok(RestartOutcome::Skipped);
         }
-        let Some(node_id) = computer.node_id else {
-            self.computers
-                .abort_restart(computer_id, &crash_reason)
-                .await?;
-            return Ok(RestartOutcome::Retry("computer has no node".to_owned()));
-        };
         match self
             .hub
             .send_command(
@@ -1177,6 +1219,12 @@ impl SessionOrchestrator {
                 return Ok(RestartOutcome::Retry(
                     "unexpected snapshot outcome from start computer".to_owned(),
                 ));
+            }
+            Err(HubError::NotConnected | HubError::Disconnected) => {
+                self.computers
+                    .abort_restart(computer_id, &crash_reason)
+                    .await?;
+                return Ok(RestartOutcome::NodeOffline);
             }
             Err(error) => {
                 self.computers
@@ -1300,16 +1348,17 @@ impl SessionOrchestrator {
         if let Err(error) = self.ensure_running(computer_id, WakeTrigger::Prompt).await {
             let not_connected = matches!(
                 error,
-                OrchestratorError::NodeOffline | OrchestratorError::Hub(HubError::NotConnected)
+                OrchestratorError::NodeOffline
+                    | OrchestratorError::Hub(HubError::NotConnected)
+                    | OrchestratorError::Hub(HubError::Disconnected)
             );
+            let message = if not_connected {
+                crate::control::NODE_OFFLINE_REASON.to_owned()
+            } else {
+                error.to_string()
+            };
             return self
-                .retry_or_fail_prompt(
-                    &job,
-                    &payload,
-                    &error.to_string(),
-                    computer_node,
-                    not_connected,
-                )
+                .retry_or_fail_prompt(&job, &payload, &message, computer_node, not_connected)
                 .await;
         }
         let Some(session) = self.sessions.get(payload.session_id).await? else {
@@ -1384,18 +1433,18 @@ impl SessionOrchestrator {
                 .await
             }
             Err(error) => {
-                let not_connected = matches!(error, HubError::NotConnected);
+                let not_connected =
+                    matches!(error, HubError::NotConnected | HubError::Disconnected);
+                let message = if not_connected {
+                    crate::control::NODE_OFFLINE_REASON.to_owned()
+                } else {
+                    error.to_string()
+                };
                 self.sessions
                     .set_status(session.id, SessionStatus::Idle)
                     .await?;
-                self.retry_or_fail_prompt(
-                    &job,
-                    &payload,
-                    &error.to_string(),
-                    Some(node_id),
-                    not_connected,
-                )
-                .await
+                self.retry_or_fail_prompt(&job, &payload, &message, Some(node_id), not_connected)
+                    .await
             }
         }
     }
@@ -1435,7 +1484,7 @@ impl SessionOrchestrator {
             );
             return self.jobs.fail(job.id, message, 2).await;
         }
-        if job.attempts >= MAX_ATTEMPTS {
+        if not_connected || job.attempts >= MAX_ATTEMPTS {
             warn!(
                 session_id = %payload.session_id,
                 run_id = %payload.run_id,
@@ -5096,5 +5145,513 @@ mod tests {
         assert_eq!(resumed, 1);
 
         node.stop().await.expect("node stops");
+    }
+
+    fn persistent_spec(idle_suspend_secs: u64) -> ComputerSpec {
+        let mut spec = test_spec();
+        spec.retention = Retention::Persistent { idle_suspend_secs };
+        spec
+    }
+
+    async fn create_computer_on_node(
+        env: &TestEnv,
+        node_id: NodeId,
+        pool: sf_core::ids::PoolId,
+        org: OrgId,
+        project: ProjectId,
+        user: UserId,
+        spec: ComputerSpec,
+    ) -> ComputerId {
+        let computer = create_computer(&env.db, pool, org, project, user, spec.clone()).await;
+        assert!(
+            env.computers
+                .assign_node(computer.id, node_id)
+                .await
+                .expect("assigns node")
+        );
+        let outcome = env
+            .hub
+            .send_command(
+                node_id,
+                Command::CreateComputer {
+                    computer_id: computer.id,
+                    spec,
+                },
+                WAIT_TIMEOUT,
+            )
+            .await
+            .expect("create command succeeds");
+        assert_eq!(outcome, CommandOutcome::Ok);
+        wait_until(
+            || async {
+                env.computers
+                    .get(computer.id)
+                    .await
+                    .expect("gets computer")
+                    .is_some_and(|row| row.state == ComputerState::Running)
+            },
+            WAIT_TIMEOUT,
+        )
+        .await;
+        computer.id
+    }
+
+    #[tokio::test]
+    async fn offline_node_spares_persistent_computers_and_restarts_reported_crashed_one() {
+        let Some(db) = test_db().await else { return };
+        let (org, project, user) = fixtures(&db).await;
+        let env = TestEnv::start_with_grace(db, Some(org), Duration::from_millis(200)).await;
+        let backend = test_backend();
+        let node = env.spawn_node(Arc::clone(&backend));
+        let node_id = env.wait_node_online().await;
+        let pool = insert_test_pool(&env.db, Some(org)).await;
+
+        let ephemeral =
+            create_computer_on_node(&env, node_id, pool, org, project, user, test_spec()).await;
+        let running =
+            create_computer_on_node(&env, node_id, pool, org, project, user, persistent_spec(60))
+                .await;
+        let stopped =
+            create_computer_on_node(&env, node_id, pool, org, project, user, persistent_spec(60))
+                .await;
+        let suspended =
+            create_computer_on_node(&env, node_id, pool, org, project, user, persistent_spec(60))
+                .await;
+        for (computer_id, mode, expected) in [
+            (stopped, StopMode::Shutdown, ComputerState::Stopped),
+            (suspended, StopMode::Suspend, ComputerState::Suspended),
+        ] {
+            let outcome = env
+                .hub
+                .send_command(
+                    node_id,
+                    Command::StopComputer { computer_id, mode },
+                    WAIT_TIMEOUT,
+                )
+                .await
+                .expect("stop command succeeds");
+            assert_eq!(outcome, CommandOutcome::Ok);
+            wait_until(
+                || {
+                    let state = expected.clone();
+                    let computers = Computers::new(env.db.clone());
+                    async move {
+                        computers
+                            .get(computer_id)
+                            .await
+                            .expect("gets computer")
+                            .is_some_and(|row| row.state == state)
+                    }
+                },
+                WAIT_TIMEOUT,
+            )
+            .await;
+        }
+        let session = create_session(&env.db, org, project, user).await;
+        assert!(
+            env.sessions
+                .attach_computer(session.id, running)
+                .await
+                .expect("attaches session")
+        );
+        env.sessions
+            .set_status(session.id, SessionStatus::Running)
+            .await
+            .expect("sets session running");
+
+        node.stop().await.expect("node stops");
+        wait_until(
+            || async {
+                let ephemeral_failed = env
+                    .computers
+                    .get(ephemeral)
+                    .await
+                    .expect("gets ephemeral")
+                    .is_some_and(|row| {
+                        row.state
+                            == ComputerState::Failed {
+                                reason: "node lost".to_owned(),
+                            }
+                    });
+                let session_failed = env
+                    .sessions
+                    .get(session.id)
+                    .await
+                    .expect("gets session")
+                    .is_some_and(|row| row.status == SessionStatus::Failed);
+                ephemeral_failed && session_failed
+            },
+            WAIT_TIMEOUT,
+        )
+        .await;
+
+        for (computer_id, expected) in [
+            (running, ComputerState::Running),
+            (stopped, ComputerState::Stopped),
+            (suspended, ComputerState::Suspended),
+        ] {
+            let row = env
+                .computers
+                .get(computer_id)
+                .await
+                .expect("gets persistent computer")
+                .expect("computer exists");
+            assert_eq!(row.state, expected);
+        }
+        let ended = env.events(session.id).await;
+        assert!(matches!(
+            ended.last().map(|event| &event.body),
+            Some(EventBody::SessionEnded {
+                status: SessionStatus::Failed,
+                reason: Some(reason),
+            }) if reason == "node lost"
+        ));
+
+        backend.crash(running, "firecracker exited unexpectedly");
+        let node = env.spawn_node(Arc::clone(&backend));
+        wait_until(|| async { env.hub.is_connected(node_id) }, WAIT_TIMEOUT).await;
+        env.drive_until(|| async {
+            env.computers
+                .get(running)
+                .await
+                .expect("gets running computer")
+                .is_some_and(|row| row.state == ComputerState::Running)
+                && backend.state(running).await.expect("backend state") == ComputerState::Running
+        })
+        .await;
+
+        for (computer_id, expected) in [
+            (stopped, ComputerState::Stopped),
+            (suspended, ComputerState::Suspended),
+        ] {
+            let row = env
+                .computers
+                .get(computer_id)
+                .await
+                .expect("gets persistent computer")
+                .expect("computer exists");
+            assert_eq!(row.state, expected);
+            assert_eq!(
+                backend
+                    .state(computer_id)
+                    .await
+                    .expect("persistent backend computer survives"),
+                expected
+            );
+        }
+        assert!(backend.state(ephemeral).await.is_err());
+        let ephemeral_row = env
+            .computers
+            .get(ephemeral)
+            .await
+            .expect("gets ephemeral")
+            .expect("computer exists");
+        assert_eq!(
+            ephemeral_row.state,
+            ComputerState::Failed {
+                reason: "node lost".to_owned(),
+            }
+        );
+        let restarts: i32 = sqlx::query_scalar("SELECT restart_count FROM computers WHERE id = $1")
+            .bind(running.as_uuid())
+            .fetch_one(env.db.pool())
+            .await
+            .expect("reads restart count");
+        assert_eq!(restarts, 1);
+
+        node.stop().await.expect("node stops");
+    }
+
+    #[tokio::test]
+    async fn offline_restart_waits_without_burning_limit_across_control_plane_restart() {
+        let Some(db) = test_db().await else { return };
+        let (org, project, user) = fixtures(&db).await;
+        let mut env = TestEnv::start_with_grace(db, Some(org), Duration::from_millis(200)).await;
+        let backend = test_backend();
+        let node = env.spawn_node(Arc::clone(&backend));
+        let node_id = env.wait_node_online().await;
+        let pool = insert_test_pool(&env.db, Some(org)).await;
+        let computer =
+            create_computer_on_node(&env, node_id, pool, org, project, user, persistent_spec(60))
+                .await;
+
+        node.stop().await.expect("node stops");
+        wait_until(|| async { !env.hub.is_connected(node_id) }, WAIT_TIMEOUT).await;
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        let spared = env
+            .computers
+            .get(computer)
+            .await
+            .expect("gets computer")
+            .expect("computer exists");
+        assert_eq!(spared.state, ComputerState::Running);
+
+        backend.crash(computer, "firecracker exited unexpectedly");
+        env.events
+            .computer_state(
+                node_id,
+                ComputerReport {
+                    computer_id: computer,
+                    state: ComputerState::Crashed {
+                        reason: "firecracker exited unexpectedly".to_owned(),
+                    },
+                },
+            )
+            .await;
+        let queued: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM jobs
+             WHERE queue = 'computer_restart' AND payload->>'computer_id' = $1",
+        )
+        .bind(computer.to_string())
+        .fetch_one(env.db.pool())
+        .await
+        .expect("counts restart jobs");
+        assert_eq!(queued, 1);
+
+        let handled = env.orchestrator.run_once().await.expect("runs once");
+        assert!(handled >= 1);
+        let remaining: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM jobs
+             WHERE queue = 'computer_restart' AND payload->>'computer_id' = $1",
+        )
+        .bind(computer.to_string())
+        .fetch_one(env.db.pool())
+        .await
+        .expect("counts restart jobs");
+        assert_eq!(remaining, 0);
+        let row = env
+            .computers
+            .get(computer)
+            .await
+            .expect("gets computer")
+            .expect("computer exists");
+        assert_eq!(
+            row.state,
+            ComputerState::Crashed {
+                reason: "firecracker exited unexpectedly".to_owned(),
+            }
+        );
+        let restarts: i32 = sqlx::query_scalar("SELECT restart_count FROM computers WHERE id = $1")
+            .bind(computer.as_uuid())
+            .fetch_one(env.db.pool())
+            .await
+            .expect("reads restart count");
+        assert_eq!(restarts, 0);
+
+        env.orchestrator = env.new_orchestrator();
+        let node = env.spawn_node(Arc::clone(&backend));
+        wait_until(|| async { env.hub.is_connected(node_id) }, WAIT_TIMEOUT).await;
+        env.drive_until(|| async {
+            env.computers
+                .get(computer)
+                .await
+                .expect("gets computer")
+                .is_some_and(|row| row.state == ComputerState::Running)
+                && backend.state(computer).await.expect("backend state") == ComputerState::Running
+        })
+        .await;
+        let restarts: i32 = sqlx::query_scalar("SELECT restart_count FROM computers WHERE id = $1")
+            .bind(computer.as_uuid())
+            .fetch_one(env.db.pool())
+            .await
+            .expect("reads restart count");
+        assert_eq!(restarts, 1);
+
+        node.stop().await.expect("node stops");
+    }
+
+    #[tokio::test]
+    async fn offline_node_fails_queued_prompt_with_node_offline() {
+        let Some(db) = test_db().await else { return };
+        let (org, project, user) = fixtures(&db).await;
+        let env = TestEnv::start(db, Some(org)).await;
+        let pool = insert_test_pool(&env.db, Some(org)).await;
+        let node = insert_test_node(&env.db, pool).await;
+        let computer =
+            create_computer(&env.db, pool, org, project, user, persistent_spec(60)).await;
+        assert!(
+            env.computers
+                .assign_node(computer.id, node)
+                .await
+                .expect("assigns node")
+        );
+        assert!(
+            env.computers
+                .set_state(computer.id, &ComputerState::Running)
+                .await
+                .expect("sets running")
+        );
+        let session = create_session(&env.db, org, project, user).await;
+        assert!(
+            env.sessions
+                .attach_computer(session.id, computer.id)
+                .await
+                .expect("attaches session")
+        );
+        env.sessions
+            .set_status(session.id, SessionStatus::Idle)
+            .await
+            .expect("marks idle");
+
+        env.orchestrator
+            .prompt(session.id, "hello")
+            .await
+            .expect("enqueues prompt");
+        let handled = env.orchestrator.run_once().await.expect("runs once");
+        assert!(handled >= 1);
+        let pending: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM jobs WHERE queue = 'session_prompt'")
+                .fetch_one(env.db.pool())
+                .await
+                .expect("counts prompt jobs");
+        assert_eq!(pending, 0);
+        let events = env.events(session.id).await;
+        assert!(
+            events.iter().any(|event| matches!(
+                &event.body,
+                EventBody::RunFailed { error } if error == crate::control::NODE_OFFLINE_REASON
+            )),
+            "events were {events:?}"
+        );
+        let row = env
+            .computers
+            .get(computer.id)
+            .await
+            .expect("gets computer")
+            .expect("computer exists");
+        assert_eq!(row.state, ComputerState::Running);
+        let restarts: i32 = sqlx::query_scalar("SELECT restart_count FROM computers WHERE id = $1")
+            .bind(computer.id.as_uuid())
+            .fetch_one(env.db.pool())
+            .await
+            .expect("reads restart count");
+        assert_eq!(restarts, 0);
+    }
+
+    #[tokio::test]
+    async fn queued_prompt_waits_for_the_node_after_a_control_plane_start() {
+        let Some(db) = test_db().await else { return };
+        let (org, project, user) = fixtures(&db).await;
+        let env = TestEnv::start(db, Some(org)).await;
+        let pool = insert_test_pool(&env.db, Some(org)).await;
+        let node = insert_test_node(&env.db, pool).await;
+        let computer =
+            create_computer(&env.db, pool, org, project, user, persistent_spec(60)).await;
+        assert!(
+            env.computers
+                .assign_node(computer.id, node)
+                .await
+                .expect("assigns node")
+        );
+        assert!(
+            env.computers
+                .set_state(computer.id, &ComputerState::Running)
+                .await
+                .expect("sets running")
+        );
+        let session = create_session(&env.db, org, project, user).await;
+        assert!(
+            env.sessions
+                .attach_computer(session.id, computer.id)
+                .await
+                .expect("attaches session")
+        );
+        env.sessions
+            .set_status(session.id, SessionStatus::Idle)
+            .await
+            .expect("marks idle");
+        env.orchestrator
+            .prompt(session.id, "hello")
+            .await
+            .expect("enqueues prompt");
+
+        env.events
+            .expect_nodes()
+            .await
+            .expect("starts the grace period of known nodes");
+        env.orchestrator.run_once().await.expect("runs once");
+
+        let attempts: Vec<i32> =
+            sqlx::query_scalar("SELECT attempts FROM jobs WHERE queue = 'session_prompt'")
+                .fetch_all(env.db.pool())
+                .await
+                .expect("reads prompt jobs");
+        assert_eq!(attempts, vec![0]);
+        let events = env.events(session.id).await;
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event.body, EventBody::RunFailed { .. })),
+            "events were {events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn offline_node_fails_queued_session_start_with_node_offline() {
+        let Some(db) = test_db().await else { return };
+        let (org, project, user) = fixtures(&db).await;
+        let env = TestEnv::start(db, Some(org)).await;
+        let pool = insert_test_pool(&env.db, Some(org)).await;
+        let node = insert_test_node(&env.db, pool).await;
+        let computer =
+            create_computer(&env.db, pool, org, project, user, persistent_spec(60)).await;
+        assert!(
+            env.computers
+                .assign_node(computer.id, node)
+                .await
+                .expect("assigns node")
+        );
+        assert!(
+            env.computers
+                .set_state(computer.id, &ComputerState::Running)
+                .await
+                .expect("sets running")
+        );
+        let session = create_session(&env.db, org, project, user).await;
+        assert!(
+            env.sessions
+                .attach_computer(session.id, computer.id)
+                .await
+                .expect("attaches session")
+        );
+        env.orchestrator
+            .jobs
+            .enqueue(
+                SESSION_START_QUEUE,
+                serde_json::json!({ "session_id": session.id }),
+                None,
+            )
+            .await
+            .expect("enqueues start job");
+        let handled = env.orchestrator.run_once().await.expect("runs once");
+        assert!(handled >= 1);
+        let pending: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM jobs WHERE queue = 'session_start'")
+                .fetch_one(env.db.pool())
+                .await
+                .expect("counts start jobs");
+        assert_eq!(pending, 0);
+        let row = env
+            .sessions
+            .get(session.id)
+            .await
+            .expect("gets session")
+            .expect("session exists");
+        assert_eq!(row.status, SessionStatus::Failed);
+        let events = env.events(session.id).await;
+        assert!(matches!(
+            events.last().map(|event| &event.body),
+            Some(EventBody::SessionEnded {
+                status: SessionStatus::Failed,
+                reason: Some(reason),
+            }) if reason == crate::control::NODE_OFFLINE_REASON
+        ));
+        let computer_row = env
+            .computers
+            .get(computer.id)
+            .await
+            .expect("gets computer")
+            .expect("computer exists");
+        assert_eq!(computer_row.state, ComputerState::Running);
     }
 }

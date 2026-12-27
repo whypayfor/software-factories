@@ -113,7 +113,7 @@ It runs the command in its own cgroup, waits until everything is on disk and
 prints one line: bytes written to solid-state and to hard disks, bytes written
 by the units, bytes the whole machine wrote to swap partitions meanwhile (zram
 is memory and does not count; other programs' swapping does), the peak memory of
-its programs including files on tmpfs, the peak size of `TMPDIR`, the time and
+its programs including files on tmpfs, the peak size of `TMPDIR` (0 when that is the shared `/tmp`), the time and
 the exit code. Add `--unit` for each systemd user unit whose writes belong to
 the command, such as a database server. Its counters cover what the unit writes
 during the command.

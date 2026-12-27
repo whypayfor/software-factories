@@ -271,7 +271,7 @@ pub(super) async fn remove_personal_node(
         return Ok(StatusCode::NO_CONTENT);
     };
     for node in state.pools.list_nodes_in_pool(pool.id).await? {
-        let computers = state.computers.mark_node_lost(node).await?;
+        let computers = state.computers.mark_node_lost_all(node).await?;
         for computer_id in computers {
             end_sessions_on_computer(&state, computer_id, "node lost").await?;
         }
@@ -1185,5 +1185,141 @@ mod tests {
             }
         );
         assert_eq!(lost.node_id, None);
+    }
+
+    #[tokio::test]
+    async fn removing_personal_node_fails_persistent_computer_spared_by_grace() {
+        let Some(env) = test_env().await else {
+            return;
+        };
+        let (_pool, node) = create_pool_and_redeem_node(&env, env.owner_user).await;
+        let mut spec = computer_spec();
+        spec.retention = Retention::Persistent {
+            idle_suspend_secs: 60,
+        };
+        let computer = Computers::new(env.db.clone())
+            .create(NewComputer {
+                org_id: env.org,
+                project_id: env.project,
+                pool_id: insert_test_pool(&env.db, Some(env.org)).await,
+                name: None,
+                spec,
+                created_by: Principal::User(env.owner_user),
+                requested_by: None,
+            })
+            .await
+            .expect("creates computer");
+        assert!(
+            env.state
+                .computers
+                .assign_node(computer.id, node)
+                .await
+                .expect("assigns node")
+        );
+        assert!(
+            env.state
+                .computers
+                .set_state(computer.id, &ComputerState::Running)
+                .await
+                .expect("sets running")
+        );
+        assert!(
+            env.state
+                .computers
+                .set_state(computer.id, &ComputerState::Suspended)
+                .await
+                .expect("sets suspended")
+        );
+        let session = env
+            .state
+            .sessions
+            .create(NewSession {
+                org_id: env.org,
+                project_id: env.project,
+                created_by: Principal::User(env.owner_user),
+                requested_by: None,
+                instructions: String::new(),
+                agent: "opencode".to_owned(),
+                model: "anthropic/claude".to_owned(),
+                policy: sf_core::policy::Policy::default(),
+                title: "Personal persistent".to_owned(),
+            })
+            .await
+            .expect("creates session");
+        assert!(
+            env.state
+                .sessions
+                .attach_computer(session.id, computer.id)
+                .await
+                .expect("attaches computer")
+        );
+        assert!(
+            env.state
+                .sessions
+                .set_status(session.id, SessionStatus::Running)
+                .await
+                .expect("sets running")
+        );
+
+        let live = env
+            .state
+            .computers
+            .mark_node_lost(node)
+            .await
+            .expect("marks node lost");
+        assert_eq!(live, vec![computer.id]);
+        let spared = env
+            .state
+            .computers
+            .get(computer.id)
+            .await
+            .expect("gets computer")
+            .expect("computer exists");
+        assert_eq!(spared.state, ComputerState::Suspended);
+
+        let (status, body) = send_json(
+            &env.state,
+            "DELETE",
+            "/v1/me/personal-node",
+            Some(&env.owner_key),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "response was {body}");
+        let removed = env
+            .state
+            .computers
+            .get(computer.id)
+            .await
+            .expect("gets computer")
+            .expect("computer exists");
+        assert_eq!(
+            removed.state,
+            ComputerState::Failed {
+                reason: "node lost".to_owned()
+            }
+        );
+        assert_eq!(removed.node_id, None);
+        let session_row = env
+            .state
+            .sessions
+            .get(session.id)
+            .await
+            .expect("gets session")
+            .expect("session exists");
+        assert_eq!(session_row.status, SessionStatus::Failed);
+        let stored = env
+            .state
+            .events
+            .read(session.id, 0, 10)
+            .await
+            .expect("reads events");
+        assert!(matches!(
+            stored.last().map(|event| &event.body),
+            Some(sf_core::session::EventBody::SessionEnded {
+                status: SessionStatus::Failed,
+                reason: Some(reason),
+            }) if reason == "node lost"
+        ));
     }
 }

@@ -34,6 +34,7 @@ use tracing::warn;
 pub(crate) const COMPUTER_RESTART_QUEUE: &str = "computer_restart";
 pub(crate) const CRASHED_RUN_ERROR: &str =
     "computer stopped unexpectedly during this turn; changes made in the turn may be incomplete";
+pub(crate) const NODE_OFFLINE_REASON: &str = "the computer's node is offline";
 pub(crate) const RESTART_LIMIT_REASON: &str = "crashed 3 times within an hour";
 
 static NODE_LOSS_DEADLINES: OnceLock<Mutex<HashMap<NodeId, Instant>>> = OnceLock::new();
