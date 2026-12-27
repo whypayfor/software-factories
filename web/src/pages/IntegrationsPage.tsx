@@ -10,6 +10,7 @@ import {
 } from '../api'
 import { useAuth } from '../auth'
 import { ConfirmDialog } from '../components/people/peopleUi'
+import { ProtectedPathsCard } from '../components/github/ProtectedPathsCard'
 import { SettingsShell } from '../components/SettingsShell'
 import { Badge } from '../components/ui/badge'
 import { Button, buttonVariants } from '../components/ui/button'
@@ -346,6 +347,8 @@ export function IntegrationsPage() {
               ) : null}
             </CardContent>
           </Card>
+
+          <ProtectedPathsCard apiKey={apiKey} canManage={canManage} />
 
           <Card className="border-warn/30 bg-warn/10">
             <CardContent className="space-y-1 p-4">

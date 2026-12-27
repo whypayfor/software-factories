@@ -69,6 +69,7 @@ interface FakeRepository {
   id: number
   defaultBranch: string
   branches: Set<string>
+  changedFiles: Map<string, JsonValue[]>
 }
 
 export interface RecordedManifest {
@@ -240,8 +241,13 @@ export class FakeGithubServer {
       id: this.nextRepositoryId,
       defaultBranch,
       branches: set,
+      changedFiles: new Map(),
     })
     this.nextRepositoryId += 1
+  }
+
+  setChangedFiles(fullName: string, branch: string, files: JsonValue[]): void {
+    this.repositories.get(fullName)?.changedFiles.set(branch, files)
   }
 
   queuePullRequestOutcome(outcome: FakePullRequestOutcome): void {
@@ -573,6 +579,23 @@ export class FakeGithubServer {
         return
       }
       sendJson(res, 200, { name: branch, commit: { sha: 'branch-sha' } })
+      return
+    }
+
+    const compareMatch =
+      /^\/api\/v3\/repos\/([^/]+)\/([^/]+)\/compare\/(.+?)\.\.\.(.+)$/.exec(path)
+    if (method === 'GET' && compareMatch) {
+      if (bearerToken(req) !== 'ghs-e2e-token') {
+        sendJson(res, 401, { message: 'Bad credentials' })
+        return
+      }
+      const [owner, repo, , head] = compareMatch
+        .slice(1)
+        .map((part) => decodeURIComponent(part))
+      const repository = this.repositories.get(`${owner}/${repo}`)
+      sendJson(res, repository ? 200 : 404, {
+        files: repository?.changedFiles.get(head ?? '') ?? [],
+      })
       return
     }
 

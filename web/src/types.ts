@@ -1052,6 +1052,31 @@ export type GoalPullRequestReview =
   | 'approved'
   | 'changes_requested'
 
+/** What happens when an agent's pull request changes a protected file. */
+export type ProtectedPathsMode = 'allow' | 'ask' | 'deny'
+
+/** One pattern of protected files. */
+export interface ProtectedPathRule {
+  pattern: string
+  allow_additions: boolean
+}
+
+/** The protected files of an organisation. */
+export interface ProtectedPathsSettings {
+  rules: ProtectedPathRule[]
+  on_match: ProtectedPathsMode
+  is_default: boolean
+}
+
+/** How a pull request changes one protected file. */
+export interface ProtectedFile {
+  path: string
+  previous_path?: string
+  removed: boolean
+  additions: number
+  deletions: number
+}
+
 export interface GoalPullRequest {
   id: string
   goal_id: string
@@ -1069,6 +1094,7 @@ export interface GoalPullRequest {
   head: string
   base: string
   head_sha: string
+  protected_files: ProtectedFile[]
   request_id: string
   failure_reason: string | null
   created_at: string
