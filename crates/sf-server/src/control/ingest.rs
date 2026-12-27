@@ -15,7 +15,7 @@ use sf_core::{
         Channel, EventBody, NewSessionEvent, Role, Session, SessionEvent, SessionStatus,
         UserMessagePart,
     },
-    store::{BusMessage, EventBus, EventStore, StoreError},
+    store::{BusMessage, EventBus, EventStore, StoreError, StoreResult},
 };
 use sf_db::{
     AuditAction, AuditActor, AuditContext, ComputerRow, Computers, GithubStore, GoalStore, Sessions,
@@ -974,6 +974,15 @@ impl ControlEvents {
         for computer_id in attachable {
             self.attach_sessions_on_computer(node, computer_id).await;
         }
+    }
+
+    /// Gives every node that holds live computers the usual grace period to
+    /// reconnect after the control plane has started.
+    pub async fn expect_nodes(&self) -> StoreResult<()> {
+        for node in self.computers.nodes_with_live_computers().await? {
+            crate::control::note_node_offline(node, self.node_loss_grace);
+        }
+        Ok(())
     }
 
     async fn handle_node_offline(&self, node: NodeId) {

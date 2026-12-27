@@ -132,7 +132,7 @@ async fn handle_socket(
     if let Some(node) = computer.node_id
         && !state.hub.is_connected(node)
     {
-        close_unavailable(&mut sender, "node_offline").await;
+        close_unavailable(&mut sender, crate::control::NODE_OFFLINE_REASON).await;
         return;
     }
     if computer.state != ComputerState::Running
@@ -144,7 +144,9 @@ async fn handle_socket(
         let reason = match error {
             crate::control::OrchestratorError::NodeOffline
             | crate::control::OrchestratorError::Hub(HubError::NotConnected)
-            | crate::control::OrchestratorError::Hub(HubError::Disconnected) => "node_offline",
+            | crate::control::OrchestratorError::Hub(HubError::Disconnected) => {
+                crate::control::NODE_OFFLINE_REASON
+            }
             crate::control::OrchestratorError::ResumeTimeout => {
                 "timed out waiting for computer to resume"
             }
@@ -158,7 +160,7 @@ async fn handle_socket(
         return;
     };
     if !state.hub.is_connected(node) {
-        close_unavailable(&mut sender, "node_offline").await;
+        close_unavailable(&mut sender, crate::control::NODE_OFFLINE_REASON).await;
         return;
     }
 
@@ -182,7 +184,7 @@ async fn handle_socket(
     let mut tunnel = match state.hub.open_tunnel(node, computer.id, target).await {
         Ok(tunnel) => tunnel,
         Err(HubError::NotConnected | HubError::Disconnected) => {
-            close_unavailable(&mut sender, "node_offline").await;
+            close_unavailable(&mut sender, crate::control::NODE_OFFLINE_REASON).await;
             return;
         }
         Err(error) => {
@@ -1034,7 +1036,7 @@ mod tests {
         let (error, code, reason) = recv_error_and_close(&mut client).await;
         assert_eq!(error, None);
         assert_eq!(code, 4409);
-        assert_eq!(reason, "node_offline");
+        assert_eq!(reason, crate::control::NODE_OFFLINE_REASON);
     }
 
     #[tokio::test]

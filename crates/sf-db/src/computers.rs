@@ -690,6 +690,18 @@ impl Computers {
         rows.iter().map(computer_from_row).collect()
     }
 
+    /// Lists the nodes that hold at least one live computer.
+    pub async fn nodes_with_live_computers(&self) -> StoreResult<Vec<NodeId>> {
+        let nodes: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT DISTINCT node_id FROM computers
+             WHERE node_id IS NOT NULL AND state NOT IN ('destroyed', 'failed')",
+        )
+        .fetch_all(self.db.pool())
+        .await
+        .store()?;
+        Ok(nodes.into_iter().map(NodeId::from_uuid).collect())
+    }
+
     /// Marks a computer destroyed and records the deletion in one transaction.
     ///
     /// The deletion is recorded even when the node's own report has already

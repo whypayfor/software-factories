@@ -997,9 +997,13 @@ impl SessionOrchestrator {
                         "failed to reset start attempt count during node disconnect"
                     );
                 }
-                return self.jobs.fail(job.id, "node_offline", 2).await;
+                return self
+                    .jobs
+                    .fail(job.id, crate::control::NODE_OFFLINE_REASON, 2)
+                    .await;
             }
-            self.end_session_failed(session.id, "node_offline").await?;
+            self.end_session_failed(session.id, crate::control::NODE_OFFLINE_REASON)
+                .await?;
             return self.jobs.complete(job.id).await;
         }
         let command = self
@@ -1349,7 +1353,7 @@ impl SessionOrchestrator {
                     | OrchestratorError::Hub(HubError::Disconnected)
             );
             let message = if not_connected {
-                OrchestratorError::NodeOffline.to_string()
+                crate::control::NODE_OFFLINE_REASON.to_owned()
             } else {
                 error.to_string()
             };
@@ -1432,7 +1436,7 @@ impl SessionOrchestrator {
                 let not_connected =
                     matches!(error, HubError::NotConnected | HubError::Disconnected);
                 let message = if not_connected {
-                    OrchestratorError::NodeOffline.to_string()
+                    crate::control::NODE_OFFLINE_REASON.to_owned()
                 } else {
                     error.to_string()
                 };
@@ -5505,7 +5509,7 @@ mod tests {
         assert!(
             events.iter().any(|event| matches!(
                 &event.body,
-                EventBody::RunFailed { error } if error == "node_offline"
+                EventBody::RunFailed { error } if error == crate::control::NODE_OFFLINE_REASON
             )),
             "events were {events:?}"
         );
@@ -5522,6 +5526,64 @@ mod tests {
             .await
             .expect("reads restart count");
         assert_eq!(restarts, 0);
+    }
+
+    #[tokio::test]
+    async fn queued_prompt_waits_for_the_node_after_a_control_plane_start() {
+        let Some(db) = test_db().await else { return };
+        let (org, project, user) = fixtures(&db).await;
+        let env = TestEnv::start(db, Some(org)).await;
+        let pool = insert_test_pool(&env.db, Some(org)).await;
+        let node = insert_test_node(&env.db, pool).await;
+        let computer =
+            create_computer(&env.db, pool, org, project, user, persistent_spec(60)).await;
+        assert!(
+            env.computers
+                .assign_node(computer.id, node)
+                .await
+                .expect("assigns node")
+        );
+        assert!(
+            env.computers
+                .set_state(computer.id, &ComputerState::Running)
+                .await
+                .expect("sets running")
+        );
+        let session = create_session(&env.db, org, project, user).await;
+        assert!(
+            env.sessions
+                .attach_computer(session.id, computer.id)
+                .await
+                .expect("attaches session")
+        );
+        env.sessions
+            .set_status(session.id, SessionStatus::Idle)
+            .await
+            .expect("marks idle");
+        env.orchestrator
+            .prompt(session.id, "hello")
+            .await
+            .expect("enqueues prompt");
+
+        env.events
+            .expect_nodes()
+            .await
+            .expect("starts the grace period of known nodes");
+        env.orchestrator.run_once().await.expect("runs once");
+
+        let attempts: Vec<i32> =
+            sqlx::query_scalar("SELECT attempts FROM jobs WHERE queue = 'session_prompt'")
+                .fetch_all(env.db.pool())
+                .await
+                .expect("reads prompt jobs");
+        assert_eq!(attempts, vec![0]);
+        let events = env.events(session.id).await;
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event.body, EventBody::RunFailed { .. })),
+            "events were {events:?}"
+        );
     }
 
     #[tokio::test]
@@ -5582,7 +5644,7 @@ mod tests {
             Some(EventBody::SessionEnded {
                 status: SessionStatus::Failed,
                 reason: Some(reason),
-            }) if reason == "node_offline"
+            }) if reason == crate::control::NODE_OFFLINE_REASON
         ));
         let computer_row = env
             .computers
