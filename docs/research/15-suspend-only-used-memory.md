@@ -241,7 +241,7 @@ Firecracker says diff snapshots "are still in developer preview" while it works 
 
 ## Not measured
 
-- The real `FirecrackerBackend` and node. The prototype made the same API calls from a script.
+- The node agent and control plane. The gated tests of #414 cover `FirecrackerBackend`; a fresh 2 GiB guest left a 68 MiB file.
 - A second run of the fresh 8 GiB guest, and a full snapshot of it. The write limit was reached.
 - What caused the one fallback after a resume, and how often it happens over many suspends.
 - Real agent work, OpenCode running in the guest, and computers suspended for hours.
