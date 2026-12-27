@@ -32,3 +32,4 @@ tokio.workspace = true
 [dev-dependencies]
 sf-proto.workspace = true
 hyper = { workspace = true, features = ["server"] }
+tracing-subscriber.workspace = true

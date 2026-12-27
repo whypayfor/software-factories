@@ -4,7 +4,10 @@ use std::{
     collections::BTreeMap,
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -27,6 +30,10 @@ use sf_proto::{
     codec::{Incoming, NodeSide},
     guest::{GuestRequest, GuestResponse},
 };
+use sha2::{Digest, Sha256};
+
+#[path = "support/swap.rs"]
+mod swap;
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(60);
 const OCI_TIMEOUT: Duration = Duration::from_secs(300);
@@ -2546,6 +2553,329 @@ async fn stopped_computer_stays_stopped_after_backend_restart_and_starts_again()
             .destroy(never_started)
             .await
             .expect("destroy second");
+    })
+    .await
+    .expect("test timed out");
+}
+
+const PAGES_FILE: &str = "/run/sf-pages/data";
+const LINE_BYTES: usize = 9;
+
+/// Collects what the backend logs on this thread.
+#[derive(Clone, Default)]
+struct Logs(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Logs {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().expect("logs lock").extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Logs {
+    fn capture(&self) -> tracing::subscriber::DefaultGuard {
+        let writer = self.clone();
+        tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .json()
+                .with_writer(move || writer.clone())
+                .finish(),
+        )
+    }
+
+    /// Returns the fields of the last snapshot check, and why it was not used if so.
+    fn take_check(&self) -> (serde_json::Value, Option<String>) {
+        let bytes = std::mem::take(&mut *self.0.lock().expect("logs lock"));
+        let mut check = serde_json::Value::Null;
+        let mut fallback = None;
+        for line in String::from_utf8(bytes).expect("logs are utf-8").lines() {
+            let entry: serde_json::Value = serde_json::from_str(line).expect("log line is json");
+            let fields = &entry["fields"];
+            if fields["message"] == "checked diff snapshot" {
+                check = fields.clone();
+            } else if let Some(reason) = fields["reason"].as_str() {
+                fallback = Some(reason.to_owned());
+            }
+        }
+        eprintln!("check: {check}, fallback: {fallback:?}");
+        (check, fallback)
+    }
+}
+
+/// A guest file in memory whose every page is different, and a copy to compare it with.
+struct KnownPages(Vec<u8>);
+
+impl KnownPages {
+    fn lines(first: usize, count: usize) -> Vec<u8> {
+        (first..first + count)
+            .flat_map(|number| format!("{number}\n").into_bytes())
+            .collect()
+    }
+
+    async fn create(backend: &FirecrackerBackend, id: ComputerId) -> Self {
+        let mut link = connect(backend, id).await;
+        let script = format!(
+            "mkdir -p /run/sf-pages && mount -t tmpfs none /run/sf-pages && \
+             seq 10000000 16999999 > {PAGES_FILE}"
+        );
+        let (_, stderr, code) = exec(&mut link, 2, &["sh", "-c", &script]).await;
+        assert_eq!(code, 0, "{}", String::from_utf8_lossy(&stderr));
+        Self(Self::lines(10_000_000, 7_000_000))
+    }
+
+    async fn change(
+        &mut self,
+        backend: &FirecrackerBackend,
+        id: ComputerId,
+        at_line: usize,
+        first: usize,
+    ) {
+        let count = 500_000;
+        let offset = at_line * LINE_BYTES;
+        let last = first + count - 1;
+        let script = format!(
+            "seq {first} {last} | dd of={PAGES_FILE} bs=1M seek={offset} oflag=seek_bytes \
+             conv=notrunc status=none"
+        );
+        let mut link = connect(backend, id).await;
+        let (_, stderr, code) = exec(&mut link, 2, &["sh", "-c", &script]).await;
+        assert_eq!(code, 0, "{}", String::from_utf8_lossy(&stderr));
+        let new = Self::lines(first, count);
+        self.0[offset..offset + new.len()].copy_from_slice(&new);
+    }
+
+    async fn assert_intact(&self, backend: &FirecrackerBackend, id: ComputerId) {
+        let expected: String = Sha256::digest(&self.0)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let mut link = connect(backend, id).await;
+        let (stdout, stderr, code) = exec(&mut link, 2, &["sha256sum", PAGES_FILE]).await;
+        assert_eq!(code, 0, "{}", String::from_utf8_lossy(&stderr));
+        assert_eq!(
+            String::from_utf8_lossy(&stdout).split_whitespace().next(),
+            Some(expected.as_str()),
+            "guest memory changed"
+        );
+    }
+}
+
+fn swap_harness() -> Option<Harness> {
+    let mut harness = harness()?;
+    harness.config.firecracker_bin =
+        swap::firecracker_in_own_scope(&harness.state.path, &harness.config.firecracker_bin)?;
+    Some(harness)
+}
+
+fn drop_from_page_cache(path: &Path) {
+    let file = std::fs::File::open(path).expect("open memory file");
+    file.sync_all().expect("sync memory file");
+    nix::fcntl::posix_fadvise(
+        &file,
+        0,
+        0,
+        nix::fcntl::PosixFadviseAdvice::POSIX_FADV_DONTNEED,
+    )
+    .expect("drop memory file from the page cache");
+}
+
+/// Suspends and resumes with swapped pages three times, each from the file before.
+async fn swapped_memory_survives(memory_mib: u32) {
+    let Some(harness) = swap_harness() else {
+        return;
+    };
+    let logs = Logs::default();
+    let _guard = logs.capture();
+    let backend = FirecrackerBackend::new(harness.config.clone()).expect("create backend");
+    let id = ComputerId::new();
+    let sock = api_sock(&harness.state.path, id);
+    backend
+        .create(id, spec_with_memory(memory_mib))
+        .await
+        .expect("create");
+    backend.start(id).await.expect("start");
+    let mut pages = KnownPages::create(&backend, id).await;
+    for round in 0..3 {
+        if round > 0 {
+            pages
+                .change(
+                    &backend,
+                    id,
+                    round * 2_000_000,
+                    20_000_000 + round * 1_000_000,
+                )
+                .await;
+        }
+        let pid = find_firecracker_pid(&sock).expect("firecracker runs");
+        if !swap::reclaim(pid, 160 * MIB) {
+            return;
+        }
+        assert!(swap::swapped_bytes(pid) > 0, "nothing was swapped out");
+        logs.take_check();
+        backend.stop(id, StopMode::Suspend).await.expect("suspend");
+        let (check, fallback) = logs.take_check();
+        assert_eq!(fallback, None, "round {round} wrote a full snapshot");
+        assert!(check["swapped"].as_u64() > Some(0), "no page was swapped");
+        let (_, mem) = snapshot_files(&harness.state.path.join(id.to_string()));
+        drop_from_page_cache(&mem);
+        backend.start(id).await.expect("resume");
+    }
+    pages.assert_intact(&backend, id).await;
+    backend.shutdown().await;
+}
+
+#[tokio::test]
+async fn swapped_memory_survives_repeated_suspends() {
+    tokio::time::timeout(SUSPEND_TIMEOUT, swapped_memory_survives(256))
+        .await
+        .expect("test timed out");
+}
+
+#[tokio::test]
+async fn swapped_memory_above_the_three_gib_split_survives() {
+    tokio::time::timeout(SUSPEND_TIMEOUT, swapped_memory_survives(4096))
+        .await
+        .expect("test timed out");
+}
+
+#[tokio::test]
+async fn memory_survives_reclaim_during_the_suspend() {
+    let Some(harness) = swap_harness() else {
+        return;
+    };
+    tokio::time::timeout(SUSPEND_TIMEOUT, async move {
+        let logs = Logs::default();
+        let _guard = logs.capture();
+        let backend = FirecrackerBackend::new(harness.config.clone()).expect("create backend");
+        let id = ComputerId::new();
+        let sock = api_sock(&harness.state.path, id);
+        backend
+            .create(id, spec_with_memory(256))
+            .await
+            .expect("create");
+        backend.start(id).await.expect("start");
+        let pages = KnownPages::create(&backend, id).await;
+        for _ in 0..3 {
+            let pid = find_firecracker_pid(&sock).expect("firecracker runs");
+            let stop = Arc::new(AtomicBool::new(false));
+            let reclaimer = std::thread::spawn({
+                let stop = Arc::clone(&stop);
+                move || {
+                    while !stop.load(Ordering::Relaxed)
+                        && Path::new(&format!("/proc/{pid}")).exists()
+                        && swap::reclaim(pid, 2 * MIB)
+                    {
+                        std::thread::sleep(Duration::from_millis(4));
+                    }
+                }
+            });
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let suspended = backend.stop(id, StopMode::Suspend).await;
+            stop.store(true, Ordering::Relaxed);
+            let _ = reclaimer.join();
+            suspended.expect("suspend");
+            logs.take_check();
+            backend.start(id).await.expect("resume");
+            pages.assert_intact(&backend, id).await;
+        }
+        backend.shutdown().await;
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test]
+async fn adopted_computer_with_swapped_memory_suspends_and_resumes() {
+    let Some(harness) = swap_harness() else {
+        return;
+    };
+    tokio::time::timeout(SUSPEND_TIMEOUT, async move {
+        let logs = Logs::default();
+        let _guard = logs.capture();
+        let first = FirecrackerBackend::new(harness.config.clone()).expect("create first backend");
+        let id = ComputerId::new();
+        first
+            .create(id, spec_with_memory(256))
+            .await
+            .expect("create");
+        first.start(id).await.expect("start");
+        let pages = KnownPages::create(&first, id).await;
+        first.detach().await;
+        drop(first);
+        let second =
+            FirecrackerBackend::new(harness.config.clone()).expect("create second backend");
+        let pid = find_firecracker_pid(&api_sock(&harness.state.path, id))
+            .expect("firecracker still runs");
+        if !swap::reclaim(pid, 160 * MIB) {
+            return;
+        }
+        assert!(swap::swapped_bytes(pid) > 0, "nothing was swapped out");
+        second.stop(id, StopMode::Suspend).await.expect("suspend");
+        logs.take_check();
+        second.start(id).await.expect("resume");
+        pages.assert_intact(&second, id).await;
+        second.shutdown().await;
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test]
+async fn fresh_computer_suspend_writes_only_used_memory() {
+    let Some(harness) = harness() else { return };
+    tokio::time::timeout(SUSPEND_TIMEOUT, async move {
+        let logs = Logs::default();
+        let _guard = logs.capture();
+        let backend = FirecrackerBackend::new(harness.config.clone()).expect("create backend");
+        let id = ComputerId::new();
+        backend
+            .create(id, spec_with_memory(2048))
+            .await
+            .expect("create");
+        backend.start(id).await.expect("start");
+        connect(&backend, id).await;
+        backend.stop(id, StopMode::Suspend).await.expect("suspend");
+        let (_, fallback) = logs.take_check();
+        assert_eq!(fallback, None, "a full snapshot was written");
+        let (_, mem) = snapshot_files(&harness.state.path.join(id.to_string()));
+        let (apparent, allocated) = file_sizes(&mem);
+        eprintln!("allocated {} MiB", allocated / MIB);
+        assert_eq!(apparent, 2048 * MIB);
+        assert!(allocated < 300 * MIB, "wrote {allocated} bytes");
+        backend.shutdown().await;
+    })
+    .await
+    .expect("test timed out");
+}
+
+/// A folder in the way of the hole probe makes the check impossible.
+#[tokio::test]
+async fn snapshot_that_cannot_be_checked_is_replaced_by_a_full_one() {
+    let Some(harness) = harness() else { return };
+    tokio::time::timeout(SUSPEND_TIMEOUT, async move {
+        let logs = Logs::default();
+        let _guard = logs.capture();
+        let backend = FirecrackerBackend::new(harness.config.clone()).expect("create backend");
+        let id = ComputerId::new();
+        backend
+            .create(id, spec_with_memory(256))
+            .await
+            .expect("create");
+        backend.start(id).await.expect("start");
+        let pages = KnownPages::create(&backend, id).await;
+        std::fs::create_dir(harness.state.path.join(id.to_string()).join("hole-probe"))
+            .expect("block the hole probe");
+        backend.stop(id, StopMode::Suspend).await.expect("suspend");
+        let (check, fallback) = logs.take_check();
+        assert!(check.is_null(), "the diff was checked: {check}");
+        assert!(fallback.is_some(), "no full snapshot was written");
+        backend.start(id).await.expect("resume");
+        pages.assert_intact(&backend, id).await;
+        backend.shutdown().await;
     })
     .await
     .expect("test timed out");

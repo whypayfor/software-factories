@@ -52,6 +52,7 @@ use crate::{
         MachineConfig, MemoryBackend, SnapshotCreate, SnapshotLoad, SnapshotType, Vsock,
     },
     disk::{self, DiskResize},
+    guest_memory::{GuestMemory, GuestMemoryError},
     image::{self, ImageCache, ImageTools},
     record::{
         self, ApiAnswer, ComputerRecord, Decision, ProcFacts, RECORD_FORMAT, RecordLookup,
@@ -865,7 +866,7 @@ impl FirecrackerBackend {
         }
     }
 
-    async fn suspend(&self, id: ComputerId) -> BackendResult<()> {
+    async fn suspend(&self, id: ComputerId) -> BackendResult<SnapshotMethod> {
         let dir = self.dir(id);
         let console_path = dir.join("console.log");
         let (process, mut facts, mapped_mem_file) = {
@@ -910,34 +911,30 @@ impl FirecrackerBackend {
         let (vmstate_file, mem_file) = record::snapshot_file_names(number);
         let vmstate_path = dir.join(&vmstate_file);
         let mem_path = dir.join(&mem_file);
-        let snapshot_result: Result<(), String> = async {
-            api.create_snapshot(&SnapshotCreate {
-                snapshot_type: Some(SnapshotType::Full),
-                snapshot_path: vmstate_path.to_string_lossy().into_owned(),
-                mem_file_path: mem_path.to_string_lossy().into_owned(),
-            })
-            .await
-            .map_err(|error| error.to_string())?;
-            set_file_mode(&vmstate_path, SNAPSHOT_MODE)?;
-            set_file_mode(&mem_path, SNAPSHOT_MODE)?;
-            Ok(())
-        }
-        .await;
-        if let Err(message) = snapshot_result {
-            let _ = tokio::fs::remove_file(&vmstate_path).await;
-            let _ = tokio::fs::remove_file(&mem_path).await;
-            if let Err(error) = api.resume().await {
-                tracing::warn!(
-                    computer_id = %id,
-                    error = %error,
-                    "failed to resume vm after snapshot failure"
-                );
+        let memory = GuestMemory::new(
+            process.pid(),
+            u64::from(facts.spec.resources.memory_mib) * 1024 * 1024,
+            mapped_mem_file.as_ref().map(|file| dir.join(file)),
+        );
+        let snapshot_result = write_snapshot(id, &api, memory, &vmstate_path, &mem_path).await;
+        let method = match snapshot_result {
+            Ok(method) => method,
+            Err(message) => {
+                let _ = tokio::fs::remove_file(&vmstate_path).await;
+                let _ = tokio::fs::remove_file(&mem_path).await;
+                if let Err(error) = api.resume().await {
+                    tracing::warn!(
+                        computer_id = %id,
+                        error = %error,
+                        "failed to resume vm after snapshot failure"
+                    );
+                }
+                let tail = console_tail(&console_path);
+                return Err(other(format!(
+                    "failed to snapshot computer {id}: {message}; console log:\n{tail}"
+                )));
             }
-            let tail = console_tail(&console_path);
-            return Err(other(format!(
-                "failed to snapshot computer {id}: {message}; console log:\n{tail}"
-            )));
-        }
+        };
         let snapshot = RecordedSnapshot {
             vmstate_file: vmstate_file.clone(),
             mem_file: mem_file.clone(),
@@ -1040,9 +1037,10 @@ impl FirecrackerBackend {
             computer_id = %id,
             vmstate = %vmstate_file,
             mem = %mem_file,
+            method = ?method,
             "suspended computer"
         );
-        Ok(())
+        Ok(method)
     }
 
     async fn resume_suspended(&self, id: ComputerId) -> BackendResult<()> {
@@ -1553,7 +1551,7 @@ impl ComputeBackend for FirecrackerBackend {
 
     async fn stop(&self, id: ComputerId, mode: StopMode) -> BackendResult<()> {
         if mode == StopMode::Suspend {
-            return self.suspend(id).await;
+            return self.suspend(id).await.map(|_| ());
         }
         let (current, process, snapshot, mapped_mem_file) = {
             let state = self.lock();
@@ -2246,6 +2244,112 @@ fn set_file_mode(path: &Path, mode: u32) -> Result<(), String> {
 fn fsync_directory(dir: &Path) -> std::io::Result<()> {
     let directory = std::fs::File::open(dir)?;
     directory.sync_all()
+}
+
+/// Which kind of snapshot a suspend ended up with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SnapshotMethod {
+    /// Only the used pages, checked against the guest's page tables.
+    CheckedDiff,
+    /// All of guest memory.
+    Full,
+}
+
+/// Writes a snapshot of a paused guest: a checked diff, or else all of its memory.
+async fn write_snapshot(
+    id: ComputerId,
+    api: &FirecrackerApi,
+    memory: GuestMemory,
+    vmstate_path: &Path,
+    mem_path: &Path,
+) -> Result<SnapshotMethod, String> {
+    let method = match write_checked_diff(id, api, memory, vmstate_path, mem_path).await {
+        Ok(()) => SnapshotMethod::CheckedDiff,
+        Err(reason) => {
+            tracing::warn!(
+                computer_id = %id,
+                reason,
+                "diff snapshot not usable, writing all guest memory"
+            );
+            for path in [vmstate_path, mem_path] {
+                match tokio::fs::remove_file(path).await {
+                    Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                        return Err(format!("failed to delete unchecked snapshot: {error}"));
+                    }
+                    _ => {}
+                }
+            }
+            create_snapshot(api, SnapshotType::Full, vmstate_path, mem_path).await?;
+            SnapshotMethod::Full
+        }
+    };
+    set_file_mode(vmstate_path, SNAPSHOT_MODE)?;
+    set_file_mode(mem_path, SNAPSHOT_MODE)?;
+    Ok(method)
+}
+
+async fn create_snapshot(
+    api: &FirecrackerApi,
+    snapshot_type: SnapshotType,
+    vmstate_path: &Path,
+    mem_path: &Path,
+) -> Result<(), String> {
+    api.create_snapshot(&SnapshotCreate {
+        snapshot_type: Some(snapshot_type),
+        snapshot_path: vmstate_path.to_string_lossy().into_owned(),
+        mem_file_path: mem_path.to_string_lossy().into_owned(),
+    })
+    .await
+    .map_err(|error| error.to_string())
+}
+
+/// Writes a diff snapshot and succeeds only when it holds every page the guest needs.
+async fn write_checked_diff(
+    id: ComputerId,
+    api: &FirecrackerApi,
+    memory: GuestMemory,
+    vmstate_path: &Path,
+    mem_path: &Path,
+) -> Result<(), String> {
+    let before = memory.clone();
+    let read_back = blocking(move || before.read_back()).await?;
+    create_snapshot(api, SnapshotType::Diff, vmstate_path, mem_path).await?;
+    let mem_path = mem_path.to_path_buf();
+    let (first, last) = blocking(move || {
+        let first = memory.check(&mem_path)?;
+        if first.missing_previous.is_empty() || !first.lacks_only_previous() {
+            return Ok((first.clone(), first));
+        }
+        memory.copy_from_previous(&mem_path, &first.missing_previous)?;
+        let last = memory.check(&mem_path)?;
+        Ok((first, last))
+    })
+    .await?;
+    tracing::info!(
+        computer_id = %id,
+        swapped = read_back.swapped,
+        swap_readable = read_back.readable,
+        missing_swapped = first.missing_swapped,
+        missing_present = first.missing_present,
+        missing_previous = first.missing_previous.len(),
+        unexpected = first.unexpected,
+        complete = last.is_complete(),
+        "checked diff snapshot"
+    );
+    if last.is_complete() {
+        Ok(())
+    } else {
+        Err("the diff snapshot lacks guest memory".to_owned())
+    }
+}
+
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, GuestMemoryError> + Send + 'static,
+) -> Result<T, String> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|error| error.to_string())
 }
 
 async fn remove_snapshot_file(path: &Path, id: ComputerId) {
