@@ -172,7 +172,7 @@ Sixteen second or later suspends ran without deliberate interference during the 
 - **It was safe.** The check rejected the diff, the full snapshot matched all 2,097,152 pages, and the guest was correct after the resume.
 - **It was expensive.** 8,192 MiB written and 51 s.
 - **The cause is not known.** The host may have evicted those pages. The write limit left no room to repeat it.
-- **A likely remedy, not tested:** copy such pages from the previous file. Unlike copying from guest memory this has no race, because that file never changes, and a page the guest has changed would show as owned and force the fallback.
+- **The remedy in the draft issue, not tested here:** copy such pages from the previous file. Unlike copying from guest memory this has no race, because that file never changes, and a page the guest has changed would show as owned and force the fallback.
 
 ## Killed at each step
 
@@ -215,15 +215,16 @@ Firecracker says diff snapshots "are still in developer preview" while it works 
   2. If a memory file is mapped, read its data ranges.
   3. Ask for `SnapshotType::Diff` into the new file name.
   4. Check it: every page that `pagemap` shows as owned, present or swapped, must be data in the new file. So must every data page of the previous file that is still mapped and not owned. After a cold boot, no other page may be in the file.
-  5. If the check fails or cannot run, or the diff is refused, delete the file and take a full snapshot as today.
-  6. Only then write the record. Everything after that stays the same, including hole punching.
+  5. If only unchanged pages of the previous file are missing, copy them from that file, which never changes, and check again.
+  6. If the check still fails or cannot run, or the diff is refused, delete the file and take a full snapshot as today.
+  7. Only then write the record. Everything after that stays the same, including hole punching.
 
   Do the file work in blocking tasks. Log the method, the reason for a fallback, pages swapped, pages missing by kind, and bytes allocated. No option to turn it off, no merging, no dirty tracking. The node keeps reserving the full memory size, because of the fallback.
 - **Files.** New `crates/sf-firecracker/src/guest_memory.rs` (layout, read back, check); `src/lib.rs`, `src/backend.rs`, `src/vm.rs` if the pid is not reachable; `tests/boot.rs`; `docs/architecture.md`. It needs no `unsafe` and no new dependency: `/proc` files are read with `read_at`, and `nix` already provides `lseek`.
 - **Acceptance.**
   - A fresh 2 GiB computer's suspend writes under 300 MiB, measured with `scripts/measure-writes`.
   - A file that was not checked is never recorded or loaded.
-  - Twenty suspend and resume rounds of a 2 GiB and an 8 GiB computer report how many fell back and why. If more than one in twenty lacked only pages of the previous file, copy those from it and repeat the byte comparison.
+  - Twenty suspend and resume rounds of a 2 GiB and an 8 GiB computer report how many needed pages from the previous file, and how many fell back and why.
 - **Unit tests**, with made-up `maps` and `pagemap` data and temporary files:
   - one region, two merged regions, and a resumed layout with anonymous pieces give the right offsets;
   - an unknown layout is an error;
