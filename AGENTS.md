@@ -20,7 +20,9 @@ You are working on one GitHub issue. The issue lists the files you may create or
 ## Keep disk writes low
 
 - Benchmarks start with two or three repetitions. If you need more, write down why next to the results.
-- Before work that will write more than 100 GB in total, counting every repetition, estimate the figure and ask the user. `scripts/measure-writes` shows what a command writes.
+- Before work that will write more than 100 GB in total, estimate the figure and ask the user before it starts. The total covers every measurement and repetition of the same task, by you and by your subagents, and what the machine swaps to disk meanwhile.
+- Never push memory into swap on purpose, for example with `memory.reclaim` or `memory.high`, unless zram has room for all of it. Otherwise it lands on the system disk; ask the user first.
+- `scripts/measure-writes` shows what a command writes.
 - Run tests by hand through `scripts/with-tmpdir`, so their temporary files are deleted even when they fail. `scripts/check` does it for you, and `scripts/measure-tests` shows which tests write most.
 - Delete the images, snapshots and temporary directories you created when you finish.
 - Remove a finished worktree with `scripts/remove-worktree`, which also deletes its build output.

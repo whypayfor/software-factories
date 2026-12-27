@@ -58,6 +58,18 @@ written() {
   echo "$total"
 }
 
+swapped() {
+  local total=0 name type sectors
+  while read -r name type _; do
+    name="$(basename "$(readlink -f "$name")")"
+    [ "$type" = partition ] || continue
+    case "$name" in zram*) continue ;; esac
+    read -r _ _ _ _ _ _ sectors _ <"/sys/class/block/$name/stat"
+    total=$((total + sectors * 512))
+  done < <(tail -n +2 /proc/swaps)
+  echo "$total"
+}
+
 program_memory() {
   local total=0 group value
   for group in "${groups[@]}"; do
@@ -87,6 +99,7 @@ sample() {
 sync
 ssd_before="$(written 0 "$own")"
 hdd_before="$(written 1 "$own")"
+swap_before="$(swapped)"
 units_before="$(($(written 0 "${groups[@]:1}") + $(written 1 "${groups[@]:1}")))"
 started="$(date +%s.%N)"
 sample &
@@ -99,14 +112,16 @@ wait "$sampler" 2>/dev/null || true
 sync
 ssd_after="$(written 0 "$own")"
 hdd_after="$(written 1 "$own")"
+swap_after="$(swapped)"
 units_after="$(($(written 0 "${groups[@]:1}") + $(written 1 "${groups[@]:1}")))"
 read -r memory files <"$peak_file"
 
 awk -v label="$label" -v status="$status" -v memory="$memory" -v files="$files" \
   -v units="$((units_after - units_before))" -v ssd="$((ssd_after - ssd_before))" -v hdd="$((hdd_after - hdd_before))" \
+  -v swap="$((swap_after - swap_before))" \
   -v seconds="$(awk -v a="$started" -v b="$finished" 'BEGIN { print b - a }')" '
   BEGIN {
-    printf "writes: ssd %.1f MiB, hdd %.1f MiB, units %.1f MiB, peak memory %.0f MiB, peak TMPDIR %.1f MiB, %.1f s, exit %d: %s\n", \
-      ssd / 1048576, hdd / 1048576, units / 1048576, memory / 1048576, files / 1048576, seconds, status, label
+    printf "writes: ssd %.1f MiB, hdd %.1f MiB, units %.1f MiB, swap on disk (whole machine) %.1f MiB, peak memory %.0f MiB, peak TMPDIR %.1f MiB, %.1f s, exit %d: %s\n", \
+      ssd / 1048576, hdd / 1048576, units / 1048576, swap / 1048576, memory / 1048576, files / 1048576, seconds, status, label
   }' >&2
 exit "$status"
