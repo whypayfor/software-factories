@@ -110,11 +110,13 @@ Shows how many bytes a command writes to disk.
 `scripts/measure-writes [--label TEXT] [--unit USER_UNIT]... -- COMMAND`
 
 It runs the command in its own cgroup, waits until everything is on disk and
-prints one line: bytes written to solid-state and to hard disks, bytes written by
-the units, the peak memory of its programs including files on tmpfs, the peak size
-of `TMPDIR`, the time and the exit code. Add
-`--unit` for each systemd user unit whose writes belong to the command, such as
-a database server. Its counters cover what the unit writes during the command.
+prints one line: bytes written to solid-state and to hard disks, bytes written
+by the units, bytes the whole machine wrote to swap partitions meanwhile (zram
+is memory and does not count; other programs' swapping does), the peak memory of
+its programs including files on tmpfs, the peak size of `TMPDIR`, the time and
+the exit code. Add `--unit` for each systemd user unit whose writes belong to
+the command, such as a database server. Its counters cover what the unit writes
+during the command.
 It needs cgroup v2 and a systemd user session.
 
 ## `scripts/remove-worktree`

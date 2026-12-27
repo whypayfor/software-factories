@@ -24,6 +24,12 @@
             uv
           ];
           shellHook = ''
+            if [[ "''${NIX_BUILD_TOP:-}" == */nix-shell.* ]] && rmdir "$NIX_BUILD_TOP" 2>/dev/null; then
+              export TMPDIR="''${NIX_BUILD_TOP%/*}"
+              export TMP="$TMPDIR" TEMP="$TMPDIR" TEMPDIR="$TMPDIR"
+              unset NIX_BUILD_TOP
+              rmdir "$TMPDIR/nix-develop-$$-"* 2>/dev/null || true
+            fi
             export SF_TEST_DATABASE_URL="''${SF_TEST_DATABASE_URL:-postgres:///sf_test?host=/tmp/sf-test-pg}"
             if [ "$(git rev-parse --path-format=absolute --git-dir 2>/dev/null)" != "$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" ]; then
               export CARGO_INCREMENTAL="''${CARGO_INCREMENTAL:-0}"
