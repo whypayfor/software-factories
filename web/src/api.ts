@@ -21,9 +21,12 @@ import type {
   CreateSecretRequest,
   CreateSessionRequest,
   CreatedInvite,
-  DeleteAllMemoriesResponse,
   CreatedJoinToken,
+  DeleteAllMemoriesResponse,
   DesktopState,
+  EffectiveAccess,
+  FileListResponse,
+  FileUploadResponse,
   GithubAppCallbackRequest,
   GithubManifestResponse,
   GithubOAuthCallbackRequest,
@@ -43,13 +46,9 @@ import type {
   GoalScheduleRun,
   GoalTask,
   GoalThread,
-  JoinTokenRecord,
-  NodesResponse,
-  EffectiveAccess,
-  FileListResponse,
-  FileUploadResponse,
   InboxResponse,
   Invite,
+  JoinTokenRecord,
   LoginRequest,
   LoginResponse,
   Member,
@@ -61,11 +60,13 @@ import type {
   MinionCandidates,
   MinionRecord,
   ModelInfo,
+  NodesResponse,
   OrgProvider,
   OrgRole,
   OwnApiKey,
   Project,
   PromptResponse,
+  ProtectedPathsSettings,
   Provider,
   ProviderAccess,
   RoleBinding,
@@ -1571,6 +1572,30 @@ export function listAuditEvents(
 
 export function getGithubStatus(apiKey: string): Promise<GithubStatus> {
   return request<GithubStatus>(apiKey, '/v1/github')
+}
+
+export function getProtectedPaths(
+  apiKey: string,
+): Promise<ProtectedPathsSettings> {
+  return request<ProtectedPathsSettings>(apiKey, '/v1/github/protected-paths')
+}
+
+export function saveProtectedPaths(
+  apiKey: string,
+  settings: Pick<ProtectedPathsSettings, 'rules' | 'on_match'>,
+): Promise<ProtectedPathsSettings> {
+  return request<ProtectedPathsSettings>(apiKey, '/v1/github/protected-paths', {
+    method: 'PUT',
+    body: JSON.stringify(settings),
+  })
+}
+
+export function resetProtectedPaths(
+  apiKey: string,
+): Promise<ProtectedPathsSettings> {
+  return request<ProtectedPathsSettings>(apiKey, '/v1/github/protected-paths', {
+    method: 'DELETE',
+  })
 }
 
 export function getVoice(apiKey: string): Promise<VoiceStatus> {

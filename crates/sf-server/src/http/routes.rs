@@ -127,6 +127,12 @@ pub(super) fn router(state: AppState) -> Router {
         .route("/v1/github/oauth/callback", post(github::oauth_callback))
         .route("/v1/github/repositories", get(github::repositories))
         .route(
+            "/v1/github/protected-paths",
+            get(github::get_protected_paths)
+                .put(github::set_protected_paths)
+                .delete(github::reset_protected_paths),
+        )
+        .route(
             "/v1/github/installation",
             axum::routing::delete(github::unlink_installation),
         )

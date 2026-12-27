@@ -14,6 +14,7 @@ import {
   goalPullRequestStateLabel,
   updateGoalErrorMessage,
 } from '../../lib/goals'
+import { protectedFileLabel } from '../../lib/protectedPaths'
 import type { Goal, GoalAgent, GoalPullRequest } from '../../types'
 import { Badge } from '../ui/badge'
 import { Button } from '../ui/button'
@@ -186,6 +187,22 @@ export function GoalPullRequestsTab({
                         {goalPullRequestReviewLabel(pull.review)}
                       </Badge>
                     </div>
+                    {pull.protected_files.length > 0 ? (
+                      <details className="mt-2 rounded-[4px] border border-warn/30 bg-warn/10 px-2.5 py-1.5 text-[11px] text-warn">
+                        <summary className="cursor-pointer">
+                          Changes{' '}
+                          {pull.protected_files.length === 1
+                            ? 'a protected file'
+                            : `${pull.protected_files.length} protected files`}
+                          . Review before merging.
+                        </summary>
+                        <ul className="mt-1.5 space-y-0.5 font-mono text-[10.5px] break-all">
+                          {pull.protected_files.map((file) => (
+                            <li key={file.path}>{protectedFileLabel(file)}</li>
+                          ))}
+                        </ul>
+                      </details>
+                    ) : null}
                     {sentence ? (
                       <p className="mt-1.5 text-[11px] text-mut" role="status">
                         {sentence}

@@ -40,6 +40,8 @@ pub mod minions;
 pub mod org;
 /// Argon2id password hashing and verification.
 pub mod passwords;
+/// Postgres-backed policy documents at instance and organisation scope.
+pub mod policies;
 /// Postgres connection pool, errors and migrations.
 pub mod pool;
 /// Postgres node pool lookup helpers.
@@ -131,6 +133,7 @@ pub use org::{
     TeamRecord, TeamRef,
 };
 pub use passwords::{MIN_PASSWORD_LEN, PasswordError, hash_password, verify_password};
+pub use policies::{PolicyError, PolicyStore, ProtectedPathsSettings};
 pub use pool::{Db, DbError};
 pub use pools::{PersonalPool, find_pool, has_online_node_for_org, personal_pool};
 pub use providers::{

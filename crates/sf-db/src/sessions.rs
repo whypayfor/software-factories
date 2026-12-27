@@ -1465,6 +1465,7 @@ mod tests {
     use sf_core::{
         compute::{ComputerState, EgressDefault, EgressPolicy, IsolationLevel, Resources},
         policy::{BoundaryRules, Decision},
+        protected_paths::ProtectedPaths,
     };
 
     use super::*;
@@ -1493,6 +1494,7 @@ mod tests {
             }),
             min_isolation: Some(IsolationLevel::MicroVm),
             max_session_cost_micros: Some(1_000_000),
+            protected_paths: Some(ProtectedPaths::recommended()),
         }
     }
 

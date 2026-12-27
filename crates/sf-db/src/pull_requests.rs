@@ -6,6 +6,7 @@ use serde_json::Value;
 use sf_core::{
     authz::Principal,
     ids::{GoalId, GoalTaskId, OrgId, SessionId},
+    protected_paths::FileChange,
     store::{StoreError, StoreResult},
 };
 use sqlx::{Postgres, Row, Transaction, postgres::PgRow};
@@ -227,6 +228,10 @@ pub struct GoalPullRequestRecord {
     pub review: PullRequestReview,
     /// Check rollup state.
     pub checks: PullRequestChecks,
+    /// Protected files hit by the last comparison.
+    pub protected_files: Vec<FileChange>,
+    /// Head commit the protected file comparison belongs to.
+    pub protected_checked_sha: Option<String>,
     /// Id of the opening request, kept for an unknown outcome.
     pub request_id: String,
     /// The request body sent to GitHub, kept for an unknown outcome.
@@ -266,6 +271,10 @@ pub struct NewGoalPullRequest {
     pub title: String,
     /// Whether it is a draft.
     pub draft: bool,
+    /// Protected files hit by the comparison before opening.
+    pub protected_files: Vec<FileChange>,
+    /// Head commit the protected file comparison belongs to.
+    pub protected_checked_sha: Option<String>,
     /// Principal the request opened as.
     pub opened_by: Principal,
     /// Request id receipt.
@@ -347,6 +356,7 @@ macro_rules! record_sql {
             "SELECT p.id, p.goal_id, p.task_id, t.number AS task_number, p.session_id, ",
             "p.installation_id, p.repo_id, p.repo_full_name, p.number, p.node_id, p.head_ref, ",
             "p.base_ref, p.head_sha, p.url, p.title, p.state, p.draft, p.review, p.checks, ",
+            "p.protected_files, p.protected_checked_sha, ",
             "p.opened_by_principal, p.opened_by_kind, p.request_id, p.request, ",
             "p.failure_reason, p.reconcile_attempts, p.reconcile_checked_at, p.created_at, ",
             "p.synced_at ",
@@ -432,6 +442,12 @@ impl GoalPullRequestStore {
         row.as_ref().map(record_from_row).transpose()
     }
 
+    /// Returns the database handle used by this store.
+    #[must_use]
+    pub fn database(&self) -> Db {
+        self.db.clone()
+    }
+
     /// Inserts a pull request row in `opening` state.
     pub async fn insert_opening(
         &self,
@@ -439,13 +455,15 @@ impl GoalPullRequestStore {
     ) -> Result<GoalPullRequestRecord, GoalError> {
         let id = PullRequestId::new();
         let (kind, principal) = principal_columns(new.opened_by);
+        let protected_files = serde_json::to_value(&new.protected_files)
+            .map_err(|error| GoalError::Store(StoreError::Backend(Box::new(error))))?;
         sqlx::query(
             "INSERT INTO goal_pull_requests
              (id, goal_id, task_id, session_id, installation_id, repo_id, repo_full_name,
-              head_ref, base_ref, title, state, draft, opened_by_principal, opened_by_kind,
-              request_id, request, created_at, synced_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'opening', $11, $12, $13,
-                     $14, $15, $16, $16)",
+              head_ref, base_ref, title, state, draft, protected_files, protected_checked_sha,
+              opened_by_principal, opened_by_kind, request_id, request, created_at, synced_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'opening', $11, $12, $13, $14, $15,
+                     $16, $17, $18, $18)",
         )
         .bind(id.as_uuid())
         .bind(new.goal_id.as_uuid())
@@ -458,6 +476,8 @@ impl GoalPullRequestStore {
         .bind(&new.base_ref)
         .bind(&new.title)
         .bind(new.draft)
+        .bind(&protected_files)
+        .bind(new.protected_checked_sha.as_deref())
         .bind(principal)
         .bind(kind)
         .bind(&new.request_id)
@@ -822,6 +842,76 @@ impl GoalPullRequestStore {
         self.get_by_id(id).await?.ok_or(GoalError::NotFound)
     }
 
+    /// Stores the protected files checked at `checked_sha`, optionally auditing a hit and queueing a wake-up.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn record_protected_check<F>(
+        &self,
+        org: OrgId,
+        id: PullRequestId,
+        checked_sha: &str,
+        files: Vec<FileChange>,
+        on_match: Option<&str>,
+        outcome: Option<&str>,
+        wakeup: Option<F>,
+        actor: AuditActor,
+    ) -> Result<GoalPullRequestRecord, GoalError>
+    where
+        F: FnOnce(&GoalPullRequestRecord, &[FileChange]) -> String + Send,
+    {
+        let mut tx = self.db.pool().begin().await.store()?;
+        let record = lock_record(&mut tx, id).await?;
+        let files_value = serde_json::to_value(&files)
+            .map_err(|error| GoalError::Store(StoreError::Backend(Box::new(error))))?;
+        sqlx::query(
+            "UPDATE goal_pull_requests
+             SET protected_files = $2, protected_checked_sha = $3
+             WHERE id = $1",
+        )
+        .bind(id.as_uuid())
+        .bind(&files_value)
+        .bind(checked_sha)
+        .execute(&mut *tx)
+        .await
+        .store()?;
+        if let (Some(on_match), Some(outcome)) = (on_match, outcome) {
+            AuditLog::new(self.db.clone())
+                .record(
+                    &mut tx,
+                    Some(org),
+                    actor,
+                    AuditAction::PullRequestProtectedPathsHit,
+                    &record.goal_id.to_string(),
+                    serde_json::json!({
+                        "pull_request_id": id.to_string(),
+                        "repository": record.repository,
+                        "number": record.number,
+                        "head": record.head_ref,
+                        "head_sha": checked_sha,
+                        "on_match": on_match,
+                        "outcome": outcome,
+                        "task": record.task_number,
+                        "files": files,
+                    }),
+                    &AuditContext::default(),
+                )
+                .await?;
+        }
+        if let Some(build) = wakeup {
+            let line = build(&record, &files);
+            crate::goals::insert_wakeup_tx(
+                &mut tx,
+                record.goal_id,
+                WakeupKind::PullRequestChanged,
+                record.session_id,
+                record.task_id,
+                &line,
+            )
+            .await?;
+        }
+        tx.commit().await.store()?;
+        self.get_by_id(id).await?.ok_or(GoalError::NotFound)
+    }
+
     /// Applies a polled state update and queues one wake-up per real change.
     ///
     /// `wakeups` builds the wake-up lines from the row locked in this
@@ -935,6 +1025,12 @@ fn record_from_row(row: &PgRow) -> Result<GoalPullRequestRecord, GoalError> {
         draft: row.try_get("draft").store()?,
         review: PullRequestReview::from_db(&review_name)?,
         checks: PullRequestChecks::from_db(&checks_name)?,
+        protected_files: {
+            let value: Value = row.try_get("protected_files").store()?;
+            serde_json::from_value(value)
+                .map_err(|error| GoalError::Store(StoreError::Backend(Box::new(error))))?
+        },
+        protected_checked_sha: row.try_get("protected_checked_sha").store()?,
         request_id: row.try_get("request_id").store()?,
         request: row.try_get("request").store()?,
         failure_reason: row.try_get("failure_reason").store()?,

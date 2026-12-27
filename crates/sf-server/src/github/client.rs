@@ -4,8 +4,11 @@ use std::time::Duration;
 
 use reqwest::{Method, Url, header};
 use serde::{Deserialize, de::DeserializeOwned};
+use sf_core::protected_paths::FileChange;
 use sf_db::GithubAccountKind;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+
+const COMPARE_FILE_LIMIT: usize = 300;
 
 const USER_AGENT: &str = "software-factories";
 const ACCEPT: &str = "application/vnd.github+json";
@@ -114,6 +117,15 @@ pub struct PolledPullRequest {
     pub head_sha: String,
     /// Combined check rollup state, when present.
     pub checks_state: Option<String>,
+}
+
+/// Files changed between two commits, as reported by GitHub's compare API.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComparedFiles {
+    /// Changed files, at most 300.
+    pub files: Vec<FileChange>,
+    /// Whether GitHub stopped at its 300-file limit.
+    pub truncated: bool,
 }
 
 /// Result of one GraphQL nodes query, including rate-limit headers.
@@ -421,6 +433,35 @@ struct RawCheckRun {
 #[derive(Debug, Deserialize)]
 struct RawIssueComment {
     html_url: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawCompare {
+    #[serde(default)]
+    files: Vec<RawCompareFile>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawCompareFile {
+    filename: String,
+    #[serde(default)]
+    previous_filename: Option<String>,
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    additions: u64,
+    #[serde(default)]
+    deletions: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawBranch {
+    commit: RawBranchCommit,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawBranchCommit {
+    sha: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -803,6 +844,70 @@ impl GithubClient {
         }
     }
 
+    /// Returns the head commit of a branch, or `None` when the branch does not exist.
+    pub async fn branch_head(
+        &self,
+        token: &str,
+        owner: &str,
+        repo: &str,
+        branch: &str,
+    ) -> Result<Option<String>, GithubError> {
+        let url = join_url(&self.api_url, &["repos", owner, repo, "branches", branch])?;
+        let request = self
+            .request(Method::GET, url)
+            .bearer_auth(token)
+            .build()
+            .map_err(GithubError::Http)?;
+        let response = self.http.execute(request).await?;
+        if response.status().as_u16() == 404 {
+            return Ok(None);
+        }
+        let status = response.status();
+        if !status.is_success() {
+            return Err(GithubError::Status(status.as_u16()));
+        }
+        let raw: RawBranch = response
+            .json()
+            .await
+            .map_err(|_| GithubError::InvalidResponse("invalid branch"))?;
+        Ok(Some(raw.commit.sha))
+    }
+
+    /// Lists the files changed between `base` and `head`.
+    pub async fn compare_commits(
+        &self,
+        token: &str,
+        owner: &str,
+        repo: &str,
+        base: &str,
+        head: &str,
+    ) -> Result<ComparedFiles, GithubError> {
+        let range = format!("{base}...{head}");
+        let url = join_url(&self.api_url, &["repos", owner, repo, "compare", &range])?;
+        let request = self
+            .request(Method::GET, url)
+            .bearer_auth(token)
+            .build()
+            .map_err(GithubError::Http)?;
+        let raw: RawCompare = send_json(self.http.execute(request)).await?;
+        let truncated = raw.files.len() >= COMPARE_FILE_LIMIT;
+        let files = raw
+            .files
+            .into_iter()
+            .take(COMPARE_FILE_LIMIT)
+            .map(|file| FileChange {
+                path: file.filename,
+                previous_path: file
+                    .previous_filename
+                    .filter(|previous| !previous.is_empty()),
+                removed: file.status == "removed",
+                additions: file.additions,
+                deletions: file.deletions,
+            })
+            .collect();
+        Ok(ComparedFiles { files, truncated })
+    }
+
     /// Finds a pull request on a repository by head branch.
     pub async fn find_pull_request_by_head(
         &self,
@@ -921,6 +1026,30 @@ impl GithubClient {
             serde_json::json!({
                 "repositories": [name],
                 "permissions": {"pull_requests": "write"},
+            }),
+        )
+        .await
+    }
+
+    /// Mints an installation token limited to one repository and contents reads.
+    ///
+    /// `repository` may be `owner/name` or a bare name; GitHub accepts only the
+    /// bare name here and answers 422 to an owner-qualified one.
+    pub async fn create_compare_token(
+        &self,
+        app_jwt: &str,
+        installation_id: i64,
+        repository: &str,
+    ) -> Result<InstallationAccessToken, GithubError> {
+        let name = repository
+            .rsplit_once('/')
+            .map_or(repository, |(_, name)| name);
+        self.mint_installation_token(
+            app_jwt,
+            installation_id,
+            serde_json::json!({
+                "repositories": [name],
+                "permissions": {"contents": "read"},
             }),
         )
         .await

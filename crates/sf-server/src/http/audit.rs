@@ -3975,6 +3975,30 @@ mod tests {
                     ),
                 )
             }
+            AuditAction::GithubProtectedPathsUpdated => {
+                let (status, body) = send_json(
+                    &env.env.state,
+                    "PUT",
+                    "/v1/github/protected-paths",
+                    Some(&env.env.owner_key),
+                    Some(&json!({
+                        "rules": [{"pattern": "docs/**", "allow_additions": false}],
+                        "on_match": "deny",
+                    })),
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK, "response was {body}");
+                (
+                    db,
+                    expected(
+                        AuditActor::User(owner),
+                        org.to_string(),
+                        vec!["rules", "on_match", "is_default"],
+                        Some("api_key"),
+                        Some(org),
+                    ),
+                )
+            }
             AuditAction::GoalMessagePosted => {
                 let (status, goal) = send_json(
                     &env.env.state,
@@ -4190,6 +4214,66 @@ mod tests {
                         AuditActor::User(owner),
                         goal_id,
                         vec!["reason", "repository", "head", "task"],
+                        Some("api_key"),
+                        Some(org),
+                    ),
+                )
+            }
+            AuditAction::PullRequestProtectedPathsHit => {
+                let fake = FakeServer::start().await;
+                link_audit_fake_github(env, &fake, 7204).await;
+                fake.fake
+                    .add_repository("acme/audit-repo", 904, "main", &["feature"]);
+                fake.fake.set_compare_files(
+                    "acme/audit-repo",
+                    "main",
+                    "feature",
+                    vec![json!({
+                        "filename": ".github/workflows/ci.yml",
+                        "status": "modified",
+                        "additions": 2,
+                        "deletions": 1,
+                    })],
+                );
+                let (status, reset) = send_json(
+                    &env.env.state,
+                    "DELETE",
+                    "/v1/github/protected-paths",
+                    Some(&env.env.owner_key),
+                    None,
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK, "response was {reset}");
+                let goal_id = env.create_private_goal("Audit protected hit").await;
+                let (status, body) = send_json(
+                    &env.env.state,
+                    "POST",
+                    &format!("/v1/goals/{goal_id}/pull-requests"),
+                    Some(&env.env.owner_key),
+                    Some(&json!({
+                        "repository": "acme/audit-repo",
+                        "head": "feature",
+                        "title": "Protected PR",
+                    })),
+                )
+                .await;
+                assert_eq!(status, StatusCode::CREATED, "response was {body}");
+                assert_eq!(body["draft"], true);
+                (
+                    db,
+                    expected(
+                        AuditActor::User(owner),
+                        goal_id,
+                        vec![
+                            "repository",
+                            "head",
+                            "base",
+                            "head_sha",
+                            "on_match",
+                            "outcome",
+                            "task",
+                            "files",
+                        ],
                         Some("api_key"),
                         Some(org),
                     ),

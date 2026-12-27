@@ -826,6 +826,80 @@ test.describe('github settings and callbacks', () => {
     await page.setViewportSize(originalViewport)
   })
 
+  test('protected files are configured and shown on a pull request', async ({
+    page,
+    request,
+  }) => {
+    const cfg = stack()
+    await signInWithApiKey(page)
+    await page.goto(`${cfg.baseURL}/p/default/settings/integrations`)
+    await expect(
+      page.getByRole('heading', { name: 'Protected files' }),
+    ).toBeVisible()
+    await expect(page.getByText('recommended rules', { exact: true })).toBeVisible()
+    const noChange = page.getByLabel('Any change counts')
+    await expect(noChange).toHaveValue(/\.github\/\*\*/)
+    const save = page.getByRole('button', { name: 'Save', exact: true })
+    await expect(save).toBeDisabled()
+    await saveShots(page, 'protected-files')
+
+    await noChange.fill('/absolute')
+    await save.click()
+    await expect(page.getByRole('alert')).toContainText(
+      'must not start with /',
+    )
+    await noChange.fill('rules.toml')
+    await page.getByRole('button', { name: 'Block' }).click()
+    await save.click()
+    await expect(page.getByText('recommended rules', { exact: true })).toHaveCount(0)
+    await page.reload()
+    await expect(noChange).toHaveValue('rules.toml')
+    await expect(page.getByRole('button', { name: 'Block' })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    )
+
+    fake.addRepository('acme/guarded', 'main', ['weaker'])
+    fake.setChangedFiles('acme/guarded', 'weaker', [
+      { filename: 'rules.toml', status: 'modified', additions: 1, deletions: 4 },
+      { filename: 'src/lib.rs', status: 'modified', additions: 9, deletions: 0 },
+    ])
+    const created = await request.post(
+      `${cfg.baseURL}/v1/projects/default/goals`,
+      {
+        headers: authHeaders(),
+        data: { name: 'Guarded goal', visibility: 'private' },
+      },
+    )
+    expect(created.status(), await created.text()).toBe(201)
+    const goalId = ((await created.json()) as { id: string }).id
+    const opened = await request.post(
+      `${cfg.baseURL}/v1/goals/${goalId}/pull-requests`,
+      {
+        headers: authHeaders(),
+        data: {
+          repository: 'acme/guarded',
+          head: 'weaker',
+          title: 'Relax the rules',
+        },
+      },
+    )
+    expect(opened.status(), await opened.text()).toBe(201)
+    await page.goto(`${cfg.baseURL}/p/default/goals/${goalId}`)
+    await page.getByRole('tab', { name: 'Pull requests' }).click()
+    const row = page.getByRole('listitem').filter({ hasText: 'Relax the rules' })
+    await expect(row.getByText('draft', { exact: true })).toBeVisible()
+    await row.getByText('Changes a protected file').click()
+    await expect(row.getByText('rules.toml, +1 −4')).toBeVisible()
+    await expect(row.getByText('src/lib.rs')).toHaveCount(0)
+    await saveShots(page, 'protected-pull-request')
+
+    await page.goto(`${cfg.baseURL}/p/default/settings/integrations`)
+    await page.getByRole('button', { name: 'Use recommended rules' }).click()
+    await expect(page.getByText('recommended rules', { exact: true })).toBeVisible()
+    await expect(noChange).toHaveValue(/\.github\/\*\*/)
+  })
+
   test('remove app asks for confirmation and deletes the stored app without calling github', async ({
     page,
     request,

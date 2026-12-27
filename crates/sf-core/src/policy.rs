@@ -7,7 +7,10 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::compute::{EgressDefault, EgressPolicy, IsolationLevel, Resources};
+use crate::{
+    compute::{EgressDefault, EgressPolicy, IsolationLevel, Resources},
+    protected_paths::ProtectedPaths,
+};
 
 /// A decision for an action that has side effects outside the sandbox.
 /// Ordered loosest to strictest, so merging takes the maximum.
@@ -71,6 +74,9 @@ pub struct Policy {
     /// Spend cap per session, in micro-dollars.
     #[serde(default)]
     pub max_session_cost_micros: Option<u64>,
+    /// Files an agent's pull request may not change without a person.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protected_paths: Option<ProtectedPaths>,
 }
 
 fn intersect(parent: Option<Vec<String>>, child: Option<Vec<String>>) -> Option<Vec<String>> {
@@ -155,6 +161,10 @@ impl Policy {
                 self.max_session_cost_micros,
                 child.max_session_cost_micros,
             ),
+            protected_paths: match (self.protected_paths, child.protected_paths) {
+                (Some(p), Some(c)) => Some(p.narrow(c)),
+                (p, c) => p.or(c),
+            },
         }
     }
 

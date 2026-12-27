@@ -11,6 +11,8 @@ use sf_core::{
     authz::{BuiltinRole, Principal},
     compute::ComputerState,
     ids::{ComputerId, GoalId, GoalTaskId, PoolId, ServiceAccountId, SessionId},
+    policy::Decision,
+    protected_paths::ProtectedPaths,
     session::{
         Channel, EventBody, NewSessionEvent, Role, SessionStatus, StopReason, UserMessagePart,
     },
@@ -19,8 +21,9 @@ use sf_db::{
     ApiKeys, AuditActor, AuditContext, Computers, GithubAccountKind, GithubEventKind,
     GithubScheduleEvent, GithubTrigger, GoalPromptPart, GoalPullRequestStore, GoalRunStatus,
     GoalScheduleStore, GoalStore, MinionId, ModelPriceRow, NewGithubApp, NewGithubInstallation,
-    NewGoalSchedule, ProviderKind, ScheduleCreatedVia, ScheduleDisabledReason, ScheduleId,
-    ScheduleOutcome, ScheduleTrigger, Sessions, WakeupKind, insert_test_node, insert_test_pool,
+    NewGoalSchedule, PolicyStore, ProviderKind, ScheduleCreatedVia, ScheduleDisabledReason,
+    ScheduleId, ScheduleOutcome, ScheduleTrigger, Sessions, WakeupKind, insert_test_node,
+    insert_test_pool,
 };
 use sf_gateway::token::{SESSION_TOKEN_TTL, TokenSigner};
 use sf_proto::node::{Command, CommandOutcome, ControlMessage};
@@ -2999,6 +3002,231 @@ async fn pull_request_open_tool_defaults_agent_task_and_board_read_lists_it() {
         pull["url"],
         format!("{}/acme/tool-repo/pull/1", fake.base_url)
     );
+}
+
+#[tokio::test]
+async fn pull_request_open_tool_tells_agent_on_hit_and_refuses_under_deny() {
+    let Some(env) = test_env().await else { return };
+    let goal = create_goal(
+        &env,
+        json!({"name": "Protected tool pull requests", "visibility": "private"}),
+    )
+    .await;
+    create_task(&env, goal, json!({"title": "Change CI"})).await;
+    let task = task_id(&env, goal, 1).await;
+    let agent = insert_goal_session(&env, goal, "agent", SessionStatus::Idle, Some(task)).await;
+    let fake = FakeServer::start().await;
+    fake.fake
+        .add_installation(FakeInstallation::org(7102, 602, "acme-tools", None));
+    fake.fake.add_repository(
+        "acme/tool-repo",
+        903,
+        "main",
+        &["feature", "blocked", "clean"],
+    );
+    fake.fake.set_compare_files(
+        "acme/tool-repo",
+        "main",
+        "feature",
+        vec![json!({
+            "filename": ".github/workflows/ci.yml",
+            "status": "modified",
+            "additions": 4,
+            "deletions": 2,
+            "patch": "SECRET_DIFF_CONTENT",
+        })],
+    );
+    fake.fake.set_compare_files(
+        "acme/tool-repo",
+        "main",
+        "blocked",
+        vec![json!({
+            "filename": ".github/workflows/ci.yml",
+            "status": "modified",
+            "additions": 1,
+            "deletions": 1,
+        })],
+    );
+    fake.fake.set_compare_files(
+        "acme/tool-repo",
+        "main",
+        "clean",
+        vec![json!({
+            "filename": "tests/new.rs",
+            "status": "added",
+            "additions": 10,
+            "deletions": 0,
+        })],
+    );
+    env.state
+        .github_store()
+        .create_app_audited(
+            NewGithubApp {
+                app_id: 9202,
+                slug: "software-factory".to_owned(),
+                client_id: "Iv1.test-client".to_owned(),
+                bot_user_id: 9203,
+                web_url: fake.base_url.clone(),
+                api_url: format!("{}/api/v3", fake.base_url),
+                private_key: TEST_PRIVATE_KEY_PEM.to_owned(),
+                client_secret: "client-secret".to_owned(),
+                webhook_secret: "webhook-secret".to_owned(),
+                webhooks_enabled: false,
+                created_by: env.owner_user,
+            },
+            AuditActor::System,
+            &AuditContext::default(),
+        )
+        .await
+        .expect("creates app");
+    env.state
+        .github_store()
+        .link_installation_audited(
+            NewGithubInstallation {
+                installation_id: 7102,
+                org_id: env.org,
+                account_id: 602,
+                account_login: "acme-tools".to_owned(),
+                account_kind: GithubAccountKind::Organization,
+                suspended_at: None,
+                linked_by: env.owner_user,
+            },
+            AuditActor::System,
+            &AuditContext::default(),
+        )
+        .await
+        .expect("links installation");
+    let state = mcp_state(&env);
+    let token = valid_token(agent);
+    let (is_error, text) = tool_call(
+        &state,
+        &token,
+        "pull_request_open",
+        json!({
+            "repository": "acme/tool-repo",
+            "head": "feature",
+            "title": "Protected tool PR",
+            "body": "Body",
+        }),
+    )
+    .await;
+    assert!(!is_error, "error was {text}");
+    assert!(text.contains("acme/tool-repo#1"), "text was {text}");
+    assert!(text.contains("draft"), "text was {text}");
+    assert!(
+        text.contains("`.github/workflows/ci.yml` (+4, -2)"),
+        "text was {text}"
+    );
+    assert!(!text.contains("SECRET_DIFF_CONTENT"));
+    let pulls = GoalPullRequestStore::new(env.db.clone())
+        .list_for_goal(env.org, goal)
+        .await
+        .expect("lists pulls");
+    assert_eq!(pulls.len(), 1);
+    assert!(pulls[0].draft);
+    assert_eq!(pulls[0].protected_files.len(), 1);
+    let (is_error, board) = tool_call(&state, &token, "board_read", json!({})).await;
+    assert!(!is_error, "error was {board}");
+    let board: Value = serde_json::from_str(&board).expect("board is json");
+    assert_eq!(
+        board["pull_requests"][0]["protected_files"][0]["path"],
+        ".github/workflows/ci.yml"
+    );
+
+    PolicyStore::new(env.db.clone())
+        .set_org_protected_paths_audited(
+            env.org,
+            ProtectedPaths {
+                on_match: Decision::Deny,
+                ..ProtectedPaths::recommended()
+            },
+            AuditActor::System,
+            &AuditContext::default(),
+        )
+        .await
+        .expect("sets deny");
+    let (is_error, refused) = tool_call(
+        &state,
+        &token,
+        "pull_request_open",
+        json!({
+            "repository": "acme/tool-repo",
+            "head": "blocked",
+            "title": "Blocked tool PR",
+        }),
+    )
+    .await;
+    assert!(is_error, "text was {refused}");
+    assert!(
+        refused.contains("changes protected files"),
+        "text was {refused}"
+    );
+    assert!(
+        refused.contains("`.github/workflows/ci.yml` (+1, -1)"),
+        "text was {refused}"
+    );
+    assert_eq!(fake.fake.pull_request_requests().len(), 1);
+    let pulls = GoalPullRequestStore::new(env.db.clone())
+        .list_for_goal(env.org, goal)
+        .await
+        .expect("lists pulls");
+    assert_eq!(pulls.len(), 1);
+    let refusal: Value = sqlx::query_scalar(
+        "SELECT detail FROM audit_events
+         WHERE action = 'pull_request.open_refused' AND target = $1
+         ORDER BY id DESC LIMIT 1",
+    )
+    .bind(goal.to_string())
+    .fetch_one(env.db.pool())
+    .await
+    .expect("reads refusal detail");
+    assert_eq!(refusal["reason"], "protected_paths");
+    assert_eq!(refusal["head_sha"], "branch-sha");
+    assert_eq!(refusal["files"][0]["path"], ".github/workflows/ci.yml");
+    assert_eq!(refusal["files"][0]["additions"], 1);
+    assert_eq!(refusal["files"][0]["deletions"], 1);
+    let denied_hit: String = sqlx::query_scalar(
+        "SELECT detail->>'outcome' FROM audit_events
+         WHERE action = 'pull_request.protected_paths_hit' AND target = $1
+         ORDER BY id DESC LIMIT 1",
+    )
+    .bind(goal.to_string())
+    .fetch_one(env.db.pool())
+    .await
+    .expect("reads hit detail");
+    assert_eq!(denied_hit, "denied");
+
+    let (is_error, clean) = tool_call(
+        &state,
+        &token,
+        "pull_request_open",
+        json!({
+            "repository": "acme/tool-repo",
+            "head": "clean",
+            "title": "Clean tool PR",
+        }),
+    )
+    .await;
+    assert!(!is_error, "error was {clean}");
+    assert!(clean.contains("acme/tool-repo#2"), "text was {clean}");
+    assert!(!clean.contains("protected files"), "text was {clean}");
+    let pulls = GoalPullRequestStore::new(env.db.clone())
+        .list_for_goal(env.org, goal)
+        .await
+        .expect("lists pulls");
+    let clean_record = pulls
+        .iter()
+        .find(|pull| pull.head_ref == "clean")
+        .expect("clean record");
+    assert!(!clean_record.draft);
+    assert!(clean_record.protected_files.is_empty());
+    let hit_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_events WHERE action = 'pull_request.protected_paths_hit'",
+    )
+    .fetch_one(env.db.pool())
+    .await
+    .expect("counts hits");
+    assert_eq!(hit_count, 2);
 }
 
 async fn link_issue_github(

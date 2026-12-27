@@ -10,5 +10,6 @@ pub mod ids;
 pub mod memory;
 pub mod net;
 pub mod policy;
+pub mod protected_paths;
 pub mod session;
 pub mod store;

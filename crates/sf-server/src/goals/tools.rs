@@ -668,6 +668,7 @@ async fn board_read(state: &AppState, caller: &ToolCaller) -> Result<String, Too
                     "review": pull.review.as_str(),
                     "task": pull.task_number,
                     "url": pull.url,
+                    "protected_files": pull.protected_files,
                 })
             })
             .collect::<Vec<_>>(),
@@ -1087,6 +1088,7 @@ async fn pull_request_open(
         Some(caller.session_id),
         AuditActor::Agent(caller.session_id),
         &context_for(caller),
+        true,
     )
     .await
     .map_err(|error| match error {
@@ -1105,6 +1107,9 @@ async fn pull_request_open(
         crate::github::pull_requests::OpenPullRequestError::Github(message) => {
             ToolError::Failed(format!("could not reach GitHub: {message}"))
         }
+        crate::github::pull_requests::OpenPullRequestError::ProtectedPaths(message) => {
+            ToolError::Failed(message)
+        }
         crate::github::pull_requests::OpenPullRequestError::Store(error) => {
             ToolError::Failed(error.to_string())
         }
@@ -1117,7 +1122,7 @@ async fn pull_request_open(
         ));
     }
     let number = result.record.number.unwrap_or_default();
-    let text = match result.outcome {
+    let mut text = match result.outcome {
         crate::github::pull_requests::OpenPullRequestOutcome::Opened => format!(
             "opened pull request {}#{}: {}",
             result.record.repository, number, result.record.url
@@ -1131,6 +1136,12 @@ async fn pull_request_open(
         ),
         crate::github::pull_requests::OpenPullRequestOutcome::Unknown => unreachable!(),
     };
+    if !result.record.protected_files.is_empty() {
+        text.push_str("; it is a draft because it changes protected files: ");
+        text.push_str(&crate::github::pull_requests::protected_file_summary(
+            &result.record.protected_files,
+        ));
+    }
     Ok(text)
 }
 
