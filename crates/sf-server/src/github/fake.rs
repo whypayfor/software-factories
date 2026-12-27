@@ -10,7 +10,7 @@ use std::{
 
 use axum::{
     Json, Router,
-    extract::{Path, Query, State},
+    extract::{OriginalUri, Path, Query, State},
     http::{HeaderMap, StatusCode, header},
     routing::{get, post},
 };
@@ -47,6 +47,8 @@ struct FakeState {
     repositories: Vec<Value>,
     repository_details: BTreeMap<String, (i64, String)>,
     repository_branches: BTreeMap<String, BTreeSet<String>>,
+    branch_heads: BTreeMap<(String, String), String>,
+    compare_files: BTreeMap<(String, String, String), Vec<Value>>,
     block_next_token: bool,
     block_next_issue_list: bool,
     pull_requests: Vec<FakePullRequest>,
@@ -231,13 +233,25 @@ impl FakeGithub {
         state
             .repository_details
             .insert(full_name.to_owned(), (id, default_branch.to_owned()));
-        let set = state
-            .repository_branches
-            .entry(full_name.to_owned())
-            .or_default();
-        set.insert(default_branch.to_owned());
+        {
+            let set = state
+                .repository_branches
+                .entry(full_name.to_owned())
+                .or_default();
+            set.insert(default_branch.to_owned());
+            for branch in branches {
+                set.insert((*branch).to_owned());
+            }
+        }
+        state
+            .branch_heads
+            .entry((full_name.to_owned(), default_branch.to_owned()))
+            .or_insert_with(|| "branch-sha".to_owned());
         for branch in branches {
-            set.insert((*branch).to_owned());
+            state
+                .branch_heads
+                .entry((full_name.to_owned(), (*branch).to_owned()))
+                .or_insert_with(|| "branch-sha".to_owned());
         }
         let entry = json!({
             "full_name": full_name,
@@ -306,6 +320,33 @@ impl FakeGithub {
             .insert((full_name.to_owned(), branch.to_owned()), runs);
     }
 
+    /// Sets the head commit reported for a repository branch.
+    pub(crate) fn set_branch_head(&self, full_name: &str, branch: &str, sha: &str) {
+        let mut state = self.inner.lock().expect("fake lock");
+        state
+            .repository_branches
+            .entry(full_name.to_owned())
+            .or_default()
+            .insert(branch.to_owned());
+        state
+            .branch_heads
+            .insert((full_name.to_owned(), branch.to_owned()), sha.to_owned());
+    }
+
+    /// Sets the files returned by the compare API for a base and head branch pair.
+    pub(crate) fn set_compare_files(
+        &self,
+        full_name: &str,
+        base: &str,
+        head: &str,
+        files: Vec<Value>,
+    ) {
+        self.inner.lock().expect("fake lock").compare_files.insert(
+            (full_name.to_owned(), base.to_owned(), head.to_owned()),
+            files,
+        );
+    }
+
     /// Makes the next request whose recorded path contains `fragment` fail with `status`.
     pub(crate) fn fail_next_request(&self, fragment: &str, status: u16) {
         self.inner
@@ -367,6 +408,18 @@ impl FakeGithub {
     /// Returns all comments stored by the fake.
     pub(crate) fn comments(&self) -> Vec<FakeComment> {
         self.inner.lock().expect("fake lock").comments.clone()
+    }
+
+    /// Returns comments stored on one pull request.
+    pub(crate) fn pull_request_comments(&self, full_name: &str, number: i32) -> Vec<FakeComment> {
+        self.inner
+            .lock()
+            .expect("fake lock")
+            .comments
+            .iter()
+            .filter(|comment| comment.repository == full_name && comment.number == number)
+            .cloned()
+            .collect()
     }
 
     /// Returns the decoded bodies sent to create-comment endpoints.
@@ -704,6 +757,11 @@ fn create_stored_pull_request(
         state.base_url.clone()
     };
     let head = body["head"].as_str().unwrap_or_default().to_owned();
+    let head_sha = state
+        .branch_heads
+        .get(&(full_name.clone(), head.clone()))
+        .cloned()
+        .unwrap_or_else(|| "branch-sha".to_owned());
     let pull = FakePullRequest {
         repository: full_name.clone(),
         node_id: format!("PR_{number}"),
@@ -713,7 +771,7 @@ fn create_stored_pull_request(
         author: "octocat".to_owned(),
         head_ref: head.clone(),
         base_ref: body["base"].as_str().unwrap_or_default().to_owned(),
-        head_sha: format!("sha-{number}"),
+        head_sha,
         state: "open".to_owned(),
         merged: false,
         draft: body["draft"].as_bool().unwrap_or(false),
@@ -788,9 +846,14 @@ async fn get_branch(
         .get(&full_name)
         .is_some_and(|branches| branches.contains(&branch));
     if exists {
+        let sha = state
+            .branch_heads
+            .get(&(full_name, branch.clone()))
+            .cloned()
+            .unwrap_or_else(|| "branch-sha".to_owned());
         (
             StatusCode::OK,
-            Json(json!({"name": branch, "commit": {"sha": "branch-sha"}})),
+            Json(json!({"name": branch, "commit": {"sha": sha}})),
         )
     } else {
         (
@@ -985,6 +1048,42 @@ async fn list_check_runs(
         StatusCode::OK,
         Json(json!({"total_count": values.len(), "check_runs": values})),
     )
+}
+
+async fn compare_commits(
+    State(fake): State<FakeGithub>,
+    OriginalUri(uri): OriginalUri,
+    Path((owner, repo, spec)): Path<(String, String, String)>,
+    headers: HeaderMap,
+) -> (StatusCode, Json<Value>) {
+    let full_name = format!("{owner}/{repo}");
+    let path = uri.path().to_owned();
+    fake.record(&path, &headers);
+    if let Some(status) = fake.take_failure(&path) {
+        return (
+            failure_status(status),
+            Json(json!({"message": "fake failure"})),
+        );
+    }
+    let state = fake.inner.lock().expect("fake lock");
+    if !token_authorized(&state, &headers) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"message": "Bad credentials"})),
+        );
+    }
+    let Some((base, head)) = spec.split_once("...") else {
+        return (StatusCode::NOT_FOUND, Json(json!({"message": "Not Found"})));
+    };
+    let files = state
+        .compare_files
+        .get(&(full_name, base.to_owned(), head.to_owned()))
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .take(300)
+        .collect::<Vec<_>>();
+    (StatusCode::OK, Json(json!({"files": files})))
 }
 
 async fn create_pull_request(
@@ -1638,9 +1737,14 @@ fn fake_router(fake: FakeGithub) -> Router {
         .route("/orgs/{org}/memberships/{username}", get(org_membership))
         .route("/repos/{owner}/{repo}", get(get_repository))
         .route("/repos/{owner}/{repo}/branches/{branch}", get(get_branch))
+        .route("/repos/{owner}/{repo}/compare/{spec}", get(compare_commits))
         .route(
             "/repos/{owner}/{repo}/pulls",
             get(list_pull_requests).post(create_pull_request),
+        )
+        .route(
+            "/repos/{owner}/{repo}/pulls/{number}/comments",
+            post(create_issue_comment),
         )
         .route(
             "/repos/{owner}/{repo}/issues",

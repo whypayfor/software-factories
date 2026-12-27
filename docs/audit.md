@@ -249,7 +249,9 @@ sf audit verify
 | `goal.schedule_webhook_rotated` | goal id | `schedule_id`. Never the webhook token. |
 | `github.token_issued` | installation id | `installation_id`, `permissions`, `expires_at`, and `repositories` for a repository-scoped pull request or issue token. Never the token. |
 | `pull_request.opened` | goal id | `pull_request_id`, `repository`, `number`, `head`, `base`, `task`, `url`, `existing`. Never the token or body. |
-| `pull_request.open_refused` | goal id | `reason` (a refusal code, or GitHub's refusal message), `repository`, `head`, `task`; when a GitHub call refused after recording, also `pull_request_id`. Never the token. |
+| `pull_request.open_refused` | goal id | `reason` (a refusal code, or GitHub's refusal message), `repository`, `head`, `task`; when a GitHub call refused after recording, also `pull_request_id`; when `reason` is `protected_paths`, also `head_sha` and `files` (`path`, `previous_path`, `removed`, `additions`, `deletions`). Never the token or diff contents. |
+| `pull_request.protected_paths_hit` | goal id | `pull_request_id` and `number` when known, `repository`, `head`, `head_sha`, `on_match`, `outcome` (`draft`, `denied`, `commented` or `unchanged`), `task`, `files` (each with `path`, `previous_path`, `removed`, `additions`, `deletions`). Never diff contents. |
+| `github.protected_paths_updated` | org id | `rules` (`pattern`, `allow_additions`), `on_match`, `is_default`. Written only when the organisation's setting changes. |
 | `pull_request.outcome_unknown` | goal id | `pull_request_id`, `request_id`, `repository`, `head`, `task`, `error`. Never the token or body. |
 | `pull_request.reconciled` | goal id | `pull_request_id`, `request_id`, `repository`, `task`, `outcome` (`found` or `not_found`), plus `number` when found and `reason` when not found. |
 | `github.issue_created` | goal id | `repository`, `number`, `url`, `goal`, and `task` when known. Never the token or body. |

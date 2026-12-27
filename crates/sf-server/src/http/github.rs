@@ -14,11 +14,14 @@ use serde_json::{Value, json};
 use sf_core::{
     authz::{Permission, Principal},
     ids::{OrgId, UserId},
+    policy::Decision,
+    protected_paths::{ProtectedPath, ProtectedPaths},
     store::StoreError,
 };
 use sf_db::{
     AuditAction, AuditActor, AuditContext, GithubAccountKind, GithubAppCredentials,
     GithubLinkState, GithubLinkStatePurpose, GithubStateError, NewGithubApp, NewGithubInstallation,
+    PolicyError, PolicyStore, ProtectedPathsSettings,
 };
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
@@ -118,6 +121,31 @@ pub(super) struct RepositoriesResponse {
     page: u32,
     per_page: u32,
     next_page: Option<u32>,
+}
+
+/// Response for the protected paths setting routes.
+#[derive(Debug, Serialize)]
+pub(super) struct ProtectedPathsResponse {
+    rules: Vec<ProtectedPath>,
+    on_match: Decision,
+    is_default: bool,
+}
+
+impl From<ProtectedPathsSettings> for ProtectedPathsResponse {
+    fn from(settings: ProtectedPathsSettings) -> Self {
+        Self {
+            rules: settings.protected_paths.rules,
+            on_match: settings.protected_paths.on_match,
+            is_default: settings.is_default,
+        }
+    }
+}
+
+fn policy_api_error(error: PolicyError) -> ApiError {
+    match error {
+        PolicyError::Invalid(message) => ApiError::BadRequest(message),
+        PolicyError::Store(error) => ApiError::from(error),
+    }
 }
 
 enum LinkOutcome {
@@ -903,6 +931,58 @@ pub(super) async fn repositories(
     }))
 }
 
+/// Returns the organisation's effective protected paths setting.
+pub(super) async fn get_protected_paths(
+    State(state): State<AppState>,
+    auth: Auth,
+) -> Result<Json<ProtectedPathsResponse>, ApiError> {
+    let org = auth.0.org.ok_or(ApiError::NotFound)?;
+    let settings = PolicyStore::new(state.db.clone())
+        .protected_paths_settings(org)
+        .await?;
+    Ok(Json(ProtectedPathsResponse::from(settings)))
+}
+
+/// Replaces the organisation's protected paths setting.
+pub(super) async fn set_protected_paths(
+    State(state): State<AppState>,
+    auth: Auth,
+    payload: Result<Json<ProtectedPaths>, JsonRejection>,
+) -> Result<Json<ProtectedPathsResponse>, ApiError> {
+    let org = auth.0.org.ok_or(ApiError::NotFound)?;
+    auth.require(Permission::GithubManage, None)?;
+    let Json(paths) =
+        payload.map_err(|_| ApiError::BadRequest("invalid protected paths".to_owned()))?;
+    let settings = PolicyStore::new(state.db.clone())
+        .set_org_protected_paths_audited(
+            org,
+            paths,
+            AuditActor::from_principal(auth.0.principal),
+            &auth.audit_context(None, None),
+        )
+        .await
+        .map_err(policy_api_error)?;
+    Ok(Json(ProtectedPathsResponse::from(settings)))
+}
+
+/// Resets the organisation's protected paths to the recommended rules.
+pub(super) async fn reset_protected_paths(
+    State(state): State<AppState>,
+    auth: Auth,
+) -> Result<Json<ProtectedPathsResponse>, ApiError> {
+    let org = auth.0.org.ok_or(ApiError::NotFound)?;
+    auth.require(Permission::GithubManage, None)?;
+    let settings = PolicyStore::new(state.db.clone())
+        .reset_org_protected_paths_audited(
+            org,
+            AuditActor::from_principal(auth.0.principal),
+            &auth.audit_context(None, None),
+        )
+        .await
+        .map_err(policy_api_error)?;
+    Ok(Json(ProtectedPathsResponse::from(settings)))
+}
+
 /// Unlinks the caller org's GitHub App installation.
 pub(super) async fn unlink_installation(
     State(state): State<AppState>,
@@ -930,6 +1010,7 @@ mod tests {
     use sf_core::{
         authz::{BuiltinRole, Principal},
         ids::UserId,
+        protected_paths::ProtectedPaths,
     };
     use sf_db::{
         ApiKeys, AuditActor, AuditContext, GithubAccountKind, NewGithubApp, NewGithubInstallation,
@@ -2199,5 +2280,164 @@ mod tests {
         }
         let logs = capture.contents();
         assert!(!logs.contains(marker), "logs leaked token: {logs}");
+    }
+
+    #[tokio::test]
+    async fn protected_paths_routes_default_validate_persist_reset_audit_and_isolate_orgs() {
+        let Some(env) = test_env().await else { return };
+        let recommended = ProtectedPaths::recommended();
+        let recommended_rules = serde_json::to_value(&recommended.rules).expect("rules serialize");
+        let (status, default) = send_json(
+            &env.state,
+            "GET",
+            "/v1/github/protected-paths",
+            Some(&env.viewer_key),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "response was {default}");
+        assert_eq!(default["rules"], recommended_rules);
+        assert_eq!(default["on_match"], "ask");
+        assert_eq!(default["is_default"], true);
+
+        let custom = json!({
+            "rules": [{"pattern": "docs/**", "allow_additions": false}],
+            "on_match": "deny",
+        });
+        for key in [&env.member_key, &env.viewer_key] {
+            let (status, body) = send_json(
+                &env.state,
+                "PUT",
+                "/v1/github/protected-paths",
+                Some(key),
+                Some(&custom),
+            )
+            .await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "response was {body}");
+        }
+        let many_rules = json!({
+            "rules": (0..101)
+                .map(|index| json!({"pattern": format!("f{index}"), "allow_additions": false}))
+                .collect::<Vec<_>>(),
+            "on_match": "ask",
+        });
+        for invalid in [
+            many_rules,
+            json!({"rules": [{"pattern": "", "allow_additions": false}], "on_match": "ask"}),
+            json!({"rules": [{"pattern": "   ", "allow_additions": false}], "on_match": "ask"}),
+            json!({"rules": [{"pattern": "/docs/**", "allow_additions": false}], "on_match": "ask"}),
+            json!({"rules": [{"pattern": "x".repeat(201), "allow_additions": false}], "on_match": "ask"}),
+        ] {
+            let (status, body) = send_json(
+                &env.state,
+                "PUT",
+                "/v1/github/protected-paths",
+                Some(&env.owner_key),
+                Some(&invalid),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "response was {body}");
+        }
+
+        let (status, saved) = send_json(
+            &env.state,
+            "PUT",
+            "/v1/github/protected-paths",
+            Some(&env.owner_key),
+            Some(&custom),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "response was {saved}");
+        assert_eq!(
+            saved,
+            json!({
+                "rules": [{"pattern": "docs/**", "allow_additions": false}],
+                "on_match": "deny",
+                "is_default": false,
+            })
+        );
+        let (status, read_back) = send_json(
+            &env.state,
+            "GET",
+            "/v1/github/protected-paths",
+            Some(&env.viewer_key),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(read_back, saved);
+        let (status, other) = send_json(
+            &env.state,
+            "GET",
+            "/v1/github/protected-paths",
+            Some(&env.other_org_key),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "response was {other}");
+        assert_eq!(other["rules"], recommended_rules);
+        assert_eq!(other["on_match"], "ask");
+        assert_eq!(other["is_default"], true);
+
+        let audit: Value = sqlx::query_scalar(
+            "SELECT detail FROM audit_events
+             WHERE action = 'github.protected_paths_updated' AND target = $1
+             ORDER BY id DESC LIMIT 1",
+        )
+        .bind(env.org.to_string())
+        .fetch_one(env.db.pool())
+        .await
+        .expect("reads protected path audit");
+        assert_eq!(
+            audit,
+            json!({
+                "rules": [{"pattern": "docs/**", "allow_additions": false}],
+                "on_match": "deny",
+                "is_default": false,
+            })
+        );
+
+        for key in [&env.member_key, &env.viewer_key] {
+            let response = request(
+                &env.state,
+                "DELETE",
+                "/v1/github/protected-paths",
+                Some(key),
+                None,
+                &[],
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        }
+        let (status, reset) = send_json(
+            &env.state,
+            "DELETE",
+            "/v1/github/protected-paths",
+            Some(&env.owner_key),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "response was {reset}");
+        assert_eq!(reset["rules"], recommended_rules);
+        assert_eq!(reset["on_match"], "ask");
+        assert_eq!(reset["is_default"], true);
+        let reset_audit: Value = sqlx::query_scalar(
+            "SELECT detail FROM audit_events
+             WHERE action = 'github.protected_paths_updated' AND target = $1
+             ORDER BY id DESC LIMIT 1",
+        )
+        .bind(env.org.to_string())
+        .fetch_one(env.db.pool())
+        .await
+        .expect("reads reset audit");
+        assert_eq!(reset_audit["on_match"], "ask");
+        assert_eq!(reset_audit["is_default"], true);
+        let count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM audit_events WHERE action = 'github.protected_paths_updated'",
+        )
+        .fetch_one(env.db.pool())
+        .await
+        .expect("counts setting audit");
+        assert_eq!(count, 2);
     }
 }

@@ -286,6 +286,8 @@ pub enum AuditAction {
     GithubInstallationUnlinked,
     /// A GitHub App installation link attempt was refused.
     GithubLinkRefused,
+    /// An organisation's protected paths setting was changed.
+    GithubProtectedPathsUpdated,
     /// A message was posted to a goal thread.
     GoalMessagePosted,
     /// A goal's orchestrator session was started.
@@ -310,6 +312,8 @@ pub enum AuditAction {
     PullRequestOpened,
     /// A request to open a pull request was refused.
     PullRequestOpenRefused,
+    /// A pull request changed protected files.
+    PullRequestProtectedPathsHit,
     /// A request to open a pull request had an unknown outcome.
     PullRequestOutcomeUnknown,
     /// An unknown pull request outcome was reconciled against GitHub.
@@ -428,6 +432,7 @@ impl AuditAction {
         Self::GithubInstallationLinked,
         Self::GithubInstallationUnlinked,
         Self::GithubLinkRefused,
+        Self::GithubProtectedPathsUpdated,
         Self::GoalMessagePosted,
         Self::GoalOrchestratorStarted,
         Self::GoalScheduleCreated,
@@ -440,6 +445,7 @@ impl AuditAction {
         Self::GithubTokenIssued,
         Self::PullRequestOpened,
         Self::PullRequestOpenRefused,
+        Self::PullRequestProtectedPathsHit,
         Self::PullRequestOutcomeUnknown,
         Self::PullRequestReconciled,
         Self::GithubIssueCreated,
@@ -554,6 +560,7 @@ impl AuditAction {
             Self::GithubInstallationLinked => "github.installation_linked",
             Self::GithubInstallationUnlinked => "github.installation_unlinked",
             Self::GithubLinkRefused => "github.link_refused",
+            Self::GithubProtectedPathsUpdated => "github.protected_paths_updated",
             Self::GoalMessagePosted => "goal.message_posted",
             Self::GoalOrchestratorStarted => "goal.orchestrator_started",
             Self::GoalScheduleCreated => "goal.schedule_created",
@@ -566,6 +573,7 @@ impl AuditAction {
             Self::GithubTokenIssued => "github.token_issued",
             Self::PullRequestOpened => "pull_request.opened",
             Self::PullRequestOpenRefused => "pull_request.open_refused",
+            Self::PullRequestProtectedPathsHit => "pull_request.protected_paths_hit",
             Self::PullRequestOutcomeUnknown => "pull_request.outcome_unknown",
             Self::PullRequestReconciled => "pull_request.reconciled",
             Self::GithubIssueCreated => "github.issue_created",

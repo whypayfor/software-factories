@@ -11,6 +11,7 @@ use serde_json::json;
 use sf_core::{
     authz::{Permission, Principal},
     ids::{ComputerId, GoalId, GoalTaskId, OrgId, ProjectId, PullRequestId, SessionId, UserId},
+    protected_paths::FileChange,
     session::SessionStatus,
 };
 use sf_db::{
@@ -709,6 +710,7 @@ pub(super) struct PullRequestResponse {
     head: String,
     base: String,
     head_sha: String,
+    protected_files: Vec<FileChange>,
     request_id: String,
     failure_reason: Option<String>,
     #[serde(with = "time::serde::rfc3339")]
@@ -736,6 +738,7 @@ impl PullRequestResponse {
             head: record.head_ref,
             base: record.base_ref,
             head_sha: record.head_sha,
+            protected_files: record.protected_files,
             request_id: record.request_id,
             failure_reason: record.failure_reason,
             created_at: record.created_at,
@@ -1959,6 +1962,7 @@ pub(super) async fn open_pull_request(
         None,
         AuditActor::from_principal(auth.0.principal),
         &auth.audit_context(None, None),
+        false,
     )
     .await;
     match result {
@@ -1981,6 +1985,9 @@ pub(super) async fn open_pull_request(
         }
         Err(crate::github::pull_requests::OpenPullRequestError::Github(message)) => {
             Err(ApiError::Internal(Box::new(std::io::Error::other(message))))
+        }
+        Err(crate::github::pull_requests::OpenPullRequestError::ProtectedPaths(message)) => {
+            Err(ApiError::Conflict(message))
         }
         Err(crate::github::pull_requests::OpenPullRequestError::Store(error)) => {
             Err(ApiError::from(error))
