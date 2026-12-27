@@ -3114,7 +3114,7 @@ async fn pull_request_open_tool_tells_agent_on_hit_and_refuses_under_deny() {
     assert!(text.contains("acme/tool-repo#1"), "text was {text}");
     assert!(text.contains("draft"), "text was {text}");
     assert!(
-        text.contains(".github/workflows/ci.yml (+4, -2)"),
+        text.contains("`.github/workflows/ci.yml` (+4, -2)"),
         "text was {text}"
     );
     assert!(!text.contains("SECRET_DIFF_CONTENT"));
@@ -3162,7 +3162,7 @@ async fn pull_request_open_tool_tells_agent_on_hit_and_refuses_under_deny() {
         "text was {refused}"
     );
     assert!(
-        refused.contains(".github/workflows/ci.yml (+1, -1)"),
+        refused.contains("`.github/workflows/ci.yml` (+1, -1)"),
         "text was {refused}"
     );
     assert_eq!(fake.fake.pull_request_requests().len(), 1);

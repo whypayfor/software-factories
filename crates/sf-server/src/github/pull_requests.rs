@@ -258,19 +258,25 @@ fn cutoff_change() -> FileChange {
     }
 }
 
-fn escape_path(path: &str) -> String {
-    let mut out = String::new();
+/// Shows a path as inline code, where GitHub renders no markdown and notifies nobody.
+fn code_span(path: &str) -> String {
+    let mut shown = String::new();
     for ch in path.chars() {
-        if ch.is_alphanumeric() || matches!(ch, '/' | '.' | '-' | ' ') {
-            out.push(ch);
-        } else if ch.is_control() || ch.is_whitespace() {
-            out.push_str(&format!("\\u{{{:x}}}", u32::from(ch)));
+        if ch.is_control() || (ch.is_whitespace() && ch != ' ') {
+            shown.push_str(&format!("\\u{{{:x}}}", u32::from(ch)));
         } else {
-            out.push('\\');
-            out.push(ch);
+            shown.push(ch);
         }
     }
-    out
+    let mut fence = "`".to_owned();
+    while shown.contains(&fence) {
+        fence.push('`');
+    }
+    if fence.len() > 1 {
+        format!("{fence} {shown} {fence}")
+    } else {
+        format!("{fence}{shown}{fence}")
+    }
 }
 
 fn describe_file(file: &FileChange) -> String {
@@ -280,10 +286,10 @@ fn describe_file(file: &FileChange) -> String {
     }
     let mut label = String::new();
     if let Some(previous) = &file.previous_path {
-        label.push_str(&escape_path(previous));
+        label.push_str(&code_span(previous));
         label.push_str(" -> ");
     }
-    label.push_str(&escape_path(&file.path));
+    label.push_str(&code_span(&file.path));
     if file.removed {
         label.push_str(" (removed)");
     }
@@ -1513,15 +1519,12 @@ impl PullRequestPoller {
         if compared.truncated {
             hits.push(cutoff_change());
         }
-        let previous_paths: std::collections::HashSet<&str> = record
-            .protected_files
-            .iter()
-            .map(|file| file.path.as_str())
-            .collect();
-        let has_new = !hits.is_empty()
-            && hits
+        let has_new = hits.iter().any(|hit| {
+            !record
+                .protected_files
                 .iter()
-                .any(|hit| !previous_paths.contains(hit.path.as_str()));
+                .any(|known| known.path == hit.path && known.removed == hit.removed)
+        });
         if has_new {
             let Some(number) = record.number else {
                 return Err(PullRequestSyncError::Github(
@@ -1655,8 +1658,16 @@ impl PullRequestPoller {
             .map_err(|error| PullRequestSyncError::Github(error.to_string()))?;
         if let Some(node) = response.nodes.iter().find(|node| node.node_id == node_id) {
             let updated = self.apply_polled(org, record.id, node, now).await?;
-            self.check_protected_push(&client, &app_jwt, &installation, updated)
-                .await?;
+            if let Err(error) = self
+                .check_protected_push(&client, &app_jwt, &installation, updated)
+                .await
+            {
+                warn!(
+                    pull_request_id = %record.id,
+                    error = %error,
+                    "failed to check protected files while refreshing a pull request"
+                );
+            }
         }
         self.prs
             .get(org, goal_id, id)
@@ -3025,9 +3036,8 @@ mod tests {
         assert_eq!(sent[0]["draft"], true);
         let body = sent[0]["body"].as_str().expect("body");
         assert!(body.starts_with("Agent body\n\n**Protected files changed.**"));
-        assert!(body.contains("tests/edited.rs (+5, -2)"), "{body}");
-        assert!(body.contains(r"tests/\@evil\]\(x\).rs"), "{body}");
-        assert!(!body.contains("tests/@evil"), "{body}");
+        assert!(body.contains("- `tests/edited.rs` (+5, -2)"), "{body}");
+        assert!(body.contains("- `tests/@evil](x).rs` (+1, -1)"), "{body}");
         assert!(!body.contains("SECRET_DIFF_CONTENT"));
         assert!(body.contains("and 3 more files"), "{body}");
         let notice_at = body.find("Protected files changed").expect("notice");
@@ -3428,13 +3438,13 @@ mod tests {
         assert!(
             comments[0]
                 .body
-                .contains(".github/workflows/ci.yml (+3, -1)")
+                .contains("`.github/workflows/ci.yml` (+3, -1)")
         );
         assert!(!comments[0].body.contains("SECRET_DIFF_CONTENT"));
         assert_eq!(
             wakeup_lines(&env, goal).await,
             vec![
-                "T-1's pull request acme/repo#1: changes protected files: .github/workflows/ci.yml (+3, -1)"
+                "T-1's pull request acme/repo#1: changes protected files: `.github/workflows/ci.yml` (+3, -1)"
                     .to_owned()
             ]
         );
@@ -3471,6 +3481,34 @@ mod tests {
             .filter(|request| request.path.contains("/compare/"))
             .count();
         assert_eq!(compare_after, 2, "one compare for the changed head");
+
+        for (sha, status, comments) in [("push-two", "modified", 1), ("push-three", "removed", 2)] {
+            fake.fake.set_branch_head(REPO, "feature", sha);
+            fake.fake.update_pull_request(&node_id, |pull| {
+                pull.head_sha = sha.to_owned();
+            });
+            fake.fake.set_compare_files(
+                REPO,
+                "main",
+                "feature",
+                vec![compare_file(".github/workflows/ci.yml", status, None, 0, 9)],
+            );
+            now += TimeDuration::seconds(61);
+            poller.set_time(now);
+            poller.poll_once().await.expect("later poll");
+            assert_eq!(
+                fake.fake.pull_request_comments(REPO, 1).len(),
+                comments,
+                "after {sha}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_path_cannot_leave_its_code_span() {
+        assert_eq!(code_span("tests/@a_b.rs"), "`tests/@a_b.rs`");
+        assert_eq!(code_span("a` @b `c"), "`` a` @b `c ``");
+        assert_eq!(code_span("a\n@b"), "`a\\u{a}@b`");
     }
 
     #[tokio::test]
