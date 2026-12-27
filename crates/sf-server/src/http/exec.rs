@@ -129,6 +129,12 @@ async fn handle_socket(
         close_with_code(&mut sender, FORBIDDEN_CLOSE).await;
         return;
     }
+    if let Some(node) = computer.node_id
+        && !state.hub.is_connected(node)
+    {
+        close_unavailable(&mut sender, "node_offline").await;
+        return;
+    }
     if computer.state != ComputerState::Running
         && let Err(error) = state
             .orchestrator
@@ -137,9 +143,8 @@ async fn handle_socket(
     {
         let reason = match error {
             crate::control::OrchestratorError::NodeOffline
-            | crate::control::OrchestratorError::Hub(HubError::NotConnected) => {
-                "node is not connected"
-            }
+            | crate::control::OrchestratorError::Hub(HubError::NotConnected)
+            | crate::control::OrchestratorError::Hub(HubError::Disconnected) => "node_offline",
             crate::control::OrchestratorError::ResumeTimeout => {
                 "timed out waiting for computer to resume"
             }
@@ -153,7 +158,7 @@ async fn handle_socket(
         return;
     };
     if !state.hub.is_connected(node) {
-        close_unavailable(&mut sender, "node is not connected").await;
+        close_unavailable(&mut sender, "node_offline").await;
         return;
     }
 
@@ -176,8 +181,8 @@ async fn handle_socket(
     };
     let mut tunnel = match state.hub.open_tunnel(node, computer.id, target).await {
         Ok(tunnel) => tunnel,
-        Err(HubError::NotConnected) => {
-            close_unavailable(&mut sender, "node is not connected").await;
+        Err(HubError::NotConnected | HubError::Disconnected) => {
+            close_unavailable(&mut sender, "node_offline").await;
             return;
         }
         Err(error) => {
@@ -1011,6 +1016,25 @@ mod tests {
             .expect("id parses");
         let mut unavailable = env.connect(pending, Some(&env.env.owner_key)).await;
         expect_close_code(&mut unavailable, 4409).await;
+    }
+
+    #[tokio::test]
+    async fn exec_on_offline_node_closes_with_node_offline() {
+        let Some(mut env) = TestNodeEnv::start().await else {
+            return;
+        };
+        let id = env.create_running_computer().await;
+        env.stop_node().await;
+        wait_until(
+            || async { !env.env.state.hub.is_connected(env.node_id) },
+            WAIT_TIMEOUT,
+        )
+        .await;
+        let mut client = env.connect(id, Some(&env.env.owner_key)).await;
+        let (error, code, reason) = recv_error_and_close(&mut client).await;
+        assert_eq!(error, None);
+        assert_eq!(code, 4409);
+        assert_eq!(reason, "node_offline");
     }
 
     #[tokio::test]

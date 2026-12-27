@@ -742,15 +742,33 @@ impl Computers {
         Ok(true)
     }
 
-    /// Marks every live computer on `node` as failed because the node was
-    /// lost, returning their ids.
+    /// Marks live ephemeral computers on `node` as failed because the node
+    /// was lost, returning every live computer on the node so callers can end
+    /// their sessions.
+    ///
+    /// Persistent computers keep their state.
     pub async fn mark_node_lost(&self, node: NodeId) -> StoreResult<Vec<ComputerId>> {
+        self.mark_node_lost_inner(node, false).await
+    }
+
+    /// Marks every live computer on `node` as failed, including persistent
+    /// ones, and returns their ids.
+    pub async fn mark_node_lost_all(&self, node: NodeId) -> StoreResult<Vec<ComputerId>> {
+        self.mark_node_lost_inner(node, true).await
+    }
+
+    async fn mark_node_lost_inner(
+        &self,
+        node: NodeId,
+        include_persistent: bool,
+    ) -> StoreResult<Vec<ComputerId>> {
         let mut tx = self.db.pool().begin().await.store()?;
         let rows = sqlx::query(
-            "UPDATE computers
-             SET state = 'failed', state_reason = 'node lost'
+            "SELECT id, org_id, persistent
+             FROM computers
              WHERE node_id = $1 AND state NOT IN ('destroyed', 'failed')
-             RETURNING id, org_id",
+             ORDER BY id
+             FOR UPDATE",
         )
         .bind(node.as_uuid())
         .fetch_all(&mut *tx)
@@ -759,7 +777,21 @@ impl Computers {
         let mut ids = Vec::with_capacity(rows.len());
         for row in &rows {
             let id = ComputerId::from_uuid(row.try_get::<Uuid, _>("id").store()?);
+            let persistent: bool = row.try_get("persistent").store()?;
+            ids.push(id);
+            if persistent && !include_persistent {
+                continue;
+            }
             let org = OrgId::from_uuid(row.try_get::<Uuid, _>("org_id").store()?);
+            sqlx::query(
+                "UPDATE computers
+                 SET state = 'failed', state_reason = 'node lost'
+                 WHERE id = $1",
+            )
+            .bind(id.as_uuid())
+            .execute(&mut *tx)
+            .await
+            .store()?;
             let context = AuditContext {
                 computer_id: Some(id),
                 ..AuditContext::default()
@@ -775,7 +807,6 @@ impl Computers {
                     &context,
                 )
                 .await?;
-            ids.push(id);
         }
         tx.commit().await.store()?;
         Ok(ids)
@@ -1727,6 +1758,110 @@ mod tests {
             .expect("gets elsewhere")
             .expect("computer exists");
         assert_eq!(elsewhere_after.state, ComputerState::Creating);
+    }
+
+    #[tokio::test]
+    async fn mark_node_lost_spares_persistent_until_all_are_failed() {
+        let Some(db) = test_db().await else { return };
+        let (org, project, user) = fixtures(&db).await;
+        let pool = insert_test_pool(&db, Some(org)).await;
+        let node = insert_test_node(&db, pool).await;
+        let computers = Computers::new(db.clone());
+        let mut persistent_spec = test_spec();
+        persistent_spec.retention = Retention::Persistent {
+            idle_suspend_secs: 60,
+        };
+
+        let ephemeral = create_computer(&computers, org, project, pool, user).await;
+        let running = computers
+            .create(new_computer(
+                org,
+                project,
+                pool,
+                user,
+                persistent_spec.clone(),
+            ))
+            .await
+            .expect("creates running persistent");
+        let suspended = computers
+            .create(new_computer(
+                org,
+                project,
+                pool,
+                user,
+                persistent_spec.clone(),
+            ))
+            .await
+            .expect("creates suspended persistent");
+        let stopped = computers
+            .create(new_computer(org, project, pool, user, persistent_spec))
+            .await
+            .expect("creates stopped persistent");
+        for id in [ephemeral.id, running.id, suspended.id, stopped.id] {
+            assert!(computers.assign_node(id, node).await.expect("assigns node"));
+        }
+        for (id, state) in [
+            (ephemeral.id, ComputerState::Running),
+            (running.id, ComputerState::Running),
+            (suspended.id, ComputerState::Suspended),
+            (stopped.id, ComputerState::Stopped),
+        ] {
+            assert!(computers.set_state(id, &state).await.expect("sets state"));
+        }
+
+        let mut live = computers.mark_node_lost(node).await.expect("marks lost");
+        live.sort();
+        let mut expected = vec![ephemeral.id, running.id, suspended.id, stopped.id];
+        expected.sort();
+        assert_eq!(live, expected);
+
+        let ephemeral_after = computers
+            .get(ephemeral.id)
+            .await
+            .expect("gets ephemeral")
+            .expect("computer exists");
+        assert_eq!(
+            ephemeral_after.state,
+            ComputerState::Failed {
+                reason: "node lost".into()
+            }
+        );
+        for (id, state) in [
+            (running.id, ComputerState::Running),
+            (suspended.id, ComputerState::Suspended),
+            (stopped.id, ComputerState::Stopped),
+        ] {
+            let row = computers
+                .get(id)
+                .await
+                .expect("gets persistent")
+                .expect("computer exists");
+            assert_eq!(row.state, state);
+        }
+
+        let failed = computers
+            .mark_node_lost_all(node)
+            .await
+            .expect("marks all lost");
+        let mut failed_sorted = failed.clone();
+        failed_sorted.sort();
+        let mut expected_persistent = vec![running.id, suspended.id, stopped.id];
+        expected_persistent.sort();
+        assert_eq!(failed_sorted, expected_persistent);
+        for id in [running.id, suspended.id, stopped.id] {
+            let row = computers
+                .get(id)
+                .await
+                .expect("gets persistent")
+                .expect("computer exists");
+            assert_eq!(
+                row.state,
+                ComputerState::Failed {
+                    reason: "node lost".into()
+                }
+            );
+            assert_eq!(row.destroyed_at, None);
+        }
     }
 
     #[test]

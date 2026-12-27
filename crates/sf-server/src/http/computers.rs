@@ -783,11 +783,19 @@ async fn send_lifecycle_command(
     let node = row
         .node_id
         .ok_or_else(|| ApiError::Conflict("computer has no node".to_owned()))?;
+    if !state.hub.is_connected(node) {
+        return Err(ApiError::Conflict("node_offline".to_owned()));
+    }
     let outcome = state
         .hub
         .send_command(node, command, COMMAND_TIMEOUT)
         .await
-        .map_err(|error| ApiError::Conflict(error.to_string()))?;
+        .map_err(|error| match error {
+            crate::nodes::HubError::NotConnected | crate::nodes::HubError::Disconnected => {
+                ApiError::Conflict("node_offline".to_owned())
+            }
+            other => ApiError::Conflict(other.to_string()),
+        })?;
     match outcome {
         CommandOutcome::Ok => Ok(()),
         CommandOutcome::Error { message, .. } => Err(ApiError::Conflict(message)),
@@ -1928,7 +1936,17 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::CONFLICT);
-        assert_eq!(body["error"]["message"], "node not connected");
+        assert_eq!(body["error"]["message"], "node_offline");
+        let (status, body) = send_json(
+            &env.state,
+            "POST",
+            &format!("/v1/computers/{id}/start"),
+            Some(&env.owner_key),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["error"]["message"], "node_offline");
     }
 
     #[tokio::test]
